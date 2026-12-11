@@ -72,6 +72,8 @@ class ShowEngine:
         self._media_synced: bool = False
         self._command_seq: int = 0
         self._pending_seek: Optional[float] = None
+        self._idle_next_target_us: int = 0
+        self._idle_last_fps: int = 0
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -322,41 +324,60 @@ class ShowEngine:
                 self._run_idle_step()
 
     def _run_idle_step(self) -> None:
-        cfg = self.get_config()
-        fps = max(10, min(60, cfg.warm_white.fps))
-        frame_period = 1.0 / fps
-        step_start = time.monotonic()
+        with self._cfg_lock:
+            cfg = self.config
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            fps = max(10, min(60, cfg.warm_white.fps))
+            lookahead_ms = cfg.lookahead_ms
+            idle_mode = cfg.idle_mode
+            test_speed = cfg.test_speed
+            global_brightness = cfg.global_brightness
+            gamma = cfg.gamma
+            warm_white = cfg.warm_white
+            solid_color = cfg.solid_color
 
-        lookahead_ms = cfg.lookahead_ms
+        frame_period_us = 1_000_000 // fps
+        lookahead_us = lookahead_ms * 1000
         now_us = master_clock_us()
-        target_us = now_us + lookahead_ms * 1000
+
+        # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter)
+        if (
+            self._idle_next_target_us == 0
+            or self._idle_last_fps != fps
+            or abs((self._idle_next_target_us - now_us) - lookahead_us) > 80_000
+        ):
+            self._idle_next_target_us = now_us + lookahead_us
+            self._idle_last_fps = fps
+
+        target_us = self._idle_next_target_us
+        self._idle_next_target_us += frame_period_us
+
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
 
-        controllers = [c for c in cfg.controllers if c.enabled and c.ip]
         if controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
-            if cfg.idle_mode == "warm_white_shimmer":
+            if idle_mode == "warm_white_shimmer":
                 for ctrl in controllers:
                     frames.append(
-                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, cfg.warm_white))
+                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white))
                     )
-            elif cfg.idle_mode == "fast_chase":
+            elif idle_mode == "fast_chase":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, cfg.test_speed)))
-            elif cfg.idle_mode == "sync_strobe":
+                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed)))
+            elif idle_mode == "sync_strobe":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, cfg.test_speed)))
-            elif cfg.idle_mode == "chase_strobe":
+                    frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, test_speed)))
+            elif idle_mode == "chase_strobe":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, cfg.test_speed)))
-            elif cfg.idle_mode == "solid":
+                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, test_speed)))
+            elif idle_mode == "solid":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_solid_controller(ctrl, cfg.solid_color)))
-            elif cfg.idle_mode == "rainbow":
+                    frames.append((ctrl, render_solid_controller(ctrl, solid_color)))
+            elif idle_mode == "rainbow":
                 for ctrl in controllers:
                     frames.append((ctrl, render_rainbow_controller(ctrl, t_sec)))
-            elif cfg.idle_mode == "off":
+            elif idle_mode == "off":
                 for ctrl in controllers:
                     frames.append((ctrl, bytes(ctrl.total_channels())))
 
@@ -364,15 +385,16 @@ class ShowEngine:
                 self.streamer.send_paced_frames(
                     frames,
                     target_ms=target_ms,
-                    brightness=cfg.global_brightness,
-                    gamma=cfg.gamma,
-                    pace_window_sec=frame_period * 0.55,
+                    brightness=global_brightness,
+                    gamma=gamma,
+                    pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                 )
 
-        elapsed = time.monotonic() - step_start
-        sleep_s = frame_period - elapsed
-        if sleep_s > 0:
-            self._stop.wait(timeout=sleep_s)
+        # Sleep precisely until the next fixed-grid send time
+        next_send_us = self._idle_next_target_us - lookahead_us
+        wait_us = next_send_us - master_clock_us()
+        if wait_us > 500:
+            self._stop.wait(timeout=wait_us / 1_000_000.0)
 
     def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)

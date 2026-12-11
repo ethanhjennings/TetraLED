@@ -197,9 +197,10 @@ def _set_pixel(
 def render_fast_chase_controller(
     controller: ControllerConfig, t_sec: float, speed: float = 1.0
 ) -> bytes:
-    """High-speed razor-sharp comet chase synchronized across all controllers.
+    """High-speed sub-pixel anti-aliased comet chase synchronized across all controllers.
 
-    Makes frame drops, stutter, or inter-controller clock drift immediately obvious.
+    Uses continuous floating-point pixel interpolation so motion stays silky smooth
+    at any speed or framerate without integer pixel-snapping stutter.
     """
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -207,9 +208,9 @@ def render_fast_chase_controller(
 
     buf = bytearray(total_ch)
     spd = max(0.25, min(3.0, float(speed)))
-    # Fast neon-tetra comet: 120 LEDs/sec at 1.0x (3 LEDs/frame at 40 FPS)
-    pixels_per_sec = 120.0 * spd
-    tail_len = 8
+    # Smooth speed: 80 LEDs/sec at 1.0x (up to 240 LEDs/sec at 3.0x)
+    pixels_per_sec = 80.0 * spd
+    tail_len = 10.0
 
     cursor = 0
     for strip in controller.strips:
@@ -219,33 +220,93 @@ def render_fast_chase_controller(
         start = strip.start_channel if strip.start_channel >= 0 else cursor
         n = strip.count
 
-        # Two evenly spaced comets on longer strips (>= 120 LEDs) for constant motion
-        comet_count = 2 if n >= 120 else 1
+        comet_count = 2 if n >= 100 else 1
         head_base = (t_sec * pixels_per_sec) % n
 
-        for c in range(comet_count):
-            head = int((head_base + (c * n / comet_count)) % n)
-            for k in range(tail_len):
-                px = (head - k) % n
-                off = start + px * bpp
-                if off + bpp > total_ch:
-                    continue
-                if k == 0:
-                    # Crisp bright white leading pixel (drives dedicated W/CW on RGBW/RGBCCT)
+        for px in range(n):
+            off = start + px * bpp
+            if off + bpp > total_ch:
+                break
+
+            r_acc = 0.0
+            g_acc = 0.0
+            b_acc = 0.0
+            ww_acc = 0.0
+            cw_acc = 0.0
+
+            for c in range(comet_count):
+                head = (head_base + (c * n / comet_count)) % n
+                # Signed wrapped distance behind the floating-point comet head
+                # dist in (-1.0, 0.0]: sub-pixel leading edge fading IN ahead of head
+                # dist in [0.0, tail_len): trailing tail fading OUT behind head
+                dist = (head - px) % n
+                if dist > n - 1.0:
+                    dist -= n  # Range (-1.0, 0.0]
+
+                if -1.0 < dist <= 0.0:
+                    # Sub-pixel leading edge anti-aliasing (smoothly ramps 0 -> 1)
+                    alpha = 1.0 + dist
                     if bpp >= 5:
-                        _set_pixel(buf, off, bpp, 140, 220, 255, 180, 255)
+                        r_acc += 100.0 * alpha
+                        g_acc += 200.0 * alpha
+                        b_acc += 255.0 * alpha
+                        ww_acc += 180.0 * alpha
+                        cw_acc += 255.0 * alpha
                     elif bpp == 4:
-                        _set_pixel(buf, off, bpp, 140, 220, 255, 255)
+                        r_acc += 100.0 * alpha
+                        g_acc += 200.0 * alpha
+                        b_acc += 255.0 * alpha
+                        ww_acc += 255.0 * alpha
                     else:
-                        _set_pixel(buf, off, bpp, 255, 255, 255)
-                elif k <= 3:
-                    # Neon Tetra electric cyan body
-                    fade = 1.0 - (k / 5.0)
-                    _set_pixel(buf, off, bpp, 0, int(230 * fade), int(255 * fade))
-                else:
-                    # Neon Tetra coral-red trailing tail
-                    fade = max(0.0, 1.0 - ((k - 3) / float(tail_len - 2)))
-                    _set_pixel(buf, off, bpp, int(255 * fade), int(30 * fade), int(40 * fade))
+                        r_acc += 255.0 * alpha
+                        g_acc += 255.0 * alpha
+                        b_acc += 255.0 * alpha
+                elif 0.0 < dist < tail_len:
+                    # Smooth continuous color gradient: white core -> electric cyan -> coral-red tail
+                    if dist < 1.2:
+                        u = dist / 1.2
+                        core = 1.0 - u
+                        if bpp >= 5:
+                            r_acc += 100.0 * core
+                            g_acc += 200.0 * core + 235.0 * u
+                            b_acc += 255.0
+                            ww_acc += 180.0 * core
+                            cw_acc += 255.0 * core
+                        elif bpp == 4:
+                            r_acc += 100.0 * core
+                            g_acc += 200.0 * core + 235.0 * u
+                            b_acc += 255.0
+                            ww_acc += 255.0 * core
+                        else:
+                            r_acc += 255.0 * core
+                            g_acc += 255.0 * core + 235.0 * u
+                            b_acc += 255.0
+                    elif dist < 4.5:
+                        # Electric Neon-Tetra cyan body transitioning to coral-red
+                        u = (dist - 1.2) / 3.3
+                        fade = (1.0 - 0.35 * u)
+                        r_acc += 255.0 * u * fade
+                        g_acc += 235.0 * (1.0 - u) * fade
+                        b_acc += 255.0 * (1.0 - u) * fade
+                    else:
+                        # Coral-red trailing tail smoothly fading to black
+                        u = (dist - 4.5) / (tail_len - 4.5)
+                        fade = (1.0 - u) * (1.0 - u) * 0.65
+                        r_acc += 255.0 * fade
+                        g_acc += 25.0 * fade
+                        b_acc += 35.0 * fade
+
+            if r_acc > 0.5 or g_acc > 0.5 or b_acc > 0.5 or ww_acc > 0.5 or cw_acc > 0.5:
+                _set_pixel(
+                    buf,
+                    off,
+                    bpp,
+                    min(255, int(r_acc)),
+                    min(255, int(g_acc)),
+                    min(255, int(b_acc)),
+                    min(255, int(ww_acc)),
+                    min(255, int(cw_acc)),
+                )
 
         cursor = start + n * bpp
     return bytes(buf)
