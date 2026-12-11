@@ -81,3 +81,9 @@ http://<raspberry-pi-ip>:8080
 - **Shows & Ambient:** Master brightness, default **Warm White + Light Shimmer** controls, lookahead buffer, A/V sync offset, HDMI output mode, and show playback/looping.
 - **Controllers & LED Strips:** Auto-discovered TetraNodes with live RTT, crystal skew (`ppm`), buffer depth, Wi-Fi RSSI, firmware version, WLED-style multi-strip editor (default **GPIO 16 / DATA1**), `xlights_networks.xml` import, and single/fleet OTA updates.
 - **Files & Media:** Upload xLights `.fseq` (v1/v2 uncompressed, `zlib`, or `zstd`) plus audio or HDMI music video files.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.
