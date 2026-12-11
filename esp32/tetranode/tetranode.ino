@@ -29,6 +29,8 @@ static volatile bool g_localTestMode = false;
 static volatile bool g_otaInProgress = false;
 static uint32_t g_lastWifiAttemptMs = 0;
 static bool g_otaStarted = false;
+static uint32_t g_lastLockGen = 0;
+static int64_t g_resetDropsAtUs = 0;
 static String g_serialLine;
 
 // Forward declarations
@@ -435,5 +437,19 @@ void loop() {
   }
 
   g_api.poll();
+
+  // Auto-reset drop counters once clock sync locks after boot, power loss, OTA, or Pi restart
+  uint32_t lockGen = g_clockSync.lockGeneration();
+  if (lockGen != g_lastLockGen) {
+    g_lastLockGen = lockGen;
+    g_ddp.resetDropStats();
+    // Clear any transient startup/re-lock drops 1.5s after lock settles
+    g_resetDropsAtUs = esp_timer_get_time() + 1500000LL;
+  }
+  if (g_resetDropsAtUs > 0 && esp_timer_get_time() >= g_resetDropsAtUs) {
+    g_ddp.resetDropStats();
+    g_resetDropsAtUs = 0;
+  }
+
   delay(5);
 }

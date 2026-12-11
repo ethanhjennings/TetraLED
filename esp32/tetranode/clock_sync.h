@@ -63,6 +63,7 @@ class ClockSyncClient {
         _minRttUs(INT64_MAX),
         _lastOffsetUs(0),
         _syncCount(0),
+        _lockGeneration(0),
         _fastCyclesRemaining(6),
         _lastSyncLocalUs(0),
         _nextCycleUs(0),
@@ -184,6 +185,13 @@ class ClockSyncClient {
     return s;
   }
 
+  uint32_t lockGeneration() const {
+    portENTER_CRITICAL(&_mux);
+    uint32_t g = _lockGeneration;
+    portEXIT_CRITICAL(&_mux);
+    return g;
+  }
+
   ClockSyncStats getStats() const {
     int64_t now = esp_timer_get_time();
     ClockSyncStats st;
@@ -220,6 +228,7 @@ class ClockSyncClient {
   int64_t _minRttUs;
   int64_t _lastOffsetUs;
   uint32_t _syncCount;
+  uint32_t _lockGeneration;
   int _fastCyclesRemaining;
   int64_t _lastSyncLocalUs;
 
@@ -312,6 +321,7 @@ class ClockSyncClient {
       _skew = 0.0;
       _minRttUs = sampleRttUs;
       _fastCyclesRemaining = 6;
+      _lockGeneration++;
     } else {
       int64_t dt = sampleLocalUs - _refLocalUs;
       int64_t predictedPi = _refPiUs + dt + (int64_t)((double)dt * _skew);
@@ -322,6 +332,7 @@ class ClockSyncClient {
         _refLocalUs = sampleLocalUs;
         _refPiUs = samplePiUs;
         _fastCyclesRemaining = 4;
+        _lockGeneration++;
       } else {
         // Update linear skew rate once we have a clean >= 2s baseline
         if (dt >= 2000000LL && sampleRttUs <= (_minRttUs * 3 + 5000LL)) {

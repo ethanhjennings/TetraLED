@@ -93,6 +93,8 @@ class DdpReceiver {
       }
       _stagingValid = false;
       _immPending = false;
+      _droppedLate = 0;
+      _droppedFull = 0;
     } else {
       freeBuffers();
     }
@@ -304,6 +306,11 @@ class DdpReceiver {
       st.lastPacketAgeMs = -1;
     }
     return st;
+  }
+
+  void resetDropStats() {
+    _droppedLate = 0;
+    _droppedFull = 0;
   }
 
   void clearQueue() {

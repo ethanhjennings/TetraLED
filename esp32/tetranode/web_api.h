@@ -360,6 +360,12 @@ class NodeControlApi {
       _server.send(200, "application/json", "{\"ok\":true}");
     });
 
+    _server.on("/api/reset-stats", HTTP_POST, [this]() {
+      sendCorsHeaders();
+      _ddp.resetDropStats();
+      _server.send(200, "application/json", "{\"ok\":true}");
+    });
+
     _server.on("/api/reboot", HTTP_POST, [this]() {
       sendCorsHeaders();
       _server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
