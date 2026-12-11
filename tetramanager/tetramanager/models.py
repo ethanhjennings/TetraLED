@@ -26,6 +26,16 @@ STRIP_TYPE_LABELS = {
 }
 
 
+class StripZone(BaseModel):
+    """Logical strip / pixel-range segment within a GPIO output (start inclusive, stop exclusive)."""
+    name: str = Field(default="Strip")
+    start_led: int = Field(default=0, ge=0, le=2048)
+    stop_led: int = Field(default=50, ge=1, le=2048)
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    reversed: bool = False
+
+
 class StripConfig(BaseModel):
     name: str = Field(default="")
     enabled: bool = True
@@ -41,6 +51,9 @@ class StripConfig(BaseModel):
     fseq_mode: str = Field(default="rgb_auto_white")
     reversed: bool = False
     start_channel: int = Field(default=0, ge=0)  # Local byte offset on this TetraNode
+    # Optional logical strips within this GPIO output (0-based relative to this output).
+    # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
+    zones: List[StripZone] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -61,22 +74,12 @@ class StripConfig(BaseModel):
         return native
 
 
-class StripZone(BaseModel):
-    """Logical strip / pixel-range segment within a TetraNode (start inclusive, stop exclusive)."""
-    name: str = Field(default="Strip")
-    start_led: int = Field(default=0, ge=0, le=2048)
-    stop_led: int = Field(default=50, ge=1, le=2048)
-    power: bool = True
-    brightness: int = Field(default=255, ge=0, le=255)
-    reversed: bool = False
-
-
 class ControllerConfig(BaseModel):
     id: str  # MAC hex (12 chars) or manual ID
     name: str
     ip: str
     enabled: bool = True
-    brightness: int = Field(default=255, ge=0, le=255)  # Used when zones is empty (default full-node strip)
+    brightness: int = Field(default=255, ge=0, le=255)
     # 1-based start channel in the xLights .fseq file (matches xLights convention)
     fseq_start_channel: int = Field(default=1, ge=1)
     max_brightness: int = Field(default=255, ge=0, le=255)
@@ -84,9 +87,21 @@ class ControllerConfig(BaseModel):
     strips: List[StripConfig] = Field(
         default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
-    # Optional logical strips/zones within this node.
-    # Empty => defaults to 1 strip covering all LEDs; non-empty => uncovered pixels stay black.
-    zones: List[StripZone] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_controller_zones(cls, data):
+        """Migrate any legacy controller-level `zones` onto strips[0].zones cleanly."""
+        if isinstance(data, dict) and data.get("zones"):
+            data = dict(data)
+            legacy_zones = data.pop("zones")
+            strips = data.get("strips")
+            if isinstance(strips, list) and len(strips) > 0 and isinstance(strips[0], dict):
+                if not strips[0].get("zones"):
+                    strips = [dict(s) for s in strips]
+                    strips[0]["zones"] = legacy_zones
+                    data["strips"] = strips
+        return data
 
     def total_leds(self) -> int:
         return sum(s.count for s in self.strips if s.enabled)

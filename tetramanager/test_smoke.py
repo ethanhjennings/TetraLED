@@ -141,8 +141,8 @@ def test_warm_white_shimmer_and_lut() -> None:
     # No zones specified => entire node stays lit
     assert ShowEngine._apply_strip_postprocess(node, full_on) == full_on
 
-    # Zones [0, 3) and [5, 8) specified => pixels 3,4 and 8,9 MUST stay strictly black (0)
-    node.zones = [
+    # Zones [0, 3) and [5, 8) specified under GPIO 16 => pixels 3,4 and 8,9 MUST stay strictly black (0)
+    node.strips[0].zones = [
         StripZone(name="Left", start_led=0, stop_led=3, power=True, brightness=255),
         StripZone(name="Right", start_led=5, stop_led=8, power=True, brightness=128),
     ]
@@ -153,7 +153,7 @@ def test_warm_white_shimmer_and_lut() -> None:
     assert list(out[40:50]) == [0] * 10       # Pixels 8..9 uncovered => BLACK
 
     # Turning Left zone OFF blanks 0..2 while Right stays lit
-    node.zones[0].power = False
+    node.strips[0].zones[0].power = False
     out2 = ShowEngine._apply_strip_postprocess(node, full_on)
     assert list(out2[0:25]) == [0] * 25
     assert list(out2[25:40]) == [100] * 15

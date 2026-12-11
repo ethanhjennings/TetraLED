@@ -220,11 +220,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    @app.patch("/api/controllers/{controller_id}/zones/{zone_index}")
-    async def patch_zone_state(controller_id: str, zone_index: int, req: StripStatePatch):
+    @app.patch("/api/controllers/{controller_id}/strips/{strip_index}/zones/{zone_index}")
+    async def patch_strip_zone_state(
+        controller_id: str, strip_index: int, zone_index: int, req: StripStatePatch
+    ):
         try:
             ctrl = engine.update_zone_state(
                 controller_id=controller_id,
+                strip_index=strip_index,
                 zone_index=zone_index,
                 power=req.power,
                 brightness=req.brightness,

@@ -339,7 +339,7 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   border-radius: 6px;
 }
 
-.strips-editor { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; }
+.strips-editor { display: flex; flex-direction: column; gap: 10px; max-height: 440px; overflow-y: auto; }
 .strip-card {
   background: var(--panel-alt);
   border: 1px solid var(--border);
@@ -348,6 +348,31 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.strip-subzones {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.strip-subzones-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.subzone-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .strip-card-head {
   display: flex;

@@ -194,6 +194,7 @@ class ShowEngine:
     def update_zone_state(
         self,
         controller_id: str,
+        strip_index: int,
         zone_index: int,
         power: Optional[bool] = None,
         brightness: Optional[int] = None,
@@ -203,9 +204,12 @@ class ShowEngine:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
             if target is None:
                 raise KeyError(f"Controller '{controller_id}' not found")
-            if zone_index < 0 or zone_index >= len(target.zones):
+            if strip_index < 0 or strip_index >= len(target.strips):
+                raise IndexError(f"Strip index {strip_index} out of range")
+            strip = target.strips[strip_index]
+            if zone_index < 0 or zone_index >= len(strip.zones):
                 raise IndexError(f"Zone index {zone_index} out of range")
-            zone = target.zones[zone_index]
+            zone = strip.zones[zone_index]
             if power is not None:
                 zone.power = bool(power)
             if brightness is not None:
@@ -417,7 +421,7 @@ class ShowEngine:
             if idle_mode == "warm_white_shimmer":
                 for ctrl in controllers:
                     frames.append(
-                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white))
+                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white, gamma))
                     )
             elif idle_mode == "fast_chase":
                 for ctrl in controllers:
@@ -642,106 +646,85 @@ class ShowEngine:
         return lut
 
     @classmethod
-    def _build_pixel_map(cls, ctrl: ControllerConfig, total_len: int) -> List[Tuple[int, int]]:
-        """Map logical pixel index 0..total_leds-1 -> (byte_offset, bpp) in ctrl's DDP buffer."""
-        pmap: List[Tuple[int, int]] = []
+    def _apply_strip_postprocess(cls, ctrl: ControllerConfig, frame_data: bytes) -> bytes:
+        """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
+        logical strips (zones). When a GPIO output defines zones, any pixels on that
+        output not covered by an active zone stay strictly black."""
+        if not frame_data:
+            return frame_data
+
+        shared = ctrl.shared_pins()
+        needs_work = ctrl.brightness < 255 or any(
+            s.enabled
+            and s.count > 0
+            and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
+            for s in ctrl.strips
+        )
+        if not needs_work:
+            return frame_data
+
+        out = bytearray(frame_data)
+        total_len = len(out)
         cursor = 0
+
         for s in ctrl.strips:
             if not s.enabled or s.count <= 0:
                 continue
             bpp = s.ddp_channels_per_led()
             start = s.start_channel if s.start_channel >= 0 else cursor
-            for p in range(s.count):
-                off = start + p * bpp
-                if off + bpp <= total_len:
-                    pmap.append((off, bpp))
-            cursor = start + s.count * bpp
-        return pmap
+            span = s.count * bpp
+            end = min(start + span, total_len)
 
-    @classmethod
-    def _apply_strip_postprocess(cls, ctrl: ControllerConfig, frame_data: bytes) -> bytes:
-        """Apply per-node strip zones (keeping uncovered pixels black), plus per-strip
-        power, brightness, and shared-GPIO reversal."""
-        if not frame_data:
-            return frame_data
+            if start < total_len:
+                if not s.power or s.brightness <= 0 or ctrl.brightness <= 0:
+                    out[start:end] = bytes(end - start)
+                else:
+                    # 1. Apply software reversal if multiple outputs share one GPIO pin
+                    if s.reversed and s.pin in shared and end - start == span:
+                        seg = out[start:end]
+                        rev = bytearray(span)
+                        for p in range(s.count):
+                            src_o = (s.count - 1 - p) * bpp
+                            dst_o = p * bpp
+                            rev[dst_o : dst_o + bpp] = seg[src_o : src_o + bpp]
+                        out[start:end] = rev
 
-        # 1. Hardware strip power / brightness / shared-pin reversal
-        shared = ctrl.shared_pins()
-        needs_hw = any(
-            s.enabled
-            and s.count > 0
-            and ((not s.power) or s.brightness < 255 or (s.reversed and s.pin in shared))
-            for s in ctrl.strips
-        )
-        working = frame_data
-        if needs_hw:
-            out = bytearray(frame_data)
-            total_len = len(out)
-            cursor = 0
-            for s in ctrl.strips:
-                if not s.enabled or s.count <= 0:
-                    continue
-                bpp = s.ddp_channels_per_led()
-                start = s.start_channel if s.start_channel >= 0 else cursor
-                span = s.count * bpp
-                end = min(start + span, total_len)
+                    # 2. Apply logical strips (zones) on this GPIO output if any are defined
+                    if s.zones:
+                        masked = bytearray(end - start)  # Uncovered pixels stay strictly black (0)
+                        for zone in s.zones:
+                            if not zone.power or zone.brightness <= 0:
+                                continue
+                            z_start = max(0, min(s.count, zone.start_led))
+                            z_stop = max(z_start, min(s.count, zone.stop_led))
+                            if z_stop <= z_start:
+                                continue
+                            z_lut = cls._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
+                            z_len = z_stop - z_start
+                            for k in range(z_len):
+                                dst_px = z_start + k
+                                src_px = (z_stop - 1 - k) if zone.reversed else dst_px
+                                src_off = start + src_px * bpp
+                                dst_off = dst_px * bpp
+                                if src_off + bpp > end or dst_off + bpp > len(masked):
+                                    continue
+                                for ch in range(bpp):
+                                    val = out[src_off + ch]
+                                    if z_lut is not None:
+                                        val = z_lut[val]
+                                    if val > masked[dst_off + ch]:
+                                        masked[dst_off + ch] = val
+                        out[start:end] = masked
 
-                if start < total_len:
-                    if not s.power or s.brightness <= 0:
-                        out[start:end] = bytes(end - start)
-                    else:
-                        if s.reversed and s.pin in shared and end - start == span:
-                            seg = out[start:end]
-                            rev = bytearray(span)
-                            for p in range(s.count):
-                                src_o = (s.count - 1 - p) * bpp
-                                dst_o = p * bpp
-                                rev[dst_o : dst_o + bpp] = seg[src_o : src_o + bpp]
-                            out[start:end] = rev
-                        if s.brightness < 255:
-                            lut = cls._get_strip_bri_lut(s.brightness)
-                            out[start:end] = bytes(out[start:end]).translate(lut)
+                    # 3. Apply output-level and node-level brightness scaling
+                    eff_bri = (s.brightness * ctrl.brightness) // 255
+                    if eff_bri < 255:
+                        lut = cls._get_strip_bri_lut(eff_bri)
+                        out[start:end] = bytes(out[start:end]).translate(lut)
 
-                cursor = start + span
-            working = bytes(out)
+            cursor = start + span
 
-        # 2. Logical strip zones within this node:
-        #    - Empty zones => default single strip covering the entire node (uses ctrl.brightness)
-        #    - Non-empty zones => ONLY covered active zone pixels light up; uncovered pixels stay black!
-        if not ctrl.zones:
-            if ctrl.brightness < 255:
-                return working.translate(cls._get_strip_bri_lut(ctrl.brightness))
-            return working
-
-        total_len = len(working)
-        pmap = cls._build_pixel_map(ctrl, total_len)
-        num_leds = len(pmap)
-        masked = bytearray(total_len)  # All uncovered pixels stay strictly black (0)
-
-        for zone in ctrl.zones:
-            if not zone.power or zone.brightness <= 0:
-                continue
-            z_start = max(0, min(num_leds, zone.start_led))
-            z_stop = max(z_start, min(num_leds, zone.stop_led))
-            if z_stop <= z_start:
-                continue
-            lut = cls._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
-            z_len = z_stop - z_start
-
-            for k in range(z_len):
-                dst_px = z_start + k
-                src_px = (z_stop - 1 - k) if zone.reversed else dst_px
-                src_off, src_bpp = pmap[src_px]
-                dst_off, dst_bpp = pmap[dst_px]
-                copy_bpp = src_bpp if src_bpp < dst_bpp else dst_bpp
-                for ch in range(copy_bpp):
-                    val = working[src_off + ch]
-                    if lut is not None:
-                        val = lut[val]
-                    if val > masked[dst_off + ch]:
-                        masked[dst_off + ch] = val
-
-        return bytes(masked)
+        return bytes(out)
 
     @staticmethod
     def _extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:

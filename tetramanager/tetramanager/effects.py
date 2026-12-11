@@ -33,7 +33,7 @@ class WarmWhiteShimmerEffect:
         return phases
 
     def render_controller(
-        self, controller: ControllerConfig, t_sec: float, cfg: WarmWhiteConfig
+        self, controller: ControllerConfig, t_sec: float, cfg: WarmWhiteConfig, gamma: float = 2.2
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -41,19 +41,24 @@ class WarmWhiteShimmerEffect:
 
         buf = bytearray(total_ch)
         w = max(0.0, min(1.0, cfg.warmth))
-        base_r = 255.0
-        base_g = 196.0 - 44.0 * w   # 196 -> 152
-        base_b = 112.0 - 58.0 * w   # 112 -> 54
         bri = cfg.brightness / 255.0
         shimmer = max(0.0, min(0.8, cfg.shimmer_amount))
         speed = max(0.1, cfg.shimmer_speed)
 
+        # Pre-encode linear optical brightness with 1/gamma so ddp_streamer's ^gamma
+        # preserves full brightness and natural shimmer depth without crushing mid-tones.
+        lut = _get_inv_gamma_lut(gamma)
+
+        # Bright linear-light warm white RGB (2700K tungsten -> 2200K warm candlelight)
+        base_r = 1.0
+        base_g = 0.64 - 0.18 * w   # 0.64 -> 0.46 linear optical green
+        base_b = 0.26 - 0.16 * w   # 0.26 -> 0.10 linear optical blue
+
         # True CCT mix for 5-channel RGBCCT (FW1906 / WS2805)
-        # w=0.0 -> neutral/cool white, w=0.55 -> warm white, w=1.0 -> pure WW + slight candlelight amber
-        cct_ww = min(1.0, 0.35 + 0.85 * w)
-        cct_cw = max(0.0, 0.65 - 0.85 * w)
-        cct_amber_r = max(0.0, (w - 0.7) / 0.3) * 0.22
-        cct_amber_g = max(0.0, (w - 0.7) / 0.3) * 0.08
+        cct_ww = min(1.0, 0.45 + 0.75 * w)
+        cct_cw = max(0.0, 0.55 - 0.75 * w)
+        cct_amber_r = max(0.0, (w - 0.65) / 0.35) * 0.28
+        cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
 
         sin = math.sin
         global_pixel_offset = (controller.fseq_start_channel - 1) // 3
@@ -71,8 +76,9 @@ class WarmWhiteShimmerEffect:
                 p1, p2, spd = phases[p + global_pixel_offset]
                 w1 = sin(t_sec * 1.45 * speed * spd + p1)
                 w2 = sin(t_sec * 2.65 * speed * (1.2 - 0.2 * spd) + p2)
-                combined = 0.5 * (w1 + w2)
-                level = bri * (1.0 - shimmer * 0.5 * (1.0 - combined))
+                # Map to 0..1 and bias upward slightly so bulbs stay bright while shimmering
+                wave01 = (0.5 + 0.25 * (w1 + w2)) ** 0.75
+                level = bri * (1.0 - shimmer * (1.0 - wave01))
                 if level < 0.0:
                     level = 0.0
                 elif level > 1.0:
@@ -83,28 +89,27 @@ class WarmWhiteShimmerEffect:
                     break
 
                 if bpp >= 5:
-                    # FW1906 / WS2805 RGBCCT: drive dedicated Warm White + Cool White diodes
-                    buf[off]     = int(255.0 * cct_amber_r * level)
-                    buf[off + 1] = int(255.0 * cct_amber_g * level)
+                    # FW1906 / WS2805 RGBCCT: dedicated Warm White + Cool White diodes
+                    buf[off]     = _encode_linear(cct_amber_r * level, lut)
+                    buf[off + 1] = _encode_linear(cct_amber_g * level, lut)
                     buf[off + 2] = 0
-                    buf[off + 3] = int(255.0 * cct_ww * level)
-                    buf[off + 4] = int(255.0 * cct_cw * level)
+                    buf[off + 3] = _encode_linear(cct_ww * level, lut)
+                    buf[off + 4] = _encode_linear(cct_cw * level, lut)
                 elif bpp == 4:
-                    # SK6812 / TM1814 RGBW: dedicated W channel + gentle warm amber RGB tint
-                    buf[off]     = int(base_r * 0.35 * level)
-                    buf[off + 1] = int(base_g * 0.25 * level)
-                    buf[off + 2] = int(base_b * 0.08 * level)
-                    buf[off + 3] = int(255.0 * level)
+                    # SK6812 / TM1814 RGBW: dedicated W channel + warm amber RGB tint
+                    buf[off]     = _encode_linear(base_r * 0.35 * level, lut)
+                    buf[off + 1] = _encode_linear(base_g * 0.25 * level, lut)
+                    buf[off + 2] = _encode_linear(base_b * 0.08 * level, lut)
+                    buf[off + 3] = _encode_linear(level, lut)
                 elif stype == "ws2812_wwa":
-                    # WWA: [CW, WW, Amber]
-                    buf[off]     = int(255.0 * cct_cw * level)
-                    buf[off + 1] = int(255.0 * cct_ww * level)
-                    buf[off + 2] = int(140.0 * w * level)
+                    buf[off]     = _encode_linear(cct_cw * level, lut)
+                    buf[off + 1] = _encode_linear(cct_ww * level, lut)
+                    buf[off + 2] = _encode_linear(0.55 * w * level, lut)
                 else:
                     # Standard RGB (WS281x / WS2811 400kHz)
-                    buf[off]     = int(base_r * level)
-                    buf[off + 1] = int(base_g * level)
-                    buf[off + 2] = int(base_b * level)
+                    buf[off]     = _encode_linear(base_r * level, lut)
+                    buf[off + 1] = _encode_linear(base_g * level, lut)
+                    buf[off + 2] = _encode_linear(base_b * level, lut)
 
             cursor = start + strip.count * bpp
 

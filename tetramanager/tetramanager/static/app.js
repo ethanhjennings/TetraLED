@@ -16,7 +16,6 @@ let appConfig = null;
 let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
 let editingStrips = [];
-let editingZones = [];
 let settingsTimer = null;
 const stripBriTimers = {};
 
@@ -370,71 +369,79 @@ function renderMainStrips() {
       const t = item.telemetry;
       const online = t && t.online;
       const totalLeds = item.total_leds || 0;
-      const zones = c.zones || [];
+      const strips = c.strips || [];
 
-      let coverageNote = `${totalLeds} LEDs`;
-      let rowsHtml = "";
+      let totalCovered = 0;
+      let totalZones = 0;
+      const rows = [];
 
-      if (zones.length === 0) {
-        // Default single strip covering the entire node
-        const bri = c.brightness ?? 255;
-        const endIdx = Math.max(0, totalLeds - 1);
-        rowsHtml = `
-          <div class="zone-row ${!c.enabled ? "zone-off" : ""}">
-            <div class="zone-row-top">
-              <div>
-                <div class="zone-row-title">${c.name} <span class="badge">Full Node</span></div>
-                <div class="zone-row-meta">LEDs 0–${endIdx} (${totalLeds} LEDs · default)</div>
+      strips.forEach((s, sIdx) => {
+        if (!s.enabled || !s.count) return;
+        const zones = s.zones || [];
+        const gpioLabel = `GPIO ${s.pin}`;
+
+        if (zones.length === 0) {
+          totalCovered += s.count;
+          totalZones += 1;
+          const endIdx = Math.max(0, s.count - 1);
+          const sPower = s.power !== false;
+          const sBri = s.brightness ?? 255;
+          const sName = s.name || (strips.length > 1 ? `DATA${sIdx + 1} (${gpioLabel})` : c.name);
+          const isOff = !c.enabled || !sPower;
+          rows.push(`
+            <div class="zone-row ${isOff ? "zone-off" : ""}">
+              <div class="zone-row-top">
+                <div>
+                  <div class="zone-row-title">${sName} <span class="badge">${gpioLabel}</span></div>
+                  <div class="zone-row-meta">LEDs 0–${endIdx} (${s.count} LEDs · full output)</div>
+                </div>
+                <label class="power-switch sm" title="Toggle ${sName}">
+                  <input type="checkbox" ${sPower ? "checked" : ""} onchange="toggleHwStripPower('${c.id}', ${sIdx}, '${sName}', this.checked)" />
+                  <span class="power-slider"></span>
+                </label>
               </div>
-              <label class="power-switch sm" title="Toggle strip power">
-                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${c.name}', this.checked)" />
-                <span class="power-slider"></span>
-              </label>
-            </div>
-            <div class="zone-bri-row">
-              <span>Bri <strong id="nbri-${c.id}">${bri}</strong></span>
-              <input type="range" min="0" max="255" value="${bri}" oninput="scheduleNodeBri('${c.id}', +this.value)" />
-            </div>
-          </div>`;
-      } else {
-        // Calculate covered vs dark pixels
-        const covered = new Set();
-        for (const z of zones) {
-          const s = Math.max(0, Math.min(totalLeds, z.start_led));
-          const e = Math.max(s, Math.min(totalLeds, z.stop_led));
-          for (let p = s; p < e; p++) covered.add(p);
-        }
-        const darkCount = Math.max(0, totalLeds - covered.size);
-        coverageNote = darkCount > 0
-          ? `${covered.size}/${totalLeds} LEDs · ${darkCount} black`
-          : `${totalLeds} LEDs · ${zones.length} strips`;
-
-        rowsHtml = zones
-          .map((z, idx) => {
+              <div class="zone-bri-row">
+                <span>Bri <strong id="sbri-${c.id}-${sIdx}">${sBri}</strong></span>
+                <input type="range" min="0" max="255" value="${sBri}" oninput="scheduleHwStripBri('${c.id}', ${sIdx}, +this.value)" />
+              </div>
+            </div>`);
+        } else {
+          const covered = new Set();
+          zones.forEach((z, zIdx) => {
+            const st = Math.max(0, Math.min(s.count, z.start_led));
+            const en = Math.max(st, Math.min(s.count, z.stop_led));
+            for (let p = st; p < en; p++) covered.add(p);
             const len = Math.max(0, z.stop_led - z.start_led);
             const endIdx = Math.max(z.start_led, z.stop_led - 1);
-            const isOff = !c.enabled || !z.power;
-            const zName = z.name || `Strip ${idx + 1}`;
-            return `
+            const isOff = !c.enabled || s.power === false || !z.power;
+            const zName = z.name || `Strip ${zIdx + 1}`;
+            totalZones += 1;
+            rows.push(`
               <div class="zone-row ${isOff ? "zone-off" : ""}">
                 <div class="zone-row-top">
                   <div>
-                    <div class="zone-row-title">${zName}${z.reversed ? " ↺" : ""}</div>
+                    <div class="zone-row-title">${zName}${z.reversed ? " ↺" : ""} <span class="badge">${gpioLabel}</span></div>
                     <div class="zone-row-meta">LEDs ${z.start_led}–${endIdx} (${len} LEDs)</div>
                   </div>
                   <label class="power-switch sm" title="Toggle ${zName}">
-                    <input type="checkbox" ${z.power ? "checked" : ""} onchange="toggleZonePower('${c.id}', ${idx}, '${zName}', this.checked)" />
+                    <input type="checkbox" ${z.power ? "checked" : ""} onchange="toggleZonePower('${c.id}', ${sIdx}, ${zIdx}, '${zName}', this.checked)" />
                     <span class="power-slider"></span>
                   </label>
                 </div>
                 <div class="zone-bri-row">
-                  <span>Bri <strong id="zbri-${c.id}-${idx}">${z.brightness}</strong></span>
-                  <input type="range" min="0" max="255" value="${z.brightness}" oninput="scheduleZoneBri('${c.id}', ${idx}, +this.value)" />
+                  <span>Bri <strong id="zbri-${c.id}-${sIdx}-${zIdx}">${z.brightness}</strong></span>
+                  <input type="range" min="0" max="255" value="${z.brightness}" oninput="scheduleZoneBri('${c.id}', ${sIdx}, ${zIdx}, +this.value)" />
                 </div>
-              </div>`;
-          })
-          .join("");
-      }
+              </div>`);
+          });
+          totalCovered += covered.size;
+        }
+      });
+
+      const darkCount = Math.max(0, totalLeds - totalCovered);
+      const coverageNote = darkCount > 0
+        ? `${totalCovered}/${totalLeds} LEDs · ${darkCount} black`
+        : `${totalLeds} LEDs · ${totalZones} ${totalZones === 1 ? "strip" : "strips"}`;
 
       return `
         <div class="node-strips-card ${!c.enabled ? "node-off" : ""}">
@@ -454,15 +461,15 @@ function renderMainStrips() {
               </label>
             </div>
           </div>
-          <div class="node-strips-list">${rowsHtml}</div>
+          <div class="node-strips-list">${rows.join("") || '<div class="muted">No strips configured</div>'}</div>
         </div>`;
     })
     .join("");
 }
 
-window.toggleZonePower = async function (ctrlId, zoneIdx, name, power) {
+window.toggleHwStripPower = async function (ctrlId, stripIdx, name, power) {
   try {
-    await api(`/api/controllers/${ctrlId}/zones/${zoneIdx}`, {
+    await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ power }),
@@ -475,14 +482,14 @@ window.toggleZonePower = async function (ctrlId, zoneIdx, name, power) {
   }
 };
 
-window.scheduleZoneBri = function (ctrlId, zoneIdx, brightness) {
-  const lbl = document.getElementById(`zbri-${ctrlId}-${zoneIdx}`);
+window.scheduleHwStripBri = function (ctrlId, stripIdx, brightness) {
+  const lbl = document.getElementById(`sbri-${ctrlId}-${stripIdx}`);
   if (lbl) lbl.textContent = brightness;
-  const key = `z-${ctrlId}-${zoneIdx}`;
+  const key = `s-${ctrlId}-${stripIdx}`;
   clearTimeout(stripBriTimers[key]);
   stripBriTimers[key] = setTimeout(async () => {
     try {
-      await api(`/api/controllers/${ctrlId}/zones/${zoneIdx}`, {
+      await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ brightness }),
@@ -493,14 +500,29 @@ window.scheduleZoneBri = function (ctrlId, zoneIdx, brightness) {
   }, 80);
 };
 
-window.scheduleNodeBri = function (ctrlId, brightness) {
-  const lbl = document.getElementById(`nbri-${ctrlId}`);
+window.toggleZonePower = async function (ctrlId, stripIdx, zoneIdx, name, power) {
+  try {
+    await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ power }),
+    });
+    toast(`${name} turned ${power ? "ON" : "OFF"}`);
+    await loadControllers();
+  } catch (e) {
+    toast("Strip toggle failed: " + e.message);
+    await loadControllers();
+  }
+};
+
+window.scheduleZoneBri = function (ctrlId, stripIdx, zoneIdx, brightness) {
+  const lbl = document.getElementById(`zbri-${ctrlId}-${stripIdx}-${zoneIdx}`);
   if (lbl) lbl.textContent = brightness;
-  const key = `n-${ctrlId}`;
+  const key = `z-${ctrlId}-${stripIdx}-${zoneIdx}`;
   clearTimeout(stripBriTimers[key]);
   stripBriTimers[key] = setTimeout(async () => {
     try {
-      await api(`/api/controllers/${ctrlId}/brightness`, {
+      await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ brightness }),
@@ -544,8 +566,9 @@ function renderControllers() {
         })
         .join("");
 
-      const zoneTags = (c.zones || [])
-        .map((z) => `<span class="strip-tag" style="background:rgba(245,185,91,0.14);border-color:rgba(245,185,91,0.38);color:#ffd285;">${z.name}: #${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)}${!z.power ? " (OFF)" : ""}</span>`)
+      const zoneTags = (c.strips || [])
+        .flatMap((s) => (s.zones || []).map((z) => ({ pin: s.pin, ...z })))
+        .map((z) => `<span class="strip-tag" style="background:rgba(245,185,91,0.14);border-color:rgba(245,185,91,0.38);color:#ffd285;">${z.name} (GPIO ${z.pin} #${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)})${!z.power ? " OFF" : ""}</span>`)
         .join("");
 
       const fwText = t && t.fw ? ` · FW v${t.fw}` : "";
@@ -642,8 +665,7 @@ window.openControllerEditor = function (id) {
         fseq_start_channel: 1,
         max_brightness: 255,
         sync_interval_s: 60,
-        strips: [{ enabled: true, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0 }],
-        zones: [],
+        strips: [{ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] }],
       };
 
   document.getElementById("ctrlModalTitle").textContent = found
@@ -658,7 +680,10 @@ window.openControllerEditor = function (id) {
   document.getElementById("ctrlEnabled").checked = c.enabled;
 
   editingStrips = (c.strips || []).map((s) => ({
+    name: s.name || "",
     enabled: s.enabled !== false,
+    power: s.power !== false,
+    brightness: s.brightness ?? 255,
     pin: s.pin ?? 16,
     count: s.count ?? 300,
     strip_type: s.strip_type || (s.rgbw ? "sk6812_rgbw" : "ws281x"),
@@ -667,104 +692,49 @@ window.openControllerEditor = function (id) {
     fseq_mode: s.fseq_mode || "rgb_auto_white",
     reversed: !!s.reversed,
     start_channel: s.start_channel ?? 0,
+    zones: (s.zones || []).map((z) => ({
+      name: z.name || "Strip",
+      start_led: z.start_led ?? 0,
+      stop_led: z.stop_led ?? 50,
+      power: z.power !== false,
+      brightness: z.brightness ?? 255,
+      reversed: !!z.reversed,
+    })),
   }));
   if (!editingStrips.length) {
-    editingStrips.push({ enabled: true, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0 });
+    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] });
   }
-  editingZones = (c.zones || []).map((z) => ({
-    name: z.name || "Strip",
-    start_led: z.start_led ?? 0,
-    stop_led: z.stop_led ?? 50,
-    power: z.power !== false,
-    brightness: z.brightness ?? 255,
-    reversed: !!z.reversed,
-  }));
   renderStripsEditor();
-  renderZonesEditor();
   document.getElementById("controllerModal").classList.remove("hidden");
 };
 
-function editingNodeTotalLeds() {
-  return editingStrips.reduce((sum, s) => sum + (s.enabled ? (s.count || 0) : 0), 0);
-}
-
-function renderZonesEditor() {
-  const wrap = document.getElementById("zonesEditor");
-  const total = editingNodeTotalLeds();
-  const lbl = document.getElementById("zonesNodeTotal");
-  if (lbl) lbl.textContent = `(0–${Math.max(0, total - 1)} · ${total} LEDs total)`;
-
-  if (!editingZones.length) {
-    wrap.innerHTML = `<div class="muted" style="padding:6px 2px;">Defaulting to 1 full-node strip (LEDs 0–${Math.max(0, total - 1)}). Click <strong>+ Add Strip</strong> to define separate strips within this node.</div>`;
-    return;
-  }
-
-  wrap.innerHTML = editingZones
-    .map((z, i) => {
-      const len = Math.max(0, z.stop_led - z.start_led);
-      const endIdx = Math.max(z.start_led, z.stop_led - 1);
-      return `
-      <div class="strip-card">
-        <div class="strip-card-head">
-          <strong>Strip ${i + 1}: LEDs ${z.start_led}–${endIdx} (${len} LEDs)</strong>
-          <button type="button" class="btn btn-danger btn-sm" onclick="removeZone(${i})">Remove</button>
-        </div>
-        <div class="strip-grid">
-          <label>
-            <span>Strip Name</span>
-            <input type="text" value="${z.name}" placeholder="Left Shelf" onchange="updateZone(${i}, 'name', this.value)" />
-          </label>
-          <label>
-            <span>Start LED (0-based)</span>
-            <input type="number" min="0" max="${Math.max(0, total - 1)}" value="${z.start_led}" onchange="updateZone(${i}, 'start_led', +this.value, true)" />
-          </label>
-          <label>
-            <span>Stop LED (exclusive)</span>
-            <input type="number" min="1" max="${Math.max(1, total)}" value="${z.stop_led}" onchange="updateZone(${i}, 'stop_led', +this.value, true)" />
-          </label>
-          <label>
-            <span>Brightness (0–255)</span>
-            <input type="number" min="0" max="255" value="${z.brightness}" onchange="updateZone(${i}, 'brightness', +this.value)" />
-          </label>
-          <label class="checkbox-label" style="padding-top:18px;">
-            <input type="checkbox" ${z.power ? "checked" : ""} onchange="updateZone(${i}, 'power', this.checked)" />
-            <span>Power On</span>
-          </label>
-          <label class="checkbox-label" style="padding-top:18px;">
-            <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateZone(${i}, 'reversed', this.checked)" />
-            <span>Reversed</span>
-          </label>
-        </div>
-      </div>`;
-    })
-    .join("");
-}
-
-window.updateZone = function (idx, field, val, rerender = false) {
-  editingZones[idx][field] = val;
-  if (rerender) renderZonesEditor();
-};
-
-window.removeZone = function (idx) {
-  editingZones.splice(idx, 1);
-  renderZonesEditor();
-};
-
-document.getElementById("btnAddZone").addEventListener("click", () => {
-  const total = Math.max(1, editingNodeTotalLeds());
-  const prevEnd = editingZones.length ? editingZones[editingZones.length - 1].stop_led : 0;
+window.addStripZone = function (stripIdx) {
+  const s = editingStrips[stripIdx];
+  const total = Math.max(1, s.count || 1);
+  const zones = s.zones || (s.zones = []);
+  const prevEnd = zones.length ? zones[zones.length - 1].stop_led : 0;
   const start = Math.min(prevEnd, Math.max(0, total - 1));
-  const stop = editingZones.length ? total : Math.max(1, Math.floor(total / 2));
-  editingZones.push({
-    name: `Strip ${editingZones.length + 1}`,
+  const stop = zones.length ? total : Math.max(1, Math.floor(total / 2));
+  zones.push({
+    name: `Strip ${zones.length + 1}`,
     start_led: start,
     stop_led: Math.max(start + 1, stop),
     power: true,
     brightness: 255,
     reversed: false,
   });
-  renderZonesEditor();
-});
+  renderStripsEditor();
+};
+
+window.updateStripZone = function (stripIdx, zoneIdx, field, val, rerender = false) {
+  editingStrips[stripIdx].zones[zoneIdx][field] = val;
+  if (rerender) renderStripsEditor();
+};
+
+window.removeStripZone = function (stripIdx, zoneIdx) {
+  editingStrips[stripIdx].zones.splice(zoneIdx, 1);
+  renderStripsEditor();
+};
 
 function recalcStripOffsets() {
   let cursor = 0;
@@ -783,13 +753,62 @@ function renderStripsEditor() {
     .map((s, i) => {
       const meta = stripTypeMeta(s.strip_type);
       const hasWhite = meta.ch > 3 || s.strip_type === "ws2812_wwa";
+      const zones = s.zones || [];
+      const maxEnd = Math.max(0, (s.count || 0) - 1);
+
+      const zonesHtml = zones.length
+        ? zones
+            .map((z, zi) => {
+              const len = Math.max(0, z.stop_led - z.start_led);
+              const zEnd = Math.max(z.start_led, z.stop_led - 1);
+              return `
+              <div class="subzone-card">
+                <div class="strip-subzones-head">
+                  <strong style="color:var(--text);">Strip ${zi + 1}: LEDs ${z.start_led}–${zEnd} (${len} LEDs)</strong>
+                  <button type="button" class="btn btn-danger btn-sm" onclick="removeStripZone(${i}, ${zi})">Remove</button>
+                </div>
+                <div class="strip-grid">
+                  <label>
+                    <span>Strip Name</span>
+                    <input type="text" value="${z.name}" placeholder="Top Section" onchange="updateStripZone(${i}, ${zi}, 'name', this.value)" />
+                  </label>
+                  <label>
+                    <span>Start LED (0-based)</span>
+                    <input type="number" min="0" max="${maxEnd}" value="${z.start_led}" onchange="updateStripZone(${i}, ${zi}, 'start_led', +this.value, true)" />
+                  </label>
+                  <label>
+                    <span>Stop LED (exclusive)</span>
+                    <input type="number" min="1" max="${Math.max(1, s.count || 1)}" value="${z.stop_led}" onchange="updateStripZone(${i}, ${zi}, 'stop_led', +this.value, true)" />
+                  </label>
+                  <label>
+                    <span>Brightness (0–255)</span>
+                    <input type="number" min="0" max="255" value="${z.brightness}" onchange="updateStripZone(${i}, ${zi}, 'brightness', +this.value)" />
+                  </label>
+                  <label class="checkbox-label" style="padding-top:18px;">
+                    <input type="checkbox" ${z.power ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'power', this.checked)" />
+                    <span>Power On</span>
+                  </label>
+                  <label class="checkbox-label" style="padding-top:18px;">
+                    <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked)" />
+                    <span>Reversed</span>
+                  </label>
+                </div>
+              </div>`;
+            })
+            .join("")
+        : `<div class="muted" style="font-size:0.78rem;">Defaulting to 1 strip covering all ${s.count} LEDs (0–${maxEnd}) on GPIO ${s.pin}. Add strips below to split this output (uncovered pixels stay black).</div>`;
+
       return `
       <div class="strip-card" data-idx="${i}">
         <div class="strip-card-head">
-          <strong>DATA${i + 1} · Local Ch ${s.start_channel}–${s.start_channel + Math.max(0, s.count * meta.ch - 1)} (${meta.ch} DDP ch/LED)</strong>
-          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove</button>
+          <strong>DATA${i + 1} · GPIO ${s.pin} · Local Ch ${s.start_channel}–${s.start_channel + Math.max(0, s.count * meta.ch - 1)} (${meta.ch} DDP ch/LED)</strong>
+          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove Output</button>
         </div>
         <div class="strip-grid">
+          <label>
+            <span>Output Label (optional)</span>
+            <input type="text" value="${s.name || ""}" placeholder="Tree Main / Star" onchange="updateStrip(${i}, 'name', this.value)" />
+          </label>
           <label>
             <span>Strip Type</span>
             <select onchange="updateStrip(${i}, 'strip_type', this.value, true)">
@@ -798,7 +817,7 @@ function renderStripsEditor() {
           </label>
           <label>
             <span>GPIO Pin</span>
-            <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value)" />
+            <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value, true)" />
           </label>
           <label>
             <span>LED / IC Count</span>
@@ -833,6 +852,14 @@ function renderStripsEditor() {
             <span>Reversed</span>
           </label>
         </div>
+
+        <div class="strip-subzones">
+          <div class="strip-subzones-head">
+            <span>Strips on GPIO ${s.pin} (0–${maxEnd})</span>
+            <button type="button" class="btn btn-sm" onclick="addStripZone(${i})">+ Add Strip</button>
+          </div>
+          ${zonesHtml}
+        </div>
       </div>`;
     })
     .join("");
@@ -840,13 +867,9 @@ function renderStripsEditor() {
 
 window.updateStrip = function (idx, field, val, rerender = false) {
   editingStrips[idx][field] = val;
-  if (field === "strip_type" && val === "fw1906" && editingStrips[idx].color_order === "GRB") {
-    // Keep user-selected order; FW1906 defaults cleanly and supports RGB or GRB
-  }
   if (rerender) {
     recalcStripOffsets();
     renderStripsEditor();
-    renderZonesEditor();
   }
 };
 
@@ -862,7 +885,10 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
   const used = new Set(editingStrips.map((s) => s.pin));
   const nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
   editingStrips.push({
+    name: "",
     enabled: true,
+    power: true,
+    brightness: 255,
     pin: nextPin,
     count: 150,
     strip_type: editingStrips[0]?.strip_type || "ws281x",
@@ -871,6 +897,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     fseq_mode: editingStrips[0]?.fseq_mode || "rgb_auto_white",
     reversed: false,
     start_channel: 0,
+    zones: [],
   });
   recalcStripOffsets();
   renderStripsEditor();
@@ -889,7 +916,6 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
     strips: editingStrips,
-    zones: editingZones,
   };
   try {
     const res = await api("/api/controllers?push=true", {
