@@ -14,8 +14,10 @@ import collections
 import ctypes
 import ctypes.util
 import logging
+import select
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -30,6 +32,9 @@ logger = logging.getLogger(__name__)
 HUE_DTLS_PORT = 2100
 HUESTREAM_MAGIC = b"HueStream"
 BIO_NOCLOSE = 0
+BIO_CTRL_DGRAM_SET_CONNECTED = 32
+SSL_ERROR_WANT_READ = 2
+SSL_ERROR_WANT_WRITE = 3
 
 # OpenSSL PSK client callback signature:
 # unsigned int (*cb)(SSL *ssl, const char *hint, char *identity, unsigned int max_identity_len,
@@ -37,10 +42,10 @@ BIO_NOCLOSE = 0
 PSK_CLIENT_CB = ctypes.CFUNCTYPE(
     ctypes.c_uint,
     ctypes.c_void_p,
-    ctypes.c_char_p,
-    ctypes.c_char_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
     ctypes.c_uint,
-    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_void_p,
     ctypes.c_uint,
 )
 
@@ -127,6 +132,8 @@ class OpenSslDtlsClient:
         lib.SSL_free.argtypes = [ctypes.c_void_p]
         lib.BIO_new_dgram.argtypes = [ctypes.c_int, ctypes.c_int]
         lib.BIO_new_dgram.restype = ctypes.c_void_p
+        lib.BIO_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        lib.BIO_ctrl.restype = ctypes.c_long
         lib.SSL_set_bio.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         lib.SSL_connect.argtypes = [ctypes.c_void_p]
         lib.SSL_connect.restype = ctypes.c_int
@@ -150,12 +157,29 @@ class OpenSslDtlsClient:
         self._ssl: Optional[int] = None
         self._cb_ref: Any = None  # Keep ctypes callback alive while SSL_CTX exists
 
+    @staticmethod
+    def _set_kernel_timeouts(sock: socket.socket, timeout: float) -> None:
+        """Set OS-level SO_RCVTIMEO / SO_SNDTIMEO while keeping the socket blocking.
+
+        Python's sock.settimeout() puts the underlying fd into O_NONBLOCK, which causes
+        OpenSSL's C BIO_new_dgram SSL_connect() to fail immediately with SSL_ERROR_WANT_READ.
+        """
+        sock.setblocking(True)
+        if sys.platform == "win32":
+            tv = struct.pack("I", max(1, int(timeout * 1000)))
+        else:
+            sec = int(timeout)
+            usec = int((timeout - sec) * 1_000_000)
+            tv = struct.pack("ll", sec, usec)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv)
+
     def connect(self, timeout: float = 3.0) -> None:
         self.close()
         lib = self._load_lib()
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(timeout)
+        self._set_kernel_timeouts(sock, timeout)
         sock.connect((self.host, self.port))
         self._sock = sock
 
@@ -194,16 +218,38 @@ class OpenSslDtlsClient:
         if not bio:
             self.close()
             raise RuntimeError("BIO_new_dgram failed")
+
+        # Tell OpenSSL's dgram BIO the connected IPv4 peer sockaddr_in
+        peer_addr = ctypes.create_string_buffer(
+            struct.pack(
+                "=HH4s8s",
+                socket.AF_INET,
+                socket.htons(self.port),
+                socket.inet_aton(self.host),
+                b"\x00" * 8,
+            ),
+            16,
+        )
+        lib.BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_CONNECTED, 0, peer_addr)
         lib.SSL_set_bio(ssl_obj, bio, bio)
 
-        ret = lib.SSL_connect(ssl_obj)
-        if ret != 1:
+        deadline = time.monotonic() + timeout
+        while True:
+            ret = lib.SSL_connect(ssl_obj)
+            if ret == 1:
+                break
             err = lib.SSL_get_error(ssl_obj, ret)
+            remaining = deadline - time.monotonic()
+            if err in (SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE) and remaining > 0.05:
+                rlist = [sock] if err == SSL_ERROR_WANT_READ else []
+                wlist = [sock] if err == SSL_ERROR_WANT_WRITE else []
+                select.select(rlist, wlist, [], min(remaining, 0.5))
+                continue
             self.close()
             raise RuntimeError(f"DTLS handshake failed (ret={ret}, ssl_err={err})")
 
-        # Short write timeout during streaming
-        sock.settimeout(0.5)
+        # Short kernel write/read timeout during streaming (still blocking mode)
+        self._set_kernel_timeouts(sock, 0.5)
 
     def send(self, payload: bytes) -> None:
         if not self._ssl:
