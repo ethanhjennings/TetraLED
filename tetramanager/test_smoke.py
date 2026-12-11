@@ -23,6 +23,7 @@ from tetramanager.effects import (
 )
 from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
+from tetramanager.hue_streamer import build_huestream_v2_packet
 from tetramanager.models import ControllerConfig, StripConfig, StripZone, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
 
@@ -159,6 +160,19 @@ def test_warm_white_shimmer_and_lut() -> None:
     assert list(out2[25:40]) == [100] * 15
 
 
+def test_huestream_v2_packet() -> None:
+    area = "6eaf3b98-418d-48f3-89e4-a374cf9ef290"
+    pkt = build_huestream_v2_packet(area, [(0, 255, 128, 0), (1, 0, 255, 64)], seq=9)
+    assert len(pkt) == 16 + 36 + 2 * 7
+    assert pkt[0:9] == b"HueStream"
+    assert pkt[9:12] == bytes([2, 0, 9])
+    assert pkt[14] == 0  # RGB color space
+    assert pkt[16:52] == area.encode("ascii")
+    # Channel 0: id=0, R=0xFFFF, G=128*257=0x8080, B=0x0000
+    assert struct.unpack("!BHHH", pkt[52:59]) == (0, 65535, 128 * 257, 0)
+    assert struct.unpack("!BHHH", pkt[59:66]) == (1, 0, 65535, 64 * 257)
+
+
 def test_xlights_networks_xml() -> None:
     xml = """<?xml version="1.0" encoding="UTF-8"?>
     <Networks>
@@ -175,5 +189,6 @@ if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
     test_warm_white_shimmer_and_lut()
+    test_huestream_v2_packet()
     test_xlights_networks_xml()
     print("ALL SMOKE TESTS PASSED")

@@ -13,6 +13,8 @@ const COLOR_ORDERS = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
 let appConfig = null;
 let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
+let hueState = null;
+let hueAreasCache = [];
 let editingStrips = [];
 let settingsTimer = null;
 let pendingOtaTarget = null;
@@ -91,7 +93,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "nodes" || btn.dataset.tab === "home") loadControllers();
+    if (btn.dataset.tab === "nodes" || btn.dataset.tab === "home") {
+      loadControllers();
+      loadHueStatus();
+    }
     if (btn.dataset.tab === "shows") loadFiles();
   });
 });
@@ -214,17 +219,27 @@ document.getElementById("btnAllStripsOn").addEventListener("click", () => setAll
 document.getElementById("btnAllStripsOff").addEventListener("click", () => setAllNodesPower(false));
 
 async function setAllNodesPower(enabled) {
-  await Promise.all(
-    controllersCache.map((item) =>
-      api(`/api/controllers/${item.config.id}/power`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      }).catch(() => {})
-    )
+  const reqs = controllersCache.map((item) =>
+    api(`/api/controllers/${item.config.id}/power`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    }).catch(() => {})
   );
-  toast(enabled ? "All nodes turned ON" : "All nodes turned OFF");
-  await loadControllers();
+  if (hueState && hueState.config && hueState.config.enabled) {
+    for (const ch of hueState.config.channels || []) {
+      reqs.push(
+        api(`/api/hue/channels/${ch.channel_id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: enabled }),
+        }).catch(() => {})
+      );
+    }
+  }
+  await Promise.all(reqs);
+  toast(enabled ? "All lights turned ON" : "All lights turned OFF");
+  await Promise.all([loadControllers(), loadHueStatus()]);
 }
 
 // ---------------- Live Status Polling ----------------
@@ -389,10 +404,71 @@ function renderHomeStrips() {
     });
   }
 
+  // Append enabled Philips Hue Entertainment bulbs cleanly alongside strips on Home
+  if (hueState && hueState.config && hueState.config.enabled && (hueState.config.channels || []).length) {
+    const hueOnline = !!(hueState.status && hueState.status.connected);
+    const areaLabel = hueState.config.area_name || "Hue";
+    for (const ch of hueState.config.channels) {
+      const isOn = ch.power !== false;
+      const bri = ch.brightness ?? 255;
+      tiles.push(`
+        <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
+          <div class="strip-tile-head">
+            <div style="min-width:0;">
+              <div class="strip-tile-name">
+                <span class="status-dot ${hueOnline ? "on" : "off"}"></span>
+                <span class="txt">${esc(ch.name)}</span>
+              </div>
+              <div class="strip-tile-parent">Hue · ${esc(areaLabel)}</div>
+            </div>
+            <label class="power-switch">
+              <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleHue(${ch.channel_id}, this.checked)" />
+              <span class="power-slider"></span>
+            </label>
+          </div>
+          <div class="strip-tile-bri">
+            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriHue(${ch.channel_id}, +this.value)" />
+            <strong id="huebri-${ch.channel_id}">${pct(bri)}</strong>
+          </div>
+        </div>`);
+    }
+  }
+
   grid.innerHTML = tiles.length
     ? tiles.join("")
     : `<div class="muted">No strips yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
 }
+
+window.homeToggleHue = async function (channelId, power) {
+  try {
+    await api(`/api/hue/channels/${channelId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ power }),
+    });
+    await loadHueStatus();
+  } catch (e) {
+    toast("Hue toggle failed: " + e.message);
+  }
+};
+
+window.homeBriHue = function (channelId, brightness) {
+  const lblId = `huebri-${channelId}`;
+  const lbl = document.getElementById(lblId);
+  if (lbl) lbl.textContent = pct(brightness);
+  clearTimeout(briTimers[lblId]);
+  briTimers[lblId] = setTimeout(async () => {
+    try {
+      await api(`/api/hue/channels/${channelId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brightness }),
+      });
+    } catch (e) {
+      toast("Hue brightness failed: " + e.message);
+    }
+  }, 70);
+};
 
 // Smart strip power toggle: never gets stuck behind a disabled parent node
 window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNode, turnOn) {
@@ -1162,16 +1238,189 @@ async function handleUpload(inputEl, endpoint) {
 document.getElementById("uploadFseqInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/fseq"));
 document.getElementById("uploadMediaInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/media"));
 
+// ---------------- PHILIPS HUE ENTERTAINMENT API ----------------
+async function loadHueStatus() {
+  try {
+    hueState = await api("/api/hue/status");
+    renderHueCard();
+    renderHomeStrips();
+  } catch {
+    // Ignore transient errors
+  }
+}
+
+function renderHueCard() {
+  if (!hueState) return;
+  const c = hueState.config || {};
+  const st = hueState.status || {};
+  const dot = document.getElementById("hueStatusDot");
+  const badge = document.getElementById("hueStatusBadge");
+  const sub = document.getElementById("hueStatusSub");
+  const toggle = document.getElementById("hueEnabledToggle");
+  const ipEl = document.getElementById("hueBridgeIp");
+  const panel = document.getElementById("huePairedPanel");
+
+  toggle.checked = !!c.enabled;
+  if (!ipEl.matches(":focus") && c.bridge_ip) ipEl.value = c.bridge_ip;
+
+  if (st.connected) {
+    dot.className = "status-dot on";
+    badge.className = "badge badge-ok";
+    badge.textContent = `STREAMING · ${c.max_fps || 40} Hz`;
+    sub.textContent = `${c.area_name || c.area_id} · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
+  } else if (c.paired) {
+    dot.className = "status-dot off";
+    badge.className = c.enabled ? "badge badge-warn" : "badge";
+    badge.textContent = c.enabled ? "CONNECTING" : "PAIRED";
+    sub.textContent = st.last_error
+      ? `Error: ${st.last_error}`
+      : `Paired with ${c.bridge_ip}. Select an Entertainment Area and toggle streaming ON.`;
+  } else {
+    dot.className = "status-dot off";
+    badge.className = "badge";
+    badge.textContent = "NOT PAIRED";
+    sub.textContent = "Discover or enter your Hue Bridge IP, press its physical link button, then click Pair.";
+  }
+
+  panel.classList.toggle("hidden", !c.paired);
+  if (c.paired) {
+    if (!document.getElementById("hueStartCh").matches(":focus")) {
+      document.getElementById("hueStartCh").value = c.fseq_start_channel || 2601;
+    }
+    if (!document.getElementById("hueLatencyMs").matches(":focus")) {
+      document.getElementById("hueLatencyMs").value = c.latency_offset_ms ?? 40;
+    }
+    if (!document.getElementById("hueMaxFps").matches(":focus")) {
+      document.getElementById("hueMaxFps").value = c.max_fps || 40;
+    }
+
+    const sel = document.getElementById("hueAreaSelect");
+    if (!hueAreasCache.length && c.area_id) {
+      sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option>`;
+    } else if (hueAreasCache.length) {
+      sel.innerHTML =
+        `<option value="">-- Select Entertainment Area --</option>` +
+        hueAreasCache
+          .map((a) => `<option value="${esc(a.id)}" ${a.id === c.area_id ? "selected" : ""}>${esc(a.name)} (${a.channels.length} bulbs)</option>`)
+          .join("");
+    }
+
+    const startBase = c.fseq_start_channel || 2601;
+    const chList = document.getElementById("hueChannelsList");
+    const chs = c.channels || [];
+    chList.innerHTML = chs.length
+      ? chs
+          .map((ch, idx) => {
+            const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * 3;
+            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span><span class="strip-leaf-range">Ch ${sCh}–${sCh + 2}</span></span>`;
+          })
+          .join("")
+      : `<span class="muted">Select an Entertainment Area and click Save Hue Config to load bulbs.</span>`;
+  }
+}
+
+document.getElementById("btnHueDiscover").addEventListener("click", async () => {
+  toast("Searching for Hue Bridge...");
+  try {
+    const res = await api("/api/hue/discover", { method: "POST" });
+    if (res.bridges && res.bridges.length) {
+      document.getElementById("hueBridgeIp").value = res.bridges[0].ip;
+      toast(`Found Hue Bridge at ${res.bridges[0].ip}`);
+    } else {
+      toast("No Hue Bridge found via cloud discovery — enter its LAN IP directly");
+    }
+  } catch (e) {
+    toast("Discovery error: " + e.message);
+  }
+});
+
+document.getElementById("btnHuePair").addEventListener("click", async () => {
+  const bridge_ip = document.getElementById("hueBridgeIp").value.trim();
+  if (!bridge_ip) return toast("Enter your Hue Bridge IP first");
+  try {
+    const res = await api("/api/hue/pair", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bridge_ip }),
+    });
+    hueAreasCache = res.areas || [];
+    toast("Paired with Hue Bridge!");
+    await loadHueStatus();
+  } catch (e) {
+    toast("Pair failed: " + e.message);
+  }
+});
+
+document.getElementById("btnHueRefreshAreas").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/hue/areas");
+    hueAreasCache = res.areas || [];
+    renderHueCard();
+    toast(`Loaded ${hueAreasCache.length} Entertainment Area(s)`);
+  } catch (e) {
+    toast("Refresh failed: " + e.message);
+  }
+});
+
+document.getElementById("btnHueSave").addEventListener("click", saveHueConfig);
+document.getElementById("hueEnabledToggle").addEventListener("change", saveHueConfig);
+
+async function saveHueConfig() {
+  const areaId = document.getElementById("hueAreaSelect").value || (hueState?.config?.area_id || "");
+  const areaObj = hueAreasCache.find((a) => a.id === areaId);
+  const existingChs = hueState?.config?.channels || [];
+
+  let channels = existingChs;
+  let areaName = hueState?.config?.area_name || "";
+  if (areaObj) {
+    areaName = areaObj.name;
+    // Preserve power/brightness for matching channel_ids
+    channels = areaObj.channels.map((ch) => {
+      const prev = existingChs.find((x) => x.channel_id === ch.channel_id);
+      return {
+        channel_id: ch.channel_id,
+        name: ch.name,
+        power: prev ? prev.power : true,
+        brightness: prev ? prev.brightness : 255,
+        fseq_start_channel: prev ? prev.fseq_start_channel : 0,
+      };
+    });
+  }
+
+  try {
+    await api("/api/hue/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: document.getElementById("hueEnabledToggle").checked,
+        bridge_ip: document.getElementById("hueBridgeIp").value.trim() || undefined,
+        area_id: areaId,
+        area_name: areaName,
+        fseq_start_channel: +document.getElementById("hueStartCh").value || 2601,
+        latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
+        max_fps: +document.getElementById("hueMaxFps").value || 40,
+        channels,
+      }),
+    });
+    toast("Hue Entertainment config saved");
+    await loadHueStatus();
+  } catch (e) {
+    toast("Hue save failed: " + e.message);
+  }
+}
+
 // ---------------- Boot ----------------
 (async function init() {
   await loadConfig();
   await loadControllers();
+  await loadHueStatus();
   await loadFiles();
   await pollStatus();
   setInterval(pollStatus, 1000);
   setInterval(() => {
     if (document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
+      loadHueStatus();
     }
   }, 3000);
 })();

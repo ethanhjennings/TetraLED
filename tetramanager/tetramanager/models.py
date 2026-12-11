@@ -222,6 +222,31 @@ class ShowItem(BaseModel):
     av_offset_ms: int = 0
 
 
+class HueChannelConfig(BaseModel):
+    """One Philips Hue light channel inside an Entertainment Area (maps to 3 xLights RGB channels)."""
+    channel_id: int = Field(ge=0, le=19)
+    name: str = Field(default="Hue Bulb")
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel)
+    fseq_start_channel: int = Field(default=0, ge=0)
+
+
+class HueConfig(BaseModel):
+    enabled: bool = False
+    bridge_ip: str = ""
+    username: str = ""
+    client_key: str = ""
+    application_id: str = ""
+    area_id: str = ""
+    area_name: str = ""
+    fseq_start_channel: int = Field(default=2601, ge=1)
+    # Pre-fire lead time in ms so Hue bulbs land in sync with ESP32 lookahead frames
+    latency_offset_ms: int = Field(default=40, ge=0, le=300)
+    max_fps: int = Field(default=40, ge=5, le=50)
+    channels: List[HueChannelConfig] = Field(default_factory=list)
+
+
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -234,4 +259,5 @@ class AppConfig(BaseModel):
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     controllers: List[ControllerConfig] = Field(default_factory=list)
+    hue: HueConfig = Field(default_factory=HueConfig)
     shows: List[ShowItem] = Field(default_factory=list)

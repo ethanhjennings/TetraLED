@@ -143,6 +143,63 @@
       </div>
 
       <div id="nodesTree" class="nodes-tree"></div>
+
+      <!-- Philips Hue Bridge (Entertainment API v2) -->
+      <div class="card" style="margin-top:18px;">
+        <div class="node-head">
+          <div>
+            <div class="node-title-row">
+              <span id="hueStatusDot" class="status-dot off"></span>
+              <span>Philips Hue Bridge</span>
+              <span id="hueStatusBadge" class="badge">NOT PAIRED</span>
+            </div>
+            <div id="hueStatusSub" class="muted" style="margin-top:2px;">
+              Streams Entertainment API v2 (DTLS-UDP 2100) pre-fired ahead of ESP32s so Hue bulbs stay synced with xLights &amp; effects.
+            </div>
+          </div>
+          <label class="power-switch" title="Enable Hue Entertainment streaming">
+            <input id="hueEnabledToggle" type="checkbox" />
+            <span class="power-slider"></span>
+          </label>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:14px;">
+          <label>
+            <span>Hue Bridge IP</span>
+            <input id="hueBridgeIp" type="text" placeholder="192.168.0.x" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnHueDiscover" class="btn btn-sm">Discover</button>
+            <button type="button" id="btnHuePair" class="btn btn-primary btn-sm">Press Link Button &amp; Pair</button>
+          </div>
+        </div>
+
+        <div id="huePairedPanel" class="hidden" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div class="form-grid-3">
+            <label>
+              <span>Entertainment Area</span>
+              <select id="hueAreaSelect"></select>
+            </label>
+            <label>
+              <span>xLights Start Channel (3 ch/bulb)</span>
+              <input id="hueStartCh" type="number" min="1" value="2601" />
+            </label>
+            <label>
+              <span>Pre-Fire Sync Lead (ms)</span>
+              <input id="hueLatencyMs" type="number" min="0" max="300" value="40" />
+            </label>
+            <label>
+              <span>Max Hue Stream Rate (Hz)</span>
+              <input id="hueMaxFps" type="number" min="5" max="50" value="40" />
+            </label>
+            <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+              <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Refresh Areas</button>
+              <button type="button" id="btnHueSave" class="btn btn-primary btn-sm">Save Hue Config</button>
+            </div>
+          </div>
+          <div id="hueChannelsList" class="strip-leaf-list" style="margin-top:12px;"></div>
+        </div>
+      </div>
     </section>
 
     <!-- ==================== TAB 3: SHOWS & MEDIA ==================== -->

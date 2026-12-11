@@ -18,7 +18,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from .controller_mgr import ControllerManager
-from .ddp_streamer import DdpStreamer
+from .ddp_streamer import DdpStreamer, build_brightness_gamma_lut
 from .effects import (
     WarmWhiteShimmerEffect,
     render_chase_strobe_controller,
@@ -28,8 +28,9 @@ from .effects import (
     render_sync_strobe_controller,
 )
 from .fseq import FseqReader
+from .hue_streamer import HueEntertainmentStreamer
 from .media_player import MpvMediaPlayer, detect_media_type
-from .models import AppConfig, ControllerConfig, ShowItem
+from .models import AppConfig, ControllerConfig, HueConfig, ShowItem, StripConfig
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class ShowEngine:
         self.streamer = DdpStreamer()
         self.shimmer_effect = WarmWhiteShimmerEffect()
         self.media = MpvMediaPlayer(video_output=self.config.hdmi_video_output)
+        self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,
             on_discovered=self.upsert_controller,
@@ -84,6 +86,7 @@ class ShowEngine:
     def start(self) -> None:
         self.time_sync.start()
         self.controllers.start()
+        self.hue.start()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run_loop, name="ShowEngine", daemon=True
@@ -97,6 +100,7 @@ class ShowEngine:
         if self._thread:
             self._thread.join(timeout=3.0)
             self._thread = None
+        self.hue.stop()
         self.controllers.stop()
         self.time_sync.stop()
         self.streamer.close()
@@ -133,6 +137,40 @@ class ShowEngine:
     def get_controllers_snapshot(self) -> List[ControllerConfig]:
         with self._cfg_lock:
             return [c.model_copy(deep=True) for c in self.config.controllers]
+
+    def get_hue_config_snapshot(self) -> HueConfig:
+        with self._cfg_lock:
+            return self.config.hue.model_copy(deep=True)
+
+    def update_hue_config(self, updates: dict) -> HueConfig:
+        with self._cfg_lock:
+            merged = self.config.hue.model_dump()
+            for k, v in updates.items():
+                if k in merged and v is not None:
+                    merged[k] = v
+            self.config.hue = HueConfig(**merged)
+            self._save_config_obj(self.config)
+            return self.config.hue.model_copy(deep=True)
+
+    def update_hue_channel(
+        self,
+        channel_id: int,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> HueConfig:
+        with self._cfg_lock:
+            ch = next((c for c in self.config.hue.channels if c.channel_id == channel_id), None)
+            if ch is None:
+                raise KeyError(f"Hue channel {channel_id} not found")
+            if power is not None:
+                ch.power = bool(power)
+            if brightness is not None:
+                ch.brightness = max(0, min(255, int(brightness)))
+            if name is not None:
+                ch.name = str(name).strip() or ch.name
+            self._save_config_obj(self.config)
+            return self.config.hue.model_copy(deep=True)
 
     def update_settings(self, updates: dict) -> AppConfig:
         with self._cfg_lock:
@@ -455,6 +493,22 @@ class ShowEngine:
                     pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                 )
 
+        # Stream synchronized Hue Entertainment frame if enabled
+        with self._cfg_lock:
+            hue_cfg = self.config.hue
+        if hue_cfg.enabled and hue_cfg.channels:
+            self._submit_hue_idle_frame(
+                hue_cfg=hue_cfg,
+                idle_mode=idle_mode,
+                t_sec=t_sec,
+                target_us=target_us,
+                warm_white=warm_white,
+                test_speed=test_speed,
+                solid_color=solid_color,
+                global_brightness=global_brightness,
+                gamma=gamma,
+            )
+
         # Sleep precisely until the next fixed-grid send time (sub-ms accuracy at up to 200 Hz)
         next_send_us = self._idle_next_target_us - lookahead_us
         wait_us = next_send_us - master_clock_us()
@@ -616,6 +670,14 @@ class ShowEngine:
                     gamma=cfg.gamma,
                     pace_window_sec=step_sec * 0.55,
                 )
+                if cfg.hue.enabled and cfg.hue.channels:
+                    self._submit_hue_fseq_frame(
+                        hue_cfg=cfg.hue,
+                        raw_frame=raw_frame,
+                        target_us=frame_target_pi_us,
+                        global_brightness=cfg.global_brightness,
+                        gamma=cfg.gamma,
+                    )
                 last_sent_frame = send_idx
 
         finally:
@@ -633,6 +695,81 @@ class ShowEngine:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
+
+    def _submit_hue_idle_frame(
+        self,
+        hue_cfg: HueConfig,
+        idle_mode: str,
+        t_sec: float,
+        target_us: int,
+        warm_white,
+        test_speed: float,
+        solid_color: List[int],
+        global_brightness: int,
+        gamma: float,
+    ) -> None:
+        n = len(hue_cfg.channels)
+        vctrl = ControllerConfig(
+            id="hue-virtual",
+            name="Hue",
+            ip="127.0.0.1",
+            fseq_start_channel=hue_cfg.fseq_start_channel,
+            strips=[StripConfig(pin=16, count=n, strip_type="ws281x", color_order="RGB", start_channel=0)],
+        )
+        if idle_mode == "warm_white_shimmer":
+            raw = self.shimmer_effect.render_controller(vctrl, t_sec, warm_white, gamma)
+        elif idle_mode == "fast_chase":
+            raw = render_fast_chase_controller(vctrl, t_sec, test_speed, gamma)
+        elif idle_mode == "sync_strobe":
+            raw = render_sync_strobe_controller(vctrl, t_sec, test_speed)
+        elif idle_mode == "chase_strobe":
+            raw = render_chase_strobe_controller(vctrl, t_sec, test_speed, gamma)
+        elif idle_mode == "solid":
+            raw = render_solid_controller(vctrl, solid_color)
+        elif idle_mode == "rainbow":
+            raw = render_rainbow_controller(vctrl, t_sec)
+        else:
+            raw = bytes(n * 3)
+
+        lut = build_brightness_gamma_lut(global_brightness, gamma)
+        scaled = raw.translate(lut)
+        out: List[Tuple[int, int, int, int]] = []
+        for idx, ch in enumerate(hue_cfg.channels):
+            if not ch.power or ch.brightness <= 0:
+                out.append((ch.channel_id, 0, 0, 0))
+            else:
+                off = idx * 3
+                r = (scaled[off] * ch.brightness) // 255
+                g = (scaled[off + 1] * ch.brightness) // 255
+                b = (scaled[off + 2] * ch.brightness) // 255
+                out.append((ch.channel_id, r, g, b))
+        self.hue.submit_frame(target_us, out)
+
+    def _submit_hue_fseq_frame(
+        self,
+        hue_cfg: HueConfig,
+        raw_frame: bytes,
+        target_us: int,
+        global_brightness: int,
+        gamma: float,
+    ) -> None:
+        lut = build_brightness_gamma_lut(global_brightness, gamma)
+        raw_len = len(raw_frame)
+        out: List[Tuple[int, int, int, int]] = []
+        for idx, ch in enumerate(hue_cfg.channels):
+            if not ch.power or ch.brightness <= 0:
+                out.append((ch.channel_id, 0, 0, 0))
+                continue
+            start_1b = ch.fseq_start_channel if ch.fseq_start_channel > 0 else (hue_cfg.fseq_start_channel + idx * 3)
+            off = max(0, start_1b - 1)
+            if off + 2 < raw_len:
+                r = (lut[raw_frame[off]] * ch.brightness) // 255
+                g = (lut[raw_frame[off + 1]] * ch.brightness) // 255
+                b = (lut[raw_frame[off + 2]] * ch.brightness) // 255
+                out.append((ch.channel_id, r, g, b))
+            else:
+                out.append((ch.channel_id, 0, 0, 0))
+        self.hue.submit_frame(target_us, out)
 
     _STRIP_LUT_CACHE: Dict[int, bytes] = {}
 

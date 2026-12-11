@@ -17,8 +17,13 @@ from pydantic import BaseModel
 
 from .engine import ShowEngine
 from .fseq import inspect_fseq, parse_xlights_networks_xml
+from .hue_streamer import (
+    discover_hue_bridges,
+    list_hue_entertainment_areas,
+    pair_hue_bridge,
+)
 from .media_player import detect_media_type
-from .models import ControllerConfig, ShowItem, StripConfig
+from .models import ControllerConfig, HueChannelConfig, ShowItem, StripConfig
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +61,21 @@ class StripStatePatch(BaseModel):
     power: Optional[bool] = None
     brightness: Optional[int] = None
     name: Optional[str] = None
+
+
+class HuePairRequest(BaseModel):
+    bridge_ip: str
+
+
+class HueConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    bridge_ip: Optional[str] = None
+    area_id: Optional[str] = None
+    area_name: Optional[str] = None
+    fseq_start_channel: Optional[int] = None
+    latency_offset_ms: Optional[int] = None
+    max_fps: Optional[int] = None
+    channels: Optional[List[HueChannelConfig]] = None
 
 
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
@@ -310,6 +330,75 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             imported.append(ctrl.model_dump())
 
         return {"imported": len(imported), "controllers": imported}
+
+    # ------------------------------------------------------------------
+    # Philips Hue Bridge Entertainment API v2
+    # ------------------------------------------------------------------
+    @app.get("/api/hue/status")
+    async def get_hue_status():
+        h = engine.get_hue_config_snapshot()
+        cfg_safe = h.model_dump()
+        cfg_safe["paired"] = bool(h.username and h.client_key)
+        cfg_safe["client_key"] = "***" if h.client_key else ""
+        cfg_safe["username"] = "***" if h.username else ""
+        return {"config": cfg_safe, "status": engine.hue.get_status()}
+
+    @app.post("/api/hue/discover")
+    async def api_discover_hue():
+        bridges = await discover_hue_bridges()
+        return {"bridges": bridges}
+
+    @app.post("/api/hue/pair")
+    async def api_pair_hue(req: HuePairRequest):
+        ip = req.bridge_ip.strip()
+        if not ip:
+            raise HTTPException(status_code=400, detail="Bridge IP is required")
+        try:
+            creds = await pair_hue_bridge(ip)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        saved = engine.update_hue_config(creds)
+        areas = []
+        try:
+            areas = await list_hue_entertainment_areas(saved.bridge_ip, saved.username)
+        except Exception as exc:
+            logger.warning("Paired Hue Bridge, but failed to list areas: %s", exc)
+        return {"ok": True, "bridge_ip": saved.bridge_ip, "areas": areas}
+
+    @app.get("/api/hue/areas")
+    async def api_hue_areas():
+        h = engine.get_hue_config_snapshot()
+        if not h.bridge_ip or not h.username:
+            raise HTTPException(status_code=400, detail="Pair a Hue Bridge first")
+        try:
+            areas = await list_hue_entertainment_areas(h.bridge_ip, h.username)
+            return {"areas": areas}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to query Hue Bridge: {exc}")
+
+    @app.post("/api/hue/config")
+    async def api_update_hue_config(req: HueConfigUpdate):
+        updates = req.model_dump(exclude_none=True)
+        saved = engine.update_hue_config(updates)
+        cfg_safe = saved.model_dump()
+        cfg_safe["paired"] = bool(saved.username and saved.client_key)
+        cfg_safe["client_key"] = "***" if saved.client_key else ""
+        cfg_safe["username"] = "***" if saved.username else ""
+        return {"ok": True, "config": cfg_safe, "status": engine.hue.get_status()}
+
+    @app.patch("/api/hue/channels/{channel_id}")
+    async def api_patch_hue_channel(channel_id: int, req: StripStatePatch):
+        try:
+            saved = engine.update_hue_channel(
+                channel_id=channel_id,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+            )
+            return {"ok": True, "channels": [c.model_dump() for c in saved.channels]}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     # ------------------------------------------------------------------
     # Files (.fseq & audio/video media)
