@@ -1,0 +1,360 @@
+"""FastAPI Web Server & REST API for TetraManager (TetraLED)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .engine import ShowEngine
+from .fseq import inspect_fseq, parse_xlights_networks_xml
+from .media_player import detect_media_type
+from .models import ControllerConfig, ShowItem, StripConfig
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_filename(name: str) -> str:
+    base = os.path.basename(name or "").strip()
+    base = re.sub(r"[^A-Za-z0-9._ -]", "_", base)
+    if not base or base in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return base
+
+
+class PlayRequest(BaseModel):
+    show_id: str
+    loop: bool = False
+
+
+class PauseRequest(BaseModel):
+    paused: bool
+
+
+class SeekRequest(BaseModel):
+    seconds: float
+
+
+def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
+    engine = ShowEngine(base_dir=base_dir, http_port=http_port)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        engine.start()
+        try:
+            yield
+        finally:
+            engine.stop()
+
+    app = FastAPI(title="TetraManager — TetraLED", lifespan=lifespan)
+    app.state.engine = engine
+
+    static_dir = os.path.join(os.path.dirname(__file__), "static")
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+    @app.get("/")
+    async def index():
+        return FileResponse(os.path.join(static_dir, "index.html"))
+
+    # ------------------------------------------------------------------
+    # Status & global settings
+    # ------------------------------------------------------------------
+    @app.get("/api/status")
+    async def get_status():
+        return engine.get_status()
+
+    @app.get("/api/config")
+    async def get_config():
+        return engine.get_config().model_dump()
+
+    @app.patch("/api/settings")
+    async def patch_settings(payload: Dict[str, Any]):
+        updated = engine.update_settings(payload)
+        return updated.model_dump()
+
+    # ------------------------------------------------------------------
+    # Controllers & WLED-style multi-strip configuration
+    # ------------------------------------------------------------------
+    @app.get("/api/controllers")
+    async def list_controllers():
+        cfg = engine.get_config()
+        telem_map = engine.controllers.get_telemetry_map()
+        result = []
+        for ctrl in cfg.controllers:
+            t = telem_map.get(ctrl.id)
+            result.append(
+                {
+                    "config": ctrl.model_dump(),
+                    "total_leds": ctrl.total_leds(),
+                    "total_channels": ctrl.total_channels(),
+                    "telemetry": t.model_dump() if t else None,
+                }
+            )
+        return {"controllers": result}
+
+    @app.post("/api/controllers")
+    async def save_controller(
+        ctrl: ControllerConfig,
+        push: bool = Query(default=True, description="Also push strip config to ESP32 over HTTP"),
+    ):
+        if not ctrl.id:
+            ctrl.id = uuid.uuid4().hex[:12]
+        saved = engine.upsert_controller(ctrl)
+        pushed = False
+        push_error: Optional[str] = None
+        if push and saved.ip:
+            try:
+                await engine.controllers.push_config(saved)
+                pushed = True
+            except Exception as exc:
+                push_error = str(exc)
+        return {"controller": saved.model_dump(), "pushed": pushed, "push_error": push_error}
+
+    @app.delete("/api/controllers/{controller_id}")
+    async def delete_controller(controller_id: str):
+        if not engine.delete_controller(controller_id):
+            raise HTTPException(status_code=404, detail="Controller not found")
+        return {"ok": True}
+
+    @app.post("/api/controllers/{controller_id}/push")
+    async def push_controller_config(controller_id: str):
+        cfg = engine.get_config()
+        ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+        if not ctrl:
+            raise HTTPException(status_code=404, detail="Controller not found")
+        if not ctrl.ip:
+            raise HTTPException(status_code=400, detail="Controller has no IP address")
+        try:
+            resp = await engine.controllers.push_config(ctrl)
+            return {"ok": True, "esp32_config": resp}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to contact ESP32: {exc}")
+
+    @app.post("/api/controllers/ota-all")
+    async def ota_all_controllers(file: UploadFile = File(...)):
+        """Push a compiled .bin firmware to all currently online ESP32 controllers."""
+        filename = _safe_filename(file.filename or "tetranode.ino.bin")
+        if not filename.lower().endswith(".bin"):
+            raise HTTPException(status_code=400, detail="Firmware file must be a .bin binary")
+        fw_bytes = await file.read()
+        if len(fw_bytes) < 4096:
+            raise HTTPException(status_code=400, detail="Firmware file looks too small to be valid")
+
+        cfg = engine.get_config()
+        telem_map = engine.controllers.get_telemetry_map()
+        targets = [
+            c for c in cfg.controllers
+            if c.ip and (telem_map.get(c.id) and telem_map[c.id].online)
+        ]
+        if not targets:
+            raise HTTPException(status_code=400, detail="No online controllers found to update")
+
+        sem = asyncio.Semaphore(4)  # Update 4 ESP32s at a time to keep Wi-Fi clean
+
+        async def _update_one(ctrl: ControllerConfig) -> dict:
+            async with sem:
+                try:
+                    resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
+                    return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": True, "response": resp}
+                except Exception as exc:
+                    return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": False, "error": str(exc)}
+
+        results = await asyncio.gather(*(_update_one(c) for c in targets))
+        ok_count = sum(1 for r in results if r["ok"])
+        return {"total": len(results), "succeeded": ok_count, "results": results}
+
+    @app.post("/api/controllers/{controller_id}/ota")
+    async def ota_single_controller(controller_id: str, file: UploadFile = File(...)):
+        filename = _safe_filename(file.filename or "tetranode.ino.bin")
+        if not filename.lower().endswith(".bin"):
+            raise HTTPException(status_code=400, detail="Firmware file must be a .bin binary")
+        cfg = engine.get_config()
+        ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+        if not ctrl or not ctrl.ip:
+            raise HTTPException(status_code=404, detail="Controller not found or missing IP")
+        fw_bytes = await file.read()
+        if len(fw_bytes) < 4096:
+            raise HTTPException(status_code=400, detail="Firmware file looks too small to be valid")
+        try:
+            resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
+            return {"ok": True, "id": ctrl.id, "name": ctrl.name, "response": resp}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"OTA failed for {ctrl.name}: {exc}")
+
+    @app.post("/api/controllers/{controller_id}/{action}")
+    async def controller_action(controller_id: str, action: str):
+        if action not in ("identify", "resync", "reboot"):
+            raise HTTPException(status_code=400, detail="Unsupported action")
+        cfg = engine.get_config()
+        ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+        if not ctrl or not ctrl.ip:
+            raise HTTPException(status_code=404, detail="Controller not found or missing IP")
+        try:
+            resp = await engine.controllers.send_action(ctrl.ip, action)
+            return {"ok": True, "response": resp}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to contact ESP32: {exc}")
+
+    @app.post("/api/import/xlights-networks")
+    async def import_xlights_networks(file: UploadFile = File(...)):
+        raw = (await file.read()).decode("utf-8", errors="ignore")
+        try:
+            parsed = parse_xlights_networks_xml(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid xlights_networks.xml: {exc}")
+
+        existing = engine.get_config().controllers
+        by_ip = {c.ip: c for c in existing if c.ip}
+        imported: List[dict] = []
+
+        for item in parsed:
+            ip = str(item["ip"])
+            if ip in by_ip:
+                ctrl = by_ip[ip]
+                ctrl.name = str(item["name"])
+                ctrl.fseq_start_channel = int(item["fseq_start_channel"])
+            else:
+                ctrl = ControllerConfig(
+                    id=f"xl-{uuid.uuid4().hex[:8]}",
+                    name=str(item["name"]),
+                    ip=ip,
+                    enabled=True,
+                    fseq_start_channel=int(item["fseq_start_channel"]),
+                    strips=[StripConfig(pin=16, count=max(1, int(item["leds"])), color_order="GRB")],
+                )
+            engine.upsert_controller(ctrl)
+            imported.append(ctrl.model_dump())
+
+        return {"imported": len(imported), "controllers": imported}
+
+    # ------------------------------------------------------------------
+    # Files (.fseq & audio/video media)
+    # ------------------------------------------------------------------
+    @app.get("/api/files")
+    async def list_files():
+        fseq_files = []
+        for fn in sorted(os.listdir(engine.fseq_dir)):
+            if not fn.lower().endswith(".fseq"):
+                continue
+            full = os.path.join(engine.fseq_dir, fn)
+            try:
+                info = inspect_fseq(full)
+                info["size_bytes"] = os.path.getsize(full)
+                fseq_files.append(info)
+            except Exception as exc:
+                fseq_files.append({"filename": fn, "error": str(exc)})
+
+        media_files = []
+        for fn in sorted(os.listdir(engine.media_dir)):
+            full = os.path.join(engine.media_dir, fn)
+            if not os.path.isfile(full):
+                continue
+            media_files.append(
+                {
+                    "filename": fn,
+                    "media_type": detect_media_type(fn),
+                    "size_bytes": os.path.getsize(full),
+                }
+            )
+
+        return {"fseq": fseq_files, "media": media_files}
+
+    @app.post("/api/files/fseq")
+    async def upload_fseq(file: UploadFile = File(...)):
+        name = _safe_filename(file.filename or "show.fseq")
+        if not name.lower().endswith(".fseq"):
+            raise HTTPException(status_code=400, detail="File must end with .fseq")
+        dest = os.path.join(engine.fseq_dir, name)
+        with open(dest, "wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+        try:
+            info = inspect_fseq(dest)
+        except Exception as exc:
+            os.remove(dest)
+            raise HTTPException(status_code=400, detail=f"Invalid FSEQ file: {exc}")
+        return {"ok": True, "file": info}
+
+    @app.post("/api/files/media")
+    async def upload_media(file: UploadFile = File(...)):
+        name = _safe_filename(file.filename or "audio.mp3")
+        dest = os.path.join(engine.media_dir, name)
+        with open(dest, "wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                out.write(chunk)
+        return {
+            "ok": True,
+            "file": {
+                "filename": name,
+                "media_type": detect_media_type(name),
+                "size_bytes": os.path.getsize(dest),
+            },
+        }
+
+    @app.delete("/api/files/{kind}/{filename}")
+    async def delete_file(kind: str, filename: str):
+        name = _safe_filename(filename)
+        base = engine.fseq_dir if kind == "fseq" else engine.media_dir if kind == "media" else None
+        if base is None:
+            raise HTTPException(status_code=400, detail="Invalid file kind")
+        path = os.path.join(base, name)
+        if not os.path.isfile(path):
+            raise HTTPException(status_code=404, detail="File not found")
+        os.remove(path)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Shows & Playback controls
+    # ------------------------------------------------------------------
+    @app.get("/api/shows")
+    async def list_shows():
+        return {"shows": [s.model_dump() for s in engine.get_config().shows]}
+
+    @app.post("/api/shows")
+    async def save_show(show: ShowItem):
+        if not show.id:
+            show.id = uuid.uuid4().hex[:10]
+        saved = engine.upsert_show(show)
+        return {"show": saved.model_dump()}
+
+    @app.delete("/api/shows/{show_id}")
+    async def delete_show(show_id: str):
+        if not engine.delete_show(show_id):
+            raise HTTPException(status_code=404, detail="Show not found")
+        return {"ok": True}
+
+    @app.post("/api/playback/start")
+    async def start_playback(req: PlayRequest):
+        try:
+            show = engine.start_show(req.show_id, loop=req.loop)
+            return {"ok": True, "show": show.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/playback/stop")
+    async def stop_playback():
+        engine.stop_show()
+        return {"ok": True}
+
+    @app.post("/api/playback/pause")
+    async def pause_playback(req: PauseRequest):
+        engine.set_paused(req.paused)
+        return {"ok": True}
+
+    @app.post("/api/playback/seek")
+    async def seek_playback(req: SeekRequest):
+        engine.seek_show(req.seconds)
+        return {"ok": True}
+
+    return app

@@ -1,0 +1,416 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <ArduinoOTA.h>
+#include <esp_wifi.h>
+#include <esp_mac.h>
+#include <esp_timer.h>
+
+#include "config.h"
+#include "led_driver.h"
+#include "clock_sync.h"
+#include "ddp_receiver.h"
+#include "web_api.h"
+
+// Global subsystems
+static NodeConfig g_cfg;
+static MultiStripLedDriver g_ledDriver;
+static ClockSyncClient g_clockSync;
+static DdpReceiver g_ddp;
+static NodeControlApi g_api(g_cfg, g_clockSync, g_ddp);
+
+static SemaphoreHandle_t g_ledMutex = nullptr;
+static String g_macHex;
+static uint64_t g_nodeId = 0;
+
+// Identify, OTA, & local test state
+static volatile int64_t g_identifyUntilUs = 0;
+static volatile bool g_localTestMode = false;
+static volatile bool g_otaInProgress = false;
+static uint32_t g_lastWifiAttemptMs = 0;
+static bool g_otaStarted = false;
+static String g_serialLine;
+
+// Forward declarations
+static void applyConfigLive();
+static void triggerIdentify();
+static void onOtaStateChanged(bool active);
+static void startWifi();
+static void handleSerialCli();
+
+static void computeNodeIdentity() {
+  uint8_t mac[6] = {};
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  g_nodeId = 0;
+  char hex[13];
+  for (int i = 0; i < 6; i++) {
+    g_nodeId = (g_nodeId << 8) | mac[i];
+  }
+  snprintf(hex, sizeof(hex), "%02x%02x%02x%02x%02x%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  g_macHex = String(hex);
+}
+
+static void applyConfigLive() {
+  if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
+  g_ledDriver.begin(g_cfg);
+  g_ddp.reconfigure(g_cfg.totalChannels());
+  g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
+  if (g_ledMutex) xSemaphoreGive(g_ledMutex);
+  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels\n",
+                g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels());
+}
+
+static void triggerIdentify() {
+  g_identifyUntilUs = esp_timer_get_time() + 3000000LL;  // 3 seconds
+}
+
+static void onOtaStateChanged(bool active) {
+  g_otaInProgress = active;
+  if (active) {
+    g_ddp.clearQueue();
+  }
+}
+
+// High-priority Core 0 task: fast non-blocking UDP DDP & Clock Sync polling
+static void netPollTask(void* param) {
+  (void)param;
+  while (true) {
+    if (!g_otaInProgress && WiFi.status() == WL_CONNECTED) {
+      g_clockSync.poll();
+      g_ddp.poll(g_clockSync.nowPiMs(), g_clockSync.isSynced());
+    }
+    vTaskDelay(1);  // 1 tick (~1 ms) yield to LwIP & Wi-Fi driver
+  }
+}
+
+// High-priority Core 1 task: precision timestamped frame scheduler + RMT output
+static void ledOutputTask(void* param) {
+  (void)param;
+  uint8_t* frameBuf = static_cast<uint8_t*>(calloc(1, MAX_TOTAL_CHANNELS));
+  if (!frameBuf) {
+    Serial.println("[LED] FATAL: OOM allocating output frame buffer");
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  while (true) {
+    if (g_otaInProgress) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    int64_t nowLocalUs = esp_timer_get_time();
+
+    // 1. Visual Identify flash (overrides stream for 3 seconds)
+    if (nowLocalUs < g_identifyUntilUs) {
+      bool on = ((nowLocalUs / 200000LL) % 2) == 0;
+      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (on) g_ledDriver.fillSolid(255, 220, 140, 128);
+        else    g_ledDriver.fillSolid(0, 40, 120, 0);
+        xSemaphoreGive(g_ledMutex);
+      }
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+
+    // 2. Local standalone warm-white shimmer test (toggled via Serial `test`)
+    if (g_localTestMode) {
+      size_t chLen = g_ddp.frameBytes();
+      float t = (float)(nowLocalUs / 1000000.0);
+      for (size_t i = 0; i + 2 < chLen; i += 3) {
+        uint32_t px = i / 3;
+        float wave = 0.82f + 0.18f * sinf(t * 2.1f + (float)px * 0.47f) *
+                     sinf(t * 0.9f + (float)(px * 7 % 29));
+        frameBuf[i]     = (uint8_t)(255.0f * wave);
+        frameBuf[i + 1] = (uint8_t)(185.0f * wave);
+        frameBuf[i + 2] = (uint8_t)(95.0f * wave);
+      }
+      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        g_ledDriver.showFrame(frameBuf, chLen);
+        xSemaphoreGive(g_ledMutex);
+      }
+      vTaskDelay(pdMS_TO_TICKS(25));
+      continue;
+    }
+
+    // 3. Normal timestamped DDP playout
+    uint32_t nowPiMs = g_clockSync.nowPiMs();
+    bool synced = g_clockSync.isSynced();
+    int32_t waitMs = 10;
+
+    if (g_ddp.popDueFrame(nowPiMs, synced, frameBuf, MAX_TOTAL_CHANNELS, waitMs)) {
+      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        g_ledDriver.showFrame(frameBuf, g_ddp.frameBytes());
+        xSemaphoreGive(g_ledMutex);
+      }
+    } else {
+      if (waitMs > 2) {
+        vTaskDelay(pdMS_TO_TICKS(waitMs - 1));
+      } else if (waitMs > 0) {
+        delayMicroseconds(300);
+      } else {
+        vTaskDelay(1);
+      }
+    }
+  }
+}
+
+static String sanitizeHostname(const char* rawName) {
+  String out;
+  for (size_t i = 0; rawName[i] && out.length() < 31; i++) {
+    char c = rawName[i];
+    if (isalnum((unsigned char)c) || c == '-') out += c;
+    else if (c == ' ' || c == '_') out += '-';
+  }
+  if (out.length() == 0) out = "TetraNode";
+  return out;
+}
+
+static void startWifi() {
+  if (g_cfg.wifiSsid[0] == '\0') {
+    return;
+  }
+  String host = sanitizeHostname(g_cfg.nodeName);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(host.c_str());
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);  // Critical for low Wi-Fi jitter!
+  WiFi.begin(g_cfg.wifiSsid, g_cfg.wifiPass);
+  g_lastWifiAttemptMs = millis();
+  Serial.printf("[WIFI] Connecting to '%s' as '%s'...\n", g_cfg.wifiSsid, host.c_str());
+}
+
+static void printStatus() {
+  ClockSyncStats cs = g_clockSync.getStats();
+  DdpStats ds = g_ddp.getStats();
+  Serial.println("========== TetraNode Status ==========");
+  Serial.printf("Name:      %s (ID: %s, FW: %s)\n", g_cfg.nodeName, g_macHex.c_str(), TETRANODE_FW_VERSION);
+  Serial.printf("WiFi:      %s | IP: %s | RSSI: %d dBm\n",
+                (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED",
+                WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  Serial.printf("Pi Host:   %s (static='%s')\n",
+                g_api.hasPiIp() ? g_api.piIp().toString().c_str() : "discovering...",
+                g_cfg.piHost);
+  Serial.printf("Sync:      %s | RTT: %lldus (min %lldus) | Skew: %.2fppm | Interval: %us | Count: %u\n",
+                cs.synced ? "LOCKED" : "WAITING",
+                (long long)cs.lastRttUs, (long long)cs.minRttUs,
+                cs.skewPpm, g_cfg.syncIntervalSec, cs.syncCount);
+  Serial.printf("DDP:       buf=%u/%u lead=%dms rx=%u tx=%u dropLate=%u dropFull=%u\n",
+                ds.bufDepth, ds.bufCapacity, (int)ds.lastLeadMs,
+                ds.rxFrames, ds.txFrames, ds.droppedLate, ds.droppedFull);
+  Serial.printf("Strips:    %u configured, %u LEDs, %u ch, maxBri=%u, freeHeap=%u\n",
+                g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
+                g_cfg.maxBrightness, ESP.getFreeHeap());
+  for (int i = 0; i < g_cfg.stripCount && i < MAX_STRIPS; i++) {
+    const StripConfig& s = g_cfg.strips[i];
+    Serial.printf("  [%d] %s GPIO=%u count=%u order=%s%s rev=%u startCh=%u\n",
+                  i, s.enabled ? "ON " : "OFF", s.pin, s.count,
+                  colorOrderName(s.colorOrder), s.rgbw ? "W" : "",
+                  s.reversed ? 1 : 0, s.startChannel);
+  }
+  Serial.println("======================================");
+}
+
+static void printHelp() {
+  Serial.println("Commands:");
+  Serial.println("  wifi <ssid> <password>         - Save Wi-Fi credentials & connect");
+  Serial.println("  name <node_name>               - Set controller display name");
+  Serial.println("  pi <ip|auto>                   - Set static Pi IP or 'auto' discovery");
+  Serial.println("  sync <seconds>                 - Set steady-state clock sync interval (5..600)");
+  Serial.println("  bri <0..255>                   - Set controller max brightness cap");
+  Serial.println("  strip <idx> <pin> <count> [GRB|RGB|...] [rgbw:0|1] [rev:0|1]");
+  Serial.println("  test                           - Toggle local warm-white shimmer test");
+  Serial.println("  identify                       - Blink LEDs for 3s");
+  Serial.println("  status                         - Show full status & sync telemetry");
+  Serial.println("  reboot                         - Restart ESP32");
+}
+
+static void processSerialCommand(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+
+  // Tokenize by spaces (supports quoted tokens for SSID/password with spaces)
+  String tokens[8];
+  int tokCount = 0;
+  int i = 0;
+  while (i < (int)line.length() && tokCount < 8) {
+    while (i < (int)line.length() && isspace((unsigned char)line[i])) i++;
+    if (i >= (int)line.length()) break;
+    String tok;
+    if (line[i] == '"') {
+      i++;
+      while (i < (int)line.length() && line[i] != '"') tok += line[i++];
+      if (i < (int)line.length()) i++;
+    } else {
+      while (i < (int)line.length() && !isspace((unsigned char)line[i])) tok += line[i++];
+    }
+    tokens[tokCount++] = tok;
+  }
+  if (tokCount == 0) return;
+
+  String cmd = tokens[0];
+  cmd.toLowerCase();
+
+  if (cmd == "help" || cmd == "?") {
+    printHelp();
+  } else if (cmd == "status") {
+    printStatus();
+  } else if (cmd == "wifi" && tokCount >= 2) {
+    strlcpy(g_cfg.wifiSsid, tokens[1].c_str(), sizeof(g_cfg.wifiSsid));
+    strlcpy(g_cfg.wifiPass, (tokCount >= 3) ? tokens[2].c_str() : "", sizeof(g_cfg.wifiPass));
+    ConfigStore::save(g_cfg);
+    Serial.printf("[CLI] Saved Wi-Fi SSID '%s'\n", g_cfg.wifiSsid);
+    startWifi();
+  } else if (cmd == "name" && tokCount >= 2) {
+    strlcpy(g_cfg.nodeName, tokens[1].c_str(), sizeof(g_cfg.nodeName));
+    ConfigStore::save(g_cfg);
+    Serial.printf("[CLI] Name set to '%s'\n", g_cfg.nodeName);
+  } else if (cmd == "pi" && tokCount >= 2) {
+    if (tokens[1].equalsIgnoreCase("auto")) {
+      g_cfg.piHost[0] = '\0';
+      Serial.println("[CLI] Pi discovery set to AUTO (UDP 4050)");
+    } else {
+      strlcpy(g_cfg.piHost, tokens[1].c_str(), sizeof(g_cfg.piHost));
+      IPAddress ip;
+      if (ip.fromString(g_cfg.piHost)) {
+        g_clockSync.setServer(ip, SYNC_PORT_DEFAULT);
+      }
+      Serial.printf("[CLI] Static Pi IP set to '%s'\n", g_cfg.piHost);
+    }
+    ConfigStore::save(g_cfg);
+  } else if (cmd == "sync" && tokCount >= 2) {
+    g_cfg.syncIntervalSec = (uint16_t)constrain(tokens[1].toInt(), 5, 600);
+    g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
+    ConfigStore::save(g_cfg);
+    Serial.printf("[CLI] Sync interval set to %u s\n", g_cfg.syncIntervalSec);
+  } else if (cmd == "bri" && tokCount >= 2) {
+    g_cfg.maxBrightness = (uint8_t)constrain(tokens[1].toInt(), 0, 255);
+    g_ledDriver.setMaxBrightness(g_cfg.maxBrightness);
+    ConfigStore::save(g_cfg);
+    Serial.printf("[CLI] Max brightness set to %u\n", g_cfg.maxBrightness);
+  } else if (cmd == "strip" && tokCount >= 4) {
+    int idx = tokens[1].toInt();
+    if (idx < 0 || idx >= MAX_STRIPS) {
+      Serial.printf("[CLI] Strip index must be 0..%d\n", MAX_STRIPS - 1);
+      return;
+    }
+    int pin = tokens[2].toInt();
+    int cnt = tokens[3].toInt();
+    StripConfig& s = g_cfg.strips[idx];
+    s.enabled = (cnt > 0);
+    s.pin = (uint8_t)constrain(pin, 0, 48);
+    s.count = (uint16_t)constrain(cnt, 0, 2048);
+    s.colorOrder = (tokCount >= 5) ? parseColorOrder(tokens[4]) : ORDER_GRB;
+    s.rgbw = (tokCount >= 6) ? (tokens[5].toInt() != 0) : false;
+    s.reversed = (tokCount >= 7) ? (tokens[6].toInt() != 0) : false;
+    s.startChannel = 0xFFFF;
+    if (idx + 1 > g_cfg.stripCount) g_cfg.stripCount = idx + 1;
+    g_cfg.normalizeChannels();
+    ConfigStore::save(g_cfg);
+    applyConfigLive();
+  } else if (cmd == "test") {
+    g_localTestMode = !g_localTestMode;
+    Serial.printf("[CLI] Local warm-white shimmer test: %s\n", g_localTestMode ? "ON" : "OFF");
+    if (!g_localTestMode && xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      g_ledDriver.clear();
+      xSemaphoreGive(g_ledMutex);
+    }
+  } else if (cmd == "identify") {
+    triggerIdentify();
+    Serial.println("[CLI] Identifying (3s blink)...");
+  } else if (cmd == "reboot") {
+    Serial.println("[CLI] Rebooting...");
+    delay(100);
+    ESP.restart();
+  } else {
+    Serial.println("[CLI] Unknown command. Type 'help' for usage.");
+  }
+}
+
+static void handleSerialCli() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (g_serialLine.length() > 0) {
+        processSerialCommand(g_serialLine);
+        g_serialLine = "";
+      }
+    } else if (g_serialLine.length() < 180) {
+      g_serialLine += c;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+  Serial.println("\n=== TetraNode (TetraLED) Firmware v" TETRANODE_FW_VERSION " ===");
+
+  computeNodeIdentity();
+  String macSuffix = g_macHex.substring(8);
+  macSuffix.toUpperCase();
+  String defaultName = "TetraNode-" + macSuffix;
+
+  bool loaded = ConfigStore::load(g_cfg, defaultName);
+  Serial.printf("[SYS] Node '%s' (%s) config %s\n",
+                g_cfg.nodeName, g_macHex.c_str(), loaded ? "loaded from NVS" : "initialized defaults (GPIO 16)");
+
+  // Initialize Wi-Fi / LwIP TCP/IP stack BEFORE creating any UDP/HTTP sockets
+  String host = sanitizeHostname(g_cfg.nodeName);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(host.c_str());
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  g_ledMutex = xSemaphoreCreateMutex();
+  g_ledDriver.begin(g_cfg);
+  g_ddp.begin(g_cfg.totalChannels());
+  g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec);
+
+  startWifi();
+  g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged);
+
+#if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
+  xTaskCreate(netPollTask, "net_poll", 4096, nullptr, 4, nullptr);
+  xTaskCreate(ledOutputTask, "led_out", 4096, nullptr, 5, nullptr);
+#else
+  xTaskCreatePinnedToCore(netPollTask, "net_poll", 4096, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(ledOutputTask, "led_out", 4096, nullptr, 5, nullptr, 1);
+#endif
+
+  if (g_cfg.wifiSsid[0] == '\0') {
+    Serial.println("[WIFI] No Wi-Fi configured yet. Run: wifi \"YourSSID\" \"YourPassword\"");
+  }
+  printHelp();
+}
+
+void loop() {
+  handleSerialCli();
+
+  // Wi-Fi connection monitoring + OTA / mDNS init
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!g_otaStarted) {
+      esp_wifi_set_ps(WIFI_PS_NONE);
+      String host = sanitizeHostname(g_cfg.nodeName);
+      MDNS.begin(host.c_str());
+      ArduinoOTA.setHostname(host.c_str());
+      ArduinoOTA.onStart([]() { onOtaStateChanged(true); });
+      ArduinoOTA.onEnd([]() { onOtaStateChanged(false); });
+      ArduinoOTA.onError([](ota_error_t) { onOtaStateChanged(false); });
+      ArduinoOTA.begin();
+      g_otaStarted = true;
+      Serial.printf("[WIFI] Connected! Host=%s.local IP=%s RSSI=%d dBm\n",
+                    host.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    }
+    ArduinoOTA.handle();
+  } else {
+    g_otaStarted = false;
+    if (g_cfg.wifiSsid[0] != '\0' && (millis() - g_lastWifiAttemptMs > 15000)) {
+      startWifi();
+    }
+  }
+
+  g_api.poll();
+  delay(5);
+}

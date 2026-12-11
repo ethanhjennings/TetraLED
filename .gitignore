@@ -1,0 +1,23 @@
+# Build artifacts
+esp32/build/
+*.bin
+*.elf
+*.map
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Runtime config, uploaded shows, media & logs
+tetramanager/config/
+tetramanager/data/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,157 @@
+"""Paced Timestamped DDP v1 packetizer & UDP transmitter.
+
+Features:
+- Standard DDP v1 with TIMECODE flag (0x10, 14-byte header) for jitter-buffered playback
+- Fast C-speed global brightness + gamma correction via bytes.translate()
+- Automatic multi-packet fragmentation (<= 1440 bytes/packet) with PUSH on the final packet
+- Smooth transmit pacing across controllers to avoid Wi-Fi AP burst collisions
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+import struct
+import time
+from typing import Dict, List, Tuple
+
+from .models import ControllerConfig
+
+logger = logging.getLogger(__name__)
+
+DDP_PORT = 4048
+DDP_MAX_PAYLOAD = 1440  # 480 RGB LEDs per packet (safely below 1500 MTU)
+DDP_FLAGS_TIMECODE = 0x40 | 0x10          # Ver 1 + Timecode
+DDP_FLAGS_TIMECODE_PUSH = 0x40 | 0x10 | 0x01  # Ver 1 + Timecode + Push
+DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
+
+
+def build_brightness_gamma_lut(brightness: int, gamma: float) -> bytes:
+    """Precompute a 256-byte lookup table applied in C via bytes.translate()."""
+    bri = max(0, min(255, int(brightness))) / 255.0
+    gam = max(1.0, min(3.0, float(gamma)))
+    table = bytearray(256)
+    for v in range(256):
+        scaled = ((v / 255.0) ** gam) * bri
+        table[v] = max(0, min(255, int(round(scaled * 255.0))))
+    return bytes(table)
+
+
+class DdpStreamer:
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        except OSError:
+            pass
+        self._seq: int = 1
+        self._lut_key: Tuple[int, float] = (-1, -1.0)
+        self._lut: bytes = bytes(range(256))
+        self.packets_sent: int = 0
+        self.frames_sent: int = 0
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _get_lut(self, brightness: int, gamma: float) -> bytes:
+        key = (brightness, round(gamma, 2))
+        if key != self._lut_key:
+            self._lut = build_brightness_gamma_lut(brightness, gamma)
+            self._lut_key = key
+        return self._lut
+
+    def _next_seq(self) -> int:
+        s = self._seq
+        self._seq = 1 if s >= 15 else s + 1
+        return s
+
+    def send_controller_frame(
+        self,
+        ip: str,
+        channel_data: bytes,
+        target_ms: int,
+        brightness: int = 255,
+        gamma: float = 1.0,
+    ) -> int:
+        """Fragment and send a single timestamped DDP frame to one ESP32."""
+        if not ip or not channel_data:
+            return 0
+
+        if brightness < 255 or gamma > 1.01:
+            lut = self._get_lut(brightness, gamma)
+            data = channel_data.translate(lut)
+        else:
+            data = channel_data
+
+        total_len = len(data)
+        target_u32 = target_ms & 0xFFFFFFFF
+        pack_hdr = DDP_HEADER_TC_STRUCT.pack
+        sock = self._sock
+        dest = (ip, DDP_PORT)
+
+        sent = 0
+        offset = 0
+        while offset < total_len:
+            end = min(offset + DDP_MAX_PAYLOAD, total_len)
+            chunk = data[offset:end]
+            is_last = end >= total_len
+            flags = DDP_FLAGS_TIMECODE_PUSH if is_last else DDP_FLAGS_TIMECODE
+            header = pack_hdr(
+                flags,
+                self._next_seq(),
+                0x01,  # RGB raw channel bytes
+                0x01,  # Default display output
+                offset,
+                len(chunk),
+                target_u32,
+            )
+            try:
+                sock.sendto(header + chunk, dest)
+                sent += 1
+            except OSError:
+                break
+            offset = end
+
+        self.packets_sent += sent
+        return sent
+
+    def send_paced_frames(
+        self,
+        controller_frames: List[Tuple[ControllerConfig, bytes]],
+        target_ms: int,
+        brightness: int,
+        gamma: float,
+        pace_window_sec: float = 0.012,
+    ) -> None:
+        """Send frames to all active controllers, evenly paced to prevent Wi-Fi bursts."""
+        active = [(c, d) for c, d in controller_frames if c.enabled and c.ip and d]
+        count = len(active)
+        if count == 0:
+            return
+
+        # Only pace when sending to multiple controllers
+        gap_sec = (pace_window_sec / count) if count > 1 else 0.0
+        next_send = time.monotonic()
+
+        for idx, (ctrl, data) in enumerate(active):
+            self.send_controller_frame(
+                ip=ctrl.ip,
+                channel_data=data,
+                target_ms=target_ms,
+                brightness=brightness,
+                gamma=gamma,
+            )
+            if gap_sec > 0.0003 and idx < count - 1:
+                next_send += gap_sec
+                sleep_time = next_send - time.monotonic()
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+
+        self.frames_sent += 1
+
+    def send_blackout(self, controllers: List[ControllerConfig], target_ms: int) -> None:
+        frames = [(c, bytes(c.total_channels())) for c in controllers if c.enabled and c.total_channels() > 0]
+        self.send_paced_frames(frames, target_ms=target_ms, brightness=255, gamma=1.0, pace_window_sec=0.005)

@@ -1,0 +1,507 @@
+"""Main Show Orchestration Engine for TetraManager (TetraLED).
+
+Handles:
+- Persistent JSON config loading/saving
+- Seamless switching between xLights .fseq shows (with synced audio/HDMI video)
+  and default ambient Warm White + Light Shimmer mode
+- Lookahead timestamped DDP streaming with PLL media-clock locking
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import logging
+import os
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+from .controller_mgr import ControllerManager
+from .ddp_streamer import DdpStreamer
+from .effects import (
+    WarmWhiteShimmerEffect,
+    render_rainbow_controller,
+    render_solid_controller,
+)
+from .fseq import FseqReader
+from .media_player import MpvMediaPlayer, detect_media_type
+from .models import AppConfig, ControllerConfig, ShowItem
+from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
+
+logger = logging.getLogger(__name__)
+
+
+class ShowEngine:
+    def __init__(self, base_dir: str, http_port: int = 8080) -> None:
+        self.base_dir = base_dir
+        self.config_path = os.path.join(base_dir, "config", "settings.json")
+        self.fseq_dir = os.path.join(base_dir, "data", "fseq")
+        self.media_dir = os.path.join(base_dir, "data", "media")
+
+        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+        os.makedirs(self.fseq_dir, exist_ok=True)
+        os.makedirs(self.media_dir, exist_ok=True)
+
+        self._cfg_lock = threading.RLock()
+        self.config: AppConfig = self._load_config()
+
+        self.time_sync = TimeSyncServer()
+        self.streamer = DdpStreamer()
+        self.shimmer_effect = WarmWhiteShimmerEffect()
+        self.media = MpvMediaPlayer(video_output=self.config.hdmi_video_output)
+        self.controllers = ControllerManager(
+            get_controllers=self.get_controllers_snapshot,
+            on_discovered=self.upsert_controller,
+            epoch_id=self.time_sync.epoch_id,
+            http_port=http_port,
+        )
+
+        # Playback state
+        self._state_lock = threading.Lock()
+        self._mode: str = "idle"  # "idle" | "show"
+        self._active_show: Optional[ShowItem] = None
+        self._loop_show: bool = False
+        self._paused: bool = False
+        self._show_pos_sec: float = 0.0
+        self._show_duration_sec: float = 0.0
+        self._show_fps: float = 40.0
+        self._media_synced: bool = False
+        self._command_seq: int = 0
+        self._pending_seek: Optional[float] = None
+
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        self.time_sync.start()
+        self.controllers.start()
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop, name="ShowEngine", daemon=True
+        )
+        self._thread.start()
+        logger.info("ShowEngine started (idle_mode=%s)", self.config.idle_mode)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.media.stop()
+        if self._thread:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+        self.controllers.stop()
+        self.time_sync.stop()
+        self.streamer.close()
+
+    # ------------------------------------------------------------------
+    # Config persistence
+    # ------------------------------------------------------------------
+    def _load_config(self) -> AppConfig:
+        if os.path.isfile(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                return AppConfig(**raw)
+            except Exception as exc:
+                logger.warning("Failed to load %s (%s); using defaults", self.config_path, exc)
+        cfg = AppConfig()
+        self._save_config_obj(cfg)
+        return cfg
+
+    def _save_config_obj(self, cfg: AppConfig) -> None:
+        tmp = self.config_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(cfg.model_dump_json(indent=2))
+        os.replace(tmp, self.config_path)
+
+    def save_config(self) -> None:
+        with self._cfg_lock:
+            self._save_config_obj(self.config)
+
+    def get_config(self) -> AppConfig:
+        with self._cfg_lock:
+            return self.config.model_copy(deep=True)
+
+    def get_controllers_snapshot(self) -> List[ControllerConfig]:
+        with self._cfg_lock:
+            return [c.model_copy(deep=True) for c in self.config.controllers]
+
+    def update_settings(self, updates: dict) -> AppConfig:
+        with self._cfg_lock:
+            merged = self.config.model_dump()
+            for key, val in updates.items():
+                if key in merged and key not in ("controllers", "shows"):
+                    if key == "warm_white" and isinstance(val, dict):
+                        merged["warm_white"].update(val)
+                    else:
+                        merged[key] = val
+            self.config = AppConfig(**merged)
+            self.media.video_output = self.config.hdmi_video_output
+            self.media.set_volume(self.config.volume)
+            self._save_config_obj(self.config)
+            return self.config.model_copy(deep=True)
+
+    def upsert_controller(self, ctrl: ControllerConfig) -> ControllerConfig:
+        with self._cfg_lock:
+            found = False
+            for idx, existing in enumerate(self.config.controllers):
+                if existing.id == ctrl.id:
+                    self.config.controllers[idx] = ctrl
+                    found = True
+                    break
+            if not found:
+                self.config.controllers.append(ctrl)
+            self._save_config_obj(self.config)
+            return ctrl.model_copy(deep=True)
+
+    def delete_controller(self, controller_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.controllers)
+            self.config.controllers = [
+                c for c in self.config.controllers if c.id != controller_id
+            ]
+            changed = len(self.config.controllers) != before
+            if changed:
+                self._save_config_obj(self.config)
+            return changed
+
+    def upsert_show(self, show: ShowItem) -> ShowItem:
+        if show.media_file and show.media_type == "none":
+            show.media_type = detect_media_type(show.media_file)
+        with self._cfg_lock:
+            for idx, existing in enumerate(self.config.shows):
+                if existing.id == show.id:
+                    self.config.shows[idx] = show
+                    self._save_config_obj(self.config)
+                    return show.model_copy(deep=True)
+            self.config.shows.append(show)
+            self._save_config_obj(self.config)
+            return show.model_copy(deep=True)
+
+    def delete_show(self, show_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.shows)
+            self.config.shows = [s for s in self.config.shows if s.id != show_id]
+            changed = len(self.config.shows) != before
+            if changed:
+                self._save_config_obj(self.config)
+            return changed
+
+    # ------------------------------------------------------------------
+    # Playback controls
+    # ------------------------------------------------------------------
+    def start_show(self, show_id: str, loop: bool = False) -> ShowItem:
+        with self._cfg_lock:
+            target = next((s for s in self.config.shows if s.id == show_id), None)
+        if target is None:
+            raise KeyError(f"Show '{show_id}' not found")
+
+        fseq_path = os.path.join(self.fseq_dir, target.fseq_file)
+        if not os.path.isfile(fseq_path):
+            raise FileNotFoundError(f"FSEQ file not found: {target.fseq_file}")
+
+        with self._state_lock:
+            self._active_show = target.model_copy(deep=True)
+            self._loop_show = loop
+            self._paused = False
+            self._pending_seek = None
+            self._mode = "show"
+            self._command_seq += 1
+        return target
+
+    def stop_show(self) -> None:
+        with self._state_lock:
+            self._mode = "idle"
+            self._active_show = None
+            self._paused = False
+            self._show_pos_sec = 0.0
+            self._show_duration_sec = 0.0
+            self._media_synced = False
+            self._command_seq += 1
+        self.media.stop()
+
+    def set_paused(self, paused: bool) -> None:
+        with self._state_lock:
+            if self._mode != "show":
+                return
+            self._paused = paused
+        self.media.pause(paused)
+
+    def seek_show(self, seconds: float) -> None:
+        with self._state_lock:
+            if self._mode != "show":
+                return
+            self._pending_seek = max(0.0, float(seconds))
+        self.media.seek(seconds)
+
+    def get_status(self) -> Dict[str, object]:
+        cfg = self.get_config()
+        with self._state_lock:
+            mode = self._mode
+            active = self._active_show.model_dump() if self._active_show else None
+            pos = round(self._show_pos_sec, 2)
+            dur = round(self._show_duration_sec, 2)
+            paused = self._paused
+            loop = self._loop_show
+            fps = round(self._show_fps, 1)
+            media_synced = self._media_synced
+
+        return {
+            "mode": mode,
+            "idle_mode": cfg.idle_mode,
+            "active_show": active,
+            "position_sec": pos,
+            "duration_sec": dur,
+            "paused": paused,
+            "loop": loop,
+            "fps": fps,
+            "media_synced": media_synced,
+            "mpv_available": self.media.available,
+            "global_brightness": cfg.global_brightness,
+            "gamma": cfg.gamma,
+            "lookahead_ms": cfg.lookahead_ms,
+            "av_offset_ms": cfg.av_offset_ms,
+            "volume": cfg.volume,
+            "packets_sent": self.streamer.packets_sent,
+            "frames_sent": self.streamer.frames_sent,
+            "sync_requests": self.time_sync.requests_handled,
+            "master_clock_ms": master_clock_ms(),
+        }
+
+    # ------------------------------------------------------------------
+    # Main streaming loop (dedicated real-time thread)
+    # ------------------------------------------------------------------
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._state_lock:
+                mode = self._mode
+                show = self._active_show.model_copy(deep=True) if self._active_show else None
+                cmd_seq = self._command_seq
+
+            if mode == "show" and show is not None:
+                self._run_show_session(show, cmd_seq)
+            else:
+                self._run_idle_step()
+
+    def _run_idle_step(self) -> None:
+        cfg = self.get_config()
+        fps = max(10, min(60, cfg.warm_white.fps))
+        frame_period = 1.0 / fps
+        step_start = time.monotonic()
+
+        lookahead_ms = cfg.lookahead_ms
+        now_us = master_clock_us()
+        target_us = now_us + lookahead_ms * 1000
+        target_ms = (target_us // 1000) & 0xFFFFFFFF
+        t_sec = target_us / 1_000_000.0
+
+        controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+        if controllers:
+            frames: List[Tuple[ControllerConfig, bytes]] = []
+            if cfg.idle_mode == "warm_white_shimmer":
+                for ctrl in controllers:
+                    frames.append(
+                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, cfg.warm_white))
+                    )
+            elif cfg.idle_mode == "solid":
+                for ctrl in controllers:
+                    frames.append((ctrl, render_solid_controller(ctrl, cfg.solid_color)))
+            elif cfg.idle_mode == "rainbow":
+                for ctrl in controllers:
+                    frames.append((ctrl, render_rainbow_controller(ctrl, t_sec)))
+            elif cfg.idle_mode == "off":
+                for ctrl in controllers:
+                    frames.append((ctrl, bytes(ctrl.total_channels())))
+
+            if frames:
+                self.streamer.send_paced_frames(
+                    frames,
+                    target_ms=target_ms,
+                    brightness=cfg.global_brightness,
+                    gamma=cfg.gamma,
+                    pace_window_sec=frame_period * 0.55,
+                )
+
+        elapsed = time.monotonic() - step_start
+        sleep_s = frame_period - elapsed
+        if sleep_s > 0:
+            self._stop.wait(timeout=sleep_s)
+
+    def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
+        fseq_path = os.path.join(self.fseq_dir, show.fseq_file)
+        logger.info("Starting show '%s' (%s)", show.name, show.fseq_file)
+
+        try:
+            reader = FseqReader(fseq_path)
+        except Exception as exc:
+            logger.error("Failed to open FSEQ '%s': %s", fseq_path, exc)
+            self.stop_show()
+            return
+
+        step_ms = reader.header.step_time_ms
+        step_sec = step_ms / 1000.0
+        frame_count = reader.header.frame_count
+        duration_sec = reader.header.duration_sec
+
+        with self._state_lock:
+            self._show_duration_sec = duration_sec
+            self._show_fps = reader.header.fps
+            self._show_pos_sec = 0.0
+
+        # Launch audio or HDMI video via mpv if attached
+        media_active = False
+        if show.media_file:
+            media_path = os.path.join(self.media_dir, show.media_file)
+            is_video = (show.media_type == "video") or (
+                show.media_type == "none" and detect_media_type(show.media_file) == "video"
+            )
+            cfg = self.get_config()
+            media_active = self.media.play(media_path, is_video=is_video, volume=cfg.volume)
+
+        # Disable cyclic GC during active playback to eliminate pause spikes
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+
+        try:
+            # Show origin on master clock (microseconds when show t=0 occurred)
+            show_origin_us = master_clock_us()
+            last_media_poll = 0.0
+            last_sent_frame = -1
+            pause_started_us: Optional[int] = None
+
+            while not self._stop.is_set():
+                with self._state_lock:
+                    if self._command_seq != start_cmd_seq or self._mode != "show":
+                        break
+                    paused = self._paused
+                    loop_enabled = self._loop_show
+                    pending_seek = self._pending_seek
+                    self._pending_seek = None
+
+                now_us = master_clock_us()
+
+                # Handle manual seek
+                if pending_seek is not None:
+                    show_origin_us = now_us - int(pending_seek * 1_000_000)
+                    last_sent_frame = -1
+
+                # Handle pause cleanly without losing position
+                if paused:
+                    if pause_started_us is None:
+                        pause_started_us = now_us
+                    time.sleep(0.05)
+                    continue
+                elif pause_started_us is not None:
+                    show_origin_us += now_us - pause_started_us
+                    pause_started_us = None
+
+                cfg = self.get_config()
+                total_av_offset_us = (cfg.av_offset_ms + show.av_offset_ms) * 1000
+                lookahead_us = cfg.lookahead_ms * 1000
+
+                # PLL lock show_origin_us to mpv's actual audio/HDMI playback clock
+                if media_active and (time.monotonic() - last_media_poll >= 0.25):
+                    last_media_poll = time.monotonic()
+                    mpos = self.media.get_position_sec()
+                    if mpos is not None:
+                        observed_origin_us = now_us - int(mpos * 1_000_000) + total_av_offset_us
+                        err_us = observed_origin_us - show_origin_us
+                        if abs(err_us) > 300_000:
+                            # Seek or startup snap
+                            show_origin_us = observed_origin_us
+                        else:
+                            # Gentle PLL correction (absorbs HDMI/audio crystal drift)
+                            show_origin_us += int(err_us * 0.25)
+                        with self._state_lock:
+                            self._media_synced = True
+                    elif not self.media.is_running():
+                        media_active = False
+
+                current_show_us = now_us - show_origin_us
+                with self._state_lock:
+                    self._show_pos_sec = max(0.0, min(duration_sec, current_show_us / 1_000_000.0))
+
+                # Determine the lookahead frame to transmit right now
+                future_show_us = current_show_us + lookahead_us
+                target_frame_idx = int(future_show_us // (step_ms * 1000))
+
+                if target_frame_idx >= frame_count:
+                    if current_show_us >= int(duration_sec * 1_000_000):
+                        if loop_enabled:
+                            show_origin_us = master_clock_us()
+                            last_sent_frame = -1
+                            if show.media_file:
+                                media_path = os.path.join(self.media_dir, show.media_file)
+                                is_video = (show.media_type == "video") or (
+                                    detect_media_type(show.media_file) == "video"
+                                )
+                                media_active = self.media.play(
+                                    media_path, is_video=is_video, volume=cfg.volume
+                                )
+                            continue
+                        # Show completed cleanly
+                        break
+                    time.sleep(0.01)
+                    continue
+
+                if target_frame_idx <= last_sent_frame:
+                    # Wait until next frame boundary enters our lookahead window
+                    next_frame_show_us = (last_sent_frame + 1) * step_ms * 1000
+                    wait_us = (next_frame_show_us - lookahead_us) - current_show_us
+                    if wait_us > 1000:
+                        time.sleep(min(0.02, wait_us / 1_000_000.0))
+                    else:
+                        time.sleep(0.0005)
+                    continue
+
+                # Avoid sending burst of skipped frames after a seek
+                if target_frame_idx > last_sent_frame + 1 and last_sent_frame >= 0:
+                    send_idx = target_frame_idx
+                else:
+                    send_idx = max(0, target_frame_idx)
+
+                raw_frame = reader.read_frame(send_idx)
+                frame_target_pi_us = show_origin_us + send_idx * step_ms * 1000
+                frame_target_ms = (frame_target_pi_us // 1000) & 0xFFFFFFFF
+
+                ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+                for ctrl in cfg.controllers:
+                    if not ctrl.enabled or not ctrl.ip:
+                        continue
+                    ch_start = max(0, ctrl.fseq_start_channel - 1)
+                    ch_len = ctrl.total_channels()
+                    if ch_len <= 0:
+                        continue
+                    chunk = raw_frame[ch_start : ch_start + ch_len]
+                    if len(chunk) < ch_len:
+                        chunk = chunk + bytes(ch_len - len(chunk))
+                    ctrl_frames.append((ctrl, chunk))
+
+                self.streamer.send_paced_frames(
+                    ctrl_frames,
+                    target_ms=frame_target_ms,
+                    brightness=cfg.global_brightness,
+                    gamma=cfg.gamma,
+                    pace_window_sec=step_sec * 0.55,
+                )
+                last_sent_frame = send_idx
+
+        finally:
+            reader.close()
+            self.media.stop()
+            if gc_was_enabled:
+                gc.enable()
+                gc.collect()
+
+            with self._state_lock:
+                if self._command_seq == start_cmd_seq and self._mode == "show":
+                    self._mode = "idle"
+                    self._active_show = None
+                    self._paused = False
+                    self._show_pos_sec = 0.0
+                    self._media_synced = False
+            logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
