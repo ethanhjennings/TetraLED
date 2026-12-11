@@ -244,14 +244,26 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   border-radius: 6px;
 }
 
-.strips-editor { display: flex; flex-direction: column; gap: 10px; max-height: 300px; overflow-y: auto; }
-.strip-row {
+.strips-editor { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; }
+.strip-card {
   background: var(--panel-alt);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
+  border-radius: 9px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.strip-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.82rem;
+  color: var(--accent);
+}
+.strip-grid {
   display: grid;
-  grid-template-columns: 74px 90px 92px 86px 76px 76px auto;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 8px;
   align-items: end;
 }

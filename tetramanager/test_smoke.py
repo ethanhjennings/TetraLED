@@ -16,6 +16,7 @@ import zlib
 
 from tetramanager.ddp_streamer import DDP_FLAGS_TIMECODE, DDP_FLAGS_TIMECODE_PUSH, build_brightness_gamma_lut
 from tetramanager.effects import WarmWhiteShimmerEffect
+from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
 from tetramanager.models import ControllerConfig, StripConfig, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
@@ -79,19 +80,35 @@ def test_warm_white_shimmer_and_lut() -> None:
         name="TestNode",
         ip="127.0.0.1",
         strips=[
-            StripConfig(pin=16, count=100, color_order="GRB", rgbw=False, start_channel=0),
-            StripConfig(pin=17, count=50, color_order="GRB", rgbw=True, start_channel=300),
+            StripConfig(pin=16, count=100, strip_type="ws281x", color_order="GRB", start_channel=0),
+            StripConfig(pin=17, count=50, strip_type="sk6812_rgbw", color_order="GRB", start_channel=300),
+            StripConfig(pin=18, count=40, strip_type="fw1906", color_order="RGB", swap_white="ww_cw", start_channel=500),
         ],
     )
-    assert ctrl.total_leds() == 150
-    assert ctrl.total_channels() == 500
+    assert ctrl.total_leds() == 190
+    assert ctrl.total_channels() == 700  # 300 + 200 + 200 (5 DDP ch/LED for FW1906)
 
     eff = WarmWhiteShimmerEffect()
     cfg = WarmWhiteConfig(brightness=200, warmth=0.6, shimmer_amount=0.22, shimmer_speed=0.85)
     f1 = eff.render_controller(ctrl, 0.0, cfg)
     f2 = eff.render_controller(ctrl, 0.5, cfg)
-    assert len(f1) == 500
+    assert len(f1) == 700
     assert f1 != f2  # Shimmer varies smoothly over time
+    # Verify FW1906 RGBCCT warm white channel (offset 500 + 3) is actively driven!
+    assert f1[503] > 50
+
+    # Verify 3-ch xLights RGB -> 5-ch FW1906 RGBCCT auto-white extraction
+    fw_ctrl = ControllerConfig(
+        id="fw1",
+        name="FWNode",
+        ip="127.0.0.1",
+        strips=[StripConfig(pin=16, count=2, strip_type="fw1906", fseq_mode="rgb_auto_white", start_channel=0)],
+    )
+    raw_rgb = bytes([200, 200, 200, 255, 50, 0])  # Pixel 0 = white, Pixel 1 = orange
+    mapped = ShowEngine._extract_controller_fseq_frame(fw_ctrl, raw_rgb)
+    assert len(mapped) == 10
+    assert list(mapped[0:5]) == [0, 0, 0, 200, 130]  # White extracted cleanly to WW & CW
+    assert list(mapped[5:10]) == [255, 50, 0, 0, 0]  # Pure saturated color stays RGB
 
     lut = build_brightness_gamma_lut(128, 2.2)
     assert len(lut) == 256

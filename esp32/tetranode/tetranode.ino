@@ -117,14 +117,36 @@ static void ledOutputTask(void* param) {
     // 2. Local standalone warm-white shimmer test (toggled via Serial `test`)
     if (g_localTestMode) {
       size_t chLen = g_ddp.frameBytes();
+      memset(frameBuf, 0, chLen);
       float t = (float)(nowLocalUs / 1000000.0);
-      for (size_t i = 0; i + 2 < chLen; i += 3) {
-        uint32_t px = i / 3;
-        float wave = 0.82f + 0.18f * sinf(t * 2.1f + (float)px * 0.47f) *
-                     sinf(t * 0.9f + (float)(px * 7 % 29));
-        frameBuf[i]     = (uint8_t)(255.0f * wave);
-        frameBuf[i + 1] = (uint8_t)(185.0f * wave);
-        frameBuf[i + 2] = (uint8_t)(95.0f * wave);
+      for (int s = 0; s < g_cfg.stripCount && s < MAX_STRIPS; s++) {
+        const StripConfig& sc = g_cfg.strips[s];
+        if (!sc.enabled || sc.count == 0) continue;
+        size_t bpp = stripDdpChannels(sc.stripType);
+        for (uint16_t px = 0; px < sc.count; px++) {
+          size_t off = sc.startChannel + (size_t)px * bpp;
+          if (off + bpp > chLen) break;
+          float wave = 0.82f + 0.18f * sinf(t * 2.1f + (float)px * 0.47f) *
+                       sinf(t * 0.9f + (float)(px * 7 % 29));
+          if (bpp >= 5) {
+            // RGBCCT (FW1906 / WS2805): drive real Warm White diode + gentle Cool White
+            frameBuf[off + 3] = (uint8_t)(235.0f * wave);
+            frameBuf[off + 4] = (uint8_t)(35.0f * wave);
+          } else if (bpp == 4) {
+            // RGBW (SK6812 / TM1814): drive real White + subtle warm amber
+            frameBuf[off]     = (uint8_t)(75.0f * wave);
+            frameBuf[off + 1] = (uint8_t)(40.0f * wave);
+            frameBuf[off + 3] = (uint8_t)(220.0f * wave);
+          } else if (sc.stripType == STRIP_WS2812_WWA) {
+            frameBuf[off]     = (uint8_t)(30.0f * wave);
+            frameBuf[off + 1] = (uint8_t)(220.0f * wave);
+            frameBuf[off + 2] = (uint8_t)(80.0f * wave);
+          } else {
+            frameBuf[off]     = (uint8_t)(255.0f * wave);
+            frameBuf[off + 1] = (uint8_t)(185.0f * wave);
+            frameBuf[off + 2] = (uint8_t)(95.0f * wave);
+          }
+        }
       }
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         g_ledDriver.showFrame(frameBuf, chLen);
@@ -204,10 +226,10 @@ static void printStatus() {
                 g_cfg.maxBrightness, ESP.getFreeHeap());
   for (int i = 0; i < g_cfg.stripCount && i < MAX_STRIPS; i++) {
     const StripConfig& s = g_cfg.strips[i];
-    Serial.printf("  [%d] %s GPIO=%u count=%u order=%s%s rev=%u startCh=%u\n",
+    Serial.printf("  [%d] %s GPIO=%u count=%u type=%s order=%s swap=%s rev=%u startCh=%u\n",
                   i, s.enabled ? "ON " : "OFF", s.pin, s.count,
-                  colorOrderName(s.colorOrder), s.rgbw ? "W" : "",
-                  s.reversed ? 1 : 0, s.startChannel);
+                  stripTypeName(s.stripType), colorOrderName(s.colorOrder),
+                  whiteSwapName(s.swapWhite), s.reversed ? 1 : 0, s.startChannel);
   }
   Serial.println("======================================");
 }
@@ -219,7 +241,7 @@ static void printHelp() {
   Serial.println("  pi <ip|auto>                   - Set static Pi IP or 'auto' discovery");
   Serial.println("  sync <seconds>                 - Set steady-state clock sync interval (5..600)");
   Serial.println("  bri <0..255>                   - Set controller max brightness cap");
-  Serial.println("  strip <idx> <pin> <count> [GRB|RGB|...] [rgbw:0|1] [rev:0|1]");
+  Serial.println("  strip <idx> <pin> <count> [type:ws281x|fw1906|ws2805|sk6812_rgbw|tm1814|ws2811_400k|ws2812_wwa] [order] [swap:none|ww_cw|w_first] [rev:0|1]");
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
   Serial.println("  status                         - Show full status & sync telemetry");
@@ -301,9 +323,10 @@ static void processSerialCommand(String line) {
     s.enabled = (cnt > 0);
     s.pin = (uint8_t)constrain(pin, 0, 48);
     s.count = (uint16_t)constrain(cnt, 0, 2048);
-    s.colorOrder = (tokCount >= 5) ? parseColorOrder(tokens[4]) : ORDER_GRB;
-    s.rgbw = (tokCount >= 6) ? (tokens[5].toInt() != 0) : false;
-    s.reversed = (tokCount >= 7) ? (tokens[6].toInt() != 0) : false;
+    s.stripType = (tokCount >= 5) ? parseStripType(tokens[4]) : STRIP_WS281X;
+    s.colorOrder = (tokCount >= 6) ? parseColorOrder(tokens[5]) : ORDER_GRB;
+    s.swapWhite = (tokCount >= 7) ? parseWhiteSwap(tokens[6]) : SWAP_NONE;
+    s.reversed = (tokCount >= 8) ? (tokens[7].toInt() != 0) : false;
     s.startChannel = 0xFFFF;
     if (idx + 1 > g_cfg.stripCount) g_cfg.stripCount = idx + 1;
     g_cfg.normalizeChannels();

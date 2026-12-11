@@ -1,3 +1,17 @@
+const STRIP_TYPES = [
+  { id: "ws281x",      label: "WS281x (WS2812B/WS2811/WS2815)", short: "WS281x",         ch: 3 },
+  { id: "fw1906",      label: "FW1906/WS2811 RGBCCT (6-ch)",     short: "FW1906 RGBCCT",  ch: 5 },
+  { id: "ws2805",      label: "WS2805 RGBCCT (5-ch)",            short: "WS2805 RGBCCT",  ch: 5 },
+  { id: "sk6812_rgbw", label: "SK6812/WS2814 RGBW (4-ch)",       short: "SK6812 RGBW",    ch: 4 },
+  { id: "tm1814",      label: "TM1814 RGBW (4-ch)",              short: "TM1814 RGBW",    ch: 4 },
+  { id: "ws2811_400k", label: "WS2811 400kHz (Legacy)",          short: "WS2811 400k",    ch: 3 },
+  { id: "ws2812_wwa",  label: "WS2812 WWA (CW/WW/Amber)",        short: "WWA",            ch: 3 },
+];
+
+function stripTypeMeta(id) {
+  return STRIP_TYPES.find((t) => t.id === id) || STRIP_TYPES[0];
+}
+
 let appConfig = null;
 let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
@@ -355,7 +369,11 @@ function renderControllers() {
 
       const stripTags = (c.strips || [])
         .filter((s) => s.enabled)
-        .map((s, idx) => `<span class="strip-tag">DATA${idx + 1}: GPIO ${s.pin} · ${s.count} ${s.color_order}${s.rgbw ? "W" : ""}${s.reversed ? " ↺" : ""}</span>`)
+        .map((s, idx) => {
+          const meta = stripTypeMeta(s.strip_type || (s.rgbw ? "sk6812_rgbw" : "ws281x"));
+          const swapTxt = s.swap_white === "ww_cw" ? " WW↔CW" : s.swap_white === "w_first" ? " W-first" : "";
+          return `<span class="strip-tag">DATA${idx + 1}: GPIO ${s.pin} · ${s.count} ${meta.short} (${s.color_order}${swapTxt})${s.reversed ? " ↺" : ""}</span>`;
+        })
         .join("");
 
       const fwText = t && t.fw ? ` · FW v${t.fw}` : "";
@@ -429,7 +447,7 @@ window.openControllerEditor = function (id) {
         fseq_start_channel: 1,
         max_brightness: 255,
         sync_interval_s: 60,
-        strips: [{ enabled: true, pin: 16, count: 300, color_order: "GRB", rgbw: false, reversed: false, start_channel: 0 }],
+        strips: [{ enabled: true, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0 }],
       };
 
   document.getElementById("ctrlModalTitle").textContent = found
@@ -443,81 +461,130 @@ window.openControllerEditor = function (id) {
   document.getElementById("ctrlSyncInt").value = c.sync_interval_s;
   document.getElementById("ctrlEnabled").checked = c.enabled;
 
-  editingStrips = (c.strips || []).map((s) => ({ ...s }));
+  editingStrips = (c.strips || []).map((s) => ({
+    enabled: s.enabled !== false,
+    pin: s.pin ?? 16,
+    count: s.count ?? 300,
+    strip_type: s.strip_type || (s.rgbw ? "sk6812_rgbw" : "ws281x"),
+    color_order: s.color_order || "GRB",
+    swap_white: s.swap_white || "none",
+    fseq_mode: s.fseq_mode || "rgb_auto_white",
+    reversed: !!s.reversed,
+    start_channel: s.start_channel ?? 0,
+  }));
   if (!editingStrips.length) {
-    editingStrips.push({ enabled: true, pin: 16, count: 300, color_order: "GRB", rgbw: false, reversed: false, start_channel: 0 });
+    editingStrips.push({ enabled: true, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0 });
   }
   renderStripsEditor();
   document.getElementById("controllerModal").classList.remove("hidden");
 };
 
+function recalcStripOffsets() {
+  let cursor = 0;
+  for (const s of editingStrips) {
+    s.start_channel = cursor;
+    if (s.enabled && s.count > 0) {
+      cursor += s.count * stripTypeMeta(s.strip_type).ch;
+    }
+  }
+}
+
 function renderStripsEditor() {
   const wrap = document.getElementById("stripsEditor");
   const orders = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
   wrap.innerHTML = editingStrips
-    .map(
-      (s, i) => `
-      <div class="strip-row" data-idx="${i}">
-        <label>
-          <span>GPIO (DATA${i + 1})</span>
-          <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value)" />
-        </label>
-        <label>
-          <span>LED Count</span>
-          <input type="number" min="0" max="2048" value="${s.count}" onchange="updateStrip(${i}, 'count', +this.value)" />
-        </label>
-        <label>
-          <span>Color Order</span>
-          <select onchange="updateStrip(${i}, 'color_order', this.value)">
-            ${orders.map((o) => `<option value="${o}" ${s.color_order === o ? "selected" : ""}>${o}</option>`).join("")}
-          </select>
-        </label>
-        <label>
-          <span>Local Offset</span>
-          <input type="number" min="0" value="${s.start_channel}" onchange="updateStrip(${i}, 'start_channel', +this.value)" />
-        </label>
-        <label class="checkbox-label" style="padding-top:16px;">
-          <input type="checkbox" ${s.rgbw ? "checked" : ""} onchange="updateStrip(${i}, 'rgbw', this.checked)" />
-          <span>RGBW</span>
-        </label>
-        <label class="checkbox-label" style="padding-top:16px;">
-          <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
-          <span>Rev</span>
-        </label>
-        <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>&times;</button>
-      </div>
-    `
-    )
+    .map((s, i) => {
+      const meta = stripTypeMeta(s.strip_type);
+      const hasWhite = meta.ch > 3 || s.strip_type === "ws2812_wwa";
+      return `
+      <div class="strip-card" data-idx="${i}">
+        <div class="strip-card-head">
+          <strong>DATA${i + 1} · Local Ch ${s.start_channel}–${s.start_channel + Math.max(0, s.count * meta.ch - 1)} (${meta.ch} DDP ch/LED)</strong>
+          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove</button>
+        </div>
+        <div class="strip-grid">
+          <label>
+            <span>Strip Type</span>
+            <select onchange="updateStrip(${i}, 'strip_type', this.value, true)">
+              ${STRIP_TYPES.map((t) => `<option value="${t.id}" ${s.strip_type === t.id ? "selected" : ""}>${t.label}</option>`).join("")}
+            </select>
+          </label>
+          <label>
+            <span>GPIO Pin</span>
+            <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value)" />
+          </label>
+          <label>
+            <span>LED / IC Count</span>
+            <input type="number" min="0" max="2048" value="${s.count}" onchange="updateStrip(${i}, 'count', +this.value, true)" />
+          </label>
+          <label>
+            <span>Color Order</span>
+            <select onchange="updateStrip(${i}, 'color_order', this.value)">
+              ${orders.map((o) => `<option value="${o}" ${s.color_order === o ? "selected" : ""}>${o}</option>`).join("")}
+            </select>
+          </label>
+          ${hasWhite ? `
+          <label>
+            <span>White Swap</span>
+            <select onchange="updateStrip(${i}, 'swap_white', this.value)">
+              <option value="none" ${s.swap_white === "none" ? "selected" : ""}>Standard</option>
+              <option value="ww_cw" ${s.swap_white === "ww_cw" ? "selected" : ""}>Swap WW &amp; CW</option>
+              <option value="w_first" ${s.swap_white === "w_first" ? "selected" : ""}>White First</option>
+            </select>
+          </label>` : ""}
+          ${meta.ch > 3 ? `
+          <label>
+            <span>xLights .fseq Input</span>
+            <select onchange="updateStrip(${i}, 'fseq_mode', this.value)">
+              <option value="rgb_auto_white" ${s.fseq_mode === "rgb_auto_white" ? "selected" : ""}>3ch RGB + Auto White</option>
+              <option value="rgb_only" ${s.fseq_mode === "rgb_only" ? "selected" : ""}>3ch RGB Only</option>
+              <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch Direct)</option>
+            </select>
+          </label>` : ""}
+          <label class="checkbox-label" style="padding-top:18px;">
+            <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
+            <span>Reversed</span>
+          </label>
+        </div>
+      </div>`;
+    })
     .join("");
 }
 
-window.updateStrip = function (idx, field, val) {
+window.updateStrip = function (idx, field, val, rerender = false) {
   editingStrips[idx][field] = val;
+  if (field === "strip_type" && val === "fw1906" && editingStrips[idx].color_order === "GRB") {
+    // Keep user-selected order; FW1906 defaults cleanly and supports RGB or GRB
+  }
+  if (rerender) {
+    recalcStripOffsets();
+    renderStripsEditor();
+  }
 };
 
 window.removeStrip = function (idx) {
   editingStrips.splice(idx, 1);
+  recalcStripOffsets();
   renderStripsEditor();
 };
 
 document.getElementById("btnAddStrip").addEventListener("click", () => {
-  if (editingStrips.length >= 8) return toast("Max 8 strips per ESP32");
+  if (editingStrips.length >= 8) return toast("Max 8 strips per TetraNode");
   const defaultPins = [16, 17, 18, 19, 21, 22, 23, 25];
   const used = new Set(editingStrips.map((s) => s.pin));
   const nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
-  let nextOffset = 0;
-  for (const s of editingStrips) {
-    if (s.enabled) nextOffset = Math.max(nextOffset, s.start_channel + s.count * (s.rgbw ? 4 : 3));
-  }
   editingStrips.push({
     enabled: true,
     pin: nextPin,
     count: 150,
-    color_order: "GRB",
-    rgbw: false,
+    strip_type: editingStrips[0]?.strip_type || "ws281x",
+    color_order: editingStrips[0]?.color_order || "GRB",
+    swap_white: editingStrips[0]?.swap_white || "none",
+    fseq_mode: editingStrips[0]?.fseq_mode || "rgb_auto_white",
     reversed: false,
-    start_channel: nextOffset,
+    start_channel: 0,
   });
+  recalcStripOffsets();
   renderStripsEditor();
 });
 

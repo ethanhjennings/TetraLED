@@ -6,15 +6,15 @@
 #include <soc/soc_caps.h>
 #include "config.h"
 
-struct Ws2812Timings {
+struct RmtLedTimings {
   rmt_symbol_word_t bit0;
   rmt_symbol_word_t bit1;
   rmt_symbol_word_t reset;
 };
 
 // DRAM-resident timings for 20 MHz RMT clock (50 ns per tick)
-// Compatible with WS2812B, WS2811, WS2813, WS2815, SK6812 (RGB & RGBW)
-static Ws2812Timings g_ws2812Timings;
+static RmtLedTimings g_timings800k;
+static RmtLedTimings g_timings400k;
 
 static inline rmt_symbol_word_t makeRmtSymbol(uint16_t d0, uint16_t l0, uint16_t d1, uint16_t l1) {
   rmt_symbol_word_t sym = {};
@@ -25,13 +25,19 @@ static inline rmt_symbol_word_t makeRmtSymbol(uint16_t d0, uint16_t l0, uint16_t
   return sym;
 }
 
-static inline void initWs2812Timings() {
-  g_ws2812Timings.bit0  = makeRmtSymbol(7, 1, 17, 0);     // 350 ns HIGH, 850 ns LOW
-  g_ws2812Timings.bit1  = makeRmtSymbol(16, 1, 8, 0);     // 800 ns HIGH, 400 ns LOW
-  g_ws2812Timings.reset = makeRmtSymbol(3000, 0, 3000, 0); // 300 us LOW latch pulse
+static inline void initLedTimings() {
+  // 800 kHz: WS2812B, WS2811, WS2813, WS2815, SK6812, WS2814, TM1814, WS2805, FW1906
+  g_timings800k.bit0  = makeRmtSymbol(7, 1, 17, 0);     // 350 ns HIGH, 850 ns LOW
+  g_timings800k.bit1  = makeRmtSymbol(16, 1, 8, 0);     // 800 ns HIGH, 400 ns LOW
+  g_timings800k.reset = makeRmtSymbol(3000, 0, 3000, 0); // 300 us LOW latch pulse
+
+  // 400 kHz: Legacy WS2811 400kHz
+  g_timings400k.bit0  = makeRmtSymbol(10, 1, 40, 0);    // 500 ns HIGH, 2000 ns LOW
+  g_timings400k.bit1  = makeRmtSymbol(24, 1, 26, 0);    // 1200 ns HIGH, 1300 ns LOW
+  g_timings400k.reset = makeRmtSymbol(3000, 0, 3000, 0); // 300 us LOW latch pulse
 }
 
-static size_t IRAM_ATTR ws2812EncodeCallback(
+static size_t IRAM_ATTR ledEncodeCallback(
     const void* data,
     size_t data_size,
     size_t symbols_written,
@@ -39,7 +45,7 @@ static size_t IRAM_ATTR ws2812EncodeCallback(
     rmt_symbol_word_t* symbols,
     bool* done,
     void* arg) {
-  const Ws2812Timings* t = static_cast<const Ws2812Timings*>(arg);
+  const RmtLedTimings* t = static_cast<const RmtLedTimings*>(arg);
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
 
   const size_t total_data_symbols = data_size * 8;
@@ -68,7 +74,6 @@ static size_t IRAM_ATTR ws2812EncodeCallback(
     return encoded;
   }
 
-  // All data bytes already encoded; emit final reset pulse
   if (symbols_free >= 1) {
     symbols[0] = t->reset;
     *done = true;
@@ -110,15 +115,16 @@ class MultiStripLedDriver {
 
   bool begin(const NodeConfig& cfg) {
     end();
-    initWs2812Timings();
+    initLedTimings();
     _maxBrightness = cfg.maxBrightness;
 
     for (int i = 0; i < cfg.stripCount && i < MAX_STRIPS; i++) {
       const StripConfig& sc = cfg.strips[i];
       if (!sc.enabled || sc.count == 0) continue;
 
-      size_t bpp = sc.rgbw ? 4 : 3;
-      size_t wireLen = (size_t)sc.count * bpp;
+      size_t wireBpp = stripWireBytes(sc.stripType);
+      size_t headerLen = (sc.stripType == STRIP_TM1814) ? 8 : 0;
+      size_t wireLen = headerLen + (size_t)sc.count * wireBpp;
 
       rmt_tx_channel_config_t txCfg = {};
       txCfg.gpio_num = static_cast<gpio_num_t>(sc.pin);
@@ -127,7 +133,7 @@ class MultiStripLedDriver {
       txCfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
       txCfg.trans_queue_depth = 2;
       txCfg.intr_priority = 0;
-      txCfg.flags.invert_out = 0;
+      txCfg.flags.invert_out = (sc.stripType == STRIP_TM1814) ? 1 : 0;
       txCfg.flags.with_dma = 0;
 
       rmt_channel_handle_t chan = nullptr;
@@ -139,8 +145,8 @@ class MultiStripLedDriver {
       }
 
       rmt_simple_encoder_config_t encCfg = {};
-      encCfg.callback = ws2812EncodeCallback;
-      encCfg.arg = &g_ws2812Timings;
+      encCfg.callback = ledEncodeCallback;
+      encCfg.arg = (sc.stripType == STRIP_WS2811_400K) ? &g_timings400k : &g_timings800k;
       encCfg.min_chunk_size = 8;
 
       rmt_encoder_handle_t enc = nullptr;
@@ -168,20 +174,29 @@ class MultiStripLedDriver {
         continue;
       }
 
+      // TM1814 requires an 8-byte current control header (C1 + ~C1) before pixel bytes
+      if (sc.stripType == STRIP_TM1814) {
+        buf[0] = 0x9F; buf[1] = 0x9F; buf[2] = 0x9F; buf[3] = 0x9F;
+        buf[4] = 0x60; buf[5] = 0x60; buf[6] = 0x60; buf[7] = 0x60;
+      }
+
       _channels[_activeCount].active = true;
       _channels[_activeCount].cfg = sc;
       _channels[_activeCount].chan = chan;
       _channels[_activeCount].encoder = enc;
       _channels[_activeCount].wireBuf = buf;
       _channels[_activeCount].wireLen = wireLen;
+      _channels[_activeCount].headerLen = headerLen;
+      _channels[_activeCount].wireBpp = wireBpp;
+      _channels[_activeCount].ddpCh = stripDdpChannels(sc.stripType);
       _activeCount++;
 
-      Serial.printf("[LED] Strip %d ready: GPIO %d, %u LEDs (%s%s), ch_offset=%u%s\n",
-                    _activeCount - 1, sc.pin, sc.count, colorOrderName(sc.colorOrder),
-                    sc.rgbw ? "W" : "", sc.startChannel, sc.reversed ? " [REV]" : "");
+      Serial.printf("[LED] Strip %d ready: GPIO %d, %u LEDs, type=%s, order=%s, swap=%s, ch_off=%u%s\n",
+                    _activeCount - 1, sc.pin, sc.count, stripTypeName(sc.stripType),
+                    colorOrderName(sc.colorOrder), whiteSwapName(sc.swapWhite),
+                    sc.startChannel, sc.reversed ? " [REV]" : "");
     }
 
-    // Clear all strips on init
     clear();
     return _activeCount > 0;
   }
@@ -192,24 +207,28 @@ class MultiStripLedDriver {
 
   void clear() {
     for (int s = 0; s < _activeCount; s++) {
-      memset(_channels[s].wireBuf, 0, _channels[s].wireLen);
+      StripChannel& ch = _channels[s];
+      memset(ch.wireBuf + ch.headerLen, 0, ch.wireLen - ch.headerLen);
     }
     transmitAll();
   }
 
-  // Output solid RGB color across all configured strips (used for Identify / boot flash)
-  void fillSolid(uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0) {
+  // Output solid color across all configured strips (used for Identify / boot flash)
+  void fillSolid(uint8_t r, uint8_t g, uint8_t b, uint8_t ww = 0, uint8_t cw = 0) {
     uint16_t scale = _maxBrightness;
-    uint8_t sr = (uint8_t)(((uint16_t)r * scale) >> 8);
-    uint8_t sg = (uint8_t)(((uint16_t)g * scale) >> 8);
-    uint8_t sb = (uint8_t)(((uint16_t)b * scale) >> 8);
-    uint8_t sw = (uint8_t)(((uint16_t)w * scale) >> 8);
+    uint8_t sr  = (uint8_t)(((uint16_t)r  * scale) >> 8);
+    uint8_t sg  = (uint8_t)(((uint16_t)g  * scale) >> 8);
+    uint8_t sb  = (uint8_t)(((uint16_t)b  * scale) >> 8);
+    uint8_t sww = (uint8_t)(((uint16_t)ww * scale) >> 8);
+    uint8_t scw = (uint8_t)(((uint16_t)cw * scale) >> 8);
 
     for (int s = 0; s < _activeCount; s++) {
       StripChannel& ch = _channels[s];
-      size_t bpp = ch.cfg.rgbw ? 4 : 3;
+      uint8_t* pixels = ch.wireBuf + ch.headerLen;
       for (uint16_t p = 0; p < ch.cfg.count; p++) {
-        writePixel(ch.wireBuf + (size_t)p * bpp, ch.cfg.colorOrder, ch.cfg.rgbw, sr, sg, sb, sw);
+        writePixel(pixels + (size_t)p * ch.wireBpp,
+                   ch.cfg.stripType, ch.cfg.colorOrder, ch.cfg.swapWhite,
+                   sr, sg, sb, sww, scw);
       }
     }
     transmitAll();
@@ -222,29 +241,35 @@ class MultiStripLedDriver {
 
     for (int s = 0; s < _activeCount; s++) {
       StripChannel& ch = _channels[s];
-      size_t bpp = ch.cfg.rgbw ? 4 : 3;
       uint32_t base = ch.cfg.startChannel;
+      uint8_t* pixels = ch.wireBuf + ch.headerLen;
 
       for (uint16_t p = 0; p < ch.cfg.count; p++) {
         uint16_t dstIdx = ch.cfg.reversed ? (ch.cfg.count - 1 - p) : p;
-        size_t srcOff = base + (size_t)p * bpp;
+        size_t srcOff = base + (size_t)p * ch.ddpCh;
 
-        uint8_t r = 0, g = 0, b = 0, w = 0;
+        uint8_t r = 0, g = 0, b = 0, ww = 0, cw = 0;
         if (srcOff + 2 < frameLen) {
           r = frameData[srcOff];
           g = frameData[srcOff + 1];
           b = frameData[srcOff + 2];
-          if (ch.cfg.rgbw && (srcOff + 3 < frameLen)) {
-            w = frameData[srcOff + 3];
+          if (ch.ddpCh >= 4 && (srcOff + 3 < frameLen)) {
+            ww = frameData[srcOff + 3];
+          }
+          if (ch.ddpCh >= 5 && (srcOff + 4 < frameLen)) {
+            cw = frameData[srcOff + 4];
           }
         }
         if (applyScale) {
-          r = (uint8_t)(((uint16_t)r * scale) >> 8);
-          g = (uint8_t)(((uint16_t)g * scale) >> 8);
-          b = (uint8_t)(((uint16_t)b * scale) >> 8);
-          if (ch.cfg.rgbw) w = (uint8_t)(((uint16_t)w * scale) >> 8);
+          r  = (uint8_t)(((uint16_t)r  * scale) >> 8);
+          g  = (uint8_t)(((uint16_t)g  * scale) >> 8);
+          b  = (uint8_t)(((uint16_t)b  * scale) >> 8);
+          ww = (uint8_t)(((uint16_t)ww * scale) >> 8);
+          cw = (uint8_t)(((uint16_t)cw * scale) >> 8);
         }
-        writePixel(ch.wireBuf + (size_t)dstIdx * bpp, ch.cfg.colorOrder, ch.cfg.rgbw, r, g, b, w);
+        writePixel(pixels + (size_t)dstIdx * ch.wireBpp,
+                   ch.cfg.stripType, ch.cfg.colorOrder, ch.cfg.swapWhite,
+                   r, g, b, ww, cw);
       }
     }
 
@@ -261,24 +286,87 @@ class MultiStripLedDriver {
     rmt_encoder_handle_t encoder;
     uint8_t* wireBuf;
     size_t wireLen;
+    size_t headerLen;
+    size_t wireBpp;
+    size_t ddpCh;
   };
 
   StripChannel _channels[MAX_STRIPS];
   int _activeCount;
   uint8_t _maxBrightness;
 
-  static inline void writePixel(uint8_t* dst, uint8_t order, bool rgbw,
-                                uint8_t r, uint8_t g, uint8_t b, uint8_t w) {
+  static inline void orderRgb(uint8_t order, uint8_t r, uint8_t g, uint8_t b,
+                              uint8_t& c0, uint8_t& c1, uint8_t& c2) {
     switch (order) {
-      case ORDER_GRB: dst[0] = g; dst[1] = r; dst[2] = b; break;
-      case ORDER_RGB: dst[0] = r; dst[1] = g; dst[2] = b; break;
-      case ORDER_BRG: dst[0] = b; dst[1] = r; dst[2] = g; break;
-      case ORDER_RBG: dst[0] = r; dst[1] = b; dst[2] = g; break;
-      case ORDER_GBR: dst[0] = g; dst[1] = b; dst[2] = r; break;
-      case ORDER_BGR: dst[0] = b; dst[1] = g; dst[2] = r; break;
-      default:        dst[0] = g; dst[1] = r; dst[2] = b; break;
+      case ORDER_GRB: c0 = g; c1 = r; c2 = b; break;
+      case ORDER_RGB: c0 = r; c1 = g; c2 = b; break;
+      case ORDER_BRG: c0 = b; c1 = r; c2 = g; break;
+      case ORDER_RBG: c0 = r; c1 = b; c2 = g; break;
+      case ORDER_GBR: c0 = g; c1 = b; c2 = r; break;
+      case ORDER_BGR: c0 = b; c1 = g; c2 = r; break;
+      default:        c0 = g; c1 = r; c2 = b; break;
     }
-    if (rgbw) dst[3] = w;
+  }
+
+  static inline void writePixel(uint8_t* dst, uint8_t stripType, uint8_t order, uint8_t swapWhite,
+                                uint8_t r, uint8_t g, uint8_t b, uint8_t ww, uint8_t cw) {
+    uint8_t c0, c1, c2;
+    orderRgb(order, r, g, b, c0, c1, c2);
+
+    switch (stripType) {
+      case STRIP_SK6812_RGBW:
+        if (swapWhite == SWAP_W_FIRST) {
+          dst[0] = ww; dst[1] = c0; dst[2] = c1; dst[3] = c2;
+        } else {
+          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = ww;
+        }
+        break;
+
+      case STRIP_TM1814:
+        // TM1814 native wire order is W + RGB
+        dst[0] = ww; dst[1] = c0; dst[2] = c1; dst[3] = c2;
+        break;
+
+      case STRIP_WS2805: {
+        // WS2805 5-byte RGBCCT: default [C0, C1, C2, WW, CW]
+        uint8_t w1 = (swapWhite == SWAP_WW_CW) ? cw : ww;
+        uint8_t w2 = (swapWhite == SWAP_WW_CW) ? ww : cw;
+        if (swapWhite == SWAP_W_FIRST) {
+          dst[0] = w1; dst[1] = w2; dst[2] = c0; dst[3] = c1; dst[4] = c2;
+        } else {
+          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = w1; dst[4] = w2;
+        }
+        break;
+      }
+
+      case STRIP_FW1906: {
+        // FW1906 / WS2811 RGBCCT 6-byte IC (WLED NeoGrbcwxFeature):
+        // Default: [C0, C1, C2, CW, WW, 0x00] (6th slot unused/pad)
+        uint8_t w1 = (swapWhite == SWAP_WW_CW) ? ww : cw;
+        uint8_t w2 = (swapWhite == SWAP_WW_CW) ? cw : ww;
+        if (swapWhite == SWAP_W_FIRST) {
+          dst[0] = w1; dst[1] = w2; dst[2] = 0; dst[3] = c0; dst[4] = c1; dst[5] = c2;
+        } else {
+          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = w1; dst[4] = w2; dst[5] = 0;
+        }
+        break;
+      }
+
+      case STRIP_WS2812_WWA:
+        // 3-ch white-only: [CW, WW, Amber] (r=CW, g=WW, b=Amber)
+        if (swapWhite == SWAP_WW_CW) {
+          dst[0] = g; dst[1] = r; dst[2] = b;
+        } else {
+          dst[0] = r; dst[1] = g; dst[2] = b;
+        }
+        break;
+
+      case STRIP_WS281X:
+      case STRIP_WS2811_400K:
+      default:
+        dst[0] = c0; dst[1] = c1; dst[2] = c2;
+        break;
+    }
   }
 
   void transmitAll() {
@@ -292,7 +380,6 @@ class MultiStripLedDriver {
       rmt_transmit(_channels[s].chan, _channels[s].encoder,
                    _channels[s].wireBuf, _channels[s].wireLen, &txCfg);
     }
-    // Wait until all channels finish before wireBuf can be modified by next frame
     for (int s = 0; s < _activeCount; s++) {
       rmt_tx_wait_all_done(_channels[s].chan, 200);
     }

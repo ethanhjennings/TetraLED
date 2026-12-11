@@ -220,8 +220,9 @@ class NodeControlApi {
       j += "{\"enabled\":" + String(s.enabled ? "true" : "false");
       j += ",\"pin\":" + String(s.pin);
       j += ",\"count\":" + String(s.count);
+      j += ",\"strip_type\":\"" + String(stripTypeName(s.stripType)) + "\"";
       j += ",\"color_order\":\"" + String(colorOrderName(s.colorOrder)) + "\"";
-      j += ",\"rgbw\":" + String(s.rgbw ? "true" : "false");
+      j += ",\"swap_white\":\"" + String(whiteSwapName(s.swapWhite)) + "\"";
       j += ",\"reversed\":" + String(s.reversed ? "true" : "false");
       j += ",\"start_channel\":" + String(s.startChannel);
       j += "}";
@@ -306,8 +307,9 @@ class NodeControlApi {
             sc.enabled = true;
             sc.pin = DEFAULT_DATA1_PIN;
             sc.count = 0;
+            sc.stripType = STRIP_WS281X;
             sc.colorOrder = ORDER_GRB;
-            sc.rgbw = false;
+            sc.swapWhite = SWAP_NONE;
             sc.reversed = false;
             sc.startChannel = 0xFFFF;
 
@@ -315,8 +317,13 @@ class NodeControlApi {
             if (MiniJson::getBool(body, "enabled", bVal, objStart, objEnd)) sc.enabled = bVal;
             if (MiniJson::getInt(body, "pin", iVal, objStart, objEnd)) sc.pin = (uint8_t)constrain(iVal, 0, 48);
             if (MiniJson::getInt(body, "count", iVal, objStart, objEnd)) sc.count = (uint16_t)constrain(iVal, 0, 2048);
+            if (MiniJson::getString(body, "strip_type", sVal, objStart, objEnd)) {
+              sc.stripType = parseStripType(sVal);
+            } else if (MiniJson::getBool(body, "rgbw", bVal, objStart, objEnd) && bVal) {
+              sc.stripType = STRIP_SK6812_RGBW;
+            }
             if (MiniJson::getString(body, "color_order", sVal, objStart, objEnd)) sc.colorOrder = parseColorOrder(sVal);
-            if (MiniJson::getBool(body, "rgbw", bVal, objStart, objEnd)) sc.rgbw = bVal;
+            if (MiniJson::getString(body, "swap_white", sVal, objStart, objEnd)) sc.swapWhite = parseWhiteSwap(sVal);
             if (MiniJson::getBool(body, "reversed", bVal, objStart, objEnd)) sc.reversed = bVal;
             if (MiniJson::getInt(body, "start_channel", iVal, objStart, objEnd) && iVal >= 0) {
               sc.startChannel = (uint16_t)iVal;

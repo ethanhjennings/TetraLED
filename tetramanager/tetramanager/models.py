@@ -1,17 +1,61 @@
 from __future__ import annotations
 
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+# DDP channels per pixel expected by TetraNode for each strip protocol
+# (FW1906 takes 5 DDP channels R,G,B,WW,CW and appends the 6th unused pad byte on the wire)
+STRIP_TYPE_DDP_CHANNELS = {
+    "ws281x": 3,
+    "ws2811_400k": 3,
+    "sk6812_rgbw": 4,
+    "tm1814": 4,
+    "ws2805": 5,
+    "fw1906": 5,
+    "ws2812_wwa": 3,
+}
+
+STRIP_TYPE_LABELS = {
+    "ws281x": "WS281x (WS2812B/WS2811/WS2813/WS2815)",
+    "fw1906": "FW1906/WS2811 RGBCCT",
+    "ws2805": "WS2805 RGBCCT",
+    "sk6812_rgbw": "SK6812/WS2814 RGBW",
+    "tm1814": "TM1814 RGBW",
+    "ws2811_400k": "WS2811 400kHz",
+    "ws2812_wwa": "WS2812 WWA",
+}
 
 
 class StripConfig(BaseModel):
     enabled: bool = True
     pin: int = Field(default=16, ge=0, le=48)
     count: int = Field(default=300, ge=0, le=2048)
-    color_order: str = Field(default="GRB")  # GRB, RGB, BRG, RBG, GBR, BGR
-    rgbw: bool = False
+    strip_type: str = Field(default="ws281x")  # ws281x, fw1906, ws2805, sk6812_rgbw, tm1814, ws2811_400k, ws2812_wwa
+    color_order: str = Field(default="GRB")    # GRB, RGB, BRG, RBG, GBR, BGR
+    swap_white: str = Field(default="none")    # none, ww_cw, w_first
+    # How xLights .fseq channels map onto 4-ch/5-ch strips:
+    # "rgb_auto_white" (3ch xLights RGB -> auto WW/CW), "rgb_only" (3ch RGB), "native" (4ch/5ch direct)
+    fseq_mode: str = Field(default="rgb_auto_white")
     reversed: bool = False
-    start_channel: int = Field(default=0, ge=0)  # Local byte offset on this ESP32
+    start_channel: int = Field(default=0, ge=0)  # Local byte offset on this TetraNode
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_rgbw(cls, data):
+        if isinstance(data, dict):
+            if "strip_type" not in data and data.get("rgbw"):
+                data = dict(data)
+                data["strip_type"] = "sk6812_rgbw"
+        return data
+
+    def ddp_channels_per_led(self) -> int:
+        return STRIP_TYPE_DDP_CHANNELS.get(self.strip_type, 3)
+
+    def fseq_channels_per_led(self) -> int:
+        native = self.ddp_channels_per_led()
+        if native > 3 and self.fseq_mode in ("rgb_auto_white", "rgb_only"):
+            return 3
+        return native
 
 
 class ControllerConfig(BaseModel):
@@ -24,25 +68,30 @@ class ControllerConfig(BaseModel):
     max_brightness: int = Field(default=255, ge=0, le=255)
     sync_interval_s: int = Field(default=60, ge=5, le=600)
     strips: List[StripConfig] = Field(
-        default_factory=lambda: [StripConfig(pin=16, count=300, color_order="GRB")]
+        default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
 
     def total_leds(self) -> int:
         return sum(s.count for s in self.strips if s.enabled)
 
     def total_channels(self) -> int:
+        """Total DDP channel bytes sent to this TetraNode."""
         max_end = 0
         cursor = 0
         for s in self.strips:
             if not s.enabled or s.count <= 0:
                 continue
-            bpp = 4 if s.rgbw else 3
+            bpp = s.ddp_channels_per_led()
             start = s.start_channel if s.start_channel >= 0 else cursor
             end = start + s.count * bpp
             if end > max_end:
                 max_end = end
             cursor = end
         return max_end
+
+    def total_fseq_channels(self) -> int:
+        """Total channels consumed from the xLights .fseq frame."""
+        return sum(s.count * s.fseq_channels_per_led() for s in self.strips if s.enabled and s.count > 0)
 
 
 class ControllerTelemetry(BaseModel):
@@ -76,7 +125,7 @@ class ControllerTelemetry(BaseModel):
 
 class WarmWhiteConfig(BaseModel):
     brightness: int = Field(default=180, ge=0, le=255)
-    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = neutral warm, 1 = deep candlelight
+    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
     shimmer_amount: float = Field(default=0.22, ge=0.0, le=0.8)  # Light shimmer depth
     shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)
     fps: int = Field(default=40, ge=10, le=60)

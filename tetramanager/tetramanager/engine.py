@@ -472,14 +472,9 @@ class ShowEngine:
                 for ctrl in cfg.controllers:
                     if not ctrl.enabled or not ctrl.ip:
                         continue
-                    ch_start = max(0, ctrl.fseq_start_channel - 1)
-                    ch_len = ctrl.total_channels()
-                    if ch_len <= 0:
-                        continue
-                    chunk = raw_frame[ch_start : ch_start + ch_len]
-                    if len(chunk) < ch_len:
-                        chunk = chunk + bytes(ch_len - len(chunk))
-                    ctrl_frames.append((ctrl, chunk))
+                    mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
+                    if mapped:
+                        ctrl_frames.append((ctrl, mapped))
 
                 self.streamer.send_paced_frames(
                     ctrl_frames,
@@ -505,3 +500,73 @@ class ShowEngine:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
+
+    @staticmethod
+    def _extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:
+        """Map xLights .fseq channels into this TetraNode's DDP buffer.
+
+        Fast-paths direct byte slicing when all strips are 3-ch or native mode,
+        and converts 3-ch xLights RGB into 4-ch RGBW or 5-ch RGBCCT (FW1906/WS2805)
+        with optional accurate white extraction when configured.
+        """
+        total_ddp = ctrl.total_channels()
+        if total_ddp <= 0:
+            return b""
+
+        ch_start = max(0, ctrl.fseq_start_channel - 1)
+        needs_convert = any(
+            s.enabled and s.count > 0 and s.ddp_channels_per_led() > 3 and s.fseq_mode != "native"
+            for s in ctrl.strips
+        )
+        if not needs_convert:
+            chunk = raw_frame[ch_start : ch_start + total_ddp]
+            if len(chunk) < total_ddp:
+                chunk = chunk + bytes(total_ddp - len(chunk))
+            return chunk
+
+        out = bytearray(total_ddp)
+        src_cursor = ch_start
+        dst_cursor = 0
+        raw_len = len(raw_frame)
+
+        for s in ctrl.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            ddp_bpp = s.ddp_channels_per_led()
+            fseq_bpp = s.fseq_channels_per_led()
+            dst_base = s.start_channel if s.start_channel >= 0 else dst_cursor
+
+            if ddp_bpp == fseq_bpp:
+                span = s.count * ddp_bpp
+                chunk = raw_frame[src_cursor : src_cursor + span]
+                out[dst_base : dst_base + len(chunk)] = chunk
+            else:
+                # 3-ch xLights RGB -> 4-ch RGBW or 5-ch RGBCCT (FW1906 / WS2805)
+                auto_w = s.fseq_mode == "rgb_auto_white"
+                for p in range(s.count):
+                    so = src_cursor + p * 3
+                    do = dst_base + p * ddp_bpp
+                    if so + 2 >= raw_len or do + ddp_bpp > total_ddp:
+                        break
+                    r = raw_frame[so]
+                    g = raw_frame[so + 1]
+                    b = raw_frame[so + 2]
+                    if auto_w:
+                        w = r if r < g else g
+                        if b < w:
+                            w = b
+                        out[do]     = r - w
+                        out[do + 1] = g - w
+                        out[do + 2] = b - w
+                        out[do + 3] = w
+                        if ddp_bpp >= 5:
+                            out[do + 4] = int(w * 0.65)
+                    else:
+                        out[do]     = r
+                        out[do + 1] = g
+                        out[do + 2] = b
+
+            src_cursor += s.count * fseq_bpp
+            dst_cursor = dst_base + s.count * ddp_bpp
+
+        return bytes(out)
