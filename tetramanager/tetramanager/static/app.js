@@ -1,30 +1,49 @@
 const STRIP_TYPES = [
-  { id: "ws281x",      label: "WS281x (WS2812B/WS2811/WS2815)", short: "WS281x",         ch: 3 },
-  { id: "fw1906",      label: "FW1906/WS2811 RGBCCT (6-ch)",     short: "FW1906 RGBCCT",  ch: 5 },
-  { id: "ws2805",      label: "WS2805 RGBCCT (5-ch)",            short: "WS2805 RGBCCT",  ch: 5 },
-  { id: "sk6812_rgbw", label: "SK6812/WS2814 RGBW (4-ch)",       short: "SK6812 RGBW",    ch: 4 },
-  { id: "tm1814",      label: "TM1814 RGBW (4-ch)",              short: "TM1814 RGBW",    ch: 4 },
-  { id: "ws2811_400k", label: "WS2811 400kHz (Legacy)",          short: "WS2811 400k",    ch: 3 },
-  { id: "ws2812_wwa",  label: "WS2812 WWA (CW/WW/Amber)",        short: "WWA",            ch: 3 },
+  { id: "ws281x",      label: "WS281x (WS2812B/WS2811/WS2815)", short: "WS281x",        ch: 3 },
+  { id: "fw1906",      label: "FW1906/WS2811 RGBCCT (6-ch)",     short: "FW1906 RGBCCT", ch: 5 },
+  { id: "ws2805",      label: "WS2805 RGBCCT (5-ch)",            short: "WS2805 RGBCCT", ch: 5 },
+  { id: "sk6812_rgbw", label: "SK6812/WS2814 RGBW (4-ch)",       short: "SK6812 RGBW",   ch: 4 },
+  { id: "tm1814",      label: "TM1814 RGBW (4-ch)",              short: "TM1814 RGBW",   ch: 4 },
+  { id: "ws2811_400k", label: "WS2811 400kHz (Legacy)",          short: "WS2811 400k",   ch: 3 },
+  { id: "ws2812_wwa",  label: "WS2812 WWA (CW/WW/Amber)",        short: "WWA",           ch: 3 },
 ];
 
-function stripTypeMeta(id) {
-  return STRIP_TYPES.find((t) => t.id === id) || STRIP_TYPES[0];
-}
+const COLOR_ORDERS = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
 
 let appConfig = null;
 let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
 let editingStrips = [];
 let settingsTimer = null;
-const stripBriTimers = {};
+let pendingOtaTarget = null;
+const briTimers = {};
+
+function stripTypeMeta(id) {
+  return STRIP_TYPES.find((t) => t.id === id) || STRIP_TYPES[0];
+}
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function pct(val255) {
+  return Math.round((Math.max(0, Math.min(255, Number(val255) || 0)) / 255) * 100) + "%";
+}
+
+function cleanNodeDisplayName(name) {
+  return String(name || "Node").replace(/^TetraNode[-_ ]?/i, "") || name;
+}
 
 function toast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add("hidden"), 3000);
+  el._t = setTimeout(() => el.classList.add("hidden"), 2800);
 }
 
 async function api(url, opts = {}) {
@@ -36,9 +55,7 @@ async function api(url, opts = {}) {
 
 function fmtTime(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${s.toString().padStart(2, "0")}`;
+  return `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, "0")}`;
 }
 
 function fmtBytes(n) {
@@ -48,9 +65,9 @@ function fmtBytes(n) {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
-function closeModal(id) {
+window.closeModal = function (id) {
   document.getElementById(id).classList.add("hidden");
-}
+};
 
 function scheduleSettingsPatch(patch) {
   clearTimeout(settingsTimer);
@@ -64,22 +81,22 @@ function scheduleSettingsPatch(patch) {
     } catch (e) {
       toast("Save failed: " + e.message);
     }
-  }, 120);
+  }, 100);
 }
 
-// ---------------- Tabs ----------------
+// ---------------- Navigation Tabs ----------------
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "controllers") loadControllers();
-    if (btn.dataset.tab === "files") loadFiles();
+    if (btn.dataset.tab === "nodes" || btn.dataset.tab === "home") loadControllers();
+    if (btn.dataset.tab === "shows") loadFiles();
   });
 });
 
-// ---------------- Config & Controls ----------------
+// ---------------- Config & Settings ----------------
 async function loadConfig() {
   appConfig = await api("/api/config");
   syncControlsFromConfig();
@@ -89,7 +106,8 @@ async function loadConfig() {
 function syncControlsFromConfig() {
   if (!appConfig) return;
   document.getElementById("globalBriSlider").value = appConfig.global_brightness;
-  document.getElementById("globalBriVal").textContent = appConfig.global_brightness;
+  document.getElementById("globalBriPct").textContent = pct(appConfig.global_brightness);
+
   document.getElementById("lookaheadSlider").value = appConfig.lookahead_ms;
   document.getElementById("lookaheadVal").textContent = appConfig.lookahead_ms;
   document.getElementById("avOffsetSlider").value = appConfig.av_offset_ms;
@@ -113,8 +131,12 @@ function syncControlsFromConfig() {
   const tSpeed = Number(appConfig.test_speed || 1.0);
   document.getElementById("testSpeedSlider").value = Math.round(tSpeed * 100);
   document.getElementById("testSpeedVal").textContent = tSpeed.toFixed(2) + "x";
-  document.getElementById("ambientFpsSlider").value = ww.fps || 40;
-  document.getElementById("ambientFpsVal").textContent = ww.fps || 40;
+
+  const fps = ww.fps || 40;
+  document.getElementById("ambientFpsSlider").value = fps;
+  document.getElementById("ambientFpsVal").textContent = fps;
+  document.getElementById("settingsFpsSlider").value = fps;
+  document.getElementById("settingsFpsVal").textContent = fps;
 
   const [r, g, b] = appConfig.solid_color || [255, 190, 100];
   document.getElementById("solidColorPicker").value =
@@ -127,34 +149,37 @@ function updateIdleModeUi(mode) {
   document.querySelectorAll("#idleModePills .pill").forEach((p) => {
     p.classList.toggle("active", p.dataset.mode === mode);
   });
-  document.getElementById("warmWhiteControls").style.display =
-    mode === "warm_white_shimmer" ? "grid" : "none";
-  document.getElementById("testEffectControls").style.display =
-    ["fast_chase", "sync_strobe", "chase_strobe"].includes(mode) ? "grid" : "none";
-  document.getElementById("solidControls").style.display =
-    mode === "solid" ? "grid" : "none";
+  document.getElementById("warmWhiteControls").classList.toggle("hidden", mode !== "warm_white_shimmer");
+  document.getElementById("testEffectControls").classList.toggle(
+    "hidden",
+    !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
+  );
+  document.getElementById("solidControls").classList.toggle("hidden", mode !== "solid");
 }
 
-function bindSlider(id, valId, formatter, buildPatch) {
+function bindSlider(id, valId, formatter, buildPatch, mirrorId = null, mirrorValId = null) {
   const el = document.getElementById(id);
   el.addEventListener("input", () => {
-    document.getElementById(valId).textContent = formatter(el.value);
+    const formatted = formatter(el.value);
+    document.getElementById(valId).textContent = formatted;
+    if (mirrorId) document.getElementById(mirrorId).value = el.value;
+    if (mirrorValId) document.getElementById(mirrorValId).textContent = formatted;
     scheduleSettingsPatch(buildPatch(el.value));
   });
 }
 
-bindSlider("globalBriSlider", "globalBriVal", (v) => v, (v) => ({ global_brightness: +v }));
+bindSlider("globalBriSlider", "globalBriPct", (v) => pct(v), (v) => ({ global_brightness: +v }));
 bindSlider("lookaheadSlider", "lookaheadVal", (v) => v, (v) => ({ lookahead_ms: +v }));
 bindSlider("avOffsetSlider", "avOffsetVal", (v) => v, (v) => ({ av_offset_ms: +v }));
 bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
-
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
 bindSlider("wwShimmerSlider", "wwShimmerVal", (v) => v + "%", (v) => ({ warm_white: { shimmer_amount: +v / 100 } }));
 bindSlider("wwSpeedSlider", "wwSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ warm_white: { shimmer_speed: +v / 100 } }));
 bindSlider("testSpeedSlider", "testSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ test_speed: +v / 100 }));
-bindSlider("ambientFpsSlider", "ambientFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }));
+bindSlider("ambientFpsSlider", "ambientFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "settingsFpsSlider", "settingsFpsVal");
+bindSlider("settingsFpsSlider", "settingsFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "ambientFpsSlider", "ambientFpsVal");
 
 document.getElementById("hdmiVoSelect").addEventListener("change", (e) => {
   scheduleSettingsPatch({ hdmi_video_output: e.target.value });
@@ -178,6 +203,30 @@ document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
   });
 });
 
+document.getElementById("btnAllOff").addEventListener("click", async () => {
+  await api("/api/playback/stop", { method: "POST" });
+  updateIdleModeUi("off");
+  scheduleSettingsPatch({ idle_mode: "off" });
+  toast("All lights off");
+});
+
+document.getElementById("btnAllStripsOn").addEventListener("click", () => setAllNodesPower(true));
+document.getElementById("btnAllStripsOff").addEventListener("click", () => setAllNodesPower(false));
+
+async function setAllNodesPower(enabled) {
+  await Promise.all(
+    controllersCache.map((item) =>
+      api(`/api/controllers/${item.config.id}/power`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      }).catch(() => {})
+    )
+  );
+  toast(enabled ? "All nodes turned ON" : "All nodes turned OFF");
+  await loadControllers();
+}
+
 // ---------------- Live Status Polling ----------------
 async function pollStatus() {
   try {
@@ -187,37 +236,36 @@ async function pollStatus() {
     mpvBadge.textContent = st.mpv_available ? "mpv: ready (Audio + HDMI)" : "mpv: not installed";
     mpvBadge.className = "badge " + (st.mpv_available ? "badge-ok" : "badge-warn");
 
+    const npCard = document.getElementById("nowPlayingCard");
     const seek = document.getElementById("seekBar");
     const btnPause = document.getElementById("btnPause");
-    const btnStop = document.getElementById("btnStop");
 
     if (st.mode === "show" && st.active_show) {
-      badge.textContent = `PLAYING · ${st.active_show.name}`;
+      badge.textContent = `Playing · ${st.active_show.name}`;
+      npCard.classList.remove("hidden");
       document.getElementById("npTitle").textContent = st.active_show.name;
       const mediaTag = st.active_show.media_file
-        ? `${st.active_show.media_type.toUpperCase()}: ${st.active_show.media_file}${st.media_synced ? " (PLL locked)" : ""}`
+        ? `${st.active_show.media_type.toUpperCase()}: ${st.active_show.media_file}`
         : "Lights only";
-      document.getElementById("npSub").textContent = `${st.active_show.fseq_file} · ${st.fps} FPS · ${mediaTag}`;
-      seek.disabled = false;
+      document.getElementById("npSub").textContent = `${st.active_show.fseq_file} · ${st.fps} Hz · ${mediaTag}`;
       seek.max = Math.max(1, st.duration_sec);
       if (!seek.matches(":active")) seek.value = st.position_sec;
       document.getElementById("timeCur").textContent = fmtTime(st.position_sec);
       document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
-      btnPause.disabled = false;
       btnPause.textContent = st.paused ? "Resume" : "Pause";
       btnPause.dataset.paused = st.paused ? "1" : "0";
-      btnStop.disabled = false;
     } else {
-      const label = (st.idle_mode || "warm_white_shimmer").replace(/_/g, " ");
-      badge.textContent = `IDLE · ${label}`;
-      document.getElementById("npTitle").textContent = `Idle · ${label}`;
-      document.getElementById("npSub").textContent = `Lookahead ${st.lookahead_ms} ms · Sync replies: ${st.sync_requests}`;
-      seek.disabled = true;
-      seek.value = 0;
-      document.getElementById("timeCur").textContent = "0:00";
-      document.getElementById("timeDur").textContent = "0:00";
-      btnPause.disabled = true;
-      btnStop.disabled = true;
+      npCard.classList.add("hidden");
+      const modeNames = {
+        warm_white_shimmer: "Warm White",
+        chase_strobe: "Chase + Strobe",
+        fast_chase: "Fast Chase",
+        sync_strobe: "Sync Strobe",
+        solid: "Solid",
+        rainbow: "Rainbow",
+        off: "Off",
+      };
+      badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode} · ${st.fps} Hz`;
     }
 
     document.getElementById("statsInline").textContent =
@@ -227,13 +275,11 @@ async function pollStatus() {
   }
 }
 
-document.getElementById("btnStop").addEventListener("click", stopShow);
-document.getElementById("btnQuickStop").addEventListener("click", stopShow);
-async function stopShow() {
+document.getElementById("btnStop").addEventListener("click", async () => {
   await api("/api/playback/stop", { method: "POST" });
-  toast("Stopped show · Returned to ambient mode");
+  toast("Show stopped");
   pollStatus();
-}
+});
 
 document.getElementById("btnPause").addEventListener("click", async (e) => {
   const paused = e.target.dataset.paused !== "1";
@@ -253,113 +299,195 @@ document.getElementById("seekBar").addEventListener("change", async (e) => {
   });
 });
 
-// ---------------- Shows ----------------
-function renderShows() {
-  const list = document.getElementById("showsList");
-  const shows = (appConfig && appConfig.shows) || [];
-  if (!shows.length) {
-    list.innerHTML = `<div class="muted">No shows configured yet. Upload an xLights .fseq (and optional audio/video) in Files &amp; Media, then click <strong>+ New Show</strong>.</div>`;
-    return;
-  }
-  list.innerHTML = shows
-    .map((s) => {
-      const mBadge =
-        s.media_file
-          ? `<span class="badge ${s.media_type === "video" ? "badge-video" : "badge-ok"}">${s.media_type === "video" ? "HDMI Video" : "Audio"}: ${s.media_file}</span>`
-          : `<span class="badge">Lights Only</span>`;
-      return `
-        <div class="list-item">
-          <div>
-            <strong>${s.name}</strong>
-            <div class="muted" style="margin-top:4px;">${s.fseq_file} ${mBadge}</div>
-          </div>
-          <div class="btn-row">
-            <button class="btn btn-primary btn-sm" onclick="playShow('${s.id}', false)">&#9654; Play</button>
-            <button class="btn btn-sm" onclick="playShow('${s.id}', true)">&#128257; Loop</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteShow('${s.id}')">Delete</button>
-          </div>
-        </div>
-      `;
-    })
-    .join("");
-}
-
-window.playShow = async function (showId, loop) {
-  try {
-    await api("/api/playback/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ show_id: showId, loop }),
-    });
-    toast(loop ? "Show started (looping)" : "Show started");
-    pollStatus();
-  } catch (e) {
-    toast("Start failed: " + e.message);
-  }
-};
-
-window.deleteShow = async function (showId) {
-  await api(`/api/shows/${showId}`, { method: "DELETE" });
-  await loadConfig();
-  toast("Show removed");
-};
-
-document.getElementById("btnNewShow").addEventListener("click", async () => {
-  await loadFiles();
-  document.getElementById("showId").value = "";
-  document.getElementById("showName").value = "";
-  document.getElementById("showAvOffset").value = "0";
-
-  const fSel = document.getElementById("showFseqSelect");
-  fSel.innerHTML = filesCache.fseq.length
-    ? filesCache.fseq.map((f) => `<option value="${f.filename}">${f.filename} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`).join("")
-    : `<option value="">-- Upload a .fseq file first --</option>`;
-
-  const mSel = document.getElementById("showMediaSelect");
-  mSel.innerHTML =
-    `<option value="">None (Lights only)</option>` +
-    filesCache.media.map((m) => `<option value="${m.filename}">[${m.media_type.toUpperCase()}] ${m.filename}</option>`).join("");
-
-  document.getElementById("showModal").classList.remove("hidden");
-});
-
-document.getElementById("showForm").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const fseq = document.getElementById("showFseqSelect").value;
-  if (!fseq) return toast("Upload an .fseq file first");
-  const media = document.getElementById("showMediaSelect").value || null;
-  const mediaMeta = filesCache.media.find((m) => m.filename === media);
-
-  await api("/api/shows", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      id: document.getElementById("showId").value || "",
-      name: document.getElementById("showName").value.trim(),
-      fseq_file: fseq,
-      media_file: media,
-      media_type: mediaMeta ? mediaMeta.media_type : "none",
-      av_offset_ms: +document.getElementById("showAvOffset").value || 0,
-    }),
-  });
-  closeModal("showModal");
-  await loadConfig();
-  toast("Show saved");
-});
-
-// ---------------- Controllers & WLED-Style Multi-Strip Editor ----------------
+// ---------------- HOME TAB: Clean Strip Tiles ----------------
 async function loadControllers() {
   const data = await api("/api/controllers");
   controllersCache = data.controllers || [];
-  renderControllers();
-  renderMainStrips();
+  renderHomeStrips();
+  renderNodesTree();
 }
 
-function renderMainStrips() {
-  const wrap = document.getElementById("mainStripsPanel");
+function countLogicalStrips(ctrl) {
+  let n = 0;
+  for (const s of ctrl.strips || []) {
+    if (!s.enabled || !s.count) continue;
+    n += (s.zones && s.zones.length) ? s.zones.length : 1;
+  }
+  return n;
+}
+
+function renderHomeStrips() {
+  const grid = document.getElementById("homeStripsGrid");
+  if (!grid) return;
+
+  const tiles = [];
+  for (const item of controllersCache) {
+    const c = item.config;
+    const t = item.telemetry;
+    const online = !!(t && t.online);
+    const nodeLabel = cleanNodeDisplayName(c.name);
+    const stripTotalOnNode = countLogicalStrips(c);
+
+    (c.strips || []).forEach((s, sIdx) => {
+      if (!s.enabled || !s.count) return;
+      const zones = s.zones || [];
+
+      if (zones.length === 0) {
+        const isSingle = stripTotalOnNode === 1;
+        const label = s.name || (isSingle ? nodeLabel : `${nodeLabel} · GPIO ${s.pin}`);
+        const parentHint = (!isSingle && s.name) ? nodeLabel : "";
+        const isOn = c.enabled && s.power !== false;
+        const bri = s.brightness ?? 255;
+        tiles.push(`
+          <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
+            <div class="strip-tile-head">
+              <div style="min-width:0;">
+                <div class="strip-tile-name">
+                  <span class="status-dot ${online ? "on" : "off"}"></span>
+                  <span class="txt">${esc(label)}</span>
+                </div>
+                ${parentHint ? `<div class="strip-tile-parent">${esc(parentHint)}</div>` : ""}
+              </div>
+              <label class="power-switch">
+                <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${c.id}', ${sIdx}, -1, ${isSingle}, this.checked)" />
+                <span class="power-slider"></span>
+              </label>
+            </div>
+            <div class="strip-tile-bri">
+              <input type="range" min="0" max="255" value="${bri}" oninput="homeBriStrip('${c.id}', ${sIdx}, -1, +this.value)" />
+              <strong id="hbri-${c.id}-${sIdx}">${pct(bri)}</strong>
+            </div>
+          </div>`);
+      } else {
+        zones.forEach((z, zIdx) => {
+          const isSingle = stripTotalOnNode === 1;
+          const label = z.name || `Strip ${zIdx + 1}`;
+          const isOn = c.enabled && s.power !== false && z.power !== false;
+          const bri = z.brightness ?? 255;
+          tiles.push(`
+            <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
+              <div class="strip-tile-head">
+                <div style="min-width:0;">
+                  <div class="strip-tile-name">
+                    <span class="status-dot ${online ? "on" : "off"}"></span>
+                    <span class="txt">${esc(label)}</span>
+                  </div>
+                  <div class="strip-tile-parent">${esc(nodeLabel)}</div>
+                </div>
+                <label class="power-switch">
+                  <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${c.id}', ${sIdx}, ${zIdx}, ${isSingle}, this.checked)" />
+                  <span class="power-slider"></span>
+                </label>
+              </div>
+              <div class="strip-tile-bri">
+                <input type="range" min="0" max="255" value="${bri}" oninput="homeBriStrip('${c.id}', ${sIdx}, ${zIdx}, +this.value)" />
+                <strong id="hbri-${c.id}-${sIdx}-${zIdx}">${pct(bri)}</strong>
+              </div>
+            </div>`);
+        });
+      }
+    });
+  }
+
+  grid.innerHTML = tiles.length
+    ? tiles.join("")
+    : `<div class="muted">No strips yet. Power on a TetraNode or configure one in <strong>Nodes &amp; GPIOs</strong>.</div>`;
+}
+
+// Smart strip power toggle: never gets stuck behind a disabled parent node
+window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNode, turnOn) {
+  const item = controllersCache.find((x) => x.config.id === ctrlId);
+  if (!item) return;
+  const c = item.config;
+
+  try {
+    if (isSingleOnNode) {
+      // Single strip on node -> toggle node power cleanly (instant blackout on off)
+      if (turnOn) {
+        if (zoneIdx >= 0) {
+          await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ power: true }),
+          });
+        }
+        await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: true }),
+        });
+      }
+      await api(`/api/controllers/${ctrlId}/power`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: turnOn }),
+      });
+    } else {
+      // Multi-strip node: if parent node was OFF and user turns one strip ON, wake node cleanly
+      if (turnOn && !c.enabled) {
+        await api(`/api/controllers/${ctrlId}/power`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: true }),
+        });
+      }
+      if (zoneIdx >= 0) {
+        if (turnOn) {
+          await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ power: true }),
+          });
+        }
+        await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: turnOn }),
+        });
+      } else {
+        await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: turnOn }),
+        });
+      }
+    }
+    await loadControllers();
+  } catch (e) {
+    toast("Toggle failed: " + e.message);
+    await loadControllers();
+  }
+};
+
+window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness) {
+  const lblId = zoneIdx >= 0 ? `hbri-${ctrlId}-${stripIdx}-${zoneIdx}` : `hbri-${ctrlId}-${stripIdx}`;
+  const lbl = document.getElementById(lblId);
+  if (lbl) lbl.textContent = pct(brightness);
+
+  clearTimeout(briTimers[lblId]);
+  briTimers[lblId] = setTimeout(async () => {
+    try {
+      const url = zoneIdx >= 0
+        ? `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`
+        : `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+      await api(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brightness }),
+      });
+    } catch (e) {
+      toast("Brightness failed: " + e.message);
+    }
+  }, 70);
+};
+
+// ---------------- NODES & GPIOs TAB: Hierarchy View ----------------
+function renderNodesTree() {
+  const wrap = document.getElementById("nodesTree");
   if (!wrap) return;
+
   if (!controllersCache.length) {
-    wrap.innerHTML = `<div class="muted">No TetraNodes connected yet.</div>`;
+    wrap.innerHTML = `<div class="card muted">No TetraNodes found yet. Power on a TetraNode on the same Wi-Fi, or click <strong>+ Add Node</strong>.</div>`;
     return;
   }
 
@@ -367,254 +495,111 @@ function renderMainStrips() {
     .map((item) => {
       const c = item.config;
       const t = item.telemetry;
-      const online = t && t.online;
-      const totalLeds = item.total_leds || 0;
-      const strips = c.strips || [];
-
-      let totalCovered = 0;
-      let totalZones = 0;
-      const rows = [];
-
-      strips.forEach((s, sIdx) => {
-        if (!s.enabled || !s.count) return;
-        const zones = s.zones || [];
-        const gpioLabel = `GPIO ${s.pin}`;
-
-        if (zones.length === 0) {
-          totalCovered += s.count;
-          totalZones += 1;
-          const endIdx = Math.max(0, s.count - 1);
-          const sPower = s.power !== false;
-          const sBri = s.brightness ?? 255;
-          const sName = s.name || (strips.length > 1 ? `DATA${sIdx + 1} (${gpioLabel})` : c.name);
-          const isOff = !c.enabled || !sPower;
-          rows.push(`
-            <div class="zone-row ${isOff ? "zone-off" : ""}">
-              <div class="zone-row-top">
-                <div>
-                  <div class="zone-row-title">${sName} <span class="badge">${gpioLabel}</span></div>
-                  <div class="zone-row-meta">LEDs 0–${endIdx} (${s.count} LEDs · full output)</div>
-                </div>
-                <label class="power-switch sm" title="Toggle ${sName}">
-                  <input type="checkbox" ${sPower ? "checked" : ""} onchange="toggleHwStripPower('${c.id}', ${sIdx}, '${sName}', this.checked)" />
-                  <span class="power-slider"></span>
-                </label>
-              </div>
-              <div class="zone-bri-row">
-                <span>Bri <strong id="sbri-${c.id}-${sIdx}">${sBri}</strong></span>
-                <input type="range" min="0" max="255" value="${sBri}" oninput="scheduleHwStripBri('${c.id}', ${sIdx}, +this.value)" />
-              </div>
-            </div>`);
-        } else {
-          const covered = new Set();
-          zones.forEach((z, zIdx) => {
-            const st = Math.max(0, Math.min(s.count, z.start_led));
-            const en = Math.max(st, Math.min(s.count, z.stop_led));
-            for (let p = st; p < en; p++) covered.add(p);
-            const len = Math.max(0, z.stop_led - z.start_led);
-            const endIdx = Math.max(z.start_led, z.stop_led - 1);
-            const isOff = !c.enabled || s.power === false || !z.power;
-            const zName = z.name || `Strip ${zIdx + 1}`;
-            totalZones += 1;
-            rows.push(`
-              <div class="zone-row ${isOff ? "zone-off" : ""}">
-                <div class="zone-row-top">
-                  <div>
-                    <div class="zone-row-title">${zName}${z.reversed ? " ↺" : ""} <span class="badge">${gpioLabel}</span></div>
-                    <div class="zone-row-meta">LEDs ${z.start_led}–${endIdx} (${len} LEDs)</div>
-                  </div>
-                  <label class="power-switch sm" title="Toggle ${zName}">
-                    <input type="checkbox" ${z.power ? "checked" : ""} onchange="toggleZonePower('${c.id}', ${sIdx}, ${zIdx}, '${zName}', this.checked)" />
-                    <span class="power-slider"></span>
-                  </label>
-                </div>
-                <div class="zone-bri-row">
-                  <span>Bri <strong id="zbri-${c.id}-${sIdx}-${zIdx}">${z.brightness}</strong></span>
-                  <input type="range" min="0" max="255" value="${z.brightness}" oninput="scheduleZoneBri('${c.id}', ${sIdx}, ${zIdx}, +this.value)" />
-                </div>
-              </div>`);
-          });
-          totalCovered += covered.size;
-        }
-      });
-
-      const darkCount = Math.max(0, totalLeds - totalCovered);
-      const coverageNote = darkCount > 0
-        ? `${totalCovered}/${totalLeds} LEDs · ${darkCount} black`
-        : `${totalLeds} LEDs · ${totalZones} ${totalZones === 1 ? "strip" : "strips"}`;
-
-      return `
-        <div class="node-strips-card ${!c.enabled ? "node-off" : ""}">
-          <div class="node-strips-head">
-            <div>
-              <div class="ctrl-title">
-                <span class="status-dot ${online ? "on" : "off"}"></span>
-                ${c.name}
-              </div>
-              <div class="muted">${coverageNote}</div>
-            </div>
-            <div class="btn-row">
-              <button class="btn btn-sm" onclick="openControllerEditor('${c.id}')">Edit Strips</button>
-              <label class="power-switch sm" title="Node master power">
-                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${c.name}', this.checked)" />
-                <span class="power-slider"></span>
-              </label>
-            </div>
-          </div>
-          <div class="node-strips-list">${rows.join("") || '<div class="muted">No strips configured</div>'}</div>
-        </div>`;
-    })
-    .join("");
-}
-
-window.toggleHwStripPower = async function (ctrlId, stripIdx, name, power) {
-  try {
-    await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power }),
-    });
-    toast(`${name} turned ${power ? "ON" : "OFF"}`);
-    await loadControllers();
-  } catch (e) {
-    toast("Strip toggle failed: " + e.message);
-    await loadControllers();
-  }
-};
-
-window.scheduleHwStripBri = function (ctrlId, stripIdx, brightness) {
-  const lbl = document.getElementById(`sbri-${ctrlId}-${stripIdx}`);
-  if (lbl) lbl.textContent = brightness;
-  const key = `s-${ctrlId}-${stripIdx}`;
-  clearTimeout(stripBriTimers[key]);
-  stripBriTimers[key] = setTimeout(async () => {
-    try {
-      await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-    } catch (e) {
-      toast("Brightness update failed: " + e.message);
-    }
-  }, 80);
-};
-
-window.toggleZonePower = async function (ctrlId, stripIdx, zoneIdx, name, power) {
-  try {
-    await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power }),
-    });
-    toast(`${name} turned ${power ? "ON" : "OFF"}`);
-    await loadControllers();
-  } catch (e) {
-    toast("Strip toggle failed: " + e.message);
-    await loadControllers();
-  }
-};
-
-window.scheduleZoneBri = function (ctrlId, stripIdx, zoneIdx, brightness) {
-  const lbl = document.getElementById(`zbri-${ctrlId}-${stripIdx}-${zoneIdx}`);
-  if (lbl) lbl.textContent = brightness;
-  const key = `z-${ctrlId}-${stripIdx}-${zoneIdx}`;
-  clearTimeout(stripBriTimers[key]);
-  stripBriTimers[key] = setTimeout(async () => {
-    try {
-      await api(`/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-    } catch (e) {
-      toast("Brightness update failed: " + e.message);
-    }
-  }, 80);
-};
-
-function renderControllers() {
-  const grid = document.getElementById("controllersGrid");
-  if (!controllersCache.length) {
-    grid.innerHTML = `<div class="muted">No TetraNode controllers found yet. Power on a TetraNode on the same Wi-Fi, or click <strong>+ Add Controller</strong>.</div>`;
-    return;
-  }
-
-  grid.innerHTML = controllersCache
-    .map((item) => {
-      const c = item.config;
-      const t = item.telemetry;
-      const online = t && t.online;
-      const rttMs = t ? (t.rtt_us / 1000).toFixed(2) + " ms" : "—";
+      const online = !!(t && t.online);
+      const rtt = t ? (t.rtt_us / 1000).toFixed(2) + " ms" : "—";
       const skew = t ? t.skew_ppm.toFixed(1) + " ppm" : "—";
       const buf = t ? `${t.buf_depth}/${t.buf_cap} (${t.lead_ms}ms)` : "—";
       const drops = t ? `${t.dropped_late}/${t.dropped_full}` : "—";
       const rssi = t ? `${t.rssi} dBm` : "—";
+      const fw = t && t.fw ? `v${t.fw}` : "";
       const syncBadge =
         online && t.synced
-          ? `<span class="badge badge-ok">SYNC LOCKED</span>`
+          ? `<span class="badge badge-ok">SYNCED</span>`
           : online
           ? `<span class="badge badge-warn">SYNCING</span>`
           : `<span class="badge">OFFLINE</span>`;
 
-      const stripTags = (c.strips || [])
+      const gpiosHtml = (c.strips || [])
         .filter((s) => s.enabled)
-        .map((s, idx) => {
-          const meta = stripTypeMeta(s.strip_type || (s.rgbw ? "sk6812_rgbw" : "ws281x"));
-          const swapTxt = s.swap_white === "ww_cw" ? " WW↔CW" : s.swap_white === "w_first" ? " W-first" : "";
-          return `<span class="strip-tag">DATA${idx + 1}: GPIO ${s.pin} · ${s.count} ${meta.short} (${s.color_order}${swapTxt})${s.reversed ? " ↺" : ""}</span>`;
+        .map((s) => {
+          const meta = stripTypeMeta(s.strip_type);
+          const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
+          const zones = s.zones || [];
+
+          let leavesHtml = "";
+          if (zones.length === 0) {
+            const label = s.name || `Full Output`;
+            leavesHtml = `
+              <span class="strip-leaf ${s.power === false ? "leaf-off" : ""}">
+                <span>${esc(label)}</span>
+                <span class="strip-leaf-range">LEDs 0–${Math.max(0, s.count - 1)} (default)</span>
+              </span>`;
+          } else {
+            const covered = new Set();
+            leavesHtml = zones
+              .map((z) => {
+                const st = Math.max(0, Math.min(s.count, z.start_led));
+                const en = Math.max(st, Math.min(s.count, z.stop_led));
+                for (let p = st; p < en; p++) covered.add(p);
+                return `
+                  <span class="strip-leaf ${!z.power ? "leaf-off" : ""}">
+                    <span>${esc(z.name)}${z.reversed ? " ↺" : ""}</span>
+                    <span class="strip-leaf-range">#${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)}</span>
+                  </span>`;
+              })
+              .join("");
+            const dark = Math.max(0, s.count - covered.size);
+            if (dark > 0) {
+              leavesHtml += `<span class="strip-leaf leaf-off"><span class="strip-leaf-range">${dark} uncovered (black)</span></span>`;
+            }
+          }
+
+          return `
+            <div class="gpio-branch">
+              <div class="gpio-branch-head">
+                <div class="btn-row">
+                  <span class="gpio-pill">GPIO ${s.pin}</span>
+                  <strong>${s.count} LEDs</strong>
+                  <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${s.reversed ? " · Rev" : ""}</span>
+                </div>
+              </div>
+              <div class="strip-leaf-list">${leavesHtml}</div>
+            </div>`;
         })
         .join("");
 
-      const zoneTags = (c.strips || [])
-        .flatMap((s) => (s.zones || []).map((z) => ({ pin: s.pin, ...z })))
-        .map((z) => `<span class="strip-tag" style="background:rgba(245,185,91,0.14);border-color:rgba(245,185,91,0.38);color:#ffd285;">${z.name} (GPIO ${z.pin} #${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)})${!z.power ? " OFF" : ""}</span>`)
-        .join("");
-
-      const fwText = t && t.fw ? ` · FW v${t.fw}` : "";
-      const isOff = !c.enabled;
       return `
-        <div class="ctrl-card ${isOff ? "ctrl-off" : ""}">
-          <div class="ctrl-head">
+        <div class="node-card ${!c.enabled ? "node-off" : ""}">
+          <div class="node-head">
             <div>
-              <div class="ctrl-title">
+              <div class="node-title-row">
                 <span class="status-dot ${online ? "on" : "off"}"></span>
-                ${c.name}
-                ${isOff ? '<span class="badge badge-err">OFF</span>' : ""}
+                <span>${esc(c.name)}</span>
+                ${syncBadge}
+                ${fw ? `<span class="badge">${fw}</span>` : ""}
+                ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
-              <div class="muted">${c.ip}${fwText} · FSEQ Ch ${c.fseq_start_channel}–${c.fseq_start_channel + Math.max(0, item.total_channels - 1)} (${item.total_leds} LEDs)</div>
+              <div class="muted" style="margin-top:2px;">
+                ${esc(c.ip)} · ${item.total_leds} LEDs · xLights Ch ${c.fseq_start_channel}–${c.fseq_start_channel + Math.max(0, item.total_channels - 1)}
+              </div>
             </div>
-            <div class="ctrl-head-right">
-              <label class="power-switch" title="${isOff ? "Turn TetraNode ON" : "Turn TetraNode OFF"}">
-                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${c.name}', this.checked)" />
+
+            <div class="btn-row">
+              <button class="btn btn-primary btn-sm" onclick="openControllerEditor('${c.id}')">Configure</button>
+              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'identify')">Identify</button>
+              <button class="btn btn-sm" onclick="startSingleOta('${c.id}', '${esc(c.name)}')">OTA</button>
+              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'resync')">Resync</button>
+              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'reboot')">Reboot</button>
+              <button class="btn btn-danger btn-sm" onclick="removeController('${c.id}')">Remove</button>
+              <label class="power-switch" title="Node power">
+                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${esc(c.name)}', this.checked)" />
                 <span class="power-slider"></span>
               </label>
-              ${syncBadge}
             </div>
           </div>
 
-          <div class="strip-tags">${stripTags || '<span class="muted">No strips enabled</span>'}${zoneTags}</div>
-
-          <div class="telemetry-grid">
-            <div><span>Clock RTT</span>${rttMs}</div>
-            <div><span>Crystal Skew</span>${skew}</div>
-            <div><span>Buffer / Lead</span>${buf}</div>
-            <div><span>Wi-Fi RSSI</span>${rssi}</div>
-            <div><span>Sync Interval</span>${c.sync_interval_s}s</div>
-            <div><span>Drop Late/Full</span>${drops}</div>
+          <div class="node-metrics">
+            <span>RTT <strong>${rtt}</strong></span>
+            <span>Skew <strong>${skew}</strong></span>
+            <span>Buffer <strong>${buf}</strong></span>
+            <span>RSSI <strong>${rssi}</strong></span>
+            <span>Drops <strong>${drops}</strong></span>
           </div>
 
-          <div class="btn-row">
-            <button class="btn btn-sm" onclick="openControllerEditor('${c.id}')">Edit Strips</button>
-            <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'identify')">Identify</button>
-            <button class="btn btn-sm" onclick="startSingleOta('${c.id}', '${c.name}')">OTA</button>
-            <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'resync')">Resync</button>
-            <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'reboot')">Reboot</button>
-            <span class="spacer"></span>
-            <button class="btn btn-danger btn-sm" onclick="removeController('${c.id}')">Remove</button>
+          <div class="gpio-tree-list">
+            ${gpiosHtml || '<div class="muted">No GPIO outputs configured</div>'}
           </div>
-        </div>
-      `;
+        </div>`;
     })
     .join("");
 }
@@ -637,21 +622,20 @@ window.toggleControllerPower = async function (id, name, enabled) {
 window.ctrlAction = async function (id, action) {
   try {
     await api(`/api/controllers/${id}/${action}`, { method: "POST" });
-    toast(`Sent '${action}' to controller`);
+    toast(`Sent '${action}'`);
   } catch (e) {
-    toast(`Action failed: ${e.message}`);
+    toast("Failed: " + e.message);
   }
 };
 
 window.removeController = async function (id) {
   await api(`/api/controllers/${id}`, { method: "DELETE" });
   await loadControllers();
-  toast("Controller removed");
+  toast("Node removed");
 };
 
-document.getElementById("btnAddController").addEventListener("click", () => {
-  openControllerEditor(null);
-});
+// ---------------- NODE -> GPIO -> STRIPS MODAL EDITOR ----------------
+document.getElementById("btnAddController").addEventListener("click", () => openControllerEditor(null));
 
 window.openControllerEditor = function (id) {
   const found = controllersCache.find((x) => x.config.id === id);
@@ -665,12 +649,10 @@ window.openControllerEditor = function (id) {
         fseq_start_channel: 1,
         max_brightness: 255,
         sync_interval_s: 60,
-        strips: [{ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] }],
+        strips: [{ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] }],
       };
 
-  document.getElementById("ctrlModalTitle").textContent = found
-    ? `Edit ${c.name} · LED Strips`
-    : "Add Controller & LED Strips";
+  document.getElementById("ctrlModalTitle").textContent = found ? `Configure ${c.name}` : "Add TetraNode";
   document.getElementById("ctrlId").value = c.id;
   document.getElementById("ctrlName").value = c.name;
   document.getElementById("ctrlIp").value = c.ip;
@@ -685,8 +667,8 @@ window.openControllerEditor = function (id) {
     power: s.power !== false,
     brightness: s.brightness ?? 255,
     pin: s.pin ?? 16,
-    count: s.count ?? 300,
-    strip_type: s.strip_type || (s.rgbw ? "sk6812_rgbw" : "ws281x"),
+    count: s.count ?? 100,
+    strip_type: s.strip_type || "ws281x",
     color_order: s.color_order || "GRB",
     swap_white: s.swap_white || "none",
     fseq_mode: s.fseq_mode || "rgb_auto_white",
@@ -702,10 +684,167 @@ window.openControllerEditor = function (id) {
     })),
   }));
   if (!editingStrips.length) {
-    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 300, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] });
+    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] });
   }
   renderStripsEditor();
   document.getElementById("controllerModal").classList.remove("hidden");
+};
+
+function recalcStripOffsets() {
+  let cursor = 0;
+  for (const s of editingStrips) {
+    s.start_channel = cursor;
+    if (s.enabled && s.count > 0) {
+      cursor += s.count * stripTypeMeta(s.strip_type).ch;
+    }
+  }
+}
+
+function buildCoverageBar(count, zones) {
+  if (!count || !zones.length) return "";
+  const segs = zones
+    .map((z) => {
+      const s = Math.max(0, Math.min(count, z.start_led));
+      const e = Math.max(s, Math.min(count, z.stop_led));
+      const left = (s / count) * 100;
+      const width = ((e - s) / count) * 100;
+      return `<div class="coverage-seg" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;opacity:${z.power ? 1 : 0.25};"></div>`;
+    })
+    .join("");
+  return `<div class="coverage-bar" title="Colored = active strips, dark = black uncovered pixels">${segs}</div>`;
+}
+
+function renderStripsEditor() {
+  const wrap = document.getElementById("stripsEditor");
+  wrap.innerHTML = editingStrips
+    .map((s, i) => {
+      const meta = stripTypeMeta(s.strip_type);
+      const hasWhite = meta.ch > 3 || s.strip_type === "ws2812_wwa";
+      const zones = s.zones || [];
+      const maxEnd = Math.max(0, (s.count || 0) - 1);
+
+      const subzonesBody = zones.length
+        ? buildCoverageBar(s.count, zones) +
+          zones
+            .map((z, zi) => {
+              const len = Math.max(0, z.stop_led - z.start_led);
+              const zEnd = Math.max(z.start_led, z.stop_led - 1);
+              return `
+              <div class="subzone-card">
+                <div class="subzones-head">
+                  <strong style="color:var(--text);">${esc(z.name || `Strip ${zi + 1}`)} · LEDs ${z.start_led}–${zEnd} (${len})</strong>
+                  <button type="button" class="btn btn-danger btn-sm" onclick="removeStripZone(${i}, ${zi})">Remove</button>
+                </div>
+                <div class="strip-grid">
+                  <label>
+                    <span>Strip Name</span>
+                    <input type="text" value="${esc(z.name)}" placeholder="Top Half" onchange="updateStripZone(${i}, ${zi}, 'name', this.value, true)" />
+                  </label>
+                  <label>
+                    <span>Start LED (0-based)</span>
+                    <input type="number" min="0" max="${maxEnd}" value="${z.start_led}" onchange="updateStripZone(${i}, ${zi}, 'start_led', +this.value, true)" />
+                  </label>
+                  <label>
+                    <span>Stop LED (exclusive)</span>
+                    <input type="number" min="1" max="${Math.max(1, s.count || 1)}" value="${z.stop_led}" onchange="updateStripZone(${i}, ${zi}, 'stop_led', +this.value, true)" />
+                  </label>
+                  <label class="checkbox-label" style="padding-top:18px;">
+                    <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked)" />
+                    <span>Reversed</span>
+                  </label>
+                </div>
+              </div>`;
+            })
+            .join("")
+        : `
+          <div class="strip-grid">
+            <label>
+              <span>Strip Name (shown on Home)</span>
+              <input type="text" value="${esc(s.name || "")}" placeholder="e.g. Tree Lights or Star" onchange="updateStrip(${i}, 'name', this.value)" />
+            </label>
+            <div class="muted" style="padding-top:18px;">Covers all ${s.count} LEDs (0–${maxEnd}) on GPIO ${s.pin}.</div>
+          </div>`;
+
+      return `
+      <div class="gpio-editor-card">
+        <div class="gpio-editor-head">
+          <div class="btn-row">
+            <span class="gpio-pill">GPIO ${s.pin}</span>
+            <strong>Output ${i + 1}</strong>
+            <span class="muted">${s.count} LEDs · ${meta.short}</span>
+          </div>
+          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove GPIO</button>
+        </div>
+
+        <div class="strip-grid">
+          <label>
+            <span>GPIO Pin</span>
+            <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value, true)" />
+          </label>
+          <label>
+            <span>Total LEDs</span>
+            <input type="number" min="0" max="2048" value="${s.count}" onchange="updateStrip(${i}, 'count', +this.value, true)" />
+          </label>
+          <label>
+            <span>Strip Type</span>
+            <select onchange="updateStrip(${i}, 'strip_type', this.value, true)">
+              ${STRIP_TYPES.map((t) => `<option value="${t.id}" ${s.strip_type === t.id ? "selected" : ""}>${t.label}</option>`).join("")}
+            </select>
+          </label>
+          <label>
+            <span>Color Order</span>
+            <select onchange="updateStrip(${i}, 'color_order', this.value)">
+              ${COLOR_ORDERS.map((o) => `<option value="${o}" ${s.color_order === o ? "selected" : ""}>${o}</option>`).join("")}
+            </select>
+          </label>
+          ${hasWhite ? `
+          <label>
+            <span>White Swap</span>
+            <select onchange="updateStrip(${i}, 'swap_white', this.value)">
+              <option value="none" ${s.swap_white === "none" ? "selected" : ""}>Standard</option>
+              <option value="ww_cw" ${s.swap_white === "ww_cw" ? "selected" : ""}>Swap WW &amp; CW</option>
+              <option value="w_first" ${s.swap_white === "w_first" ? "selected" : ""}>White First</option>
+            </select>
+          </label>` : ""}
+          ${meta.ch > 3 ? `
+          <label>
+            <span>xLights Input</span>
+            <select onchange="updateStrip(${i}, 'fseq_mode', this.value)">
+              <option value="rgb_auto_white" ${s.fseq_mode === "rgb_auto_white" ? "selected" : ""}>3ch RGB + Auto White</option>
+              <option value="rgb_only" ${s.fseq_mode === "rgb_only" ? "selected" : ""}>3ch RGB Only</option>
+              <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch)</option>
+            </select>
+          </label>` : ""}
+          <label class="checkbox-label" style="padding-top:18px;">
+            <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
+            <span>Reversed</span>
+          </label>
+        </div>
+
+        <div class="subzones-wrap">
+          <div class="subzones-head">
+            <span>Strips on GPIO ${s.pin}</span>
+            <button type="button" class="btn btn-sm" onclick="addStripZone(${i})">+ Split / Add Strip</button>
+          </div>
+          ${subzonesBody}
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+window.updateStrip = function (idx, field, val, rerender = false) {
+  editingStrips[idx][field] = val;
+  if (rerender) {
+    recalcStripOffsets();
+    renderStripsEditor();
+  }
+};
+
+window.removeStrip = function (idx) {
+  editingStrips.splice(idx, 1);
+  recalcStripOffsets();
+  renderStripsEditor();
 };
 
 window.addStripZone = function (stripIdx) {
@@ -736,152 +875,9 @@ window.removeStripZone = function (stripIdx, zoneIdx) {
   renderStripsEditor();
 };
 
-function recalcStripOffsets() {
-  let cursor = 0;
-  for (const s of editingStrips) {
-    s.start_channel = cursor;
-    if (s.enabled && s.count > 0) {
-      cursor += s.count * stripTypeMeta(s.strip_type).ch;
-    }
-  }
-}
-
-function renderStripsEditor() {
-  const wrap = document.getElementById("stripsEditor");
-  const orders = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
-  wrap.innerHTML = editingStrips
-    .map((s, i) => {
-      const meta = stripTypeMeta(s.strip_type);
-      const hasWhite = meta.ch > 3 || s.strip_type === "ws2812_wwa";
-      const zones = s.zones || [];
-      const maxEnd = Math.max(0, (s.count || 0) - 1);
-
-      const zonesHtml = zones.length
-        ? zones
-            .map((z, zi) => {
-              const len = Math.max(0, z.stop_led - z.start_led);
-              const zEnd = Math.max(z.start_led, z.stop_led - 1);
-              return `
-              <div class="subzone-card">
-                <div class="strip-subzones-head">
-                  <strong style="color:var(--text);">Strip ${zi + 1}: LEDs ${z.start_led}–${zEnd} (${len} LEDs)</strong>
-                  <button type="button" class="btn btn-danger btn-sm" onclick="removeStripZone(${i}, ${zi})">Remove</button>
-                </div>
-                <div class="strip-grid">
-                  <label>
-                    <span>Strip Name</span>
-                    <input type="text" value="${z.name}" placeholder="Top Section" onchange="updateStripZone(${i}, ${zi}, 'name', this.value)" />
-                  </label>
-                  <label>
-                    <span>Start LED (0-based)</span>
-                    <input type="number" min="0" max="${maxEnd}" value="${z.start_led}" onchange="updateStripZone(${i}, ${zi}, 'start_led', +this.value, true)" />
-                  </label>
-                  <label>
-                    <span>Stop LED (exclusive)</span>
-                    <input type="number" min="1" max="${Math.max(1, s.count || 1)}" value="${z.stop_led}" onchange="updateStripZone(${i}, ${zi}, 'stop_led', +this.value, true)" />
-                  </label>
-                  <label>
-                    <span>Brightness (0–255)</span>
-                    <input type="number" min="0" max="255" value="${z.brightness}" onchange="updateStripZone(${i}, ${zi}, 'brightness', +this.value)" />
-                  </label>
-                  <label class="checkbox-label" style="padding-top:18px;">
-                    <input type="checkbox" ${z.power ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'power', this.checked)" />
-                    <span>Power On</span>
-                  </label>
-                  <label class="checkbox-label" style="padding-top:18px;">
-                    <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked)" />
-                    <span>Reversed</span>
-                  </label>
-                </div>
-              </div>`;
-            })
-            .join("")
-        : `<div class="muted" style="font-size:0.78rem;">Defaulting to 1 strip covering all ${s.count} LEDs (0–${maxEnd}) on GPIO ${s.pin}. Add strips below to split this output (uncovered pixels stay black).</div>`;
-
-      return `
-      <div class="strip-card" data-idx="${i}">
-        <div class="strip-card-head">
-          <strong>DATA${i + 1} · GPIO ${s.pin} · Local Ch ${s.start_channel}–${s.start_channel + Math.max(0, s.count * meta.ch - 1)} (${meta.ch} DDP ch/LED)</strong>
-          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove Output</button>
-        </div>
-        <div class="strip-grid">
-          <label>
-            <span>Output Label (optional)</span>
-            <input type="text" value="${s.name || ""}" placeholder="Tree Main / Star" onchange="updateStrip(${i}, 'name', this.value)" />
-          </label>
-          <label>
-            <span>Strip Type</span>
-            <select onchange="updateStrip(${i}, 'strip_type', this.value, true)">
-              ${STRIP_TYPES.map((t) => `<option value="${t.id}" ${s.strip_type === t.id ? "selected" : ""}>${t.label}</option>`).join("")}
-            </select>
-          </label>
-          <label>
-            <span>GPIO Pin</span>
-            <input type="number" min="0" max="48" value="${s.pin}" onchange="updateStrip(${i}, 'pin', +this.value, true)" />
-          </label>
-          <label>
-            <span>LED / IC Count</span>
-            <input type="number" min="0" max="2048" value="${s.count}" onchange="updateStrip(${i}, 'count', +this.value, true)" />
-          </label>
-          <label>
-            <span>Color Order</span>
-            <select onchange="updateStrip(${i}, 'color_order', this.value)">
-              ${orders.map((o) => `<option value="${o}" ${s.color_order === o ? "selected" : ""}>${o}</option>`).join("")}
-            </select>
-          </label>
-          ${hasWhite ? `
-          <label>
-            <span>White Swap</span>
-            <select onchange="updateStrip(${i}, 'swap_white', this.value)">
-              <option value="none" ${s.swap_white === "none" ? "selected" : ""}>Standard</option>
-              <option value="ww_cw" ${s.swap_white === "ww_cw" ? "selected" : ""}>Swap WW &amp; CW</option>
-              <option value="w_first" ${s.swap_white === "w_first" ? "selected" : ""}>White First</option>
-            </select>
-          </label>` : ""}
-          ${meta.ch > 3 ? `
-          <label>
-            <span>xLights .fseq Input</span>
-            <select onchange="updateStrip(${i}, 'fseq_mode', this.value)">
-              <option value="rgb_auto_white" ${s.fseq_mode === "rgb_auto_white" ? "selected" : ""}>3ch RGB + Auto White</option>
-              <option value="rgb_only" ${s.fseq_mode === "rgb_only" ? "selected" : ""}>3ch RGB Only</option>
-              <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch Direct)</option>
-            </select>
-          </label>` : ""}
-          <label class="checkbox-label" style="padding-top:18px;">
-            <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
-            <span>Reversed</span>
-          </label>
-        </div>
-
-        <div class="strip-subzones">
-          <div class="strip-subzones-head">
-            <span>Strips on GPIO ${s.pin} (0–${maxEnd})</span>
-            <button type="button" class="btn btn-sm" onclick="addStripZone(${i})">+ Add Strip</button>
-          </div>
-          ${zonesHtml}
-        </div>
-      </div>`;
-    })
-    .join("");
-}
-
-window.updateStrip = function (idx, field, val, rerender = false) {
-  editingStrips[idx][field] = val;
-  if (rerender) {
-    recalcStripOffsets();
-    renderStripsEditor();
-  }
-};
-
-window.removeStrip = function (idx) {
-  editingStrips.splice(idx, 1);
-  recalcStripOffsets();
-  renderStripsEditor();
-};
-
 document.getElementById("btnAddStrip").addEventListener("click", () => {
-  if (editingStrips.length >= 8) return toast("Max 8 strips per TetraNode");
-  const defaultPins = [16, 17, 18, 19, 21, 22, 23, 25];
+  if (editingStrips.length >= 8) return toast("Max 8 GPIO outputs per TetraNode");
+  const defaultPins = [16, 2, 17, 18, 19, 21, 22, 23];
   const used = new Set(editingStrips.map((s) => s.pin));
   const nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
   editingStrips.push({
@@ -890,7 +886,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     power: true,
     brightness: 255,
     pin: nextPin,
-    count: 150,
+    count: 50,
     strip_type: editingStrips[0]?.strip_type || "ws281x",
     color_order: editingStrips[0]?.color_order || "GRB",
     swap_white: editingStrips[0]?.swap_white || "none",
@@ -905,13 +901,15 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
 
 document.getElementById("controllerForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const existingCtrl = controllersCache.find((x) => x.config.id === document.getElementById("ctrlId").value);
+  recalcStripOffsets();
+  const id = document.getElementById("ctrlId").value || "";
+  const existing = controllersCache.find((x) => x.config.id === id);
   const payload = {
-    id: document.getElementById("ctrlId").value || "",
+    id,
     name: document.getElementById("ctrlName").value.trim(),
     ip: document.getElementById("ctrlIp").value.trim(),
     enabled: document.getElementById("ctrlEnabled").checked,
-    brightness: existingCtrl ? (existingCtrl.config.brightness ?? 255) : 255,
+    brightness: existing ? (existing.config.brightness ?? 255) : 255,
     fseq_start_channel: +document.getElementById("ctrlStartCh").value || 1,
     max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
@@ -925,15 +923,14 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     });
     closeModal("controllerModal");
     await loadControllers();
-    if (res.pushed) toast("Saved & pushed strip config to TetraNode!");
-    else toast("Saved in TetraManager (TetraNode unreachable: " + (res.push_error || "offline") + ")");
+    if (res.pushed) toast("Saved & pushed to TetraNode");
+    else toast("Saved (TetraNode offline: " + (res.push_error || "unreachable") + ")");
   } catch (err) {
     toast("Save error: " + err.message);
   }
 });
 
-let pendingOtaTarget = null;
-
+// ---------------- OTA & xLights XML Import ----------------
 window.startSingleOta = function (id, name) {
   pendingOtaTarget = { id, name };
   const input = document.getElementById("otaSingleInput");
@@ -947,11 +944,11 @@ document.getElementById("otaSingleInput").addEventListener("change", async (e) =
   const { id, name } = pendingOtaTarget;
   const fd = new FormData();
   fd.append("file", file);
-  toast(`Pushing OTA firmware to ${name}...`);
+  toast(`Pushing OTA to ${name}...`);
   try {
     await api(`/api/controllers/${id}/ota`, { method: "POST", body: fd });
-    toast(`OTA succeeded for ${name}! Controller is rebooting...`);
-    setTimeout(loadControllers, 4000);
+    toast(`OTA succeeded for ${name} — rebooting`);
+    setTimeout(loadControllers, 4500);
   } catch (err) {
     toast("OTA failed: " + err.message);
   }
@@ -964,11 +961,11 @@ document.getElementById("otaAllInput").addEventListener("change", async (e) => {
   if (!file) return;
   const fd = new FormData();
   fd.append("file", file);
-  toast("Pushing OTA firmware to all online controllers...");
+  toast("Pushing Fleet OTA to all online TetraNodes...");
   try {
     const res = await api("/api/controllers/ota-all", { method: "POST", body: fd });
-    toast(`Fleet OTA complete: ${res.succeeded}/${res.total} updated and rebooting`);
-    setTimeout(loadControllers, 4000);
+    toast(`Fleet OTA complete: ${res.succeeded}/${res.total} updated`);
+    setTimeout(loadControllers, 4500);
   } catch (err) {
     toast("Fleet OTA failed: " + err.message);
   }
@@ -982,7 +979,7 @@ document.getElementById("importXmlInput").addEventListener("change", async (e) =
   fd.append("file", file);
   try {
     const res = await api("/api/import/xlights-networks", { method: "POST", body: fd });
-    toast(`Imported ${res.imported} controllers from xLights`);
+    toast(`Imported ${res.imported} nodes from xLights`);
     await loadControllers();
   } catch (err) {
     toast("Import failed: " + err.message);
@@ -990,7 +987,121 @@ document.getElementById("importXmlInput").addEventListener("change", async (e) =
   e.target.value = "";
 });
 
-// ---------------- Files & Uploads ----------------
+// ---------------- Shows & Files ----------------
+function renderShows() {
+  const shows = (appConfig && appConfig.shows) || [];
+
+  // Home tab quick-play shows (only visible if shows exist)
+  const homeSec = document.getElementById("homeShowsSection");
+  const homeList = document.getElementById("homeShowsList");
+  if (shows.length) {
+    homeSec.classList.remove("hidden");
+    homeList.innerHTML = shows
+      .map(
+        (s) => `
+        <div class="quick-show-card">
+          <strong>${esc(s.name)}</strong>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" onclick="playShow('${s.id}', false)">&#9654;</button>
+            <button class="btn btn-sm" onclick="playShow('${s.id}', true)">&#128257;</button>
+          </div>
+        </div>`
+      )
+      .join("");
+  } else {
+    homeSec.classList.add("hidden");
+  }
+
+  // Shows & Media tab full list
+  const list = document.getElementById("showsList");
+  if (!shows.length) {
+    list.innerHTML = `<div class="muted">No shows yet. Upload an xLights .fseq below, then click <strong>+ New Show</strong>.</div>`;
+    return;
+  }
+  list.innerHTML = shows
+    .map((s) => {
+      const mBadge = s.media_file
+        ? `<span class="badge ${s.media_type === "video" ? "badge-video" : "badge-ok"}">${s.media_type === "video" ? "HDMI Video" : "Audio"}: ${esc(s.media_file)}</span>`
+        : `<span class="badge">Lights Only</span>`;
+      return `
+        <div class="list-item">
+          <div>
+            <strong>${esc(s.name)}</strong>
+            <div class="muted" style="margin-top:3px;">${esc(s.fseq_file)} ${mBadge}</div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" onclick="playShow('${s.id}', false)">&#9654; Play</button>
+            <button class="btn btn-sm" onclick="playShow('${s.id}', true)">&#128257; Loop</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteShow('${s.id}')">Delete</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+window.playShow = async function (showId, loop) {
+  try {
+    await api("/api/playback/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ show_id: showId, loop }),
+    });
+    toast(loop ? "Show looping" : "Show started");
+    pollStatus();
+  } catch (e) {
+    toast("Start failed: " + e.message);
+  }
+};
+
+window.deleteShow = async function (showId) {
+  await api(`/api/shows/${showId}`, { method: "DELETE" });
+  await loadConfig();
+  toast("Show deleted");
+};
+
+document.getElementById("btnNewShow").addEventListener("click", async () => {
+  await loadFiles();
+  document.getElementById("showId").value = "";
+  document.getElementById("showName").value = "";
+  document.getElementById("showAvOffset").value = "0";
+
+  const fSel = document.getElementById("showFseqSelect");
+  fSel.innerHTML = filesCache.fseq.length
+    ? filesCache.fseq.map((f) => `<option value="${esc(f.filename)}">${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`).join("")
+    : `<option value="">-- Upload a .fseq file first --</option>`;
+
+  const mSel = document.getElementById("showMediaSelect");
+  mSel.innerHTML =
+    `<option value="">None (Lights only)</option>` +
+    filesCache.media.map((m) => `<option value="${esc(m.filename)}">[${m.media_type.toUpperCase()}] ${esc(m.filename)}</option>`).join("");
+
+  document.getElementById("showModal").classList.remove("hidden");
+});
+
+document.getElementById("showForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fseq = document.getElementById("showFseqSelect").value;
+  if (!fseq) return toast("Upload a .fseq file first");
+  const media = document.getElementById("showMediaSelect").value || null;
+  const mediaMeta = filesCache.media.find((m) => m.filename === media);
+
+  await api("/api/shows", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: document.getElementById("showId").value || "",
+      name: document.getElementById("showName").value.trim(),
+      fseq_file: fseq,
+      media_file: media,
+      media_type: mediaMeta ? mediaMeta.media_type : "none",
+      av_offset_ms: +document.getElementById("showAvOffset").value || 0,
+    }),
+  });
+  closeModal("showModal");
+  await loadConfig();
+  toast("Show saved");
+});
+
 async function loadFiles() {
   filesCache = await api("/api/files");
   const fl = document.getElementById("fseqList");
@@ -1000,10 +1111,10 @@ async function loadFiles() {
           (f) => `
           <div class="list-item">
             <div>
-              <strong>${f.filename}</strong>
-              <div class="muted">${f.error ? f.error : `v${f.version} · ${f.duration_sec}s @ ${f.fps} FPS · ${f.channels} ch · ${f.compression} · ${fmtBytes(f.size_bytes)}`}</div>
+              <strong>${esc(f.filename)}</strong>
+              <div class="muted">${f.error ? esc(f.error) : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`}</div>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteFile('fseq', '${f.filename}')">Delete</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteFile('fseq', '${esc(f.filename)}')">Delete</button>
           </div>`
         )
         .join("")
@@ -1016,10 +1127,10 @@ async function loadFiles() {
           (m) => `
           <div class="list-item">
             <div>
-              <strong>${m.filename}</strong>
+              <strong>${esc(m.filename)}</strong>
               <div class="muted"><span class="badge ${m.media_type === "video" ? "badge-video" : "badge-ok"}">${m.media_type.toUpperCase()}</span> ${fmtBytes(m.size_bytes)}</div>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteFile('media', '${m.filename}')">Delete</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteFile('media', '${esc(m.filename)}')">Delete</button>
           </div>`
         )
         .join("")
@@ -1059,7 +1170,7 @@ document.getElementById("uploadMediaInput").addEventListener("change", (e) => ha
   await pollStatus();
   setInterval(pollStatus, 1000);
   setInterval(() => {
-    if (document.getElementById("tab-controllers").classList.contains("active")) {
+    if (document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
     }
   }, 3000);

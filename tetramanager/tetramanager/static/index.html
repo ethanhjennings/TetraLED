@@ -18,189 +18,148 @@
 
     <div class="master-controls">
       <label class="bri-control">
-        <span>Brightness <strong id="globalBriVal">200</strong></span>
-        <input id="globalBriSlider" type="range" min="0" max="255" value="200" />
+        <span>Master <strong id="globalBriPct">100%</strong></span>
+        <input id="globalBriSlider" type="range" min="0" max="255" value="255" />
       </label>
-      <button id="btnQuickStop" class="btn btn-danger">Stop Show</button>
+      <button id="btnAllOff" class="btn btn-subtle">All Off</button>
     </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="shows">Shows &amp; Ambient</button>
-    <button class="tab" data-tab="controllers">TetraNodes &amp; LED Strips</button>
-    <button class="tab" data-tab="files">Files &amp; Media</button>
+    <button class="tab active" data-tab="home">Home</button>
+    <button class="tab" data-tab="nodes">Nodes &amp; GPIOs</button>
+    <button class="tab" data-tab="shows">Shows &amp; Media</button>
+    <button class="tab" data-tab="settings">Settings</button>
   </nav>
 
   <main class="container">
-    <!-- TAB 1: SHOWS & AMBIENT -->
-    <section id="tab-shows" class="tab-panel active">
-      <div class="grid-2">
-        <!-- Now Playing / Playback Settings -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Playback &amp; Sync Engine</h2>
-            <span id="mpvBadge" class="badge">mpv: checking</span>
-          </div>
-
-          <div id="nowPlayingBox" class="now-playing">
-            <div class="np-title" id="npTitle">Idle · Warm White Shimmer</div>
-            <div class="np-sub" id="npSub">Synced timestamped DDP streaming active</div>
-            <div class="progress-wrap">
-              <input id="seekBar" type="range" min="0" max="100" step="0.1" value="0" disabled />
-              <div class="time-row">
-                <span id="timeCur">0:00</span>
-                <span id="timeDur">0:00</span>
-              </div>
-            </div>
-            <div class="btn-row">
-              <button id="btnPause" class="btn" disabled>Pause</button>
-              <button id="btnStop" class="btn btn-danger" disabled>Stop</button>
-              <span class="spacer"></span>
-              <span id="statsInline" class="muted">0 frames sent</span>
-            </div>
-          </div>
-
-          <div class="divider"></div>
-          <div class="form-grid">
-            <label>
-              <span>Lookahead Buffer (<strong id="lookaheadVal">250</strong> ms)</span>
-              <input id="lookaheadSlider" type="range" min="50" max="500" step="10" value="250" />
-            </label>
-            <label>
-              <span>A/V Sync Offset (<strong id="avOffsetVal">0</strong> ms)</span>
-              <input id="avOffsetSlider" type="range" min="-500" max="500" step="5" value="0" />
-            </label>
-            <label>
-              <span>Audio/HDMI Volume (<strong id="volumeVal">85</strong>%)</span>
-              <input id="volumeSlider" type="range" min="0" max="100" value="85" />
-            </label>
-            <label>
-              <span>Gamma (<strong id="gammaVal">2.2</strong>)</span>
-              <input id="gammaSlider" type="range" min="1.0" max="2.8" step="0.1" value="2.2" />
-            </label>
-            <label>
-              <span>HDMI Video Output (mpv)</span>
-              <select id="hdmiVoSelect">
-                <option value="auto">Auto (DRM on Pi Lite / GPU on Desktop)</option>
-                <option value="drm">DRM/KMS Direct HDMI (Pi Lite Headless)</option>
-                <option value="gpu">GPU (Desktop / X11 / Wayland)</option>
-              </select>
-            </label>
-          </div>
-        </div>
-
-        <!-- Default Warm White Shimmer & Idle Effect -->
-        <div class="card">
-          <div class="card-head">
-            <h2>Default Ambient Effect</h2>
-            <span class="badge badge-warm">When Idle</span>
-          </div>
-
-          <div class="mode-pills" id="idleModePills">
-            <button class="pill active" data-mode="warm_white_shimmer">Warm White Shimmer</button>
-            <button class="pill" data-mode="chase_strobe">Chase + Strobe Test</button>
-            <button class="pill" data-mode="fast_chase">Fast Chase</button>
-            <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
-            <button class="pill" data-mode="solid">Solid Color</button>
-            <button class="pill" data-mode="rainbow">Rainbow Test</button>
-            <button class="pill" data-mode="off">Off</button>
-          </div>
-
-          <div id="testEffectControls" class="form-grid" style="margin-top:14px; display:none;">
-            <p class="muted">
-              Synchronized latency test streamed from TetraManager over timestamped DDP. Watch two TetraNodes side-by-side (or record slow-mo video) to verify sub-frame sync.
-            </p>
-            <label>
-              <span>Test Speed (<strong id="testSpeedVal">1.00x</strong>)</span>
-              <input id="testSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
-            </label>
-            <label>
-              <span>Stream Framerate (<strong id="ambientFpsVal">40</strong> Hz)</span>
-              <input id="ambientFpsSlider" type="range" min="20" max="200" step="5" value="40" />
-            </label>
-          </div>
-
-          <div id="warmWhiteControls" class="form-grid" style="margin-top:14px;">
-            <label>
-              <span>Warm White Level (<strong id="wwBriVal">180</strong>)</span>
-              <input id="wwBriSlider" type="range" min="0" max="255" value="180" />
-            </label>
-            <label>
-              <span>Warmth · 2700K &rarr; 2200K (<strong id="wwWarmthVal">55%</strong>)</span>
-              <input id="wwWarmthSlider" type="range" min="0" max="100" value="55" />
-            </label>
-            <label>
-              <span>Light Shimmer Depth (<strong id="wwShimmerVal">22%</strong>)</span>
-              <input id="wwShimmerSlider" type="range" min="0" max="75" value="22" />
-            </label>
-            <label>
-              <span>Shimmer Speed (<strong id="wwSpeedVal">0.85x</strong>)</span>
-              <input id="wwSpeedSlider" type="range" min="10" max="250" value="85" />
-            </label>
-          </div>
-
-          <div id="solidControls" class="form-grid" style="margin-top:14px; display:none;">
-            <label>
-              <span>Solid Color</span>
-              <input id="solidColorPicker" type="color" value="#ffbe64" />
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- Main Tab: Individual Strips across all TetraNodes -->
-      <div class="card" style="margin-top:18px;">
-        <div class="card-head">
+    <!-- ==================== TAB 1: HOME (CLEAN STRIP CONTROLS) ==================== -->
+    <section id="tab-home" class="tab-panel active">
+      <!-- Active Show Banner (hidden when idle) -->
+      <div id="nowPlayingCard" class="card now-playing-banner hidden">
+        <div class="np-top">
           <div>
-            <h2>Strips</h2>
-            <p class="muted">Individual strips across your TetraNodes. Nodes without custom strips default to one full-node strip; uncovered pixels on split nodes stay black.</p>
-          </div>
-        </div>
-        <div id="mainStripsPanel" class="main-strips-grid"></div>
-      </div>
-
-      <!-- Shows Library -->
-      <div class="card" style="margin-top:18px;">
-        <div class="card-head">
-          <h2>xLights Shows</h2>
-          <button id="btnNewShow" class="btn btn-primary">+ New Show</button>
-        </div>
-        <div id="showsList" class="shows-list"></div>
-      </div>
-    </section>
-
-    <!-- TAB 2: CONTROLLERS & LED STRIPS -->
-    <section id="tab-controllers" class="tab-panel">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>TetraNode Controllers</h2>
-            <p class="muted">Auto-discovered over Wi-Fi (UDP 4050). Default pin is GPIO 16 (DATA1); add multiple strips per TetraNode.</p>
+            <div class="np-title" id="npTitle">Show</div>
+            <div class="muted" id="npSub"></div>
           </div>
           <div class="btn-row">
-            <label class="btn">
-              OTA Update All Online (.bin)
-              <input id="otaAllInput" type="file" accept=".bin" hidden />
-            </label>
-            <label class="btn">
-              Import xlights_networks.xml
-              <input id="importXmlInput" type="file" accept=".xml" hidden />
-            </label>
-            <button id="btnAddController" class="btn btn-primary">+ Add Controller</button>
+            <button id="btnPause" class="btn btn-sm">Pause</button>
+            <button id="btnStop" class="btn btn-danger btn-sm">Stop</button>
           </div>
-          <input id="otaSingleInput" type="file" accept=".bin" hidden />
         </div>
-        <div id="controllersGrid" class="controllers-grid"></div>
+        <div class="progress-wrap">
+          <input id="seekBar" type="range" min="0" max="100" step="0.1" value="0" />
+          <div class="time-row">
+            <span id="timeCur">0:00</span>
+            <span id="timeDur">0:00</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compact Mode Bar -->
+      <div class="card mode-bar-card">
+        <div class="mode-pills" id="idleModePills">
+          <button class="pill active" data-mode="warm_white_shimmer">Warm White</button>
+          <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
+          <button class="pill" data-mode="fast_chase">Fast Chase</button>
+          <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
+          <button class="pill" data-mode="solid">Solid</button>
+          <button class="pill" data-mode="rainbow">Rainbow</button>
+          <button class="pill" data-mode="off">Off</button>
+        </div>
+
+        <div id="warmWhiteControls" class="inline-sliders">
+          <label>
+            <span>Warmth <strong id="wwWarmthVal">55%</strong></span>
+            <input id="wwWarmthSlider" type="range" min="0" max="100" value="55" />
+          </label>
+          <label>
+            <span>Shimmer <strong id="wwShimmerVal">22%</strong></span>
+            <input id="wwShimmerSlider" type="range" min="0" max="75" value="22" />
+          </label>
+          <label>
+            <span>Speed <strong id="wwSpeedVal">0.85x</strong></span>
+            <input id="wwSpeedSlider" type="range" min="10" max="250" value="85" />
+          </label>
+        </div>
+
+        <div id="testEffectControls" class="inline-sliders hidden">
+          <label>
+            <span>Speed <strong id="testSpeedVal">1.00x</strong></span>
+            <input id="testSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
+          </label>
+          <label>
+            <span>Framerate <strong id="ambientFpsVal">40</strong> Hz</span>
+            <input id="ambientFpsSlider" type="range" min="20" max="200" step="5" value="40" />
+          </label>
+        </div>
+
+        <div id="solidControls" class="inline-sliders hidden">
+          <label class="color-inline">
+            <span>Color</span>
+            <input id="solidColorPicker" type="color" value="#ffbe64" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Clean Strips Grid (Minimal Info, Direct Controls) -->
+      <div class="section-head">
+        <h2>Strips</h2>
+        <div class="btn-row">
+          <button id="btnAllStripsOn" class="btn btn-sm">All On</button>
+          <button id="btnAllStripsOff" class="btn btn-sm">All Off</button>
+        </div>
+      </div>
+      <div id="homeStripsGrid" class="strips-home-grid"></div>
+
+      <!-- Quick Shows (only shown if shows exist) -->
+      <div id="homeShowsSection" class="hidden" style="margin-top:22px;">
+        <div class="section-head">
+          <h2>Shows</h2>
+        </div>
+        <div id="homeShowsList" class="quick-shows-grid"></div>
       </div>
     </section>
 
-    <!-- TAB 3: FILES & MEDIA -->
-    <section id="tab-files" class="tab-panel">
-      <div class="grid-2">
+    <!-- ==================== TAB 2: NODES -> GPIOs -> STRIPS ==================== -->
+    <section id="tab-nodes" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>Nodes, GPIOs &amp; Strips</h2>
+          <p class="muted">Configure each ESP32 TetraNode, its physical GPIO outputs, and optional logical strips within each GPIO.</p>
+        </div>
+        <div class="btn-row">
+          <label class="btn btn-sm">
+            Fleet OTA (.bin)
+            <input id="otaAllInput" type="file" accept=".bin" hidden />
+          </label>
+          <label class="btn btn-sm">
+            Import xLights XML
+            <input id="importXmlInput" type="file" accept=".xml" hidden />
+          </label>
+          <button id="btnAddController" class="btn btn-primary btn-sm">+ Add Node</button>
+        </div>
+        <input id="otaSingleInput" type="file" accept=".bin" hidden />
+      </div>
+
+      <div id="nodesTree" class="nodes-tree"></div>
+    </section>
+
+    <!-- ==================== TAB 3: SHOWS & MEDIA ==================== -->
+    <section id="tab-shows" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>xLights Shows</h2>
+          <button id="btnNewShow" class="btn btn-primary btn-sm">+ New Show</button>
+        </div>
+        <div id="showsList" class="file-list"></div>
+      </div>
+
+      <div class="grid-2" style="margin-top:16px;">
         <div class="card">
           <div class="card-head">
-            <h2>xLights Sequences (.fseq)</h2>
-            <label class="btn btn-primary">
+            <h2>Sequences (.fseq)</h2>
+            <label class="btn btn-primary btn-sm">
               Upload .fseq
               <input id="uploadFseqInput" type="file" accept=".fseq" hidden />
             </label>
@@ -210,65 +169,123 @@
 
         <div class="card">
           <div class="card-head">
-            <h2>Audio &amp; HDMI Music Videos</h2>
-            <label class="btn btn-primary">
-              Upload Audio / Video
+            <h2>Audio &amp; HDMI Video</h2>
+            <label class="btn btn-primary btn-sm">
+              Upload Media
               <input id="uploadMediaInput" type="file" accept=".mp3,.wav,.ogg,.flac,.m4a,.mp4,.mkv,.mov,.webm" hidden />
             </label>
           </div>
-          <p class="muted" style="margin-bottom:10px;">
-            Upload MP3/WAV/OGG for audio-only shows, or MP4/MKV/MOV for fullscreen HDMI music video playback synced to the LEDs.
-          </p>
           <div id="mediaList" class="file-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: SETTINGS ==================== -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2>Streaming &amp; Color</h2>
+            <span id="statsInline" class="muted">0 frames</span>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Lookahead Jitter Buffer (<strong id="lookaheadVal">250</strong> ms)</span>
+              <input id="lookaheadSlider" type="range" min="50" max="500" step="10" value="250" />
+            </label>
+            <label>
+              <span>Gamma Correction (<strong id="gammaVal">2.2</strong>)</span>
+              <input id="gammaSlider" type="range" min="1.0" max="2.8" step="0.1" value="2.2" />
+            </label>
+            <label>
+              <span>Warm White Base Level (<strong id="wwBriVal">255</strong>)</span>
+              <input id="wwBriSlider" type="range" min="0" max="255" value="255" />
+            </label>
+            <label>
+              <span>Default Ambient Framerate (<strong id="settingsFpsVal">40</strong> Hz)</span>
+              <input id="settingsFpsSlider" type="range" min="20" max="200" step="5" value="40" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Audio &amp; HDMI Video (mpv)</h2>
+            <span id="mpvBadge" class="badge">mpv: checking</span>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>A/V Sync Offset (<strong id="avOffsetVal">0</strong> ms)</span>
+              <input id="avOffsetSlider" type="range" min="-500" max="500" step="5" value="0" />
+            </label>
+            <label>
+              <span>Audio / HDMI Volume (<strong id="volumeVal">85</strong>%)</span>
+              <input id="volumeSlider" type="range" min="0" max="100" value="85" />
+            </label>
+            <label>
+              <span>HDMI Video Output</span>
+              <select id="hdmiVoSelect">
+                <option value="auto">Auto (DRM on Pi Lite / GPU on Desktop)</option>
+                <option value="drm">DRM/KMS Direct HDMI (Headless Pi)</option>
+                <option value="gpu">GPU (Desktop / X11 / Wayland)</option>
+              </select>
+            </label>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- MODAL: WLED-STYLE CONTROLLER & MULTI-STRIP EDITOR -->
+  <!-- ==================== MODAL: NODE -> GPIO -> STRIPS EDITOR ==================== -->
   <div id="controllerModal" class="modal hidden">
     <div class="modal-card modal-lg">
       <div class="card-head">
-        <h2 id="ctrlModalTitle">Edit Controller &amp; LED Strips</h2>
+        <h2 id="ctrlModalTitle">Configure Node</h2>
         <button class="btn-icon" onclick="closeModal('controllerModal')">&times;</button>
       </div>
       <form id="controllerForm">
         <input type="hidden" id="ctrlId" />
-        <div class="form-grid-3">
-          <label>
-            <span>Name</span>
-            <input id="ctrlName" required placeholder="TetraNode-Roofline" />
-          </label>
-          <label>
-            <span>IP Address</span>
-            <input id="ctrlIp" required placeholder="192.168.1.50" />
-          </label>
-          <label>
-            <span>xLights Start Channel (1-based)</span>
-            <input id="ctrlStartCh" type="number" min="1" value="1" required />
-          </label>
-          <label>
-            <span>Controller Max Brightness (0-255)</span>
-            <input id="ctrlMaxBri" type="number" min="0" max="255" value="255" />
-          </label>
-          <label>
-            <span>Clock Sync Interval (sec)</span>
-            <input id="ctrlSyncInt" type="number" min="5" max="600" value="60" />
-          </label>
-          <label class="checkbox-label">
-            <input id="ctrlEnabled" type="checkbox" checked />
-            <span>Controller Enabled</span>
-          </label>
+
+        <div class="editor-section">
+          <div class="editor-section-label">1 · Node (ESP32)</div>
+          <div class="form-grid-3">
+            <label>
+              <span>Node Name</span>
+              <input id="ctrlName" required placeholder="Tree" />
+            </label>
+            <label>
+              <span>IP Address</span>
+              <input id="ctrlIp" required placeholder="192.168.0.24" />
+            </label>
+            <label>
+              <span>xLights Start Channel</span>
+              <input id="ctrlStartCh" type="number" min="1" value="1" required />
+            </label>
+            <label>
+              <span>Max Brightness Cap (0–255)</span>
+              <input id="ctrlMaxBri" type="number" min="0" max="255" value="255" />
+            </label>
+            <label>
+              <span>Clock Sync Interval (sec)</span>
+              <input id="ctrlSyncInt" type="number" min="5" max="600" value="60" />
+            </label>
+            <label class="checkbox-label">
+              <input id="ctrlEnabled" type="checkbox" checked />
+              <span>Node Enabled</span>
+            </label>
+          </div>
         </div>
 
-        <div class="card-head" style="margin-top:16px;">
-          <div>
-            <h3>Hardware GPIO Outputs &amp; Strips</h3>
-            <p class="muted">Each GPIO output defaults to one full strip. Add strips inside any GPIO output to split it into named ranges (uncovered pixels stay black).</p>
+        <div class="editor-section" style="margin-top:16px;">
+          <div class="card-head" style="margin-bottom:10px;">
+            <div>
+              <div class="editor-section-label" style="margin-bottom:2px;">2 · GPIO Outputs &amp; Strips</div>
+              <p class="muted">Each GPIO defaults to 1 strip covering all its LEDs. Add strips inside a GPIO to split it into separate ranges (uncovered pixels stay black).</p>
+            </div>
+            <button type="button" id="btnAddStrip" class="btn btn-sm">+ Add GPIO</button>
           </div>
-          <button type="button" id="btnAddStrip" class="btn">+ Add GPIO Output</button>
+          <div id="stripsEditor" class="strips-editor"></div>
         </div>
-        <div id="stripsEditor" class="strips-editor"></div>
 
         <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerModal')">Cancel</button>
@@ -278,11 +295,11 @@
     </div>
   </div>
 
-  <!-- MODAL: CREATE / EDIT SHOW -->
+  <!-- ==================== MODAL: CREATE SHOW ==================== -->
   <div id="showModal" class="modal hidden">
     <div class="modal-card">
       <div class="card-head">
-        <h2>Create Show</h2>
+        <h2>New Show</h2>
         <button class="btn-icon" onclick="closeModal('showModal')">&times;</button>
       </div>
       <form id="showForm">
