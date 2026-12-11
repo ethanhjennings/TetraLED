@@ -73,6 +73,7 @@ class HueConfigUpdate(BaseModel):
     area_id: Optional[str] = None
     area_name: Optional[str] = None
     fseq_start_channel: Optional[int] = None
+    fseq_mode: Optional[str] = None
     latency_offset_ms: Optional[int] = None
     max_fps: Optional[int] = None
     channels: Optional[List[HueChannelConfig]] = None

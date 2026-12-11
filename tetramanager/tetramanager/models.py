@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 # DDP channels per pixel expected by TetraNode for each strip protocol
@@ -241,10 +241,18 @@ class HueConfig(BaseModel):
     area_id: str = ""
     area_name: str = ""
     fseq_start_channel: int = Field(default=2601, ge=1)
+    # Matches FW1906 RGBCCT strip modes:
+    # - "rgb_auto_white": 3-ch xLights RGB -> extracts white into WW+CW (same as FW1906)
+    # - "rgb_only":       3-ch xLights RGB -> pure RGB
+    # - "native":         5-ch xLights RGBCCT (R,G,B,WW,CW) -> direct Warm/Cool White + RGB
+    fseq_mode: Literal["rgb_auto_white", "rgb_only", "native"] = "rgb_auto_white"
     # Pre-fire lead time in ms so Hue bulbs land in sync with ESP32 lookahead frames
     latency_offset_ms: int = Field(default=40, ge=0, le=300)
-    max_fps: int = Field(default=40, ge=5, le=50)
+    max_fps: int = Field(default=40, ge=5, le=60)
     channels: List[HueChannelConfig] = Field(default_factory=list)
+
+    def fseq_channels_per_bulb(self) -> int:
+        return 5 if self.fseq_mode == "native" else 3
 
 
 class AppConfig(BaseModel):

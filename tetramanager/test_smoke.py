@@ -23,7 +23,11 @@ from tetramanager.effects import (
 )
 from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
-from tetramanager.hue_streamer import build_huestream_v2_packet
+from tetramanager.hue_streamer import (
+    build_huestream_v2_packet,
+    build_huestream_v2_xy_packet,
+    rgbcct_to_hue_xy_bri,
+)
 from tetramanager.models import ControllerConfig, StripConfig, StripZone, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
 
@@ -171,6 +175,26 @@ def test_huestream_v2_packet() -> None:
     # Channel 0: id=0, R=0xFFFF, G=128*257=0x8080, B=0x0000
     assert struct.unpack("!BHHH", pkt[52:59]) == (0, 65535, 128 * 257, 0)
     assert struct.unpack("!BHHH", pkt[59:66]) == (1, 0, 65535, 64 * 257)
+
+    # RGBCCT -> CIE xy + Brightness packet (color space 0x01)
+    x_ww, y_ww, bri_ww = rgbcct_to_hue_xy_bri(0, 0, 0, 255, 0)
+    x_cw, y_cw, bri_cw = rgbcct_to_hue_xy_bri(0, 0, 0, 0, 255)
+    x_mix, y_mix, bri_mix = rgbcct_to_hue_xy_bri(0, 0, 0, 128, 128)
+    assert abs(x_ww - 0.4596) < 0.002 and abs(y_ww - 0.4105) < 0.002 and bri_ww == 1.0
+    assert abs(x_cw - 0.3127) < 0.002 and abs(y_cw - 0.3290) < 0.002 and bri_cw == 1.0
+    assert x_cw < x_mix < x_ww and y_cw < y_mix < y_ww and bri_mix == 1.0
+
+    pkt_xy = build_huestream_v2_xy_packet(
+        area,
+        [(0, 0, 0, 0, 255, 0), (1, 0, 0, 0, 0, 255), (2, 0, 0, 0, 0, 0)],
+        seq=12,
+    )
+    assert len(pkt_xy) == 16 + 36 + 3 * 7
+    assert pkt_xy[14] == 1  # CIE xy + Brightness color space
+    ch0_id, ch0_x, ch0_y, ch0_bri = struct.unpack("!BHHH", pkt_xy[52:59])
+    ch2_id, _, _, ch2_bri = struct.unpack("!BHHH", pkt_xy[66:73])
+    assert ch0_id == 0 and ch0_bri == 65535 and ch0_x > 29000
+    assert ch2_id == 2 and ch2_bri == 0
 
 
 def test_xlights_networks_xml() -> None:

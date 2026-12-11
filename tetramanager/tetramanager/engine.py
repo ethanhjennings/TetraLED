@@ -709,12 +709,14 @@ class ShowEngine:
         gamma: float,
     ) -> None:
         n = len(hue_cfg.channels)
+        # Render Hue bulbs as a virtual 5-channel FW1906 RGBCCT strip so Warm White,
+        # Solid, and Chase effects use the exact same WW/CW interpolation as FW1906 strips!
         vctrl = ControllerConfig(
             id="hue-virtual",
             name="Hue",
             ip="127.0.0.1",
             fseq_start_channel=hue_cfg.fseq_start_channel,
-            strips=[StripConfig(pin=16, count=n, strip_type="ws281x", color_order="RGB", start_channel=0)],
+            strips=[StripConfig(pin=16, count=n, strip_type="fw1906", color_order="RGB", start_channel=0)],
         )
         if idle_mode == "warm_white_shimmer":
             raw = self.shimmer_effect.render_controller(vctrl, t_sec, warm_white, gamma)
@@ -729,20 +731,22 @@ class ShowEngine:
         elif idle_mode == "rainbow":
             raw = render_rainbow_controller(vctrl, t_sec)
         else:
-            raw = bytes(n * 3)
+            raw = bytes(n * 5)
 
         lut = build_brightness_gamma_lut(global_brightness, gamma)
         scaled = raw.translate(lut)
-        out: List[Tuple[int, int, int, int]] = []
+        out: List[Tuple[int, int, int, int, int, int]] = []
         for idx, ch in enumerate(hue_cfg.channels):
             if not ch.power or ch.brightness <= 0:
-                out.append((ch.channel_id, 0, 0, 0))
+                out.append((ch.channel_id, 0, 0, 0, 0, 0))
             else:
-                off = idx * 3
-                r = (scaled[off] * ch.brightness) // 255
-                g = (scaled[off + 1] * ch.brightness) // 255
-                b = (scaled[off + 2] * ch.brightness) // 255
-                out.append((ch.channel_id, r, g, b))
+                off = idx * 5
+                r  = (scaled[off]     * ch.brightness) // 255
+                g  = (scaled[off + 1] * ch.brightness) // 255
+                b  = (scaled[off + 2] * ch.brightness) // 255
+                ww = (scaled[off + 3] * ch.brightness) // 255
+                cw = (scaled[off + 4] * ch.brightness) // 255
+                out.append((ch.channel_id, r, g, b, ww, cw))
         self.hue.submit_frame(target_us, out)
 
     def _submit_hue_fseq_frame(
@@ -755,20 +759,50 @@ class ShowEngine:
     ) -> None:
         lut = build_brightness_gamma_lut(global_brightness, gamma)
         raw_len = len(raw_frame)
-        out: List[Tuple[int, int, int, int]] = []
+        fseq_bpp = hue_cfg.fseq_channels_per_bulb()
+        auto_w = hue_cfg.fseq_mode == "rgb_auto_white"
+        native_cct = hue_cfg.fseq_mode == "native"
+        out: List[Tuple[int, int, int, int, int, int]] = []
         for idx, ch in enumerate(hue_cfg.channels):
             if not ch.power or ch.brightness <= 0:
-                out.append((ch.channel_id, 0, 0, 0))
+                out.append((ch.channel_id, 0, 0, 0, 0, 0))
                 continue
-            start_1b = ch.fseq_start_channel if ch.fseq_start_channel > 0 else (hue_cfg.fseq_start_channel + idx * 3)
+            start_1b = (
+                ch.fseq_start_channel
+                if ch.fseq_start_channel > 0
+                else (hue_cfg.fseq_start_channel + idx * fseq_bpp)
+            )
             off = max(0, start_1b - 1)
-            if off + 2 < raw_len:
-                r = (lut[raw_frame[off]] * ch.brightness) // 255
-                g = (lut[raw_frame[off + 1]] * ch.brightness) // 255
-                b = (lut[raw_frame[off + 2]] * ch.brightness) // 255
-                out.append((ch.channel_id, r, g, b))
+            if native_cct and off + 4 < raw_len:
+                r  = (lut[raw_frame[off]]     * ch.brightness) // 255
+                g  = (lut[raw_frame[off + 1]] * ch.brightness) // 255
+                b  = (lut[raw_frame[off + 2]] * ch.brightness) // 255
+                ww = (lut[raw_frame[off + 3]] * ch.brightness) // 255
+                cw = (lut[raw_frame[off + 4]] * ch.brightness) // 255
+                out.append((ch.channel_id, r, g, b, ww, cw))
+            elif (not native_cct) and off + 2 < raw_len:
+                r0 = raw_frame[off]
+                g0 = raw_frame[off + 1]
+                b0 = raw_frame[off + 2]
+                if auto_w:
+                    # Same white extraction interpolation as FW1906 RGBCCT strips
+                    w0 = r0 if r0 < g0 else g0
+                    if b0 < w0:
+                        w0 = b0
+                    r  = (lut[r0 - w0]          * ch.brightness) // 255
+                    g  = (lut[g0 - w0]          * ch.brightness) // 255
+                    b  = (lut[b0 - w0]          * ch.brightness) // 255
+                    ww = (lut[w0]               * ch.brightness) // 255
+                    cw = (lut[int(w0 * 0.65)]   * ch.brightness) // 255
+                else:
+                    r  = (lut[r0] * ch.brightness) // 255
+                    g  = (lut[g0] * ch.brightness) // 255
+                    b  = (lut[b0] * ch.brightness) // 255
+                    ww = 0
+                    cw = 0
+                out.append((ch.channel_id, r, g, b, ww, cw))
             else:
-                out.append((ch.channel_id, 0, 0, 0))
+                out.append((ch.channel_id, 0, 0, 0, 0, 0))
         self.hue.submit_frame(target_us, out)
 
     _STRIP_LUT_CACHE: Dict[int, bytes] = {}

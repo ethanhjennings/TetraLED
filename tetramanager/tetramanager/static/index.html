@@ -181,8 +181,16 @@
               <select id="hueAreaSelect"></select>
             </label>
             <label>
-              <span>xLights Start Channel (3 ch/bulb)</span>
+              <span>xLights Start Channel</span>
               <input id="hueStartCh" type="number" min="1" value="2601" />
+            </label>
+            <label>
+              <span>xLights Channel Mode (WW/CW)</span>
+              <select id="hueFseqMode">
+                <option value="rgb_auto_white">3-ch RGB → Auto White (WW+CW)</option>
+                <option value="rgb_only">3-ch RGB Only</option>
+                <option value="native">5-ch RGBCCT Native (R,G,B,WW,CW)</option>
+              </select>
             </label>
             <label>
               <span>Pre-Fire Sync Lead (ms)</span>
@@ -190,7 +198,7 @@
             </label>
             <label>
               <span>Max Hue Stream Rate (Hz)</span>
-              <input id="hueMaxFps" type="number" min="5" max="50" value="40" />
+              <input id="hueMaxFps" type="number" min="5" max="60" value="40" />
             </label>
             <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
               <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Refresh Areas</button>

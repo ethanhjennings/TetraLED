@@ -50,6 +50,88 @@ PSK_CLIENT_CB = ctypes.CFUNCTYPE(
 )
 
 
+def rgbcct_to_hue_xy_bri(
+    r: int, g: int, b: int, ww: int = 0, cw: int = 0
+) -> Tuple[float, float, float]:
+    """Interpolate 5-channel RGBCCT (R, G, B, WW, CW) into Hue CIE 1931 xy + Brightness.
+
+    Maps Warm White (WW) to the ~2700K Planckian locus (x=0.4596, y=0.4105) and
+    Cool White (CW) to ~6500K (x=0.3127, y=0.3290) so Philips Hue Gamut C & White
+    Ambiance bulbs fire their dedicated warm/cool white LEDs cleanly, matching
+    FW1906/WS2811 RGBCCT strips across Warm White, Solid, and xLights playback.
+    """
+    rf = max(0.0, min(1.0, r / 255.0))
+    gf = max(0.0, min(1.0, g / 255.0))
+    bf = max(0.0, min(1.0, b / 255.0))
+    wwf = max(0.0, min(1.0, ww / 255.0))
+    cwf = max(0.0, min(1.0, cw / 255.0))
+
+    # Additive optical brightness (RGB + dedicated WW/CW diodes combine on RGBCCT)
+    bri = min(1.0, max(rf, gf, bf) + wwf + cwf)
+    if bri <= 1e-6:
+        return (0.3127, 0.3290, 0.0)
+
+    # sRGB D65 -> CIE 1931 XYZ
+    X = rf * 0.4124564 + gf * 0.3575761 + bf * 0.1804375
+    Y = rf * 0.2126729 + gf * 0.7151522 + bf * 0.0721750
+    Z = rf * 0.0193339 + gf * 0.1191920 + bf * 0.9503041
+
+    # Dedicated Warm White (~2700K) and Cool White (~6500K) CIE XYZ (unit luminance Y=1)
+    X += wwf * 1.1196 + cwf * 0.9505
+    Y += wwf * 1.0000 + cwf * 1.0000
+    Z += wwf * 0.3164 + cwf * 1.0891
+
+    total = X + Y + Z
+    if total <= 1e-6:
+        return (0.3127, 0.3290, 0.0)
+    x = max(0.0, min(1.0, X / total))
+    y = max(0.0, min(1.0, Y / total))
+    return (x, y, bri)
+
+
+def build_huestream_v2_xy_packet(
+    area_id: str,
+    channels: List[Tuple[int, int, int, int, int, int]],
+    seq: int = 0,
+) -> bytes:
+    """Pack a Hue Entertainment API v2 HueStream binary frame in CIE xy + Brightness mode (0x01).
+
+    Args:
+        area_id: 36-char ASCII entertainment_configuration UUID.
+        channels: list of (channel_id, r, g, b, ww, cw) 8-bit values.
+        seq: 0..255 rolling sequence number.
+    """
+    area_bytes = area_id.encode("ascii")
+    if len(area_bytes) != 36:
+        raise ValueError(f"Hue entertainment area_id must be 36 ASCII chars, got {len(area_bytes)}")
+
+    # 16-byte header: "HueStream"(9) + ver 2.0(2) + seq(1) + reserved(2) + xy_bri_mode 0x01(1) + reserved(1)
+    header = struct.pack(
+        "!9sBBBBBBB",
+        HUESTREAM_MAGIC,
+        2,
+        0,
+        seq & 0xFF,
+        0,
+        0,
+        1,  # Color space 0x01 = CIE xy + Brightness
+        0,
+    )
+    parts = [header, area_bytes]
+    pack_ch = struct.Struct("!BHHH").pack
+    for ch_id, r, g, b, ww, cw in channels[:20]:
+        x, y, bri = rgbcct_to_hue_xy_bri(r, g, b, ww, cw)
+        parts.append(
+            pack_ch(
+                ch_id & 0xFF,
+                int(round(x * 65535.0)),
+                int(round(y * 65535.0)),
+                int(round(bri * 65535.0)),
+            )
+        )
+    return b"".join(parts)
+
+
 def build_huestream_v2_packet(
     area_id: str,
     channels: List[Tuple[int, int, int, int]],
@@ -415,7 +497,7 @@ class HueEntertainmentStreamer:
     def __init__(self, get_hue_config) -> None:
         self._get_hue_config = get_hue_config
         self._lock = threading.Lock()
-        self._queue: Deque[Tuple[int, List[Tuple[int, int, int, int]]]] = collections.deque(maxlen=64)
+        self._queue: Deque[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = collections.deque(maxlen=64)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -424,7 +506,7 @@ class HueEntertainmentStreamer:
         self._active_key: Tuple[str, str, str] = ("", "", "")
         self._seq: int = 0
         self._last_enqueue_us: int = 0
-        self._last_frame_channels: List[Tuple[int, int, int, int]] = []
+        self._last_frame_channels: List[Tuple[int, int, int, int, int, int]] = []
         self._last_send_us: int = 0
 
         # Live telemetry
@@ -449,21 +531,29 @@ class HueEntertainmentStreamer:
             self._thread = None
         self._disconnect()
 
-    def submit_frame(self, target_us: int, channels: List[Tuple[int, int, int, int]]) -> None:
-        """Queue a timestamped Hue frame (downsampled cleanly to hue.max_fps)."""
+    def submit_frame(self, target_us: int, channels: List[Tuple[int, ...]]) -> None:
+        """Queue a timestamped Hue RGBCCT frame (downsampled cleanly to hue.max_fps).
+
+        Accepts either 6-tuples (channel_id, r, g, b, ww, cw) or 4-tuples (channel_id, r, g, b).
+        """
         cfg: HueConfig = self._get_hue_config()
         if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.client_key:
             return
         if not channels:
             return
 
-        min_gap_us = 1_000_000 // max(5, min(50, cfg.max_fps))
+        min_gap_us = 1_000_000 // max(5, min(60, cfg.max_fps))
         if target_us - self._last_enqueue_us < min_gap_us:
             return
         self._last_enqueue_us = target_us
 
+        norm: List[Tuple[int, int, int, int, int, int]] = [
+            (c[0], c[1], c[2], c[3], c[4], c[5]) if len(c) >= 6 else (c[0], c[1], c[2], c[3], 0, 0)
+            for c in channels
+        ]
+
         with self._lock:
-            self._queue.append((target_us, channels))
+            self._queue.append((target_us, norm))
         self._wake.set()
 
     def get_status(self) -> Dict[str, Any]:
@@ -561,7 +651,7 @@ class HueEntertainmentStreamer:
             now_us = master_clock_us()
             lead_us = max(0, min(500, cfg.latency_offset_ms)) * 1000
 
-            due_channels: Optional[List[Tuple[int, int, int, int]]] = None
+            due_channels: Optional[List[Tuple[int, int, int, int, int, int]]] = None
             wait_sec = 0.05
 
             with self._lock:
@@ -588,12 +678,14 @@ class HueEntertainmentStreamer:
                 self._wake.wait(timeout=max(0.002, wait_sec))
                 self._wake.clear()
 
-    def _send_channels(self, area_id: str, channels: List[Tuple[int, int, int, int]]) -> None:
+    def _send_channels(
+        self, area_id: str, channels: List[Tuple[int, int, int, int, int, int]]
+    ) -> None:
         if not self._dtls:
             return
         try:
             self._seq = (self._seq + 1) & 0xFF
-            pkt = build_huestream_v2_packet(area_id, channels, seq=self._seq)
+            pkt = build_huestream_v2_xy_packet(area_id, channels, seq=self._seq)
             self._dtls.send(pkt)
             self.packets_sent += 1
         except Exception as exc:

@@ -1287,6 +1287,9 @@ function renderHueCard() {
     if (!document.getElementById("hueStartCh").matches(":focus")) {
       document.getElementById("hueStartCh").value = c.fseq_start_channel || 2601;
     }
+    if (!document.getElementById("hueFseqMode").matches(":focus")) {
+      document.getElementById("hueFseqMode").value = c.fseq_mode || "rgb_auto_white";
+    }
     if (!document.getElementById("hueLatencyMs").matches(":focus")) {
       document.getElementById("hueLatencyMs").value = c.latency_offset_ms ?? 40;
     }
@@ -1306,13 +1309,14 @@ function renderHueCard() {
     }
 
     const startBase = c.fseq_start_channel || 2601;
+    const chPerBulb = c.fseq_mode === "native" ? 5 : 3;
     const chList = document.getElementById("hueChannelsList");
     const chs = c.channels || [];
     chList.innerHTML = chs.length
       ? chs
           .map((ch, idx) => {
-            const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * 3;
-            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span><span class="strip-leaf-range">Ch ${sCh}–${sCh + 2}</span></span>`;
+            const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
+            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span><span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`;
           })
           .join("")
       : `<span class="muted">Select an Entertainment Area and click Save Hue Config to load bulbs.</span>`;
@@ -1397,6 +1401,7 @@ async function saveHueConfig() {
         area_id: areaId,
         area_name: areaName,
         fseq_start_channel: +document.getElementById("hueStartCh").value || 2601,
+        fseq_mode: document.getElementById("hueFseqMode").value || "rgb_auto_white",
         latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
         max_fps: +document.getElementById("hueMaxFps").value || 40,
         channels,
