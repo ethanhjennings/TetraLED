@@ -1,5 +1,9 @@
 # TetraLED
 
+<p align="center">
+  <img src="docs/neon-tetra.webp" alt="School of Neon Tetra fish" width="360" />
+</p>
+
 **Synchronized xLights DDP LED show system** — inspired by **Neon Tetra** fish, which swim together in tight, synchronized schools and shimmer with reflected light.
 
 TetraLED eliminates Wi-Fi playback choppiness across **1–20+ ESP32 controllers** without requiring SD cards on every board:
@@ -87,3 +91,7 @@ http://<raspberry-pi-ip>:8080
 ## License
 
 MIT License — see [LICENSE](LICENSE) for details.
+
+## Attribution
+
+- Neon Tetra image (`docs/neon-tetra.webp`) sourced from [Google Images / original source](https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRZjW065JyJ7UGbCIWkoX0rrIw3RylkVJprJkPHs9ArkbV7--20VX83dgcFZOsqnmkh_cJHzZU4tcnxTX4DA31_bcCiKrEBB93TiI5Z4A&s=10).
