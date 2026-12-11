@@ -148,6 +148,17 @@
         </div>
       </div>
 
+      <!-- Main Tab: Individual Strips across all TetraNodes -->
+      <div class="card" style="margin-top:18px;">
+        <div class="card-head">
+          <div>
+            <h2>Strips</h2>
+            <p class="muted">Individual strips across your TetraNodes. Nodes without custom strips default to one full-node strip; uncovered pixels on split nodes stay black.</p>
+          </div>
+        </div>
+        <div id="mainStripsPanel" class="main-strips-grid"></div>
+      </div>
+
       <!-- Shows Library -->
       <div class="card" style="margin-top:18px;">
         <div class="card-head">
@@ -251,10 +262,20 @@
         </div>
 
         <div class="card-head" style="margin-top:16px;">
-          <h3>LED Outputs (Multi-String)</h3>
-          <button type="button" id="btnAddStrip" class="btn">+ Add LED Strip</button>
+          <h3>Hardware GPIO Outputs</h3>
+          <button type="button" id="btnAddStrip" class="btn">+ Add GPIO Output</button>
         </div>
         <div id="stripsEditor" class="strips-editor"></div>
+
+        <div class="divider"></div>
+        <div class="card-head">
+          <div>
+            <h3>Strips on This Node <span id="zonesNodeTotal" class="muted"></span></h3>
+            <p class="muted">Leave empty to default to one strip covering the entire node. If strips are added here, any pixels not covered stay black.</p>
+          </div>
+          <button type="button" id="btnAddZone" class="btn">+ Add Strip</button>
+        </div>
+        <div id="zonesEditor" class="strips-editor"></div>
 
         <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerModal')">Cancel</button>

@@ -23,7 +23,7 @@ from tetramanager.effects import (
 )
 from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
-from tetramanager.models import ControllerConfig, StripConfig, WarmWhiteConfig
+from tetramanager.models import ControllerConfig, StripConfig, StripZone, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
 
 
@@ -129,6 +129,34 @@ def test_warm_white_shimmer_and_lut() -> None:
     assert any(s_on) and not any(s_off)
     cs_flash = render_chase_strobe_controller(ctrl, 1.01, speed=1.0)
     assert cs_flash[504] == 255  # FW1906 Cool White flashes on beat
+
+    # Verify per-node strip zones: default covers entire node; explicit zones blackout uncovered pixels
+    node = ControllerConfig(
+        id="z1",
+        name="ZoneNode",
+        ip="127.0.0.1",
+        strips=[StripConfig(pin=16, count=10, strip_type="fw1906", start_channel=0)],
+    )
+    full_on = bytes([200] * 50)
+    # No zones specified => entire node stays lit
+    assert ShowEngine._apply_strip_postprocess(node, full_on) == full_on
+
+    # Zones [0, 3) and [5, 8) specified => pixels 3,4 and 8,9 MUST stay strictly black (0)
+    node.zones = [
+        StripZone(name="Left", start_led=0, stop_led=3, power=True, brightness=255),
+        StripZone(name="Right", start_led=5, stop_led=8, power=True, brightness=128),
+    ]
+    out = ShowEngine._apply_strip_postprocess(node, full_on)
+    assert list(out[0:15]) == [200] * 15      # Pixels 0..2 full
+    assert list(out[15:25]) == [0] * 10       # Pixels 3..4 uncovered => BLACK
+    assert list(out[25:40]) == [100] * 15     # Pixels 5..7 dimmed ~50%
+    assert list(out[40:50]) == [0] * 10       # Pixels 8..9 uncovered => BLACK
+
+    # Turning Left zone OFF blanks 0..2 while Right stays lit
+    node.zones[0].power = False
+    out2 = ShowEngine._apply_strip_postprocess(node, full_on)
+    assert list(out2[0:25]) == [0] * 25
+    assert list(out2[25:40]) == [100] * 15
 
 
 def test_xlights_networks_xml() -> None:

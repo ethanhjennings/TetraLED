@@ -48,6 +48,16 @@ class PowerRequest(BaseModel):
     enabled: bool
 
 
+class BrightnessRequest(BaseModel):
+    brightness: int
+
+
+class StripStatePatch(BaseModel):
+    power: Optional[bool] = None
+    brightness: Optional[int] = None
+    name: Optional[str] = None
+
+
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     engine = ShowEngine(base_dir=base_dir, http_port=http_port)
 
@@ -201,6 +211,46 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "controller": ctrl.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.patch("/api/controllers/{controller_id}/brightness")
+    async def set_controller_brightness(controller_id: str, req: BrightnessRequest):
+        try:
+            ctrl = engine.set_controller_brightness(controller_id, req.brightness)
+            return {"ok": True, "controller": ctrl.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.patch("/api/controllers/{controller_id}/zones/{zone_index}")
+    async def patch_zone_state(controller_id: str, zone_index: int, req: StripStatePatch):
+        try:
+            ctrl = engine.update_zone_state(
+                controller_id=controller_id,
+                zone_index=zone_index,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+            )
+            return {"ok": True, "controller": ctrl.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except IndexError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.patch("/api/controllers/{controller_id}/strips/{strip_index}")
+    async def patch_strip_state(controller_id: str, strip_index: int, req: StripStatePatch):
+        try:
+            ctrl = engine.update_strip_state(
+                controller_id=controller_id,
+                strip_index=strip_index,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+            )
+            return {"ok": True, "controller": ctrl.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except IndexError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/controllers/{controller_id}/{action}")
     async def controller_action(controller_id: str, action: str):

@@ -27,7 +27,10 @@ STRIP_TYPE_LABELS = {
 
 
 class StripConfig(BaseModel):
+    name: str = Field(default="")
     enabled: bool = True
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
     pin: int = Field(default=16, ge=0, le=48)
     count: int = Field(default=300, ge=0, le=2048)
     strip_type: str = Field(default="ws281x")  # ws281x, fw1906, ws2805, sk6812_rgbw, tm1814, ws2811_400k, ws2812_wwa
@@ -58,11 +61,22 @@ class StripConfig(BaseModel):
         return native
 
 
+class StripZone(BaseModel):
+    """Logical strip / pixel-range segment within a TetraNode (start inclusive, stop exclusive)."""
+    name: str = Field(default="Strip")
+    start_led: int = Field(default=0, ge=0, le=2048)
+    stop_led: int = Field(default=50, ge=1, le=2048)
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    reversed: bool = False
+
+
 class ControllerConfig(BaseModel):
     id: str  # MAC hex (12 chars) or manual ID
     name: str
     ip: str
     enabled: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)  # Used when zones is empty (default full-node strip)
     # 1-based start channel in the xLights .fseq file (matches xLights convention)
     fseq_start_channel: int = Field(default=1, ge=1)
     max_brightness: int = Field(default=255, ge=0, le=255)
@@ -70,6 +84,9 @@ class ControllerConfig(BaseModel):
     strips: List[StripConfig] = Field(
         default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
+    # Optional logical strips/zones within this node.
+    # Empty => defaults to 1 strip covering all LEDs; non-empty => uncovered pixels stay black.
+    zones: List[StripZone] = Field(default_factory=list)
 
     def total_leds(self) -> int:
         return sum(s.count for s in self.strips if s.enabled)
@@ -92,6 +109,56 @@ class ControllerConfig(BaseModel):
     def total_fseq_channels(self) -> int:
         """Total channels consumed from the xLights .fseq frame."""
         return sum(s.count * s.fseq_channels_per_led() for s in self.strips if s.enabled and s.count > 0)
+
+    def shared_pins(self) -> set[int]:
+        """Return GPIO pins that have multiple logical strips mapped onto them."""
+        counts: dict[int, int] = {}
+        for s in self.strips:
+            if s.enabled and s.count > 0:
+                counts[s.pin] = counts.get(s.pin, 0) + 1
+        return {pin for pin, c in counts.items() if c > 1}
+
+    def hardware_strips(self) -> List[dict]:
+        """Build the physical RMT strip list for TetraNode /api/config.
+
+        Multiple logical strips sharing the same GPIO pin are automatically merged
+        into a single physical RMT output on the ESP32 while TetraManager controls
+        each logical strip's power, brightness, and reversal independently.
+        """
+        grouped: dict[int, dict] = {}
+        order: List[int] = []
+        cursor = 0
+        for s in self.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            if s.pin not in grouped:
+                order.append(s.pin)
+                grouped[s.pin] = {
+                    "enabled": True,
+                    "pin": s.pin,
+                    "count": s.count,
+                    "strip_type": s.strip_type,
+                    "color_order": s.color_order,
+                    "swap_white": s.swap_white,
+                    "reversed": s.reversed,
+                    "start_channel": start,
+                    "_merged": False,
+                }
+            else:
+                # Shared GPIO pin: combine pixel counts; per-segment reversal is handled on Pi
+                grouped[s.pin]["count"] += s.count
+                grouped[s.pin]["reversed"] = False
+                grouped[s.pin]["_merged"] = True
+            cursor = start + s.count * bpp
+
+        out: List[dict] = []
+        for pin in order:
+            item = dict(grouped[pin])
+            item.pop("_merged", None)
+            out.append(item)
+        return out
 
 
 class ControllerTelemetry(BaseModel):

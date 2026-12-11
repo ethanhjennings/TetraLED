@@ -221,19 +221,7 @@ class ControllerManager:
             "name": ctrl.name,
             "sync_interval_s": ctrl.sync_interval_s,
             "max_brightness": ctrl.max_brightness,
-            "strips": [
-                {
-                    "enabled": s.enabled,
-                    "pin": s.pin,
-                    "count": s.count,
-                    "strip_type": s.strip_type,
-                    "color_order": s.color_order,
-                    "swap_white": s.swap_white,
-                    "reversed": s.reversed,
-                    "start_channel": s.start_channel,
-                }
-                for s in ctrl.strips
-            ],
+            "strips": ctrl.hardware_strips(),
         }
         async with httpx.AsyncClient(timeout=4.0) as client:
             resp = await client.post(url, json=body)

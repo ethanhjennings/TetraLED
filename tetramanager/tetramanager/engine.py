@@ -182,6 +182,63 @@ class ShowEngine:
             self.blackout_controller(saved)
         return saved
 
+    def set_controller_brightness(self, controller_id: str, brightness: int) -> ControllerConfig:
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            target.brightness = max(0, min(255, int(brightness)))
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
+
+    def update_zone_state(
+        self,
+        controller_id: str,
+        zone_index: int,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> ControllerConfig:
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            if zone_index < 0 or zone_index >= len(target.zones):
+                raise IndexError(f"Zone index {zone_index} out of range")
+            zone = target.zones[zone_index]
+            if power is not None:
+                zone.power = bool(power)
+            if brightness is not None:
+                zone.brightness = max(0, min(255, int(brightness)))
+            if name is not None:
+                zone.name = str(name).strip() or zone.name
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
+
+    def update_strip_state(
+        self,
+        controller_id: str,
+        strip_index: int,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> ControllerConfig:
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            if strip_index < 0 or strip_index >= len(target.strips):
+                raise IndexError(f"Strip index {strip_index} out of range")
+            strip = target.strips[strip_index]
+            if power is not None:
+                strip.power = bool(power)
+            if brightness is not None:
+                strip.brightness = max(0, min(255, int(brightness)))
+            if name is not None:
+                strip.name = str(name).strip()
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
+
     def blackout_controller(self, ctrl: ControllerConfig) -> None:
         """Immediately send blackout frames to one TetraNode so its LEDs turn off cleanly."""
         ch_len = ctrl.total_channels()
@@ -382,6 +439,10 @@ class ShowEngine:
                     frames.append((ctrl, bytes(ctrl.total_channels())))
 
             if frames:
+                frames = [
+                    (ctrl, self._apply_strip_postprocess(ctrl, data))
+                    for ctrl, data in frames
+                ]
                 self.streamer.send_paced_frames(
                     frames,
                     target_ms=target_ms,
@@ -542,7 +603,7 @@ class ShowEngine:
                         continue
                     mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
-                        ctrl_frames.append((ctrl, mapped))
+                        ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
 
                 self.streamer.send_paced_frames(
                     ctrl_frames,
@@ -568,6 +629,119 @@ class ShowEngine:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
+
+    _STRIP_LUT_CACHE: Dict[int, bytes] = {}
+
+    @classmethod
+    def _get_strip_bri_lut(cls, brightness: int) -> bytes:
+        b = max(0, min(255, int(brightness)))
+        lut = cls._STRIP_LUT_CACHE.get(b)
+        if lut is None:
+            lut = bytes((v * b) // 255 for v in range(256))
+            cls._STRIP_LUT_CACHE[b] = lut
+        return lut
+
+    @classmethod
+    def _build_pixel_map(cls, ctrl: ControllerConfig, total_len: int) -> List[Tuple[int, int]]:
+        """Map logical pixel index 0..total_leds-1 -> (byte_offset, bpp) in ctrl's DDP buffer."""
+        pmap: List[Tuple[int, int]] = []
+        cursor = 0
+        for s in ctrl.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            for p in range(s.count):
+                off = start + p * bpp
+                if off + bpp <= total_len:
+                    pmap.append((off, bpp))
+            cursor = start + s.count * bpp
+        return pmap
+
+    @classmethod
+    def _apply_strip_postprocess(cls, ctrl: ControllerConfig, frame_data: bytes) -> bytes:
+        """Apply per-node strip zones (keeping uncovered pixels black), plus per-strip
+        power, brightness, and shared-GPIO reversal."""
+        if not frame_data:
+            return frame_data
+
+        # 1. Hardware strip power / brightness / shared-pin reversal
+        shared = ctrl.shared_pins()
+        needs_hw = any(
+            s.enabled
+            and s.count > 0
+            and ((not s.power) or s.brightness < 255 or (s.reversed and s.pin in shared))
+            for s in ctrl.strips
+        )
+        working = frame_data
+        if needs_hw:
+            out = bytearray(frame_data)
+            total_len = len(out)
+            cursor = 0
+            for s in ctrl.strips:
+                if not s.enabled or s.count <= 0:
+                    continue
+                bpp = s.ddp_channels_per_led()
+                start = s.start_channel if s.start_channel >= 0 else cursor
+                span = s.count * bpp
+                end = min(start + span, total_len)
+
+                if start < total_len:
+                    if not s.power or s.brightness <= 0:
+                        out[start:end] = bytes(end - start)
+                    else:
+                        if s.reversed and s.pin in shared and end - start == span:
+                            seg = out[start:end]
+                            rev = bytearray(span)
+                            for p in range(s.count):
+                                src_o = (s.count - 1 - p) * bpp
+                                dst_o = p * bpp
+                                rev[dst_o : dst_o + bpp] = seg[src_o : src_o + bpp]
+                            out[start:end] = rev
+                        if s.brightness < 255:
+                            lut = cls._get_strip_bri_lut(s.brightness)
+                            out[start:end] = bytes(out[start:end]).translate(lut)
+
+                cursor = start + span
+            working = bytes(out)
+
+        # 2. Logical strip zones within this node:
+        #    - Empty zones => default single strip covering the entire node (uses ctrl.brightness)
+        #    - Non-empty zones => ONLY covered active zone pixels light up; uncovered pixels stay black!
+        if not ctrl.zones:
+            if ctrl.brightness < 255:
+                return working.translate(cls._get_strip_bri_lut(ctrl.brightness))
+            return working
+
+        total_len = len(working)
+        pmap = cls._build_pixel_map(ctrl, total_len)
+        num_leds = len(pmap)
+        masked = bytearray(total_len)  # All uncovered pixels stay strictly black (0)
+
+        for zone in ctrl.zones:
+            if not zone.power or zone.brightness <= 0:
+                continue
+            z_start = max(0, min(num_leds, zone.start_led))
+            z_stop = max(z_start, min(num_leds, zone.stop_led))
+            if z_stop <= z_start:
+                continue
+            lut = cls._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
+            z_len = z_stop - z_start
+
+            for k in range(z_len):
+                dst_px = z_start + k
+                src_px = (z_stop - 1 - k) if zone.reversed else dst_px
+                src_off, src_bpp = pmap[src_px]
+                dst_off, dst_bpp = pmap[dst_px]
+                copy_bpp = src_bpp if src_bpp < dst_bpp else dst_bpp
+                for ch in range(copy_bpp):
+                    val = working[src_off + ch]
+                    if lut is not None:
+                        val = lut[val]
+                    if val > masked[dst_off + ch]:
+                        masked[dst_off + ch] = val
+
+        return bytes(masked)
 
     @staticmethod
     def _extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:
