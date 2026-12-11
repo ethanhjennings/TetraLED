@@ -364,13 +364,13 @@ class ShowEngine:
                     )
             elif idle_mode == "fast_chase":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed)))
+                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed, gamma)))
             elif idle_mode == "sync_strobe":
                 for ctrl in controllers:
                     frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, test_speed)))
             elif idle_mode == "chase_strobe":
                 for ctrl in controllers:
-                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, test_speed)))
+                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, test_speed, gamma)))
             elif idle_mode == "solid":
                 for ctrl in controllers:
                     frames.append((ctrl, render_solid_controller(ctrl, solid_color)))

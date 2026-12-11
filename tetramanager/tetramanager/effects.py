@@ -194,13 +194,37 @@ def _set_pixel(
         buf[off + 4] = cw
 
 
-def render_fast_chase_controller(
-    controller: ControllerConfig, t_sec: float, speed: float = 1.0
-) -> bytes:
-    """High-speed sub-pixel anti-aliased comet chase synchronized across all controllers.
+_INV_GAMMA_CACHE: Dict[float, List[int]] = {}
 
-    Uses continuous floating-point pixel interpolation so motion stays silky smooth
-    at any speed or framerate without integer pixel-snapping stutter.
+
+def _get_inv_gamma_lut(gamma: float) -> List[int]:
+    """1024-step linear-light -> gamma-encoded byte LUT so ddp_streamer's gamma^2.2
+    produces constant-energy linear brightness across sub-pixel transitions."""
+    g = round(max(1.0, min(3.0, float(gamma))), 2)
+    lut = _INV_GAMMA_CACHE.get(g)
+    if lut is not None:
+        return lut
+    inv_g = 1.0 / g
+    lut = [min(255, int(round(((i / 1023.0) ** inv_g) * 255.0))) for i in range(1024)]
+    _INV_GAMMA_CACHE[g] = lut
+    return lut
+
+
+def _encode_linear(val: float, lut: List[int]) -> int:
+    if val <= 0.0:
+        return 0
+    if val >= 1.0:
+        return 255
+    return lut[int(val * 1023.0 + 0.5)]
+
+
+def render_fast_chase_controller(
+    controller: ControllerConfig, t_sec: float, speed: float = 1.0, gamma: float = 2.2
+) -> bytes:
+    """Silky linear-light Gaussian sub-pixel comet chase synchronized across all controllers.
+
+    Computes all sub-pixel blending in linear optical power and pre-encodes with
+    1/gamma so brightness never pulses as the comet crosses individual LEDs.
     """
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -208,9 +232,11 @@ def render_fast_chase_controller(
 
     buf = bytearray(total_ch)
     spd = max(0.25, min(3.0, float(speed)))
-    # Smooth speed: 80 LEDs/sec at 1.0x (up to 240 LEDs/sec at 3.0x)
-    pixels_per_sec = 80.0 * spd
-    tail_len = 10.0
+    pixels_per_sec = 72.0 * spd
+    front_width = 2.6   # Smooth Gaussian ramp ahead of comet peak
+    tail_len = 14.0     # Long silky exponential tail
+    lut = _get_inv_gamma_lut(gamma)
+    exp = math.exp
 
     cursor = 0
     for strip in controller.strips:
@@ -228,84 +254,73 @@ def render_fast_chase_controller(
             if off + bpp > total_ch:
                 break
 
-            r_acc = 0.0
-            g_acc = 0.0
-            b_acc = 0.0
-            ww_acc = 0.0
-            cw_acc = 0.0
+            r_lin = 0.0
+            g_lin = 0.0
+            b_lin = 0.0
+            ww_lin = 0.0
+            cw_lin = 0.0
 
             for c in range(comet_count):
                 head = (head_base + (c * n / comet_count)) % n
-                # Signed wrapped distance behind the floating-point comet head
-                # dist in (-1.0, 0.0]: sub-pixel leading edge fading IN ahead of head
-                # dist in [0.0, tail_len): trailing tail fading OUT behind head
+                # Signed wrapped distance behind comet peak:
+                # dist in (-front_width, 0]: Gaussian leading edge ahead of peak
+                # dist in (0, tail_len): smooth exponential tail behind peak
                 dist = (head - px) % n
-                if dist > n - 1.0:
-                    dist -= n  # Range (-1.0, 0.0]
+                if dist > n - front_width:
+                    dist -= n
 
-                if -1.0 < dist <= 0.0:
-                    # Sub-pixel leading edge anti-aliasing (smoothly ramps 0 -> 1)
-                    alpha = 1.0 + dist
+                if -front_width < dist <= 0.0:
+                    # Smooth Gaussian leading ramp (constant energy across pixels)
+                    alpha = exp(-0.5 * (dist / 0.95) ** 2)
                     if bpp >= 5:
-                        r_acc += 100.0 * alpha
-                        g_acc += 200.0 * alpha
-                        b_acc += 255.0 * alpha
-                        ww_acc += 180.0 * alpha
-                        cw_acc += 255.0 * alpha
+                        r_lin += 0.25 * alpha
+                        g_lin += 0.65 * alpha
+                        b_lin += 1.00 * alpha
+                        ww_lin += 0.55 * alpha
+                        cw_lin += 1.00 * alpha
                     elif bpp == 4:
-                        r_acc += 100.0 * alpha
-                        g_acc += 200.0 * alpha
-                        b_acc += 255.0 * alpha
-                        ww_acc += 255.0 * alpha
+                        r_lin += 0.25 * alpha
+                        g_lin += 0.65 * alpha
+                        b_lin += 1.00 * alpha
+                        ww_lin += 1.00 * alpha
                     else:
-                        r_acc += 255.0 * alpha
-                        g_acc += 255.0 * alpha
-                        b_acc += 255.0 * alpha
+                        r_lin += 1.00 * alpha
+                        g_lin += 1.00 * alpha
+                        b_lin += 1.00 * alpha
                 elif 0.0 < dist < tail_len:
-                    # Smooth continuous color gradient: white core -> electric cyan -> coral-red tail
-                    if dist < 1.2:
-                        u = dist / 1.2
-                        core = 1.0 - u
-                        if bpp >= 5:
-                            r_acc += 100.0 * core
-                            g_acc += 200.0 * core + 235.0 * u
-                            b_acc += 255.0
-                            ww_acc += 180.0 * core
-                            cw_acc += 255.0 * core
-                        elif bpp == 4:
-                            r_acc += 100.0 * core
-                            g_acc += 200.0 * core + 235.0 * u
-                            b_acc += 255.0
-                            ww_acc += 255.0 * core
-                        else:
-                            r_acc += 255.0 * core
-                            g_acc += 255.0 * core + 235.0 * u
-                            b_acc += 255.0
-                    elif dist < 4.5:
-                        # Electric Neon-Tetra cyan body transitioning to coral-red
-                        u = (dist - 1.2) / 3.3
-                        fade = (1.0 - 0.35 * u)
-                        r_acc += 255.0 * u * fade
-                        g_acc += 235.0 * (1.0 - u) * fade
-                        b_acc += 255.0 * (1.0 - u) * fade
-                    else:
-                        # Coral-red trailing tail smoothly fading to black
-                        u = (dist - 4.5) / (tail_len - 4.5)
-                        fade = (1.0 - u) * (1.0 - u) * 0.65
-                        r_acc += 255.0 * fade
-                        g_acc += 25.0 * fade
-                        b_acc += 35.0 * fade
+                    # Smooth exponential optical decay
+                    env = exp(-dist / 3.4)
+                    # Smooth color transition: white core -> Neon-Tetra cyan -> coral-red
+                    core = exp(-dist / 1.1)
+                    red_mix = min(1.0, max(0.0, (dist - 2.2) / 4.2))
+                    cyan_mix = max(0.0, (1.0 - core) * (1.0 - red_mix))
 
-            if r_acc > 0.5 or g_acc > 0.5 or b_acc > 0.5 or ww_acc > 0.5 or cw_acc > 0.5:
+                    if bpp >= 5:
+                        r_lin += env * (0.25 * core + 1.00 * red_mix)
+                        g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+                        ww_lin += env * 0.55 * core
+                        cw_lin += env * 1.00 * core
+                    elif bpp == 4:
+                        r_lin += env * (0.25 * core + 1.00 * red_mix)
+                        g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+                        ww_lin += env * 1.00 * core
+                    else:
+                        r_lin += env * (1.00 * core + 1.00 * red_mix)
+                        g_lin += env * (1.00 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+
+            if r_lin > 0.0005 or g_lin > 0.0005 or b_lin > 0.0005 or ww_lin > 0.0005 or cw_lin > 0.0005:
                 _set_pixel(
                     buf,
                     off,
                     bpp,
-                    min(255, int(r_acc)),
-                    min(255, int(g_acc)),
-                    min(255, int(b_acc)),
-                    min(255, int(ww_acc)),
-                    min(255, int(cw_acc)),
+                    _encode_linear(r_lin, lut),
+                    _encode_linear(g_lin, lut),
+                    _encode_linear(b_lin, lut),
+                    _encode_linear(ww_lin, lut),
+                    _encode_linear(cw_lin, lut),
                 )
 
         cursor = start + n * bpp
@@ -364,14 +379,14 @@ def render_sync_strobe_controller(
 
 
 def render_chase_strobe_controller(
-    controller: ControllerConfig, t_sec: float, speed: float = 1.0
+    controller: ControllerConfig, t_sec: float, speed: float = 1.0, gamma: float = 2.2
 ) -> bytes:
-    """Combined latency test: fast comet chase + synchronized full-strip strobe every beat."""
+    """Combined latency test: silky comet chase + crisp 1-frame sync flash on every beat."""
     spd = max(0.25, min(3.0, float(speed)))
     beat_period = 1.0 / spd
     beat_phase = t_sec % beat_period
-    if beat_phase < 0.045:
-        # Sharp synchronized full-strip white flash on every exact beat boundary
+    if beat_phase < 0.028:
+        # Crisp 1-frame synchronized full-strip white flash on exact beat boundary
         total_ch = controller.total_channels()
         if total_ch <= 0:
             return b""
@@ -395,4 +410,4 @@ def render_chase_strobe_controller(
             cursor = start + strip.count * bpp
         return bytes(buf)
 
-    return render_fast_chase_controller(controller, t_sec, speed=spd)
+    return render_fast_chase_controller(controller, t_sec, speed=spd, gamma=gamma)
