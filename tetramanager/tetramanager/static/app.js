@@ -109,6 +109,12 @@ function syncControlsFromConfig() {
   document.getElementById("wwSpeedSlider").value = Math.round(ww.shimmer_speed * 100);
   document.getElementById("wwSpeedVal").textContent = ww.shimmer_speed.toFixed(2) + "x";
 
+  const tSpeed = Number(appConfig.test_speed || 1.0);
+  document.getElementById("testSpeedSlider").value = Math.round(tSpeed * 100);
+  document.getElementById("testSpeedVal").textContent = tSpeed.toFixed(2) + "x";
+  document.getElementById("ambientFpsSlider").value = ww.fps || 40;
+  document.getElementById("ambientFpsVal").textContent = ww.fps || 40;
+
   const [r, g, b] = appConfig.solid_color || [255, 190, 100];
   document.getElementById("solidColorPicker").value =
     "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
@@ -122,6 +128,8 @@ function updateIdleModeUi(mode) {
   });
   document.getElementById("warmWhiteControls").style.display =
     mode === "warm_white_shimmer" ? "grid" : "none";
+  document.getElementById("testEffectControls").style.display =
+    ["fast_chase", "sync_strobe", "chase_strobe"].includes(mode) ? "grid" : "none";
   document.getElementById("solidControls").style.display =
     mode === "solid" ? "grid" : "none";
 }
@@ -144,6 +152,8 @@ bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightne
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
 bindSlider("wwShimmerSlider", "wwShimmerVal", (v) => v + "%", (v) => ({ warm_white: { shimmer_amount: +v / 100 } }));
 bindSlider("wwSpeedSlider", "wwSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ warm_white: { shimmer_speed: +v / 100 } }));
+bindSlider("testSpeedSlider", "testSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ test_speed: +v / 100 }));
+bindSlider("ambientFpsSlider", "ambientFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }));
 
 document.getElementById("hdmiVoSelect").addEventListener("change", (e) => {
   scheduleSettingsPatch({ hdmi_video_output: e.target.value });

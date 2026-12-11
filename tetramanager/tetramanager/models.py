@@ -147,7 +147,8 @@ class AppConfig(BaseModel):
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
-    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "off" | "solid" | "rainbow"
+    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "off"
+    test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     controllers: List[ControllerConfig] = Field(default_factory=list)

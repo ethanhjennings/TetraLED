@@ -21,8 +21,11 @@ from .controller_mgr import ControllerManager
 from .ddp_streamer import DdpStreamer
 from .effects import (
     WarmWhiteShimmerEffect,
+    render_chase_strobe_controller,
+    render_fast_chase_controller,
     render_rainbow_controller,
     render_solid_controller,
+    render_sync_strobe_controller,
 )
 from .fseq import FseqReader
 from .media_player import MpvMediaPlayer, detect_media_type
@@ -306,6 +309,15 @@ class ShowEngine:
                     frames.append(
                         (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, cfg.warm_white))
                     )
+            elif cfg.idle_mode == "fast_chase":
+                for ctrl in controllers:
+                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, cfg.test_speed)))
+            elif cfg.idle_mode == "sync_strobe":
+                for ctrl in controllers:
+                    frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, cfg.test_speed)))
+            elif cfg.idle_mode == "chase_strobe":
+                for ctrl in controllers:
+                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, cfg.test_speed)))
             elif cfg.idle_mode == "solid":
                 for ctrl in controllers:
                     frames.append((ctrl, render_solid_controller(ctrl, cfg.solid_color)))

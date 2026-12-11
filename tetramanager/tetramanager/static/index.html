@@ -98,9 +98,26 @@
 
           <div class="mode-pills" id="idleModePills">
             <button class="pill active" data-mode="warm_white_shimmer">Warm White Shimmer</button>
+            <button class="pill" data-mode="chase_strobe">Chase + Strobe Test</button>
+            <button class="pill" data-mode="fast_chase">Fast Chase</button>
+            <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
             <button class="pill" data-mode="solid">Solid Color</button>
             <button class="pill" data-mode="rainbow">Rainbow Test</button>
             <button class="pill" data-mode="off">Off</button>
+          </div>
+
+          <div id="testEffectControls" class="form-grid" style="margin-top:14px; display:none;">
+            <p class="muted">
+              Synchronized latency test streamed from TetraManager over timestamped DDP. Watch two TetraNodes side-by-side (or record slow-mo video) to verify sub-frame sync.
+            </p>
+            <label>
+              <span>Test Speed (<strong id="testSpeedVal">1.00x</strong>)</span>
+              <input id="testSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
+            </label>
+            <label>
+              <span>Stream Framerate (<strong id="ambientFpsVal">40</strong> FPS)</span>
+              <input id="ambientFpsSlider" type="range" min="20" max="60" step="5" value="40" />
+            </label>
           </div>
 
           <div id="warmWhiteControls" class="form-grid" style="margin-top:14px;">

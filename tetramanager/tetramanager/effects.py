@@ -180,3 +180,158 @@ def render_rainbow_controller(controller: ControllerConfig, t_sec: float) -> byt
                 buf[off + 4] = 0
         cursor = start + strip.count * bpp
     return bytes(buf)
+
+
+def _set_pixel(
+    buf: bytearray, off: int, bpp: int, r: int, g: int, b: int, ww: int = 0, cw: int = 0
+) -> None:
+    buf[off] = r
+    buf[off + 1] = g
+    buf[off + 2] = b
+    if bpp >= 4:
+        buf[off + 3] = ww
+    if bpp >= 5:
+        buf[off + 4] = cw
+
+
+def render_fast_chase_controller(
+    controller: ControllerConfig, t_sec: float, speed: float = 1.0
+) -> bytes:
+    """High-speed razor-sharp comet chase synchronized across all controllers.
+
+    Makes frame drops, stutter, or inter-controller clock drift immediately obvious.
+    """
+    total_ch = controller.total_channels()
+    if total_ch <= 0:
+        return b""
+
+    buf = bytearray(total_ch)
+    spd = max(0.25, min(3.0, float(speed)))
+    # Fast neon-tetra comet: 120 LEDs/sec at 1.0x (3 LEDs/frame at 40 FPS)
+    pixels_per_sec = 120.0 * spd
+    tail_len = 8
+
+    cursor = 0
+    for strip in controller.strips:
+        if not strip.enabled or strip.count <= 0:
+            continue
+        bpp = strip.ddp_channels_per_led()
+        start = strip.start_channel if strip.start_channel >= 0 else cursor
+        n = strip.count
+
+        # Two evenly spaced comets on longer strips (>= 120 LEDs) for constant motion
+        comet_count = 2 if n >= 120 else 1
+        head_base = (t_sec * pixels_per_sec) % n
+
+        for c in range(comet_count):
+            head = int((head_base + (c * n / comet_count)) % n)
+            for k in range(tail_len):
+                px = (head - k) % n
+                off = start + px * bpp
+                if off + bpp > total_ch:
+                    continue
+                if k == 0:
+                    # Crisp bright white leading pixel (drives dedicated W/CW on RGBW/RGBCCT)
+                    if bpp >= 5:
+                        _set_pixel(buf, off, bpp, 140, 220, 255, 180, 255)
+                    elif bpp == 4:
+                        _set_pixel(buf, off, bpp, 140, 220, 255, 255)
+                    else:
+                        _set_pixel(buf, off, bpp, 255, 255, 255)
+                elif k <= 3:
+                    # Neon Tetra electric cyan body
+                    fade = 1.0 - (k / 5.0)
+                    _set_pixel(buf, off, bpp, 0, int(230 * fade), int(255 * fade))
+                else:
+                    # Neon Tetra coral-red trailing tail
+                    fade = max(0.0, 1.0 - ((k - 3) / float(tail_len - 2)))
+                    _set_pixel(buf, off, bpp, int(255 * fade), int(30 * fade), int(40 * fade))
+
+        cursor = start + n * bpp
+    return bytes(buf)
+
+
+def render_sync_strobe_controller(
+    controller: ControllerConfig, t_sec: float, speed: float = 1.0
+) -> bytes:
+    """High-contrast synchronized strobe across all controllers for latency inspection.
+
+    Fires crisp 50 ms pulses at 4 Hz (scaled by speed), cycling White -> Cyan -> Red
+    so inter-controller sync alignment is crystal clear even in slow-motion video.
+    """
+    total_ch = controller.total_channels()
+    if total_ch <= 0:
+        return b""
+
+    buf = bytearray(total_ch)
+    spd = max(0.25, min(3.0, float(speed)))
+    hz = 4.0 * spd
+    period = 1.0 / hz
+    cycle_idx = int(t_sec / period)
+    phase_sec = t_sec - (cycle_idx * period)
+
+    # Sharp 45 ms flash pulse (1-2 frames at 40 FPS)
+    pulse_sec = min(0.045, period * 0.25)
+    if phase_sec > pulse_sec:
+        return bytes(buf)  # Crisp black between strobes
+
+    color_slot = cycle_idx % 4
+    cursor = 0
+    for strip in controller.strips:
+        if not strip.enabled or strip.count <= 0:
+            continue
+        bpp = strip.ddp_channels_per_led()
+        start = strip.start_channel if strip.start_channel >= 0 else cursor
+        for p in range(strip.count):
+            off = start + p * bpp
+            if off + bpp > total_ch:
+                break
+            if color_slot in (0, 2):
+                # Crisp full white flash
+                if bpp >= 5:
+                    _set_pixel(buf, off, bpp, 0, 0, 0, 220, 255)
+                elif bpp == 4:
+                    _set_pixel(buf, off, bpp, 0, 0, 0, 255)
+                else:
+                    _set_pixel(buf, off, bpp, 255, 255, 255)
+            elif color_slot == 1:
+                _set_pixel(buf, off, bpp, 0, 220, 255)  # Electric cyan
+            else:
+                _set_pixel(buf, off, bpp, 255, 35, 45)  # Neon coral-red
+        cursor = start + strip.count * bpp
+    return bytes(buf)
+
+
+def render_chase_strobe_controller(
+    controller: ControllerConfig, t_sec: float, speed: float = 1.0
+) -> bytes:
+    """Combined latency test: fast comet chase + synchronized full-strip strobe every beat."""
+    spd = max(0.25, min(3.0, float(speed)))
+    beat_period = 1.0 / spd
+    beat_phase = t_sec % beat_period
+    if beat_phase < 0.045:
+        # Sharp synchronized full-strip white flash on every exact beat boundary
+        total_ch = controller.total_channels()
+        if total_ch <= 0:
+            return b""
+        buf = bytearray(total_ch)
+        cursor = 0
+        for strip in controller.strips:
+            if not strip.enabled or strip.count <= 0:
+                continue
+            bpp = strip.ddp_channels_per_led()
+            start = strip.start_channel if strip.start_channel >= 0 else cursor
+            for p in range(strip.count):
+                off = start + p * bpp
+                if off + bpp > total_ch:
+                    break
+                if bpp >= 5:
+                    _set_pixel(buf, off, bpp, 0, 0, 0, 200, 255)
+                elif bpp == 4:
+                    _set_pixel(buf, off, bpp, 0, 0, 0, 255)
+                else:
+                    _set_pixel(buf, off, bpp, 255, 255, 255)
+            cursor = start + strip.count * bpp
+        return bytes(buf)
+
+    return render_fast_chase_controller(controller, t_sec, speed=spd)

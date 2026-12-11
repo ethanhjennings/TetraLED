@@ -15,7 +15,12 @@ import tempfile
 import zlib
 
 from tetramanager.ddp_streamer import DDP_FLAGS_TIMECODE, DDP_FLAGS_TIMECODE_PUSH, build_brightness_gamma_lut
-from tetramanager.effects import WarmWhiteShimmerEffect
+from tetramanager.effects import (
+    WarmWhiteShimmerEffect,
+    render_chase_strobe_controller,
+    render_fast_chase_controller,
+    render_sync_strobe_controller,
+)
 from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
 from tetramanager.models import ControllerConfig, StripConfig, WarmWhiteConfig
@@ -114,6 +119,16 @@ def test_warm_white_shimmer_and_lut() -> None:
     assert len(lut) == 256
     assert lut[0] == 0 and lut[255] == 128
     assert DDP_FLAGS_TIMECODE == 0x50 and DDP_FLAGS_TIMECODE_PUSH == 0x51
+
+    # Verify latency test effects (fast chase, sync strobe, combined chase+strobe)
+    c1 = render_fast_chase_controller(ctrl, 0.0, speed=1.0)
+    c2 = render_fast_chase_controller(ctrl, 0.1, speed=1.0)
+    assert len(c1) == 700 and c1 != c2
+    s_on = render_sync_strobe_controller(ctrl, 0.01, speed=1.0)
+    s_off = render_sync_strobe_controller(ctrl, 0.12, speed=1.0)
+    assert any(s_on) and not any(s_off)
+    cs_flash = render_chase_strobe_controller(ctrl, 1.01, speed=1.0)
+    assert cs_flash[504] == 255  # FW1906 Cool White flashes on beat
 
 
 def test_xlights_networks_xml() -> None:
