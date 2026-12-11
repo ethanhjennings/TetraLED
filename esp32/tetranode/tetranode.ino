@@ -96,6 +96,8 @@ static void ledOutputTask(void* param) {
     return;
   }
 
+  bool wasIdentifying = false;
+
   while (true) {
     if (g_otaInProgress) {
       vTaskDelay(pdMS_TO_TICKS(50));
@@ -104,16 +106,23 @@ static void ledOutputTask(void* param) {
 
     int64_t nowLocalUs = esp_timer_get_time();
 
-    // 1. Visual Identify flash (overrides stream for 3 seconds)
+    // 1. Visual Identify flash (overrides stream for 3 seconds, then cleanly clears back to off)
     if (nowLocalUs < g_identifyUntilUs) {
+      wasIdentifying = true;
       bool on = ((nowLocalUs / 200000LL) % 2) == 0;
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        if (on) g_ledDriver.fillSolid(255, 220, 140, 128);
-        else    g_ledDriver.fillSolid(0, 40, 120, 0);
+        if (on) g_ledDriver.fillSolid(255, 220, 140, 128, 128);
+        else    g_ledDriver.fillSolid(0, 40, 120, 0, 0);
         xSemaphoreGive(g_ledMutex);
       }
       vTaskDelay(pdMS_TO_TICKS(50));
       continue;
+    } else if (wasIdentifying) {
+      wasIdentifying = false;
+      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        g_ledDriver.clear();
+        xSemaphoreGive(g_ledMutex);
+      }
     }
 
     // 2. Local standalone warm-white shimmer test (toggled via Serial `test`)

@@ -257,7 +257,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.post("/api/controllers/{controller_id}/{action}")
     async def controller_action(controller_id: str, action: str):
-        if action not in ("identify", "resync", "reboot"):
+        if action not in ("identify", "resync", "reboot", "reset-stats"):
             raise HTTPException(status_code=400, detail="Unsupported action")
         cfg = engine.get_config()
         ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
@@ -265,6 +265,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=404, detail="Controller not found or missing IP")
         try:
             resp = await engine.controllers.send_action(ctrl.ip, action)
+            if action == "identify":
+                # Safety net: after 3s identify ends, ensure disabled nodes return to blackout
+                async def _restore_after_identify(cid: str) -> None:
+                    await asyncio.sleep(3.2)
+                    latest_cfg = engine.get_config()
+                    latest = next((c for c in latest_cfg.controllers if c.id == cid), None)
+                    if latest and not latest.enabled:
+                        engine.blackout_controller(latest)
+
+                asyncio.create_task(_restore_after_identify(controller_id))
             return {"ok": True, "response": resp}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Failed to contact ESP32: {exc}")
