@@ -170,7 +170,7 @@ static void ledOutputTask(void* param) {
       if (waitMs > 2) {
         vTaskDelay(pdMS_TO_TICKS(waitMs - 1));
       } else if (waitMs > 0) {
-        delayMicroseconds(300);
+        delayMicroseconds(150);
       } else {
         vTaskDelay(1);
       }

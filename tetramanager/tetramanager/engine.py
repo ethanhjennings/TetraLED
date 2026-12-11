@@ -294,7 +294,7 @@ class ShowEngine:
             "duration_sec": dur,
             "paused": paused,
             "loop": loop,
-            "fps": fps,
+            "fps": fps if mode == "show" else float(cfg.warm_white.fps),
             "media_synced": media_synced,
             "mpv_available": self.media.available,
             "global_brightness": cfg.global_brightness,
@@ -327,7 +327,7 @@ class ShowEngine:
         with self._cfg_lock:
             cfg = self.config
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
-            fps = max(10, min(60, cfg.warm_white.fps))
+            fps = max(10, min(200, cfg.warm_white.fps))
             lookahead_ms = cfg.lookahead_ms
             idle_mode = cfg.idle_mode
             test_speed = cfg.test_speed
@@ -390,11 +390,13 @@ class ShowEngine:
                     pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                 )
 
-        # Sleep precisely until the next fixed-grid send time
+        # Sleep precisely until the next fixed-grid send time (sub-ms accuracy at up to 200 Hz)
         next_send_us = self._idle_next_target_us - lookahead_us
         wait_us = next_send_us - master_clock_us()
-        if wait_us > 500:
-            self._stop.wait(timeout=wait_us / 1_000_000.0)
+        if wait_us > 1500:
+            self._stop.wait(timeout=(wait_us - 1000) / 1_000_000.0)
+        while not self._stop.is_set() and master_clock_us() < next_send_us:
+            time.sleep(0.0001)
 
     def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)

@@ -144,7 +144,7 @@ class DdpStreamer:
                 brightness=brightness,
                 gamma=gamma,
             )
-            if gap_sec > 0.0003 and idx < count - 1:
+            if gap_sec >= 0.001 and idx < count - 1:
                 next_send += gap_sec
                 sleep_time = next_send - time.monotonic()
                 if sleep_time > 0:

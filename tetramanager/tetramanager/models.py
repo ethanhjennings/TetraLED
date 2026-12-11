@@ -128,7 +128,7 @@ class WarmWhiteConfig(BaseModel):
     warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
     shimmer_amount: float = Field(default=0.22, ge=0.0, le=0.8)  # Light shimmer depth
     shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)
-    fps: int = Field(default=40, ge=10, le=60)
+    fps: int = Field(default=40, ge=10, le=200)
 
 
 class ShowItem(BaseModel):

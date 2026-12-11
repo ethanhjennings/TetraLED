@@ -73,9 +73,9 @@ class DdpReceiver {
     freeBuffers();
 
     _frameBytes = frameChannels;
-    size_t cap = 65536 / _frameBytes;
+    size_t cap = 73728 / _frameBytes;
     if (cap < 8) cap = 8;
-    if (cap > 24) cap = 24;
+    if (cap > 64) cap = 64;
     _slotCount = cap;
 
     _slotPool = static_cast<uint8_t*>(calloc(_slotCount, _frameBytes));
@@ -203,12 +203,11 @@ class DdpReceiver {
       return true;
     }
 
-    // 2. Scan timestamped buffer for the earliest valid frame
-    while (true) {
+    // 2. Scan timestamped buffer for due frames (or earliest future frame)
+    if (!isSynced) {
       int bestIdx = -1;
       uint32_t bestTs = 0;
       size_t occupiedCount = 0;
-
       for (size_t i = 0; i < _slotCount; i++) {
         if (!_slots[i].occupied) continue;
         occupiedCount++;
@@ -217,49 +216,69 @@ class DdpReceiver {
           bestTs = _slots[i].targetMs;
         }
       }
-
-      if (bestIdx < 0) {
-        xSemaphoreGive(_mutex);
-        return false;
-      }
-
-      if (!isSynced) {
-        // Fallback FIFO mode until clock sync locks: hold 3 frames then play smoothly
-        if (occupiedCount >= 3) {
-          memcpy(outBuf, _slots[bestIdx].data, copyLen);
-          _slots[bestIdx].occupied = false;
-          _txFrames++;
-          xSemaphoreGive(_mutex);
-          return true;
-        }
-        waitMsOut = 5;
-        xSemaphoreGive(_mutex);
-        return false;
-      }
-
-      int32_t deltaMs = (int32_t)(bestTs - nowMs);
-
-      if (deltaMs < -120) {
-        // Too stale (>120 ms behind schedule): drop and inspect next frame
-        _slots[bestIdx].occupied = false;
-        _droppedLate++;
-        continue;
-      }
-
-      if (deltaMs <= 0) {
-        // Due right now!
+      if (bestIdx >= 0 && occupiedCount >= 3) {
         memcpy(outBuf, _slots[bestIdx].data, copyLen);
         _slots[bestIdx].occupied = false;
         _txFrames++;
         xSemaphoreGive(_mutex);
         return true;
       }
-
-      // Not due yet
-      waitMsOut = (deltaMs > 20) ? 20 : deltaMs;
+      waitMsOut = 5;
       xSemaphoreGive(_mutex);
       return false;
     }
+
+    // When synced:
+    // - Pick the LATEST frame that is already due (deltaMs <= 0) and drop any older superseded
+    //   due frames so strips operating above their physical wire FPS stay dead-locked in time.
+    // - Otherwise wait for the EARLIEST future frame (deltaMs > 0).
+    int latestDueIdx = -1;
+    uint32_t latestDueTs = 0;
+    int earliestFutureIdx = -1;
+    int32_t earliestFutureDelta = INT32_MAX;
+
+    for (size_t i = 0; i < _slotCount; i++) {
+      if (!_slots[i].occupied) continue;
+      int32_t deltaMs = (int32_t)(_slots[i].targetMs - nowMs);
+      if (deltaMs < -120) {
+        _slots[i].occupied = false;
+        _droppedLate++;
+        continue;
+      }
+      if (deltaMs <= 0) {
+        if (latestDueIdx < 0 || (int32_t)(_slots[i].targetMs - latestDueTs) > 0) {
+          if (latestDueIdx >= 0) {
+            // Supersede older due frame
+            _slots[latestDueIdx].occupied = false;
+            _droppedLate++;
+          }
+          latestDueIdx = (int)i;
+          latestDueTs = _slots[i].targetMs;
+        } else {
+          _slots[i].occupied = false;
+          _droppedLate++;
+        }
+      } else {
+        if (deltaMs < earliestFutureDelta) {
+          earliestFutureDelta = deltaMs;
+          earliestFutureIdx = (int)i;
+        }
+      }
+    }
+
+    if (latestDueIdx >= 0) {
+      memcpy(outBuf, _slots[latestDueIdx].data, copyLen);
+      _slots[latestDueIdx].occupied = false;
+      _txFrames++;
+      xSemaphoreGive(_mutex);
+      return true;
+    }
+
+    if (earliestFutureIdx >= 0) {
+      waitMsOut = (earliestFutureDelta > 20) ? 20 : earliestFutureDelta;
+    }
+    xSemaphoreGive(_mutex);
+    return false;
   }
 
   DdpStats getStats() const {
