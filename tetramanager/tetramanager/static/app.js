@@ -387,17 +387,25 @@ function renderControllers() {
         .join("");
 
       const fwText = t && t.fw ? ` · FW v${t.fw}` : "";
+      const isOff = !c.enabled;
       return `
-        <div class="ctrl-card">
+        <div class="ctrl-card ${isOff ? "ctrl-off" : ""}">
           <div class="ctrl-head">
             <div>
               <div class="ctrl-title">
                 <span class="status-dot ${online ? "on" : "off"}"></span>
                 ${c.name}
+                ${isOff ? '<span class="badge badge-err">OFF</span>' : ""}
               </div>
               <div class="muted">${c.ip}${fwText} · FSEQ Ch ${c.fseq_start_channel}–${c.fseq_start_channel + Math.max(0, item.total_channels - 1)} (${item.total_leds} LEDs)</div>
             </div>
-            ${syncBadge}
+            <div class="ctrl-head-right">
+              <label class="power-switch" title="${isOff ? "Turn TetraNode ON" : "Turn TetraNode OFF"}">
+                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${c.name}', this.checked)" />
+                <span class="power-slider"></span>
+              </label>
+              ${syncBadge}
+            </div>
           </div>
 
           <div class="strip-tags">${stripTags || '<span class="muted">No strips enabled</span>'}</div>
@@ -425,6 +433,21 @@ function renderControllers() {
     })
     .join("");
 }
+
+window.toggleControllerPower = async function (id, name, enabled) {
+  try {
+    await api(`/api/controllers/${id}/power`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    toast(`${name} turned ${enabled ? "ON" : "OFF"}`);
+    await loadControllers();
+  } catch (e) {
+    toast("Power toggle failed: " + e.message);
+    await loadControllers();
+  }
+};
 
 window.ctrlAction = async function (id, action) {
   try {

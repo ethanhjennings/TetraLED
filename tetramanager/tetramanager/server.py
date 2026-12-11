@@ -44,6 +44,10 @@ class SeekRequest(BaseModel):
     seconds: float
 
 
+class PowerRequest(BaseModel):
+    enabled: bool
+
+
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     engine = ShowEngine(base_dir=base_dir, http_port=http_port)
 
@@ -189,6 +193,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "id": ctrl.id, "name": ctrl.name, "response": resp}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"OTA failed for {ctrl.name}: {exc}")
+
+    @app.post("/api/controllers/{controller_id}/power")
+    async def set_controller_power(controller_id: str, req: PowerRequest):
+        try:
+            ctrl = engine.set_controller_enabled(controller_id, req.enabled)
+            return {"ok": True, "controller": ctrl.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/controllers/{controller_id}/{action}")
     async def controller_action(controller_id: str, action: str):

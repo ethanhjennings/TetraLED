@@ -148,17 +148,49 @@ class ShowEngine:
             return self.config.model_copy(deep=True)
 
     def upsert_controller(self, ctrl: ControllerConfig) -> ControllerConfig:
+        send_off = False
         with self._cfg_lock:
             found = False
             for idx, existing in enumerate(self.config.controllers):
                 if existing.id == ctrl.id:
+                    if existing.enabled and not ctrl.enabled:
+                        send_off = True
                     self.config.controllers[idx] = ctrl
                     found = True
                     break
             if not found:
                 self.config.controllers.append(ctrl)
+                if not ctrl.enabled:
+                    send_off = True
             self._save_config_obj(self.config)
-            return ctrl.model_copy(deep=True)
+            saved = ctrl.model_copy(deep=True)
+        if send_off:
+            self.blackout_controller(saved)
+        return saved
+
+    def set_controller_enabled(self, controller_id: str, enabled: bool) -> ControllerConfig:
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            target.enabled = bool(enabled)
+            self._save_config_obj(self.config)
+            saved = target.model_copy(deep=True)
+        if not saved.enabled:
+            self.blackout_controller(saved)
+        return saved
+
+    def blackout_controller(self, ctrl: ControllerConfig) -> None:
+        """Immediately send blackout frames to one TetraNode so its LEDs turn off cleanly."""
+        ch_len = ctrl.total_channels()
+        if not ctrl.ip or ch_len <= 0:
+            return
+        zeros = bytes(ch_len)
+        lookahead_ms = self.get_config().lookahead_ms
+        # Send two blackout frames (at lookahead + slightly after) so queued frames are cleanly followed by OFF
+        base_ms = (master_clock_us() // 1000) + lookahead_ms
+        self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 25, brightness=255, gamma=1.0)
+        self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 75, brightness=255, gamma=1.0)
 
     def delete_controller(self, controller_id: str) -> bool:
         with self._cfg_lock:
