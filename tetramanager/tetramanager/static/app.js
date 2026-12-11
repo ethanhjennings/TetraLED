@@ -391,7 +391,7 @@ function renderHomeStrips() {
 
   grid.innerHTML = tiles.length
     ? tiles.join("")
-    : `<div class="muted">No strips yet. Power on a TetraNode or configure one in <strong>Nodes &amp; GPIOs</strong>.</div>`;
+    : `<div class="muted">No strips yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
 }
 
 // Smart strip power toggle: never gets stuck behind a disabled parent node
