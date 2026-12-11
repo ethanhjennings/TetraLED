@@ -1,11 +1,14 @@
 param(
-    [ValidateSet("build", "flash", "all", "ota", "ota-fleet", "monitor", "chip")]
+    [ValidateSet("build", "flash", "all", "ota", "ota-fleet", "monitor", "chip", "save-wifi", "provision")]
     [string]$Action = "all",
     [string]$Port = "COM4",
     [string]$Fqbn = "esp32:esp32:esp32",
     [int]$Baud = 115200,
     [string[]]$Targets = @(),
-    [string]$PiUrl = "http://homepi.local:8080"
+    [string]$PiUrl = "http://homepi.local:8080",
+    [switch]$Provision,
+    [string]$NodeName = "",
+    [string]$WifiCredFile = (Join-Path $env:USERPROFILE ".tetraled-wifi.xml")
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,6 +18,81 @@ $Esptool = "C:\Users\ethan\AppData\Local\Arduino15\packages\esp32\tools\esptool_
 $SketchDir = Join-Path $PSScriptRoot "tetranode"
 $BuildDir = Join-Path $PSScriptRoot "build"
 $FirmwareBin = Join-Path $BuildDir "tetranode.ino.bin"
+
+if ($Action -eq "save-wifi") {
+    Write-Host "==> Saving DPAPI-encrypted Wi-Fi credentials to $WifiCredFile" -ForegroundColor Cyan
+    Write-Host "    (Stored outside this git repo and encrypted to your Windows user account)" -ForegroundColor DarkGray
+    $ssid = Read-Host "2.4 GHz Wi-Fi SSID"
+    if ([string]::IsNullOrWhiteSpace($ssid)) {
+        throw "SSID cannot be empty."
+    }
+    $secPass = Read-Host "Wi-Fi Password" -AsSecureString
+    $cred = New-Object System.Management.Automation.PSCredential($ssid, $secPass)
+    $cred | Export-Clixml -Path $WifiCredFile
+    Write-Host "==> Saved securely for SSID '$ssid'." -ForegroundColor Green
+    exit 0
+}
+
+function Invoke-ProvisionWifi {
+    param(
+        [string]$SerialPortName,
+        [int]$BaudRate,
+        [string]$CredPath,
+        [string]$OptionalName
+    )
+    if (-not (Test-Path $CredPath)) {
+        throw "No saved Wi-Fi credentials found at $CredPath. Run '.\esp32\flash.ps1 -Action save-wifi' first."
+    }
+    $cred = Import-Clixml -Path $CredPath
+    $ssid = $cred.UserName
+    $plainPass = $cred.GetNetworkCredential().Password
+
+    Write-Host "==> Provisioning Wi-Fi (SSID '$ssid') to TetraNode on $SerialPortName..." -ForegroundColor Cyan
+    $sp = New-Object System.IO.Ports.SerialPort $SerialPortName, $BaudRate, None, 8, one
+    $sp.ReadTimeout = 1000
+    $sp.DtrEnable = $false
+    $sp.RtsEnable = $false
+    try {
+        $sp.Open()
+        Start-Sleep -Milliseconds 1200
+        # Drain boot banner
+        $null = $sp.ReadExisting()
+
+        if (-not [string]::IsNullOrWhiteSpace($OptionalName)) {
+            $sp.WriteLine("name `"$OptionalName`"")
+            Start-Sleep -Milliseconds 250
+        }
+
+        # Send Wi-Fi command silently (never echo password to console/logs)
+        $sp.WriteLine("wifi `"$ssid`" `"$plainPass`"")
+        $plainPass = $null
+
+        # Wait up to 8 seconds for Wi-Fi connection message
+        $deadline = (Get-Date).AddSeconds(8)
+        $output = ""
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 400
+            $chunk = $sp.ReadExisting()
+            if ($chunk) {
+                $output += $chunk
+                if ($output -match "\[WIFI\] Connected!") { break }
+            }
+        }
+
+        $sp.WriteLine("status")
+        Start-Sleep -Milliseconds 600
+        $output += $sp.ReadExisting()
+        Write-Host $output
+    } finally {
+        $plainPass = $null
+        if ($sp.IsOpen) { $sp.Close() }
+    }
+}
+
+if ($Action -eq "provision") {
+    Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -OptionalName $NodeName
+    exit 0
+}
 
 if (-not (Test-Path $ArduinoCli)) {
     $cmd = Get-Command arduino-cli -ErrorAction SilentlyContinue
@@ -37,6 +115,11 @@ if ($Action -in @("flash", "all")) {
     Write-Host "==> Flashing TetraNode via USB to $Port ($Fqbn)..." -ForegroundColor Green
     & $ArduinoCli upload -p $Port --fqbn $Fqbn --input-dir $BuildDir $SketchDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($Provision) {
+        Start-Sleep -Milliseconds 1500
+        Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -OptionalName $NodeName
+    }
 }
 
 if ($Action -eq "ota") {

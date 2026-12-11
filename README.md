@@ -38,6 +38,12 @@ Requires `arduino-cli` with the `esp32:esp32` core (no IDE required).
 
 # Open USB serial monitor (115200 baud)
 .\esp32\flash.ps1 -Action monitor -Port COM4
+
+# Optional: save Wi-Fi credentials once (Windows DPAPI-encrypted outside git at ~\.tetraled-wifi.xml)
+.\esp32\flash.ps1 -Action save-wifi
+
+# Provision saved Wi-Fi credentials silently to a connected TetraNode (or pass -Provision to -Action all/flash)
+.\esp32\flash.ps1 -Action provision -Port COM4
 ```
 
 Configure Wi-Fi once over USB serial (persisted in NVS flash):
