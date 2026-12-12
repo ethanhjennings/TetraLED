@@ -14,6 +14,7 @@ import struct
 import tempfile
 import zlib
 
+from tetramanager.ddp_bridge import DdpFrameAssembler, parse_ddp_packet
 from tetramanager.ddp_streamer import DDP_FLAGS_TIMECODE, DDP_FLAGS_TIMECODE_PUSH, build_brightness_gamma_lut
 from tetramanager.effects import (
     WarmWhiteShimmerEffect,
@@ -197,6 +198,20 @@ def test_huestream_v2_packet() -> None:
     assert ch2_id == 2 and ch2_bri == 0
 
 
+def test_ddp_bridge_assembler() -> None:
+    asm = DdpFrameAssembler()
+    # Fragment 1: offset 0, 4 bytes, PUSH=0
+    pkt1 = struct.pack("!BBBBIH", 0x40, 0, 1, 1, 0, 4) + bytes([10, 20, 30, 40])
+    assert asm.feed(pkt1) is None
+    # Query packet (should be ignored)
+    q_pkt = struct.pack("!BBBBIH", 0x44, 0, 1, 250, 0, 0)
+    assert parse_ddp_packet(q_pkt) is None
+    # Fragment 2: offset 4, 3 bytes, PUSH=1
+    pkt2 = struct.pack("!BBBBIH", 0x41, 0, 1, 1, 4, 3) + bytes([50, 60, 70])
+    frame = asm.feed(pkt2)
+    assert frame == bytes([10, 20, 30, 40, 50, 60, 70])
+
+
 def test_xlights_networks_xml() -> None:
     xml = """<?xml version="1.0" encoding="UTF-8"?>
     <Networks>
@@ -214,5 +229,6 @@ if __name__ == "__main__":
     test_time_sync_structs()
     test_warm_white_shimmer_and_lut()
     test_huestream_v2_packet()
+    test_ddp_bridge_assembler()
     test_xlights_networks_xml()
     print("ALL SMOKE TESTS PASSED")

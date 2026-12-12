@@ -18,6 +18,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from .controller_mgr import ControllerManager
+from .ddp_bridge import DdpBridgeReceiver
 from .ddp_streamer import DdpStreamer, build_brightness_gamma_lut
 from .effects import (
     WarmWhiteShimmerEffect,
@@ -52,9 +53,11 @@ class ShowEngine:
 
         self.time_sync = TimeSyncServer()
         self.streamer = DdpStreamer()
+        self._tx_lock = threading.Lock()
         self.shimmer_effect = WarmWhiteShimmerEffect()
         self.media = MpvMediaPlayer(video_output=self.config.hdmi_video_output)
         self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
+        self.ddp_bridge = DdpBridgeReceiver(on_frame=self._on_bridge_frame)
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,
             on_discovered=self.upsert_controller,
@@ -87,6 +90,7 @@ class ShowEngine:
         self.time_sync.start()
         self.controllers.start()
         self.hue.start()
+        self.ddp_bridge.start()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run_loop, name="ShowEngine", daemon=True
@@ -97,6 +101,7 @@ class ShowEngine:
     def stop(self) -> None:
         self._stop.set()
         self.media.stop()
+        self.ddp_bridge.stop()
         if self._thread:
             self._thread.join(timeout=3.0)
             self._thread = None
@@ -385,15 +390,24 @@ class ShowEngine:
             fps = round(self._show_fps, 1)
             media_synced = self._media_synced
 
+        bridge_st = self.ddp_bridge.get_status()
+        eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
+        eff_fps = (
+            fps
+            if mode == "show"
+            else (bridge_st["rx_fps"] if eff_mode == "bridge" else float(cfg.warm_white.fps))
+        )
+
         return {
-            "mode": mode,
+            "mode": eff_mode,
             "idle_mode": cfg.idle_mode,
             "active_show": active,
             "position_sec": pos,
             "duration_sec": dur,
             "paused": paused,
             "loop": loop,
-            "fps": fps if mode == "show" else float(cfg.warm_white.fps),
+            "fps": eff_fps,
+            "bridge": bridge_st,
             "media_synced": media_synced,
             "mpv_available": self.media.available,
             "global_brightness": cfg.global_brightness,
@@ -423,6 +437,12 @@ class ShowEngine:
                 self._run_idle_step()
 
     def _run_idle_step(self) -> None:
+        # Yield control immediately when live xLights DDP Bridge is active
+        if self.ddp_bridge.is_active():
+            self._idle_next_target_us = 0
+            self._stop.wait(timeout=0.05)
+            return
+
         with self._cfg_lock:
             cfg = self.config
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
@@ -485,13 +505,14 @@ class ShowEngine:
                     (ctrl, self._apply_strip_postprocess(ctrl, data))
                     for ctrl, data in frames
                 ]
-                self.streamer.send_paced_frames(
-                    frames,
-                    target_ms=target_ms,
-                    brightness=global_brightness,
-                    gamma=gamma,
-                    pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
-                )
+                with self._tx_lock:
+                    self.streamer.send_paced_frames(
+                        frames,
+                        target_ms=target_ms,
+                        brightness=global_brightness,
+                        gamma=gamma,
+                        pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
+                    )
 
         # Stream synchronized Hue Entertainment frame if enabled
         with self._cfg_lock:
@@ -663,13 +684,14 @@ class ShowEngine:
                     if mapped:
                         ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
 
-                self.streamer.send_paced_frames(
-                    ctrl_frames,
-                    target_ms=frame_target_ms,
-                    brightness=cfg.global_brightness,
-                    gamma=cfg.gamma,
-                    pace_window_sec=step_sec * 0.55,
-                )
+                with self._tx_lock:
+                    self.streamer.send_paced_frames(
+                        ctrl_frames,
+                        target_ms=frame_target_ms,
+                        brightness=cfg.global_brightness,
+                        gamma=cfg.gamma,
+                        pace_window_sec=step_sec * 0.55,
+                    )
                 if cfg.hue.enabled and cfg.hue.channels:
                     self._submit_hue_fseq_frame(
                         hue_cfg=cfg.hue,
@@ -695,6 +717,52 @@ class ShowEngine:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
+
+    def _on_bridge_frame(self, raw_frame: bytes, _source_ip: str) -> None:
+        """Forward a live xLights DDP frame to all ESP32 TetraNodes and Philips Hue bulbs."""
+        with self._state_lock:
+            if self._mode == "show":
+                return
+
+        with self._cfg_lock:
+            cfg = self.config
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            hue_cfg = cfg.hue
+            global_brightness = cfg.global_brightness
+            gamma = cfg.gamma
+            lookahead_ms = cfg.lookahead_ms
+
+        # Keep live preview snappy (~80-100ms) while still leaving enough headroom
+        # for synchronized ESP32 jitter buffering + Hue pre-fire sync lead!
+        hue_lead = hue_cfg.latency_offset_ms if (hue_cfg.enabled and hue_cfg.channels) else 0
+        bridge_lead_ms = min(lookahead_ms, max(80, hue_lead + 20))
+        target_us = master_clock_us() + bridge_lead_ms * 1000
+        target_ms = (target_us // 1000) & 0xFFFFFFFF
+
+        ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+        for ctrl in controllers:
+            mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
+            if mapped:
+                ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
+
+        if ctrl_frames:
+            with self._tx_lock:
+                self.streamer.send_paced_frames(
+                    ctrl_frames,
+                    target_ms=target_ms,
+                    brightness=global_brightness,
+                    gamma=gamma,
+                    pace_window_sec=0.004,
+                )
+
+        if hue_cfg.enabled and hue_cfg.channels:
+            self._submit_hue_fseq_frame(
+                hue_cfg=hue_cfg,
+                raw_frame=raw_frame,
+                target_us=target_us,
+                global_brightness=global_brightness,
+                gamma=gamma,
+            )
 
     def _submit_hue_idle_frame(
         self,

@@ -269,6 +269,10 @@ async function pollStatus() {
       document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
       btnPause.textContent = st.paused ? "Resume" : "Pause";
       btnPause.dataset.paused = st.paused ? "1" : "0";
+    } else if (st.mode === "bridge" && st.bridge) {
+      npCard.classList.add("hidden");
+      const src = st.bridge.source_ip || "xLights";
+      badge.textContent = `Live xLights Bridge · ${src} · ${st.fps} Hz`;
     } else {
       npCard.classList.add("hidden");
       const modeNames = {
