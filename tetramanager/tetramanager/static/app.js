@@ -630,7 +630,7 @@ function renderNodesTree() {
             leavesHtml = `
               <span class="strip-leaf ${s.power === false ? "leaf-off" : ""}">
                 <span>${esc(label)}</span>
-                <span class="strip-leaf-range">LEDs 0–${Math.max(0, s.count - 1)}</span>
+                <span class="strip-leaf-range">${s.count} LEDs (#0–${Math.max(0, s.count - 1)})</span>
                 <span class="strip-leaf-ch">Ch ${xStart}–${xEnd}</span>
                 <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, -1, '${esc(label)}')">Light</button>
               </span>`;
@@ -640,6 +640,7 @@ function renderNodesTree() {
               .map((z, zi) => {
                 const st = Math.max(0, Math.min(s.count, z.start_led));
                 const en = Math.max(st, Math.min(s.count, z.stop_led));
+                const zCount = Math.max(0, en - st);
                 for (let p = st; p < en; p++) covered.add(p);
                 const zChStart = xStart + st * fseqBpp;
                 const zChEnd = en > st ? xStart + en * fseqBpp - 1 : zChStart;
@@ -648,7 +649,7 @@ function renderNodesTree() {
                   <span class="strip-leaf ${!z.power ? "leaf-off" : ""}">
                     <span class="strip-swatch" style="background:${zColor};"></span>
                     <span>${esc(z.name)}${z.reversed ? " ↺" : ""}</span>
-                    <span class="strip-leaf-range">#${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)}</span>
+                    <span class="strip-leaf-range">${zCount} LEDs (#${st}–${Math.max(st, en - 1)})</span>
                     <span class="strip-leaf-ch">Ch ${zChStart}–${zChEnd}</span>
                     <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, ${zi}, '${esc(z.name)}')">Light</button>
                   </span>`;
@@ -986,7 +987,7 @@ function renderStripsEditor() {
                   <div class="btn-row">
                     <span class="strip-swatch" style="background:${zColor};"></span>
                     <strong style="color:var(--text);">${esc(z.name || `Strip ${zi + 1}`)}</strong>
-                    <span class="muted">LEDs ${st}–${zEnd} (${len})</span>
+                    <span class="muted">${len} LEDs (#${st}–${zEnd})</span>
                     <span class="strip-leaf-ch">xLights Ch ${zChStart}–${zChEnd}</span>
                   </div>
                   <div class="btn-row">
