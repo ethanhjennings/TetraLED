@@ -131,6 +131,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     "config": ctrl.model_dump(),
                     "total_leds": ctrl.total_leds(),
                     "total_channels": ctrl.total_channels(),
+                    "total_fseq_channels": ctrl.total_fseq_channels(),
                     "telemetry": t.model_dump() if t else None,
                 }
             )

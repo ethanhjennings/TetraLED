@@ -589,11 +589,22 @@ function renderNodesTree() {
           ? `<span class="badge badge-warn">SYNCING</span>`
           : `<span class="badge">OFFLINE</span>`;
 
+      let xlightsCursor = c.fseq_start_channel || 1;
       const gpiosHtml = (c.strips || [])
         .filter((s) => s.enabled)
         .map((s) => {
           const meta = stripTypeMeta(s.strip_type);
           const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
+          const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
+          const xChCount = s.count * fseqBpp;
+          const ddpChCount = s.count * meta.ch;
+          const xStart = xlightsCursor;
+          const xEnd = xStart + Math.max(0, xChCount - 1);
+          xlightsCursor += xChCount;
+          const chInfo =
+            ddpChCount !== xChCount
+              ? ` · xLights Ch ${xStart}–${xEnd} (${fseqBpp}ch/px) · DDP ${ddpChCount} ch (${meta.ch}ch/px)`
+              : ` · xLights Ch ${xStart}–${xEnd} (${xChCount} ch)`;
           const zones = s.zones || [];
 
           let leavesHtml = "";
@@ -630,13 +641,17 @@ function renderNodesTree() {
                 <div class="btn-row">
                   <span class="gpio-pill">GPIO ${s.pin}</span>
                   <strong>${s.count} LEDs</strong>
-                  <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${s.reversed ? " · Rev" : ""}</span>
+                  <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${s.reversed ? " · Rev" : ""}${chInfo}</span>
                 </div>
               </div>
               <div class="strip-leaf-list">${leavesHtml}</div>
             </div>`;
         })
         .join("");
+
+      const fseqChTotal = item.total_fseq_channels ?? item.total_channels;
+      const ddpChTotal = item.total_channels ?? 0;
+      const xRangeEnd = c.fseq_start_channel + Math.max(0, fseqChTotal - 1);
 
       return `
         <div class="node-card ${!c.enabled ? "node-off" : ""}">
@@ -650,7 +665,7 @@ function renderNodesTree() {
                 ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
               <div class="muted" style="margin-top:2px;">
-                ${esc(c.ip)} · ${item.total_leds} LEDs · xLights Ch ${c.fseq_start_channel}–${c.fseq_start_channel + Math.max(0, item.total_channels - 1)}
+                ${esc(c.ip)} · ${item.total_leds} LEDs · xLights Ch ${c.fseq_start_channel}–${xRangeEnd} (${fseqChTotal} ch) · DDP ${ddpChTotal} ch
               </div>
             </div>
 
@@ -800,6 +815,9 @@ function renderStripsEditor() {
     .map((s, i) => {
       const meta = stripTypeMeta(s.strip_type);
       const hasWhite = meta.ch > 3 || s.strip_type === "ws2812_wwa";
+      const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
+      const xChCount = (s.count || 0) * fseqBpp;
+      const ddpChCount = (s.count || 0) * meta.ch;
       const zones = s.zones || [];
       const maxEnd = Math.max(0, (s.count || 0) - 1);
 
@@ -851,7 +869,7 @@ function renderStripsEditor() {
           <div class="btn-row">
             <span class="gpio-pill">GPIO ${s.pin}</span>
             <strong>Output ${i + 1}</strong>
-            <span class="muted">${s.count} LEDs · ${meta.short}</span>
+            <span class="muted">${s.count} LEDs · ${meta.short} · xLights ${xChCount} ch / DDP ${ddpChCount} ch</span>
           </div>
           <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove GPIO</button>
         </div>
@@ -889,7 +907,7 @@ function renderStripsEditor() {
           ${meta.ch > 3 ? `
           <label>
             <span>xLights Input</span>
-            <select onchange="updateStrip(${i}, 'fseq_mode', this.value)">
+            <select onchange="updateStrip(${i}, 'fseq_mode', this.value, true)">
               <option value="rgb_auto_white" ${s.fseq_mode === "rgb_auto_white" ? "selected" : ""}>3ch RGB + Auto White</option>
               <option value="rgb_only" ${s.fseq_mode === "rgb_only" ? "selected" : ""}>3ch RGB Only</option>
               <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch)</option>
