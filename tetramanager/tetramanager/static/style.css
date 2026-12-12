@@ -325,6 +325,87 @@ body {
 }
 .strip-leaf.leaf-off { opacity: 0.5; }
 .strip-leaf-range { color: var(--muted); font-size: 0.72rem; }
+.strip-leaf-ch { color: var(--cyan); font-size: 0.72rem; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.leaf-light-btn {
+  background: rgba(56, 228, 255, 0.12);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 228, 255, 0.35);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+.leaf-light-btn:hover { background: rgba(56, 228, 255, 0.25); }
+.btn-lightup {
+  border-color: rgba(56, 228, 255, 0.45);
+  color: var(--cyan);
+}
+.btn-lightup:hover:not(:disabled) { background: rgba(56, 228, 255, 0.14); border-color: var(--cyan); }
+.btn-lightup.active {
+  background: rgba(56, 228, 255, 0.22);
+  border-color: var(--cyan);
+  color: #ffffff;
+  box-shadow: 0 0 10px rgba(56, 228, 255, 0.35);
+}
+.preview-banner {
+  background: rgba(56, 228, 255, 0.1);
+  border: 1px solid rgba(56, 228, 255, 0.35);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 11px;
+  font-size: 0.78rem;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.strip-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.range-nudge {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.range-nudge input[type=number] { width: 74px; text-align: center; padding: 5px 6px; }
+.range-nudge .btn-nudge {
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  width: 26px;
+  height: 28px;
+  font-size: 0.9rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.range-nudge .btn-nudge:hover { border-color: var(--cyan); color: var(--cyan); }
+.zone-sliders {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255,255,255,0.05);
+}
+.zone-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.zone-slider-row input[type=range] { flex: 1; }
+.legend-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
 
 /* ---------------- Buttons, Badges, Switches ---------------- */
 .btn-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }

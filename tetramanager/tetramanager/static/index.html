@@ -345,10 +345,15 @@
           <div class="card-head" style="margin-bottom:10px;">
             <div>
               <div class="editor-section-label" style="margin-bottom:2px;">2 · GPIO Outputs &amp; Strips</div>
-              <p class="muted">Each GPIO defaults to 1 strip covering all its LEDs. Add strips inside a GPIO to split it into separate ranges (uncovered pixels stay black).</p>
+              <p class="muted">Each GPIO defaults to 1 strip covering all its LEDs. Add strips to split a GPIO into separate ranges (uncovered pixels stay black). Drag any Start/Stop slider or click <strong>Light Up</strong> to see it live on the strip.</p>
             </div>
-            <button type="button" id="btnAddStrip" class="btn btn-sm">+ Add GPIO</button>
+            <div class="btn-row">
+              <button type="button" id="btnPreviewAllStrips" class="btn btn-sm btn-lightup">Light Up All</button>
+              <button type="button" id="btnPreviewStop" class="btn btn-sm btn-danger hidden">Stop Light-Up</button>
+              <button type="button" id="btnAddStrip" class="btn btn-sm">+ Add GPIO</button>
+            </div>
           </div>
+          <div id="previewBanner" class="preview-banner hidden"></div>
           <div id="stripsEditor" class="strips-editor"></div>
         </div>
 

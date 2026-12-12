@@ -9,6 +9,17 @@ const STRIP_TYPES = [
 ];
 
 const COLOR_ORDERS = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
+// Matches PREVIEW_ZONE_PALETTE in effects.py
+const ZONE_COLORS = [
+  "#00dcff", // Cyan
+  "#ff40c8", // Magenta
+  "#ffbe1e", // Amber
+  "#50ff5a", // Lime
+  "#5a82ff", // Blue
+  "#ff5f46", // Coral
+  "#b964ff", // Violet
+  "#28f5c3", // Teal
+];
 
 let appConfig = null;
 let filesCache = { fseq: [], media: [] };
@@ -16,6 +27,8 @@ let controllersCache = [];
 let hueState = null;
 let hueAreasCache = [];
 let editingStrips = [];
+let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
+let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
 const briTimers = {};
@@ -68,6 +81,9 @@ function fmtBytes(n) {
 }
 
 window.closeModal = function (id) {
+  if (id === "controllerModal" && editorPreview.active) {
+    stopEditorPreview(false);
+  }
   document.getElementById(id).classList.add("hidden");
 };
 
@@ -591,8 +607,9 @@ function renderNodesTree() {
 
       let xlightsCursor = c.fseq_start_channel || 1;
       const gpiosHtml = (c.strips || [])
-        .filter((s) => s.enabled)
-        .map((s) => {
+        .map((s, si) => ({ s, si }))
+        .filter(({ s }) => s.enabled)
+        .map(({ s, si }) => {
           const meta = stripTypeMeta(s.strip_type);
           const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
           const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
@@ -613,19 +630,27 @@ function renderNodesTree() {
             leavesHtml = `
               <span class="strip-leaf ${s.power === false ? "leaf-off" : ""}">
                 <span>${esc(label)}</span>
-                <span class="strip-leaf-range">LEDs 0–${Math.max(0, s.count - 1)} (default)</span>
+                <span class="strip-leaf-range">LEDs 0–${Math.max(0, s.count - 1)}</span>
+                <span class="strip-leaf-ch">Ch ${xStart}–${xEnd}</span>
+                <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, -1, '${esc(label)}')">Light</button>
               </span>`;
           } else {
             const covered = new Set();
             leavesHtml = zones
-              .map((z) => {
+              .map((z, zi) => {
                 const st = Math.max(0, Math.min(s.count, z.start_led));
                 const en = Math.max(st, Math.min(s.count, z.stop_led));
                 for (let p = st; p < en; p++) covered.add(p);
+                const zChStart = xStart + st * fseqBpp;
+                const zChEnd = en > st ? xStart + en * fseqBpp - 1 : zChStart;
+                const zColor = ZONE_COLORS[zi % ZONE_COLORS.length];
                 return `
                   <span class="strip-leaf ${!z.power ? "leaf-off" : ""}">
+                    <span class="strip-swatch" style="background:${zColor};"></span>
                     <span>${esc(z.name)}${z.reversed ? " ↺" : ""}</span>
                     <span class="strip-leaf-range">#${z.start_led}–${Math.max(z.start_led, z.stop_led - 1)}</span>
+                    <span class="strip-leaf-ch">Ch ${zChStart}–${zChEnd}</span>
+                    <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, ${zi}, '${esc(z.name)}')">Light</button>
                   </span>`;
               })
               .join("");
@@ -781,9 +806,122 @@ window.openControllerEditor = function (id) {
   if (!editingStrips.length) {
     editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] });
   }
+  editorPreview = { active: false, ctrlId: c.id || "", stripIdx: -1, zoneIdx: -1 };
+  updatePreviewBanner();
   renderStripsEditor();
   document.getElementById("controllerModal").classList.remove("hidden");
 };
+
+// ---------------- LIVE STRIP LIGHT-UP PREVIEW ----------------
+window.quickPreviewStrip = async function (ctrlId, stripIdx, zoneIdx, label) {
+  try {
+    await api(`/api/controllers/${ctrlId}/preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        active: true,
+        highlight_strip: stripIdx,
+        highlight_zone: zoneIdx,
+        duration_sec: 5.0,
+      }),
+    });
+    toast(`Lighting up "${label}" for 5s (Green = Start, Red = End)`);
+  } catch (e) {
+    toast("Light up failed: " + e.message);
+  }
+};
+
+function updatePreviewBanner() {
+  const banner = document.getElementById("previewBanner");
+  const btnAll = document.getElementById("btnPreviewAllStrips");
+  const btnStop = document.getElementById("btnPreviewStop");
+  const ctrlId = document.getElementById("ctrlId").value || "";
+  if (!banner || !btnAll || !btnStop) return;
+
+  btnAll.disabled = !ctrlId;
+  btnAll.classList.toggle("active", editorPreview.active && editorPreview.stripIdx < 0);
+  btnStop.classList.toggle("hidden", !editorPreview.active);
+
+  if (!editorPreview.active) {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+  if (editorPreview.stripIdx < 0) {
+    banner.innerHTML = `<span><strong>Live Light-Up (All Strips):</strong> Color-coded to match the strip bars below · Uncovered pixels stay black</span>`;
+  } else {
+    const s = editingStrips[editorPreview.stripIdx];
+    const z = s && editorPreview.zoneIdx >= 0 ? (s.zones || [])[editorPreview.zoneIdx] : null;
+    const label = z ? `${z.name || "Strip"} (GPIO ${s.pin})` : s ? `GPIO ${s.pin} (Full Output)` : "Strip";
+    banner.innerHTML = `
+      <span><strong>Lighting Up ${esc(label)}:</strong>
+        <span class="legend-dot" style="background:#00ff44;"></span>Start LED &nbsp;
+        <span class="legend-dot" style="background:#28d7ff;"></span>Strip Body &nbsp;
+        <span class="legend-dot" style="background:#ff2222;"></span>End LED
+      </span>`;
+  }
+}
+
+function scheduleEditorPreviewPush() {
+  if (!editorPreview.active || !editorPreview.ctrlId) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    try {
+      await api(`/api/controllers/${editorPreview.ctrlId}/preview`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          active: true,
+          strips: editingStrips,
+          highlight_strip: editorPreview.stripIdx,
+          highlight_zone: editorPreview.zoneIdx,
+          duration_sec: 45.0,
+        }),
+      });
+    } catch {
+      // Ignore transient network blips while sliding
+    }
+  }, 45);
+}
+
+window.toggleEditorPreview = function (stripIdx, zoneIdx) {
+  const ctrlId = document.getElementById("ctrlId").value || "";
+  if (!ctrlId) return toast("Save the new node first before lighting up strips");
+
+  const same =
+    editorPreview.active &&
+    editorPreview.ctrlId === ctrlId &&
+    editorPreview.stripIdx === stripIdx &&
+    editorPreview.zoneIdx === zoneIdx;
+
+  if (same) {
+    stopEditorPreview(true);
+    return;
+  }
+  editorPreview = { active: true, ctrlId, stripIdx, zoneIdx };
+  updatePreviewBanner();
+  renderStripsEditor();
+  scheduleEditorPreviewPush();
+};
+
+window.stopEditorPreview = async function (rerender = true) {
+  clearTimeout(previewTimer);
+  const ctrlId = editorPreview.ctrlId || document.getElementById("ctrlId").value || "";
+  editorPreview = { active: false, ctrlId, stripIdx: -1, zoneIdx: -1 };
+  updatePreviewBanner();
+  if (rerender) renderStripsEditor();
+  if (ctrlId) {
+    try {
+      await api(`/api/controllers/${ctrlId}/preview`, { method: "DELETE" });
+    } catch {
+      // Ignore
+    }
+  }
+};
+
+document.getElementById("btnPreviewAllStrips").addEventListener("click", () => toggleEditorPreview(-1, -1));
+document.getElementById("btnPreviewStop").addEventListener("click", () => stopEditorPreview(true));
+document.getElementById("ctrlStartCh").addEventListener("input", () => renderStripsEditor());
 
 function recalcStripOffsets() {
   let cursor = 0;
@@ -798,12 +936,13 @@ function recalcStripOffsets() {
 function buildCoverageBar(count, zones) {
   if (!count || !zones.length) return "";
   const segs = zones
-    .map((z) => {
+    .map((z, zi) => {
       const s = Math.max(0, Math.min(count, z.start_led));
       const e = Math.max(s, Math.min(count, z.stop_led));
       const left = (s / count) * 100;
       const width = ((e - s) / count) * 100;
-      return `<div class="coverage-seg" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;opacity:${z.power ? 1 : 0.25};"></div>`;
+      const col = ZONE_COLORS[zi % ZONE_COLORS.length];
+      return `<div class="coverage-seg" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;background:${col};opacity:${z.power ? 0.92 : 0.25};" title="${esc(z.name)}: LEDs ${s}–${Math.max(s, e - 1)}"></div>`;
     })
     .join("");
   return `<div class="coverage-bar" title="Colored = active strips, dark = black uncovered pixels">${segs}</div>`;
@@ -811,6 +950,9 @@ function buildCoverageBar(count, zones) {
 
 function renderStripsEditor() {
   const wrap = document.getElementById("stripsEditor");
+  const ctrlId = document.getElementById("ctrlId").value || "";
+  let xCursor = Math.max(1, +document.getElementById("ctrlStartCh").value || 1);
+
   wrap.innerHTML = editingStrips
     .map((s, i) => {
       const meta = stripTypeMeta(s.strip_type);
@@ -818,20 +960,39 @@ function renderStripsEditor() {
       const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
       const xChCount = (s.count || 0) * fseqBpp;
       const ddpChCount = (s.count || 0) * meta.ch;
+      const gpioXStart = xCursor;
+      const gpioXEnd = gpioXStart + Math.max(0, xChCount - 1);
+      if (s.enabled !== false && s.count > 0) xCursor += xChCount;
+
       const zones = s.zones || [];
       const maxEnd = Math.max(0, (s.count || 0) - 1);
+      const gpioLit = editorPreview.active && editorPreview.stripIdx === i && editorPreview.zoneIdx < 0;
 
       const subzonesBody = zones.length
         ? buildCoverageBar(s.count, zones) +
           zones
             .map((z, zi) => {
-              const len = Math.max(0, z.stop_led - z.start_led);
-              const zEnd = Math.max(z.start_led, z.stop_led - 1);
+              const st = Math.max(0, Math.min(s.count || 0, z.start_led));
+              const en = Math.max(st, Math.min(s.count || 0, z.stop_led));
+              const len = Math.max(0, en - st);
+              const zEnd = Math.max(st, en - 1);
+              const zChStart = gpioXStart + st * fseqBpp;
+              const zChEnd = en > st ? gpioXStart + en * fseqBpp - 1 : zChStart;
+              const zColor = ZONE_COLORS[zi % ZONE_COLORS.length];
+              const isLit = editorPreview.active && editorPreview.stripIdx === i && editorPreview.zoneIdx === zi;
               return `
-              <div class="subzone-card">
+              <div class="subzone-card" style="border-left:3px solid ${zColor};">
                 <div class="subzones-head">
-                  <strong style="color:var(--text);">${esc(z.name || `Strip ${zi + 1}`)} · LEDs ${z.start_led}–${zEnd} (${len})</strong>
-                  <button type="button" class="btn btn-danger btn-sm" onclick="removeStripZone(${i}, ${zi})">Remove</button>
+                  <div class="btn-row">
+                    <span class="strip-swatch" style="background:${zColor};"></span>
+                    <strong style="color:var(--text);">${esc(z.name || `Strip ${zi + 1}`)}</strong>
+                    <span class="muted">LEDs ${st}–${zEnd} (${len})</span>
+                    <span class="strip-leaf-ch">xLights Ch ${zChStart}–${zChEnd}</span>
+                  </div>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-sm btn-lightup ${isLit ? "active" : ""}" ${!ctrlId ? "disabled" : ""} onclick="toggleEditorPreview(${i}, ${zi})">${isLit ? "Lighting Up" : "Light Up"}</button>
+                    <button type="button" class="btn btn-danger btn-sm" onclick="removeStripZone(${i}, ${zi})">Remove</button>
+                  </div>
                 </div>
                 <div class="strip-grid">
                   <label>
@@ -840,16 +1001,36 @@ function renderStripsEditor() {
                   </label>
                   <label>
                     <span>Start LED (0-based)</span>
-                    <input type="number" min="0" max="${maxEnd}" value="${z.start_led}" onchange="updateStripZone(${i}, ${zi}, 'start_led', +this.value, true)" />
+                    <div class="range-nudge">
+                      <button type="button" class="btn-nudge" onclick="nudgeStripZone(${i}, ${zi}, 'start_led', -1)">−</button>
+                      <input type="number" min="0" max="${maxEnd}" value="${z.start_led}" onchange="updateStripZone(${i}, ${zi}, 'start_led', +this.value, true, true)" />
+                      <button type="button" class="btn-nudge" onclick="nudgeStripZone(${i}, ${zi}, 'start_led', 1)">+</button>
+                    </div>
                   </label>
                   <label>
                     <span>Stop LED (exclusive)</span>
-                    <input type="number" min="1" max="${Math.max(1, s.count || 1)}" value="${z.stop_led}" onchange="updateStripZone(${i}, ${zi}, 'stop_led', +this.value, true)" />
+                    <div class="range-nudge">
+                      <button type="button" class="btn-nudge" onclick="nudgeStripZone(${i}, ${zi}, 'stop_led', -1)">−</button>
+                      <input type="number" min="1" max="${Math.max(1, s.count || 1)}" value="${z.stop_led}" onchange="updateStripZone(${i}, ${zi}, 'stop_led', +this.value, true, true)" />
+                      <button type="button" class="btn-nudge" onclick="nudgeStripZone(${i}, ${zi}, 'stop_led', 1)">+</button>
+                    </div>
                   </label>
                   <label class="checkbox-label" style="padding-top:18px;">
-                    <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked)" />
+                    <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked, false, true)" />
                     <span>Reversed</span>
                   </label>
+                </div>
+                <div class="zone-sliders">
+                  <div class="zone-slider-row">
+                    <span>Start</span>
+                    <input type="range" min="0" max="${maxEnd}" value="${st}" oninput="slideStripZone(${i}, ${zi}, 'start_led', +this.value)" onchange="renderStripsEditor()" />
+                    <strong id="zsl-s-${i}-${zi}">${st}</strong>
+                  </div>
+                  <div class="zone-slider-row">
+                    <span>Stop</span>
+                    <input type="range" min="1" max="${Math.max(1, s.count || 1)}" value="${en}" oninput="slideStripZone(${i}, ${zi}, 'stop_led', +this.value)" onchange="renderStripsEditor()" />
+                    <strong id="zsl-e-${i}-${zi}">${en}</strong>
+                  </div>
                 </div>
               </div>`;
             })
@@ -860,7 +1041,7 @@ function renderStripsEditor() {
               <span>Strip Name (shown on Home)</span>
               <input type="text" value="${esc(s.name || "")}" placeholder="e.g. Tree Lights or Star" onchange="updateStrip(${i}, 'name', this.value)" />
             </label>
-            <div class="muted" style="padding-top:18px;">Covers all ${s.count} LEDs (0–${maxEnd}) on GPIO ${s.pin}.</div>
+            <div class="muted" style="padding-top:18px;">Covers all ${s.count} LEDs (0–${maxEnd}) · <span class="strip-leaf-ch">xLights Ch ${gpioXStart}–${gpioXEnd}</span></div>
           </div>`;
 
       return `
@@ -869,9 +1050,12 @@ function renderStripsEditor() {
           <div class="btn-row">
             <span class="gpio-pill">GPIO ${s.pin}</span>
             <strong>Output ${i + 1}</strong>
-            <span class="muted">${s.count} LEDs · ${meta.short} · xLights ${xChCount} ch / DDP ${ddpChCount} ch</span>
+            <span class="muted">${s.count} LEDs · ${meta.short} · xLights Ch ${gpioXStart}–${gpioXEnd} (${xChCount} ch) / DDP ${ddpChCount} ch</span>
           </div>
-          <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove GPIO</button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm btn-lightup ${gpioLit ? "active" : ""}" ${!ctrlId ? "disabled" : ""} onclick="toggleEditorPreview(${i}, -1)">${gpioLit ? "Lighting Up" : "Light Up GPIO"}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="removeStrip(${i})" ${editingStrips.length <= 1 ? "disabled" : ""}>Remove GPIO</button>
+          </div>
         </div>
 
         <div class="strip-grid">
@@ -960,17 +1144,72 @@ window.addStripZone = function (stripIdx) {
     brightness: 255,
     reversed: false,
   });
+  const newZoneIdx = zones.length - 1;
+  const ctrlId = document.getElementById("ctrlId").value || "";
+  if (ctrlId) {
+    editorPreview = { active: true, ctrlId, stripIdx, zoneIdx: newZoneIdx };
+    updatePreviewBanner();
+    scheduleEditorPreviewPush();
+  }
   renderStripsEditor();
 };
 
-window.updateStripZone = function (stripIdx, zoneIdx, field, val, rerender = false) {
-  editingStrips[stripIdx].zones[zoneIdx][field] = val;
+function _autoFocusZonePreview(stripIdx, zoneIdx) {
+  const ctrlId = document.getElementById("ctrlId").value || "";
+  if (!ctrlId) return;
+  // If previewing "All Strips", keep All Strips updated; otherwise focus this zone!
+  if (!editorPreview.active || editorPreview.stripIdx >= 0) {
+    editorPreview = { active: true, ctrlId, stripIdx, zoneIdx };
+    updatePreviewBanner();
+  }
+  scheduleEditorPreviewPush();
+}
+
+window.updateStripZone = function (stripIdx, zoneIdx, field, val, rerender = false, livePreview = false) {
+  const s = editingStrips[stripIdx];
+  const z = s.zones[zoneIdx];
+  if (field === "start_led") {
+    val = Math.max(0, Math.min(Math.max(0, (s.count || 1) - 1), val));
+    if (z.stop_led <= val) z.stop_led = Math.min(s.count || 1, val + 1);
+  } else if (field === "stop_led") {
+    val = Math.max(1, Math.min(Math.max(1, s.count || 1), val));
+    if (z.start_led >= val) z.start_led = Math.max(0, val - 1);
+  }
+  z[field] = val;
+  if (livePreview) _autoFocusZonePreview(stripIdx, zoneIdx);
   if (rerender) renderStripsEditor();
+};
+
+window.nudgeStripZone = function (stripIdx, zoneIdx, field, delta) {
+  const z = editingStrips[stripIdx].zones[zoneIdx];
+  updateStripZone(stripIdx, zoneIdx, field, (z[field] || 0) + delta, true, true);
+};
+
+window.slideStripZone = function (stripIdx, zoneIdx, field, val) {
+  const s = editingStrips[stripIdx];
+  const z = s.zones[zoneIdx];
+  if (field === "start_led") {
+    z.start_led = Math.max(0, Math.min(Math.max(0, (s.count || 1) - 1), val));
+    if (z.stop_led <= z.start_led) z.stop_led = Math.min(s.count || 1, z.start_led + 1);
+  } else {
+    z.stop_led = Math.max(1, Math.min(Math.max(1, s.count || 1), val));
+    if (z.start_led >= z.stop_led) z.start_led = Math.max(0, z.stop_led - 1);
+  }
+  const sLbl = document.getElementById(`zsl-s-${stripIdx}-${zoneIdx}`);
+  const eLbl = document.getElementById(`zsl-e-${stripIdx}-${zoneIdx}`);
+  if (sLbl) sLbl.textContent = z.start_led;
+  if (eLbl) eLbl.textContent = z.stop_led;
+  _autoFocusZonePreview(stripIdx, zoneIdx);
 };
 
 window.removeStripZone = function (stripIdx, zoneIdx) {
   editingStrips[stripIdx].zones.splice(zoneIdx, 1);
+  if (editorPreview.active && editorPreview.stripIdx === stripIdx && editorPreview.zoneIdx >= editingStrips[stripIdx].zones.length) {
+    editorPreview.zoneIdx = -1;
+    updatePreviewBanner();
+  }
   renderStripsEditor();
+  scheduleEditorPreviewPush();
 };
 
 document.getElementById("btnAddStrip").addEventListener("click", () => {

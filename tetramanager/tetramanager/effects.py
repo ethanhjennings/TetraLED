@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import colorsys
 import math
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .models import ControllerConfig, WarmWhiteConfig
 
@@ -416,3 +416,116 @@ def render_chase_strobe_controller(
         return bytes(buf)
 
     return render_fast_chase_controller(controller, t_sec, speed=spd, gamma=gamma)
+
+
+# High-contrast zone palette matching the UI coverage bar colors
+PREVIEW_ZONE_PALETTE = [
+    (0, 220, 255),    # Cyan
+    (255, 64, 200),   # Magenta
+    (255, 190, 30),   # Amber
+    (80, 255, 90),    # Lime
+    (90, 130, 255),   # Blue
+    (255, 95, 70),    # Coral
+    (185, 100, 255),  # Violet
+    (40, 245, 195),   # Teal
+]
+
+
+def render_strip_preview_controller(
+    controller: ControllerConfig,
+    strips_override: Optional[List] = None,
+    highlight_strip: int = -1,
+    highlight_zone: int = -1,
+    t_sec: float = 0.0,
+) -> bytes:
+    """Render a live visual calibration frame for editing GPIOs and logical strips.
+
+    - When ``highlight_strip >= 0``: lights ONLY that GPIO (or ``highlight_zone`` inside it)
+      with a pulsing bright GREEN start pixel, CYAN body, and bright RED end pixel, leaving
+      everything else on the node black so exact boundaries are effortless to dial in.
+    - When ``highlight_strip < 0``: color-codes every strip/zone simultaneously using
+      ``PREVIEW_ZONE_PALETTE`` with white end-caps and black uncovered pixels.
+    """
+    total_ch = controller.total_channels()
+    if total_ch <= 0:
+        return b""
+
+    buf = bytearray(total_ch)
+    # Gentle pulse for start/end marker pixels so boundaries stand out clearly
+    marker_scale = 0.72 + 0.28 * (0.5 + 0.5 * math.sin(t_sec * 8.0))
+    m_hi = int(round(255 * marker_scale))
+
+    draft_strips = strips_override if strips_override is not None else controller.strips
+    shared = controller.shared_pins()
+    cursor = 0
+    color_idx = 0
+
+    for si, phys_strip in enumerate(controller.strips):
+        if not phys_strip.enabled or phys_strip.count <= 0:
+            continue
+        bpp = phys_strip.ddp_channels_per_led()
+        start = phys_strip.start_channel if phys_strip.start_channel >= 0 else cursor
+        n = phys_strip.count
+        draft_s = draft_strips[si] if si < len(draft_strips) else phys_strip
+        zones = getattr(draft_s, "zones", None) or []
+        strip_rev = bool(getattr(draft_s, "reversed", False)) and (phys_strip.pin in shared)
+
+        def write_px(px_idx: int, r: int, g: int, b: int, ww: int = 0, cw: int = 0) -> None:
+            if px_idx < 0 or px_idx >= n:
+                return
+            real_px = (n - 1 - px_idx) if strip_rev else px_idx
+            off = start + real_px * bpp
+            if off + bpp <= total_ch:
+                _set_pixel(buf, off, bpp, r, g, b, ww, cw)
+
+        def paint_focused_range(z_start: int, z_stop: int, reversed_flag: bool) -> None:
+            zs = max(0, min(n, z_start))
+            ze = max(zs, min(n, z_stop))
+            if ze <= zs:
+                return
+            if ze - zs == 1:
+                write_px(zs, m_hi, m_hi, m_hi, m_hi if bpp >= 4 else 0, m_hi if bpp >= 5 else 0)
+                return
+            first_px = (ze - 1) if reversed_flag else zs
+            last_px = zs if reversed_flag else (ze - 1)
+            for px in range(zs, ze):
+                if px == first_px:
+                    write_px(px, 0, m_hi, 0)         # Start pixel = bright GREEN
+                elif px == last_px:
+                    write_px(px, m_hi, 0, 0)         # Stop pixel = bright RED
+                else:
+                    # Bright cyan-white body (uses subtle white diode on RGBW/RGBCCT too)
+                    write_px(px, 40, 215, 255, 35 if bpp >= 4 else 0, 50 if bpp >= 5 else 0)
+
+        if highlight_strip >= 0:
+            if si == highlight_strip:
+                if highlight_zone >= 0 and highlight_zone < len(zones):
+                    z = zones[highlight_zone]
+                    paint_focused_range(z.start_led, z.stop_led, bool(z.reversed))
+                else:
+                    paint_focused_range(0, n, bool(getattr(draft_s, "reversed", False)))
+        else:
+            # Color-code every strip/zone simultaneously
+            if not zones:
+                cr, cg, cb = PREVIEW_ZONE_PALETTE[color_idx % len(PREVIEW_ZONE_PALETTE)]
+                color_idx += 1
+                for px in range(n):
+                    if px == 0 or px == n - 1:
+                        write_px(px, m_hi, m_hi, m_hi, 80 if bpp >= 4 else 0, 80 if bpp >= 5 else 0)
+                    else:
+                        write_px(px, cr, cg, cb)
+            else:
+                for z in zones:
+                    cr, cg, cb = PREVIEW_ZONE_PALETTE[color_idx % len(PREVIEW_ZONE_PALETTE)]
+                    color_idx += 1
+                    zs = max(0, min(n, z.start_led))
+                    ze = max(zs, min(n, z.stop_led))
+                    for px in range(zs, ze):
+                        if px == zs or px == ze - 1:
+                            write_px(px, m_hi, m_hi, m_hi, 80 if bpp >= 4 else 0, 80 if bpp >= 5 else 0)
+                        else:
+                            write_px(px, cr, cg, cb)
+
+        cursor = start + n * bpp
+
+    return bytes(buf)

@@ -20,6 +20,7 @@ from tetramanager.effects import (
     WarmWhiteShimmerEffect,
     render_chase_strobe_controller,
     render_fast_chase_controller,
+    render_strip_preview_controller,
     render_sync_strobe_controller,
 )
 from tetramanager.engine import ShowEngine
@@ -163,6 +164,20 @@ def test_warm_white_shimmer_and_lut() -> None:
     out2 = ShowEngine._apply_strip_postprocess(node, full_on)
     assert list(out2[0:25]) == [0] * 25
     assert list(out2[25:40]) == [100] * 15
+
+    # Strip visual preview: focused zone lights ONLY pixels 5..7 (Green start, Cyan body, Red end)
+    pv = render_strip_preview_controller(node, highlight_strip=0, highlight_zone=1, t_sec=0.0)
+    assert len(pv) == 50
+    assert list(pv[0:25]) == [0] * 25         # Pixels 0..4 black
+    assert pv[25] == 0 and pv[26] > 150 and pv[27] == 0  # Pixel 5 = GREEN start
+    assert pv[31] > 150 and pv[32] > 200      # Pixel 6 = CYAN body
+    assert pv[35] > 150 and pv[36] == 0 and pv[37] == 0  # Pixel 7 = RED end
+    assert list(pv[40:50]) == [0] * 10        # Pixels 8..9 black
+
+    # All-strips color-coded preview lights both zones and keeps uncovered pixels black
+    pv_all = render_strip_preview_controller(node, highlight_strip=-1, highlight_zone=-1, t_sec=0.0)
+    assert any(pv_all[0:15]) and list(pv_all[15:25]) == [0] * 10
+    assert any(pv_all[25:40]) and list(pv_all[40:50]) == [0] * 10
 
 
 def test_huestream_v2_packet() -> None:

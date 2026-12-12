@@ -15,7 +15,7 @@ import logging
 import os
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .controller_mgr import ControllerManager
 from .ddp_bridge import DdpBridgeReceiver
@@ -26,6 +26,7 @@ from .effects import (
     render_fast_chase_controller,
     render_rainbow_controller,
     render_solid_controller,
+    render_strip_preview_controller,
     render_sync_strobe_controller,
 )
 from .fseq import FseqReader
@@ -79,6 +80,10 @@ class ShowEngine:
         self._pending_seek: Optional[float] = None
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
+
+        # Live strip/zone visual preview overrides (keyed by controller_id)
+        self._preview_lock = threading.Lock()
+        self._preview_overrides: Dict[str, Dict[str, Any]] = {}
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -298,6 +303,67 @@ class ShowEngine:
         self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 25, brightness=255, gamma=1.0)
         self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 75, brightness=255, gamma=1.0)
 
+    def set_strip_preview(
+        self,
+        controller_id: str,
+        active: bool,
+        strips: Optional[List[StripConfig]] = None,
+        highlight_strip: int = -1,
+        highlight_zone: int = -1,
+        duration_sec: float = 30.0,
+    ) -> None:
+        """Enable or clear a temporary visual highlight preview for one TetraNode."""
+        with self._preview_lock:
+            if not active:
+                removed = self._preview_overrides.pop(controller_id, None) is not None
+            else:
+                self._preview_overrides[controller_id] = {
+                    "strips": strips,
+                    "highlight_strip": int(highlight_strip),
+                    "highlight_zone": int(highlight_zone),
+                    "expires_at": time.monotonic() + max(1.0, min(120.0, float(duration_sec))),
+                }
+                removed = False
+
+        if removed:
+            cfg = self.get_config()
+            ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+            if ctrl and (not ctrl.enabled or cfg.idle_mode == "off"):
+                self.blackout_controller(ctrl)
+
+    def clear_strip_preview(self, controller_id: Optional[str] = None) -> None:
+        if controller_id:
+            self.set_strip_preview(controller_id, active=False)
+            return
+        with self._preview_lock:
+            ids = list(self._preview_overrides.keys())
+            self._preview_overrides.clear()
+        if ids:
+            cfg = self.get_config()
+            for cid in ids:
+                ctrl = next((c for c in cfg.controllers if c.id == cid), None)
+                if ctrl and (not ctrl.enabled or cfg.idle_mode == "off"):
+                    self.blackout_controller(ctrl)
+
+    def _get_active_previews(self) -> Dict[str, Dict[str, Any]]:
+        now = time.monotonic()
+        expired_ids: List[str] = []
+        active: Dict[str, Dict[str, Any]] = {}
+        with self._preview_lock:
+            for cid, entry in list(self._preview_overrides.items()):
+                if now >= entry["expires_at"]:
+                    self._preview_overrides.pop(cid, None)
+                    expired_ids.append(cid)
+                else:
+                    active[cid] = entry
+        if expired_ids:
+            cfg = self.get_config()
+            for cid in expired_ids:
+                ctrl = next((c for c in cfg.controllers if c.id == cid), None)
+                if ctrl and (not ctrl.enabled or cfg.idle_mode == "off"):
+                    self.blackout_controller(ctrl)
+        return active
+
     def delete_controller(self, controller_id: str) -> bool:
         with self._cfg_lock:
             before = len(self.config.controllers)
@@ -443,9 +509,12 @@ class ShowEngine:
             self._stop.wait(timeout=0.05)
             return
 
+        active_previews = self._get_active_previews()
+
         with self._cfg_lock:
             cfg = self.config
-            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            all_controllers = [c for c in cfg.controllers if c.ip]
+            controllers = [c for c in all_controllers if c.enabled]
             fps = max(10, min(200, cfg.warm_white.fps))
             lookahead_ms = cfg.lookahead_ms
             idle_mode = cfg.idle_mode
@@ -474,30 +543,48 @@ class ShowEngine:
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
 
-        if controllers:
+        # Separate previewed controllers (rendered with bright boundary markers, even if node is off)
+        preview_frames: List[Tuple[ControllerConfig, bytes]] = []
+        normal_controllers: List[ControllerConfig] = []
+        for ctrl in all_controllers:
+            pv = active_previews.get(ctrl.id)
+            if pv is not None:
+                pv_data = render_strip_preview_controller(
+                    ctrl,
+                    strips_override=pv["strips"],
+                    highlight_strip=pv["highlight_strip"],
+                    highlight_zone=pv["highlight_zone"],
+                    t_sec=t_sec,
+                )
+                if pv_data:
+                    preview_frames.append((ctrl, pv_data))
+            elif ctrl.enabled:
+                normal_controllers.append(ctrl)
+
+        if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             if idle_mode == "warm_white_shimmer":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append(
                         (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white, gamma))
                     )
             elif idle_mode == "fast_chase":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed, gamma)))
             elif idle_mode == "sync_strobe":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, test_speed)))
             elif idle_mode == "chase_strobe":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, test_speed, gamma)))
             elif idle_mode == "solid":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, render_solid_controller(ctrl, solid_color)))
             elif idle_mode == "rainbow":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, render_rainbow_controller(ctrl, t_sec)))
             elif idle_mode == "off":
-                for ctrl in controllers:
+                for ctrl in normal_controllers:
                     frames.append((ctrl, bytes(ctrl.total_channels())))
 
             if frames:
@@ -513,6 +600,16 @@ class ShowEngine:
                         gamma=gamma,
                         pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                     )
+
+        if preview_frames:
+            with self._tx_lock:
+                self.streamer.send_paced_frames(
+                    preview_frames,
+                    target_ms=target_ms,
+                    brightness=max(200, global_brightness),
+                    gamma=1.0,
+                    pace_window_sec=0.002,
+                )
 
         # Stream synchronized Hue Entertainment frame if enabled
         with self._cfg_lock:

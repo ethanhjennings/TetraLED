@@ -63,6 +63,14 @@ class StripStatePatch(BaseModel):
     name: Optional[str] = None
 
 
+class StripPreviewRequest(BaseModel):
+    active: bool = True
+    strips: Optional[List[StripConfig]] = None
+    highlight_strip: int = -1
+    highlight_zone: int = -1
+    duration_sec: float = 30.0
+
+
 class HuePairRequest(BaseModel):
     bridge_ip: str
 
@@ -174,6 +182,27 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "esp32_config": resp}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Failed to contact ESP32: {exc}")
+
+    @app.post("/api/controllers/{controller_id}/preview")
+    async def preview_controller_strips(controller_id: str, req: StripPreviewRequest):
+        cfg = engine.get_config()
+        ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+        if not ctrl:
+            raise HTTPException(status_code=404, detail="Controller not found")
+        engine.set_strip_preview(
+            controller_id=controller_id,
+            active=req.active,
+            strips=req.strips,
+            highlight_strip=req.highlight_strip,
+            highlight_zone=req.highlight_zone,
+            duration_sec=req.duration_sec,
+        )
+        return {"ok": True, "active": req.active}
+
+    @app.delete("/api/controllers/{controller_id}/preview")
+    async def clear_controller_preview(controller_id: str):
+        engine.clear_strip_preview(controller_id)
+        return {"ok": True, "active": False}
 
     @app.post("/api/controllers/ota-all")
     async def ota_all_controllers(file: UploadFile = File(...)):
