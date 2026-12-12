@@ -14,6 +14,7 @@ venv/
 # Runtime config, uploaded shows, media & logs
 tetramanager/config/
 tetramanager/data/
+stem2xlights/work/
 *.log
 
 # OS / Editor
