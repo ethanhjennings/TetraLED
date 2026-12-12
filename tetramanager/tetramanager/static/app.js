@@ -268,7 +268,10 @@ async function pollStatus() {
     const st = await api("/api/status");
     const badge = document.getElementById("statusBadge");
     const mpvBadge = document.getElementById("mpvBadge");
-    mpvBadge.textContent = st.mpv_available ? "mpv: ready (Audio + HDMI)" : "mpv: not installed";
+    const backendLabel = st.media_backend === "vlc" ? "VLC" : (st.media_backend || "mpv");
+    mpvBadge.textContent = st.mpv_available
+      ? `Media: ready (${backendLabel} · Audio + HDMI)`
+      : "Media: not installed";
     mpvBadge.className = "badge " + (st.mpv_available ? "badge-ok" : "badge-warn");
 
     const npCard = document.getElementById("nowPlayingCard");

@@ -486,6 +486,7 @@ class ShowEngine:
             "bridge": bridge_st,
             "media_synced": media_synced,
             "mpv_available": self.media.available,
+            "media_backend": self.media.backend_name,
             "global_brightness": cfg.global_brightness,
             "gamma": cfg.gamma,
             "lookahead_ms": cfg.lookahead_ms,
