@@ -63,6 +63,33 @@ def test_fseq_v2_zlib() -> None:
     )
     block_table = struct.pack("<II", 0, len(compressed))
 
+    # Also verify FSEQ v2.2 sparse ranges where hdr_len points to variable headers AFTER tables
+    sparse_stored = 6
+    sparse_raw = bytes([11, 22, 33, 44, 55, 66])
+    sparse_comp = zlib.compress(sparse_raw)
+    # 32 fixed + 8 block table + 12 sparse ranges (2 ranges) = 52 (var_hdr_offset = 52)
+    sparse_hdr = struct.pack(
+        "<4sHBBHIIBBBBBBQ",
+        b"PSEQ", 52, 2, 2, 52, sparse_stored, 1, 10, 0, 2, 1, 2, 0, 999,
+    )
+    sparse_tbl = struct.pack("<II", 0, len(sparse_comp))
+    # Range 0: ch 0..2 (3 ch), Range 1: ch 100..102 (3 ch) -> expanded length 103
+    r0 = (0).to_bytes(3, "little") + (3).to_bytes(3, "little")
+    r1 = (100).to_bytes(3, "little") + (3).to_bytes(3, "little")
+    with tempfile.NamedTemporaryFile(suffix=".fseq", delete=False) as spf:
+        spf.write(sparse_hdr + sparse_tbl + r0 + r1 + sparse_comp)
+        sp_path = spf.name
+    try:
+        with FseqReader(sp_path) as sr:
+            assert sr.header.channel_count == 103
+            fr = sr.read_frame(0)
+            assert len(fr) == 103
+            assert list(fr[0:3]) == [11, 22, 33]
+            assert list(fr[3:100]) == [0] * 97
+            assert list(fr[100:103]) == [44, 55, 66]
+    finally:
+        os.unlink(sp_path)
+
     with tempfile.NamedTemporaryFile(suffix=".fseq", delete=False) as tf:
         tf.write(header + block_table + compressed)
         path = tf.name

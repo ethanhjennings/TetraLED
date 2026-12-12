@@ -56,6 +56,8 @@ class FseqReader:
         self._blocks: List[Tuple[int, int, int]] = []  # (first_frame, file_offset, compressed_len)
         self._sparse_ranges: List[Tuple[int, int]] = []  # (start_ch, count)
         self._stored_frame_size: int = 0
+        self._expanded_frame_size: int = 0
+        self._zstd_dctx = zstd.ZstdDecompressor() if zstd is not None else None
         self._cached_block_idx: int = -1
         self._cached_block_data: bytes = b""
         self.header = self._parse_header()
@@ -92,10 +94,10 @@ class FseqReader:
             comp_raw, comp_blocks_lo, sparse_count, _flags2, _uid = struct.unpack("<BBBBQ", ext)
             comp_type = comp_raw & 0x0F
             comp_block_count = ((comp_raw & 0xF0) << 4) | comp_blocks_lo
-            var_start = max(32, hdr_len)
 
-            # Read compression block table
-            self._fp.seek(var_start)
+            # In FSEQ v2.x, compression block table ALWAYS starts right after the 32-byte fixed header,
+            # followed immediately by the sparse range table; hdr_len points to the variable headers (mf/sp).
+            self._fp.seek(32)
             raw_blocks: List[Tuple[int, int]] = []
             for _ in range(comp_block_count):
                 entry = self._fp.read(8)
@@ -110,7 +112,7 @@ class FseqReader:
                 self._blocks.append((first_frame, file_cursor, length))
                 file_cursor += length
 
-            # Read sparse ranges
+            # Read sparse ranges (immediately following compression block table)
             for _ in range(sparse_count):
                 sr = self._fp.read(6)
                 if len(sr) < 6:
@@ -119,10 +121,18 @@ class FseqReader:
                 cnt = sr[3] | (sr[4] << 8) | (sr[5] << 16)
                 self._sparse_ranges.append((start_ch, cnt))
 
+            # Variable headers begin at max(current pos, hdr_len)
+            var_start = max(self._fp.tell(), hdr_len)
+            self._fp.seek(var_start)
+
         if self._sparse_ranges:
             self._stored_frame_size = sum(cnt for _, cnt in self._sparse_ranges)
+            self._expanded_frame_size = max(
+                ch_count, max(start_ch + cnt for start_ch, cnt in self._sparse_ranges)
+            )
         else:
             self._stored_frame_size = ch_count
+            self._expanded_frame_size = ch_count
 
         # Parse variable headers (between tables and data_offset)
         media_filename = None
@@ -142,7 +152,7 @@ class FseqReader:
             major_version=major,
             minor_version=minor,
             data_offset=data_offset,
-            channel_count=ch_count,
+            channel_count=self._expanded_frame_size,
             frame_count=frame_count,
             step_time_ms=step_ms,
             compression_type=comp_type,
@@ -158,14 +168,13 @@ class FseqReader:
         compressed = self._fp.read(comp_len)
 
         if self.header.compression_type == 1:
-            if zstd is None:
+            if self._zstd_dctx is None:
                 raise RuntimeError(
                     "zstandard package is required to play zstd-compressed .fseq v2 files. "
                     "Install with: pip install zstandard"
                 )
-            dctx = zstd.ZstdDecompressor()
             # Stream reader handles frames both with and without content size in zstd header
-            with dctx.stream_reader(io.BytesIO(compressed)) as reader:
+            with self._zstd_dctx.stream_reader(io.BytesIO(compressed)) as reader:
                 data = reader.read()
         elif self.header.compression_type == 2:
             data = zlib.decompress(compressed)
@@ -213,7 +222,7 @@ class FseqReader:
             return raw
 
         # Expand sparse frame into full channel array
-        full = bytearray(self.header.channel_count)
+        full = bytearray(self._expanded_frame_size)
         cursor = 0
         for start_ch, cnt in self._sparse_ranges:
             chunk = raw[cursor : cursor + cnt]
