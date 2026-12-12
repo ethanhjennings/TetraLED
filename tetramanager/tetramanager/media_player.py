@@ -1,14 +1,14 @@
-"""Audio & HDMI Music Video player backed by mpv JSON IPC or libvlc.
+"""Audio & HDMI Music Video player backed by persistent embedded libvlc or mpv.
 
-Supports both audio-only playback (MP3/WAV/OGG/FLAC) and fullscreen HDMI
-music video playback (MP4/MKV/MOV/WebM) on Raspberry Pi, while exposing exact
-millisecond-accurate media playback time for master-clock PLL synchronization
-with the LED show.
-
-Backends (auto-selected):
-1. mpv (via JSON IPC socket) if installed
-2. libvlc (via an isolated Python child worker using ctypes + libvlc.so.5)
-   which works out-of-the-box on Raspberry Pi OS with zero sudo or pip extras
+Features:
+- Fullscreen pure-black (#000000, cursor-hidden) HDMI screen whenever no video is
+  playing (idle or audio-only shows), preventing the Pi desktop/taskbar from showing
+  on your TV between shows.
+- Seamless zero-flicker embedded libvlc video playback directly inside that persistent
+  fullscreen black window (instant return to pure black when a video stops or finishes).
+- Millisecond-accurate media clock reporting for PLL synchronization with the LED show.
+- Automatic PipeWire/Wayland/X11 environment detection + automatic WirePlumber HDMI
+  audio reprobe if a TV was hot-plugged after boot.
 """
 
 from __future__ import annotations
@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.util
+import glob
 import json
 import logging
 import os
 import platform
+import queue
 import select
 import shutil
 import socket
@@ -78,11 +80,7 @@ def find_libvlc_path() -> Optional[str]:
 
 
 def _build_media_env() -> Dict[str, str]:
-    """Build subprocess environment with desktop audio (PipeWire/Pulse) and display vars.
-
-    When TetraManager runs from SSH or systemd, XDG_RUNTIME_DIR / WAYLAND_DISPLAY /
-    DISPLAY are often missing even though the Pi desktop session is active.
-    """
+    """Build subprocess environment with desktop audio (PipeWire/Pulse) and display vars."""
     env = dict(os.environ)
     if platform.system().lower() != "linux":
         return env
@@ -105,30 +103,81 @@ def _build_media_env() -> Dict[str, str]:
     return env
 
 
-class MpvMediaPlayer:
-    """Controls an mpv (JSON IPC) or libvlc (isolated worker) subprocess."""
+def _has_hdmi_audio_eld() -> bool:
+    """Return True if any ALSA HDMI card reports valid TV audio descriptors (sad_count > 0)."""
+    for path in glob.glob("/proc/asound/card*/eld*"):
+        try:
+            txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+            for line in txt.splitlines():
+                if line.startswith("sad_count"):
+                    parts = line.split()
+                    if len(parts) >= 2 and int(parts[1]) > 0:
+                        return True
+        except Exception:
+            continue
+    return False
 
-    def __init__(self, video_output: str = "auto") -> None:
+
+def _ensure_hdmi_audio_sink(env: Dict[str, str]) -> None:
+    """If PipeWire is stuck on Dummy Output while an HDMI TV is connected, reprobe WirePlumber."""
+    if platform.system().lower() != "linux" or not shutil.which("wpctl"):
+        return
+    try:
+        res = subprocess.run(
+            ["wpctl", "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        out = res.stdout or ""
+        if "Dummy Output" in out and "HDMI" not in out and _has_hdmi_audio_eld():
+            logger.info("PipeWire stuck on Dummy Output with HDMI TV connected; restarting wireplumber...")
+            subprocess.run(
+                ["systemctl", "--user", "restart", "wireplumber"],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+            )
+            time.sleep(1.5)
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "1.0"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+    except Exception:
+        pass
+
+
+class MpvMediaPlayer:
+    """Manages HDMI fullscreen black screen + embedded libvlc (or mpv) playback."""
+
+    def __init__(self, video_output: str = "auto", black_screen: bool = True) -> None:
         self.video_output = video_output
-        self._proc: Optional[subprocess.Popen] = None
+        self.black_screen = bool(black_screen)
+        self._proc: Optional[subprocess.Popen] = None          # Active playback proc (mpv or persistent vlc)
+        self._blank_proc: Optional[subprocess.Popen] = None    # Standalone black screen (only when using mpv)
         self._ipc_path: str = ""
         self._active_backend: str = "none"
+        self._playing: bool = False
         self._lock = threading.Lock()
         self._is_windows = platform.system().lower() == "windows"
         self._mpv_bin = shutil.which("mpv")
-        self._libvlc_path = None if self._mpv_bin else find_libvlc_path()
+        self._libvlc_path = find_libvlc_path()
         self._volume = 85
         self._req_id = 0
 
     def _refresh_backends(self) -> None:
         if not self._mpv_bin:
             self._mpv_bin = shutil.which("mpv")
-        if not self._mpv_bin and not self._libvlc_path:
+        if not self._libvlc_path:
             self._libvlc_path = find_libvlc_path()
 
     @property
     def backend_name(self) -> str:
         self._refresh_backends()
+        # Prefer our embedded libvlc fullscreen player when black_screen + display are used,
+        # or whenever mpv isn't installed.
+        if self._libvlc_path and (not self._mpv_bin or self.black_screen):
+            return "vlc"
         if self._mpv_bin:
             return "mpv"
         if self._libvlc_path:
@@ -138,6 +187,83 @@ class MpvMediaPlayer:
     @property
     def available(self) -> bool:
         return self.backend_name != "none"
+
+    def start(self) -> None:
+        """Start the persistent HDMI black screen player if enabled."""
+        if self.black_screen:
+            self._ensure_vlc_worker(show_black=True)
+
+    def set_black_screen(self, enabled: bool) -> None:
+        """Enable or disable the persistent fullscreen black HDMI backdrop."""
+        self.black_screen = bool(enabled)
+        if self.backend_name == "vlc":
+            if self.black_screen:
+                self._ensure_vlc_worker(show_black=True)
+                self._send_vlc_cmd({"cmd": "set_screen", "visible": True})
+            elif self._proc is not None and self._proc.poll() is None:
+                if not self._playing:
+                    self._send_vlc_cmd({"cmd": "set_screen", "visible": False})
+
+    def _ensure_vlc_worker(self, show_black: bool = True) -> bool:
+        """Ensure the persistent libvlc + fullscreen black-screen worker process is alive."""
+        with self._lock:
+            if self._active_backend == "vlc" and self._proc is not None and self._proc.poll() is None:
+                return True
+
+        self._refresh_backends()
+        if not self._libvlc_path:
+            return False
+
+        env = _build_media_env()
+        has_display = bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") or self._is_windows)
+        cmd = [
+            sys.executable,
+            "-m",
+            "tetramanager.media_player",
+            "--vlc-daemon",
+            "--libvlc",
+            self._libvlc_path,
+            "--volume",
+            str(self._volume),
+        ]
+        if show_black and has_display:
+            cmd.append("--show-black")
+        if not has_display:
+            cmd.append("--headless")
+
+        logger.info(
+            "Starting persistent libvlc HDMI player (black_screen=%s, display=%s)",
+            show_black and has_display,
+            env.get("DISPLAY") or env.get("WAYLAND_DISPLAY") or "none",
+        )
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        with self._lock:
+            self._proc = proc
+            self._active_backend = "vlc"
+
+        # Wait briefly for worker ready ping
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                logger.error("libvlc HDMI player exited early (code %s)", proc.returncode)
+                with self._lock:
+                    self._proc = None
+                    self._active_backend = "none"
+                return False
+            resp = self._send_vlc_cmd({"cmd": "ping"})
+            if resp and resp.get("ok"):
+                return True
+            time.sleep(0.05)
+
+        return proc.poll() is None
 
     def set_volume(self, volume: int) -> None:
         self._volume = max(0, min(100, int(volume)))
@@ -154,7 +280,7 @@ class MpvMediaPlayer:
         backend = self.backend_name
         if backend == "none":
             logger.warning(
-                "Neither mpv nor libvlc is installed; running lights without media playback (%s)",
+                "Neither libvlc nor mpv is installed; running lights without media playback (%s)",
                 os.path.basename(filepath),
             )
             return False
@@ -163,12 +289,43 @@ class MpvMediaPlayer:
             logger.error("Media file not found: %s", filepath)
             return False
 
-        if backend == "mpv":
-            return self._play_mpv(filepath, is_video)
-        return self._play_vlc(filepath, is_video)
-
-    def _play_mpv(self, filepath: str, is_video: bool) -> bool:
         env = _build_media_env()
+        _ensure_hdmi_audio_sink(env)
+
+        if backend == "vlc":
+            return self._play_vlc(filepath, is_video)
+        return self._play_mpv(filepath, is_video, env)
+
+    def _play_vlc(self, filepath: str, is_video: bool) -> bool:
+        if not self._ensure_vlc_worker(show_black=(self.black_screen or is_video)):
+            return False
+
+        logger.info("Playing via embedded libvlc (%s): %s", "HDMI video" if is_video else "audio", filepath)
+        resp = self._send_vlc_cmd(
+            {
+                "cmd": "play",
+                "file": filepath,
+                "video": bool(is_video),
+                "volume": self._volume,
+                "keep_black": bool(self.black_screen),
+            },
+            timeout=2.0,
+        )
+        if not resp or not resp.get("ok"):
+            logger.error("libvlc play failed: %s", resp)
+            return False
+
+        self._playing = True
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            if not self.is_running():
+                return False
+            if self.get_position_sec() is not None:
+                return True
+            time.sleep(0.05)
+        return self._playing
+
+    def _play_mpv(self, filepath: str, is_video: bool, env: Dict[str, str]) -> bool:
         if self._is_windows:
             self._ipc_path = rf"\\.\pipe\tetramanager-mpv-{os.getpid()}-{int(time.time()*1000)}"
         else:
@@ -195,7 +352,6 @@ class MpvMediaPlayer:
             if self.video_output and self.video_output != "auto":
                 cmd.append(f"--vo={self.video_output}")
             elif not self._is_windows and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
-                # Headless Raspberry Pi OS Lite: output fullscreen directly over HDMI via DRM/KMS
                 cmd.extend(["--vo=drm", "--hwdec=auto-safe"])
         else:
             cmd.append("--no-video")
@@ -204,6 +360,7 @@ class MpvMediaPlayer:
 
         logger.info("Launching mpv (%s): %s", "HDMI video" if is_video else "audio", filepath)
         self._active_backend = "mpv"
+        self._playing = True
         self._proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -211,58 +368,16 @@ class MpvMediaPlayer:
             env=env,
         )
 
-        # Wait briefly for mpv IPC socket to come up (up to 1.5 s)
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 logger.error("mpv exited early with code %s", self._proc.returncode)
                 self._active_backend = "none"
+                self._playing = False
                 return False
             if self.get_position_sec() is not None:
                 return True
             time.sleep(0.04)
-
-        return self._proc.poll() is None
-
-    def _play_vlc(self, filepath: str, is_video: bool) -> bool:
-        env = _build_media_env()
-        cmd = [
-            sys.executable,
-            "-m",
-            "tetramanager.media_player",
-            "--vlc-worker",
-            "--libvlc",
-            self._libvlc_path or "libvlc.so.5",
-            "--file",
-            filepath,
-            "--volume",
-            str(self._volume),
-        ]
-        if is_video:
-            cmd.append("--video")
-
-        logger.info("Launching libvlc worker (%s): %s", "HDMI video" if is_video else "audio", filepath)
-        self._active_backend = "vlc"
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-
-        # Wait up to 2.5 s for libvlc to start playback and report time
-        deadline = time.monotonic() + 2.5
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                logger.error("libvlc worker exited early with code %s", self._proc.returncode)
-                self._active_backend = "none"
-                return False
-            if self.get_position_sec() is not None:
-                return True
-            time.sleep(0.05)
 
         return self._proc.poll() is None
 
@@ -280,16 +395,22 @@ class MpvMediaPlayer:
             self._send_vlc_cmd({"cmd": "seek", "seconds": pos})
 
     def is_running(self) -> bool:
+        if self._active_backend == "vlc":
+            return self._playing and self._proc is not None and self._proc.poll() is None
         return self._proc is not None and self._proc.poll() is None
 
     def stop(self) -> None:
+        """Stop active media playback while keeping the HDMI black screen up if enabled."""
+        self._playing = False
+        if self._active_backend == "vlc":
+            if self._proc is not None and self._proc.poll() is None:
+                self._send_vlc_cmd({"cmd": "stop", "keep_black": bool(self.black_screen)}, timeout=1.5)
+            return
+
         with self._lock:
             if self._proc is not None:
                 try:
-                    if self._active_backend == "mpv":
-                        self._send_mpv_cmd_unlocked(["quit"])
-                    elif self._active_backend == "vlc":
-                        self._send_vlc_cmd_unlocked({"cmd": "quit"})
+                    self._send_mpv_cmd_unlocked(["quit"])
                 except Exception:
                     pass
                 try:
@@ -300,12 +421,6 @@ class MpvMediaPlayer:
                         self._proc.wait(timeout=1.0)
                     except subprocess.TimeoutExpired:
                         self._proc.kill()
-                for pipe in (self._proc.stdin, self._proc.stdout):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
                 self._proc = None
 
             self._active_backend = "none"
@@ -316,6 +431,37 @@ class MpvMediaPlayer:
                     pass
             self._ipc_path = ""
 
+    def shutdown(self) -> None:
+        """Fully terminate the persistent HDMI player & close the black screen on server exit."""
+        self._playing = False
+        with self._lock:
+            proc = self._proc
+            backend = self._active_backend
+            self._proc = None
+            self._active_backend = "none"
+
+        if proc is not None and proc.poll() is None:
+            try:
+                if backend == "vlc" and proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
     def get_position_sec(self) -> Optional[float]:
         if self._active_backend == "mpv":
             resp = self._send_mpv_cmd(["get_property", "playback-time"])
@@ -323,8 +469,16 @@ class MpvMediaPlayer:
                 return float(resp["data"])
             return None
         if self._active_backend == "vlc":
+            if not self._playing:
+                return None
             resp = self._send_vlc_cmd({"cmd": "time"})
-            if resp and resp.get("ok") and isinstance(resp.get("time_sec"), (int, float)):
+            if not resp or not resp.get("ok"):
+                return None
+            state = resp.get("state")
+            if state in (5, 6, 7):  # Stopped / Ended / Error
+                self._playing = False
+                return None
+            if isinstance(resp.get("time_sec"), (int, float)):
                 return float(resp["time_sec"])
             return None
         return None
@@ -372,62 +526,43 @@ class MpvMediaPlayer:
             return None
 
     # ------------------------------------------------------------------
-    # libvlc child worker JSON-over-pipe transport
+    # Persistent libvlc daemon JSON-over-pipe transport
     # ------------------------------------------------------------------
-    def _send_vlc_cmd(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def _send_vlc_cmd(self, payload: dict[str, Any], timeout: float = 0.5) -> Optional[dict[str, Any]]:
         with self._lock:
-            return self._send_vlc_cmd_unlocked(payload)
-
-    def _send_vlc_cmd_unlocked(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
-        proc = self._proc
-        if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
-            return None
-        try:
-            proc.stdin.write(json.dumps(payload) + "\n")
-            proc.stdin.flush()
-            if not self._is_windows:
-                ready, _, _ = select.select([proc.stdout], [], [], 0.25)
-                if not ready:
-                    return None
-            line = proc.stdout.readline()
-            if not line:
+            proc = self._proc
+            if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
                 return None
-            return json.loads(line)
-        except (OSError, ValueError):
-            return None
+            try:
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                if not self._is_windows:
+                    ready, _, _ = select.select([proc.stdout], [], [], timeout)
+                    if not ready:
+                        return None
+                line = proc.stdout.readline()
+                if not line:
+                    return None
+                return json.loads(line)
+            except (OSError, ValueError):
+                return None
 
 
 # ----------------------------------------------------------------------
-# Isolated libvlc worker entry point (`python -m tetramanager.media_player --vlc-worker`)
+# Persistent Custom Fullscreen Black Screen + Embedded libvlc Player Daemon
 # ----------------------------------------------------------------------
-def _run_vlc_worker(libvlc_path: str, filepath: str, volume: int, is_video: bool) -> int:
-    # Reserve private communication channel on duplicated stdout fd so no C-level
-    # output from libvlc/PipeWire/ALSA/Wayland can ever corrupt our JSON responses.
-    comm_fd = os.dup(1)
-    comm_out = os.fdopen(comm_fd, "w", buffering=1, encoding="utf-8")
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull_fd, 1)
-    os.dup2(devnull_fd, 2)
-    os.close(devnull_fd)
-
-    def reply(obj: dict[str, Any]) -> None:
-        comm_out.write(json.dumps(obj) + "\n")
-        comm_out.flush()
-
-    try:
-        lib = ctypes.CDLL(libvlc_path)
-    except OSError as exc:
-        reply({"ok": False, "error": str(exc)})
-        return 1
-
+def _load_libvlc(libvlc_path: str):
+    lib = ctypes.CDLL(libvlc_path)
     lib.libvlc_new.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
     lib.libvlc_new.restype = ctypes.c_void_p
     lib.libvlc_release.argtypes = [ctypes.c_void_p]
     lib.libvlc_media_new_path.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.libvlc_media_new_path.restype = ctypes.c_void_p
+    lib.libvlc_media_add_option.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.libvlc_media_release.argtypes = [ctypes.c_void_p]
-    lib.libvlc_media_player_new_from_media.argtypes = [ctypes.c_void_p]
-    lib.libvlc_media_player_new_from_media.restype = ctypes.c_void_p
+    lib.libvlc_media_player_new.argtypes = [ctypes.c_void_p]
+    lib.libvlc_media_player_new.restype = ctypes.c_void_p
+    lib.libvlc_media_player_set_media.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.libvlc_media_player_release.argtypes = [ctypes.c_void_p]
     lib.libvlc_media_player_play.argtypes = [ctypes.c_void_p]
     lib.libvlc_media_player_play.restype = ctypes.c_int
@@ -440,81 +575,266 @@ def _run_vlc_worker(libvlc_path: str, filepath: str, volume: int, is_video: bool
     lib.libvlc_media_player_get_state.restype = ctypes.c_int
     lib.libvlc_audio_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.libvlc_audio_set_volume.restype = ctypes.c_int
-    lib.libvlc_set_fullscreen.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.libvlc_media_player_set_xwindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    return lib
 
-    if is_video:
-        vlc_args = [b"--fullscreen", b"--no-osd", b"--no-video-title-show", b"--quiet"]
-    else:
-        vlc_args = [b"--no-video", b"--no-xlib", b"--quiet"]
 
+def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: bool) -> int:
+    # Reserve private JSON reply channel on duplicated stdout fd so no C-level output
+    # from libvlc/PipeWire/ALSA/X11 can ever corrupt the JSON protocol stream.
+    comm_fd = os.dup(1)
+    comm_out = os.fdopen(comm_fd, "w", buffering=1, encoding="utf-8")
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull_fd, 1)
+    os.dup2(devnull_fd, 2)
+    os.close(devnull_fd)
+
+    def reply(obj: dict[str, Any]) -> None:
+        try:
+            comm_out.write(json.dumps(obj) + "\n")
+            comm_out.flush()
+        except OSError:
+            pass
+
+    try:
+        lib = _load_libvlc(libvlc_path)
+    except OSError as exc:
+        reply({"ok": False, "error": str(exc)})
+        return 1
+
+    # Initialize fullscreen pure-black Tk window if a display is present
+    root = None
+    video_frame = None
+    screen_visible = False
+
+    if not headless:
+        try:
+            import tkinter as tk
+
+            root = tk.Tk()
+            root.title("TetraLED Display")
+            root.configure(bg="#000000", cursor="none")
+            root.attributes("-fullscreen", True)
+            video_frame = tk.Frame(root, bg="#000000", cursor="none", highlightthickness=0, bd=0)
+            video_frame.pack(fill="both", expand=True)
+
+            # Pressing Escape locally on a Pi keyboard hides the black screen safely
+            def _on_escape(_evt=None):
+                nonlocal screen_visible
+                if root is not None:
+                    root.withdraw()
+                    screen_visible = False
+
+            root.bind("<Escape>", _on_escape)
+            if show_black:
+                root.deiconify()
+                root.attributes("-fullscreen", True)
+                root.update()
+                screen_visible = True
+            else:
+                root.withdraw()
+                screen_visible = False
+        except Exception:
+            root = None
+            video_frame = None
+
+    def recreate_black_frame() -> Optional[int]:
+        """Destroy & recreate inner pure-black frame so no stale video frame ever lingers."""
+        nonlocal video_frame
+        if root is None:
+            return None
+        import tkinter as tk
+
+        if video_frame is not None:
+            try:
+                video_frame.destroy()
+            except Exception:
+                pass
+        video_frame = tk.Frame(root, bg="#000000", cursor="none", highlightthickness=0, bd=0)
+        video_frame.pack(fill="both", expand=True)
+        root.update()
+        return int(video_frame.winfo_id())
+
+    def set_screen_visible(vis: bool) -> None:
+        nonlocal screen_visible
+        if root is None:
+            return
+        if vis:
+            root.deiconify()
+            root.attributes("-fullscreen", True)
+            root.lift()
+            root.update()
+            screen_visible = True
+        else:
+            root.withdraw()
+            root.update()
+            screen_visible = False
+
+    vlc_args = [
+        b"--no-osd",
+        b"--no-video-title-show",
+        b"--no-video-deco",
+        b"--mouse-hide-timeout=0",
+        b"--quiet",
+    ]
+    if root is None:
+        vlc_args.extend([b"--no-video", b"--no-xlib"])
     arr = (ctypes.c_char_p * len(vlc_args))(*vlc_args)
     inst = lib.libvlc_new(len(vlc_args), arr)
     if not inst:
         return 2
 
-    media = lib.libvlc_media_new_path(inst, os.fsencode(filepath))
-    if not media:
+    mp = lib.libvlc_media_player_new(inst)
+    if not mp:
         lib.libvlc_release(inst)
         return 3
 
-    mp = lib.libvlc_media_player_new_from_media(media)
-    lib.libvlc_media_release(media)
-    if not mp:
-        lib.libvlc_release(inst)
-        return 4
-
-    if is_video:
-        lib.libvlc_set_fullscreen(mp, 1)
     lib.libvlc_audio_set_volume(mp, max(0, min(100, int(volume))))
-    if lib.libvlc_media_player_play(mp) != 0:
-        lib.libvlc_media_player_release(mp)
-        lib.libvlc_release(inst)
-        return 5
 
-    # libvlc_state_t: 0=NothingSpecial, 1=Opening, 2=Buffering, 3=Playing,
-    # 4=Paused, 5=Stopped, 6=Ended, 7=Error
-    try:
-        for raw_line in sys.stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-            except json.JSONDecodeError:
-                reply({"ok": False, "error": "bad json"})
-                continue
+    # Read JSON commands from stdin in a background thread so Tk stays 100% on main thread
+    cmd_q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
 
-            cmd = req.get("cmd")
-            if cmd == "time":
-                state = int(lib.libvlc_media_player_get_state(mp))
-                t_ms = int(lib.libvlc_media_player_get_time(mp))
-                if state in (6, 7):  # Ended / Error
-                    reply({"ok": True, "time_sec": None, "state": state})
-                    break
-                if state in (3, 4) and t_ms >= 0:
-                    reply({"ok": True, "time_sec": t_ms / 1000.0, "state": state})
-                else:
-                    reply({"ok": True, "time_sec": None, "state": state})
-            elif cmd == "pause":
-                lib.libvlc_media_player_set_pause(mp, 1 if req.get("value") else 0)
-                reply({"ok": True})
-            elif cmd == "seek":
-                sec = max(0.0, float(req.get("seconds", 0.0)))
-                lib.libvlc_media_player_set_time(mp, int(round(sec * 1000.0)))
-                reply({"ok": True})
-            elif cmd == "volume":
-                vol = max(0, min(100, int(req.get("value", 85))))
-                lib.libvlc_audio_set_volume(mp, vol)
-                reply({"ok": True})
-            elif cmd == "quit":
-                reply({"ok": True})
-                break
+    def _stdin_reader() -> None:
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    cmd_q.put(json.loads(line))
+                except json.JSONDecodeError:
+                    cmd_q.put({"_bad_json": True})
+        finally:
+            cmd_q.put(None)
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+
+    keep_black_after_stop = bool(show_black)
+    active_video = False
+    should_quit = False
+
+    def handle_cmd(req: Optional[dict[str, Any]]) -> None:
+        nonlocal should_quit, keep_black_after_stop, active_video
+        if req is None:
+            should_quit = True
+            return
+        if req.get("_bad_json"):
+            reply({"ok": False, "error": "bad json"})
+            return
+
+        cmd = req.get("cmd")
+        if cmd == "ping":
+            reply({"ok": True, "screen_visible": screen_visible})
+        elif cmd == "set_screen":
+            vis = bool(req.get("visible", True))
+            keep_black_after_stop = vis
+            if not active_video:
+                set_screen_visible(vis)
+            reply({"ok": True})
+        elif cmd == "play":
+            filepath = str(req.get("file", ""))
+            is_video = bool(req.get("video", False))
+            vol = max(0, min(100, int(req.get("volume", volume))))
+            keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
+
+            lib.libvlc_media_player_stop(mp)
+            xid = recreate_black_frame()
+            if is_video and root is not None:
+                set_screen_visible(True)
+                if xid:
+                    lib.libvlc_media_player_set_xwindow(mp, xid)
             else:
-                reply({"ok": False, "error": f"unknown cmd {cmd}"})
+                set_screen_visible(keep_black_after_stop)
+                if root is not None:
+                    lib.libvlc_media_player_set_xwindow(mp, 0)
+
+            media = lib.libvlc_media_new_path(inst, os.fsencode(filepath))
+            if not media:
+                reply({"ok": False, "error": "media_new_path failed"})
+                return
+            if not is_video:
+                # Prevent embedded MP3 album art from ever showing on the black HDMI screen
+                lib.libvlc_media_add_option(media, b":no-video")
+            lib.libvlc_media_player_set_media(mp, media)
+            lib.libvlc_media_release(media)
+            lib.libvlc_audio_set_volume(mp, vol)
+            rc = int(lib.libvlc_media_player_play(mp))
+            active_video = (rc == 0) and is_video
+            reply({"ok": rc == 0, "rc": rc})
+        elif cmd == "stop":
+            keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
+            lib.libvlc_media_player_stop(mp)
+            active_video = False
+            recreate_black_frame()
+            set_screen_visible(keep_black_after_stop)
+            reply({"ok": True})
+        elif cmd == "time":
+            state = int(lib.libvlc_media_player_get_state(mp))
+            t_ms = int(lib.libvlc_media_player_get_time(mp))
+            if state in (6, 7):  # Ended / Error -> immediately clear video back to black!
+                if active_video:
+                    lib.libvlc_media_player_stop(mp)
+                    active_video = False
+                    recreate_black_frame()
+                    set_screen_visible(keep_black_after_stop)
+                reply({"ok": True, "time_sec": None, "state": state})
+            elif state in (3, 4) and t_ms >= 0:
+                reply({"ok": True, "time_sec": t_ms / 1000.0, "state": state})
+            else:
+                reply({"ok": True, "time_sec": None, "state": state})
+        elif cmd == "pause":
+            lib.libvlc_media_player_set_pause(mp, 1 if req.get("value") else 0)
+            reply({"ok": True})
+        elif cmd == "seek":
+            sec = max(0.0, float(req.get("seconds", 0.0)))
+            lib.libvlc_media_player_set_time(mp, int(round(sec * 1000.0)))
+            reply({"ok": True})
+        elif cmd == "volume":
+            vol = max(0, min(100, int(req.get("value", 85))))
+            lib.libvlc_audio_set_volume(mp, vol)
+            reply({"ok": True})
+        elif cmd == "quit":
+            reply({"ok": True})
+            should_quit = True
+        else:
+            reply({"ok": False, "error": f"unknown cmd {cmd}"})
+
+    try:
+        while not should_quit:
+            # Drain any pending JSON commands promptly
+            try:
+                req = cmd_q.get(timeout=0.015)
+                handle_cmd(req)
+                while not should_quit:
+                    try:
+                        req2 = cmd_q.get_nowait()
+                        handle_cmd(req2)
+                    except queue.Empty:
+                        break
+            except queue.Empty:
+                pass
+
+            # Auto-return to pure black if a video finished naturally while idle
+            if active_video and int(lib.libvlc_media_player_get_state(mp)) in (6, 7):
+                lib.libvlc_media_player_stop(mp)
+                active_video = False
+                recreate_black_frame()
+                set_screen_visible(keep_black_after_stop)
+
+            if root is not None:
+                try:
+                    root.update()
+                except Exception:
+                    root = None
     finally:
         lib.libvlc_media_player_stop(mp)
         lib.libvlc_media_player_release(mp)
         lib.libvlc_release(inst)
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
         try:
             comm_out.close()
         except OSError:
@@ -525,14 +845,14 @@ def _run_vlc_worker(libvlc_path: str, filepath: str, volume: int, is_video: bool
 
 def _main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vlc-worker", action="store_true")
+    parser.add_argument("--vlc-daemon", action="store_true")
     parser.add_argument("--libvlc", default="libvlc.so.5")
-    parser.add_argument("--file", required=True)
     parser.add_argument("--volume", type=int, default=85)
-    parser.add_argument("--video", action="store_true")
+    parser.add_argument("--show-black", action="store_true")
+    parser.add_argument("--headless", action="store_true")
     args = parser.parse_args()
-    if args.vlc_worker:
-        raise SystemExit(_run_vlc_worker(args.libvlc, args.file, args.volume, args.video))
+    if args.vlc_daemon:
+        raise SystemExit(_run_vlc_daemon(args.libvlc, args.volume, args.show_black, args.headless))
 
 
 if __name__ == "__main__":

@@ -141,6 +141,7 @@ function syncControlsFromConfig() {
   document.getElementById("gammaSlider").value = appConfig.gamma;
   document.getElementById("gammaVal").textContent = Number(appConfig.gamma).toFixed(1);
   document.getElementById("hdmiVoSelect").value = appConfig.hdmi_video_output || "auto";
+  document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
 
   const ww = appConfig.warm_white;
   document.getElementById("wwBriSlider").value = ww.brightness;
@@ -208,6 +209,10 @@ bindSlider("settingsFpsSlider", "settingsFpsVal", (v) => v, (v) => ({ warm_white
 
 document.getElementById("hdmiVoSelect").addEventListener("change", (e) => {
   scheduleSettingsPatch({ hdmi_video_output: e.target.value });
+});
+
+document.getElementById("hdmiBlackScreenToggle").addEventListener("change", (e) => {
+  scheduleSettingsPatch({ hdmi_black_screen: e.target.checked });
 });
 
 document.getElementById("solidColorPicker").addEventListener("input", (e) => {

@@ -56,7 +56,10 @@ class ShowEngine:
         self.streamer = DdpStreamer()
         self._tx_lock = threading.Lock()
         self.shimmer_effect = WarmWhiteShimmerEffect()
-        self.media = MpvMediaPlayer(video_output=self.config.hdmi_video_output)
+        self.media = MpvMediaPlayer(
+            video_output=self.config.hdmi_video_output,
+            black_screen=self.config.hdmi_black_screen,
+        )
         self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
         self.ddp_bridge = DdpBridgeReceiver(
             on_frame=self._on_bridge_frame,
@@ -101,6 +104,7 @@ class ShowEngine:
         self.controllers.start()
         self.hue.start()
         self.ddp_bridge.start()
+        self.media.start()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run_loop, name="ShowEngine", daemon=True
@@ -110,7 +114,7 @@ class ShowEngine:
 
     def stop(self) -> None:
         self._stop.set()
-        self.media.stop()
+        self.media.shutdown()
         self.ddp_bridge.stop()
         if self._thread:
             self._thread.join(timeout=3.0)
@@ -198,6 +202,7 @@ class ShowEngine:
                         merged[key] = val
             self.config = AppConfig(**merged)
             self.media.video_output = self.config.hdmi_video_output
+            self.media.set_black_screen(self.config.hdmi_black_screen)
             self.media.set_volume(self.config.volume)
             self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
             if "idle_mode" in updates:
