@@ -319,21 +319,26 @@ def add_blue_quartet_bar(
 
     # 5. Mason-Jar (optional Verse syncopated 6-hit groove)
     if include_mason:
-        pattern = [
-            (0, 170, 12),
-            (170, 340, 12),
-            (720, 890, 12),
-            (1220, 1390, 12),
-            (1470, 1720, 13),  # Electric blue accent!
-            (1720, 1890, 12),
-        ]
-        for o0, o1, pal in pattern:
-            if bs + o1 <= end_clamp:
-                cues.append({
-                    "model": "Mason-Jar", "layer": 0, "name": "Color Wash",
-                    "ref": REF_COLOR_WASH, "palette": pal,
-                    "start_ms": bs + o0, "end_ms": bs + o1,
-                })
+        add_mason_jar_bar(cues, bs, end_clamp)
+
+
+def add_mason_jar_bar(cues: List[Dict[str, Any]], bs: int, end_clamp: int) -> None:
+    """Ethan's exact 6-hit syncopated red/blue Mason-Jar Color Wash bar."""
+    pattern = [
+        (0, 170, 12),
+        (170, 340, 12),
+        (720, 890, 12),
+        (1220, 1390, 12),
+        (1470, 1720, 13),  # Electric blue accent!
+        (1720, 1890, 12),
+    ]
+    for o0, o1, pal in pattern:
+        if bs + o1 <= end_clamp:
+            cues.append({
+                "model": "Mason-Jar", "layer": 0, "name": "Color Wash",
+                "ref": REF_COLOR_WASH, "palette": pal,
+                "start_ms": bs + o0, "end_ms": bs + o1,
+            })
 
 
 def add_wreath_shockwaves(cues: List[Dict[str, Any]], start_ms: int, end_ms: int, bright: bool = True) -> None:
@@ -459,6 +464,13 @@ def compose_cues(analysis: Dict[str, Any]) -> List[Dict[str, Any]]:
         return bars[b - 1]["end_ms"]
 
     cues: List[Dict[str, Any]] = []
+
+    # ==================================================================
+    # PART A0: FILL MASON-JAR GAP IN VERSE 1 (Bars 25-31: 48.19s - 62.20s)
+    # Ethan's original Mason-Jar stopped at 48.02s; continue seamlessly to the 62.2s break!
+    # ==================================================================
+    for b in range(25, 32):
+        add_mason_jar_bar(cues, bar_s(b), bar_e(31))
 
     # ==================================================================
     # PART A: RESUME BLUE QUARTET AT 1:06 (Bars 34-44: 66.21s - 88.19s!)
@@ -748,8 +760,8 @@ def main() -> None:
     print(f"[compose_the_current] Generated {len(cues)} cues from base '{base_xsq.name}'")
 
     editor = XsqEditor(base_xsq)
-    # Allow adding resumed blue-light cues starting at 66.2s (1:06) without touching ANY existing user effects!
-    n_added = editor.add_cues(cues, protect_before_ms=66000)
+    # Allow filling Mason-Jar from 48.19s onward without touching ANY existing user effects!
+    n_added = editor.add_cues(cues, protect_before_ms=48000)
     editor.add_stem_timing_tracks(analysis)
     editor.save(xsq_path, backup=False)
     print(f"[compose_the_current] Wrote {n_added} new effects + 6 stem timing tracks into {xsq_path.name}")
