@@ -1556,7 +1556,10 @@ function renderHueCard() {
       document.getElementById("hueLatencyMs").value = c.latency_offset_ms ?? 40;
     }
     if (!document.getElementById("hueMaxFps").matches(":focus")) {
-      document.getElementById("hueMaxFps").value = c.max_fps || 40;
+      document.getElementById("hueMaxFps").value = c.max_fps || 25;
+    }
+    if (!document.getElementById("hueSmoothingMs").matches(":focus")) {
+      document.getElementById("hueSmoothingMs").value = c.smoothing_ms ?? 35;
     }
 
     const sel = document.getElementById("hueAreaSelect");
@@ -1665,7 +1668,8 @@ async function saveHueConfig() {
         fseq_start_channel: +document.getElementById("hueStartCh").value || 2601,
         fseq_mode: document.getElementById("hueFseqMode").value || "rgb_auto_white",
         latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
-        max_fps: +document.getElementById("hueMaxFps").value || 40,
+        max_fps: +document.getElementById("hueMaxFps").value || 25,
+        smoothing_ms: Math.max(0, +document.getElementById("hueSmoothingMs").value || 0),
         channels,
       }),
     });

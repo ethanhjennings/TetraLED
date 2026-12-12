@@ -14,6 +14,7 @@ import collections
 import ctypes
 import ctypes.util
 import logging
+import math
 import select
 import socket
 import struct
@@ -51,14 +52,13 @@ PSK_CLIENT_CB = ctypes.CFUNCTYPE(
 
 
 def rgbcct_to_hue_xy_bri(
-    r: int, g: int, b: int, ww: int = 0, cw: int = 0
+    r: float, g: float, b: float, ww: float = 0.0, cw: float = 0.0
 ) -> Tuple[float, float, float]:
     """Interpolate 5-channel RGBCCT (R, G, B, WW, CW) into Hue CIE 1931 xy + Brightness.
 
-    Maps Warm White (WW) to the ~2700K Planckian locus (x=0.4596, y=0.4105) and
-    Cool White (CW) to ~6500K (x=0.3127, y=0.3290) so Philips Hue Gamut C & White
-    Ambiance bulbs fire their dedicated warm/cool white LEDs cleanly, matching
-    FW1906/WS2811 RGBCCT strips across Warm White, Solid, and xLights playback.
+    Accepts either 8-bit ints or floating-point 0..255 interpolated values for full
+    16-bit Hue output precision. Maps Warm White (WW) to ~2700K (x=0.4596, y=0.4105)
+    and Cool White (CW) to ~6500K (x=0.3127, y=0.3290).
     """
     rf = max(0.0, min(1.0, r / 255.0))
     gf = max(0.0, min(1.0, g / 255.0))
@@ -89,18 +89,12 @@ def rgbcct_to_hue_xy_bri(
     return (x, y, bri)
 
 
-def build_huestream_v2_xy_packet(
+def build_huestream_v2_xy_raw_packet(
     area_id: str,
-    channels: List[Tuple[int, int, int, int, int, int]],
+    channels_xyb: List[Tuple[int, float, float, float]],
     seq: int = 0,
 ) -> bytes:
-    """Pack a Hue Entertainment API v2 HueStream binary frame in CIE xy + Brightness mode (0x01).
-
-    Args:
-        area_id: 36-char ASCII entertainment_configuration UUID.
-        channels: list of (channel_id, r, g, b, ww, cw) 8-bit values.
-        seq: 0..255 rolling sequence number.
-    """
+    """Pack a Hue Entertainment API v2 frame directly from float (ch_id, x, y, bri)."""
     area_bytes = area_id.encode("ascii")
     if len(area_bytes) != 36:
         raise ValueError(f"Hue entertainment area_id must be 36 ASCII chars, got {len(area_bytes)}")
@@ -119,17 +113,26 @@ def build_huestream_v2_xy_packet(
     )
     parts = [header, area_bytes]
     pack_ch = struct.Struct("!BHHH").pack
-    for ch_id, r, g, b, ww, cw in channels[:20]:
-        x, y, bri = rgbcct_to_hue_xy_bri(r, g, b, ww, cw)
+    for ch_id, x, y, bri in channels_xyb[:20]:
         parts.append(
             pack_ch(
                 ch_id & 0xFF,
-                int(round(x * 65535.0)),
-                int(round(y * 65535.0)),
-                int(round(bri * 65535.0)),
+                int(round(max(0.0, min(1.0, x)) * 65535.0)),
+                int(round(max(0.0, min(1.0, y)) * 65535.0)),
+                int(round(max(0.0, min(1.0, bri)) * 65535.0)),
             )
         )
     return b"".join(parts)
+
+
+def build_huestream_v2_xy_packet(
+    area_id: str,
+    channels: List[Tuple[int, float, float, float, float, float]],
+    seq: int = 0,
+) -> bytes:
+    """Pack a Hue Entertainment API v2 HueStream binary frame in CIE xy + Brightness mode (0x01)."""
+    xyb = [(ch_id, *rgbcct_to_hue_xy_bri(r, g, b, ww, cw)) for ch_id, r, g, b, ww, cw in channels[:20]]
+    return build_huestream_v2_xy_raw_packet(area_id, xyb, seq=seq)
 
 
 def build_huestream_v2_packet(
@@ -497,7 +500,7 @@ class HueEntertainmentStreamer:
     def __init__(self, get_hue_config) -> None:
         self._get_hue_config = get_hue_config
         self._lock = threading.Lock()
-        self._queue: Deque[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = collections.deque(maxlen=64)
+        self._queue: Deque[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = collections.deque(maxlen=160)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -505,9 +508,12 @@ class HueEntertainmentStreamer:
         self._dtls: Optional[OpenSslDtlsClient] = None
         self._active_key: Tuple[str, str, str] = ("", "", "")
         self._seq: int = 0
-        self._last_enqueue_us: int = 0
-        self._last_frame_channels: List[Tuple[int, int, int, int, int, int]] = []
+        self._prev_frame: Optional[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = None
+        self._smooth_state: Dict[int, Tuple[float, float, float]] = {}
+        self._last_xyb_out: List[Tuple[int, float, float, float]] = []
         self._last_send_us: int = 0
+        self._next_tick_us: int = 0
+        self._last_fps: int = 0
 
         # Live telemetry
         self.connected: bool = False
@@ -532,9 +538,10 @@ class HueEntertainmentStreamer:
         self._disconnect()
 
     def submit_frame(self, target_us: int, channels: List[Tuple[int, ...]]) -> None:
-        """Queue a timestamped Hue RGBCCT frame (downsampled cleanly to hue.max_fps).
+        """Queue a timestamped Hue RGBCCT frame for fixed-cadence 16-bit resampling.
 
-        Accepts either 6-tuples (channel_id, r, g, b, ww, cw) or 4-tuples (channel_id, r, g, b).
+        Never drops incoming frames due to arrival jitter; the playout loop resamples
+        at an exact steady cadence (cfg.max_fps) with floating-point linear interpolation.
         """
         cfg: HueConfig = self._get_hue_config()
         if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.client_key:
@@ -542,17 +549,16 @@ class HueEntertainmentStreamer:
         if not channels:
             return
 
-        min_gap_us = 1_000_000 // max(5, min(60, cfg.max_fps))
-        if target_us - self._last_enqueue_us < min_gap_us:
-            return
-        self._last_enqueue_us = target_us
-
         norm: List[Tuple[int, int, int, int, int, int]] = [
             (c[0], c[1], c[2], c[3], c[4], c[5]) if len(c) >= 6 else (c[0], c[1], c[2], c[3], 0, 0)
             for c in channels
         ]
 
         with self._lock:
+            # Keep timestamps monotonic in case mode/bridge switches
+            if self._queue and target_us < self._queue[-1][0]:
+                self._queue.clear()
+                self._prev_frame = None
             self._queue.append((target_us, norm))
         self._wake.set()
 
@@ -623,6 +629,91 @@ class HueEntertainmentStreamer:
                 except Exception:
                     pass
 
+    def _apply_smoothing(
+        self,
+        target_channels: List[Tuple[int, float, float, float, float, float]],
+        dt_ms: float,
+        smoothing_ms: float,
+    ) -> List[Tuple[int, float, float, float]]:
+        """Convert interpolated RGBCCT floats to 16-bit Hue CIE xy+bri with adaptive smoothing.
+
+        - Preserves last chromaticity when dimming to 0 (prevents white-flash on fade-ins).
+        - Uses an exponential low-pass filter (smoothing_ms) for silky fades/chases/shimmers.
+        - Automatically snaps through big sudden jumps (>35% bri) so strobes stay razor-sharp.
+        """
+        out: List[Tuple[int, float, float, float]] = []
+        k = (
+            1.0 - math.exp(-max(1.0, dt_ms) / max(1.0, smoothing_ms))
+            if smoothing_ms > 0.5
+            else 1.0
+        )
+
+        for ch_id, r, g, b, ww, cw in target_channels:
+            tx, ty, tbri = rgbcct_to_hue_xy_bri(r, g, b, ww, cw)
+            prev = self._smooth_state.get(ch_id)
+            if prev is None:
+                nx, ny, nbri = tx, ty, tbri
+            else:
+                sx, sy, sbri = prev
+                # Preserve last color xy when off so fade-in never flashes white
+                if tbri <= 1e-6:
+                    tx, ty = sx, sy
+                elif sbri <= 1e-6:
+                    sx, sy = tx, ty
+
+                # Snap immediately on hard strobe hits or instant cuts; smooth gentle transitions
+                hard_hit = (
+                    k >= 0.999
+                    or abs(tbri - sbri) > 0.35
+                    or (sbri < 0.03 and tbri > 0.20)
+                    or (tbri <= 1e-6 and sbri > 0.25)
+                )
+                if hard_hit:
+                    nx, ny, nbri = tx, ty, tbri
+                else:
+                    nx = sx + (tx - sx) * k
+                    ny = sy + (ty - sy) * k
+                    nbri = sbri + (tbri - sbri) * k
+                    if tbri <= 1e-6 and nbri < 0.002:
+                        nbri = 0.0
+
+            self._smooth_state[ch_id] = (nx, ny, nbri)
+            out.append((ch_id, nx, ny, nbri))
+        return out
+
+    def _sample_interpolated_frame(
+        self, play_target_us: int
+    ) -> Optional[List[Tuple[int, float, float, float, float, float]]]:
+        """Pop due frames and linearly interpolate between bracketing timestamps."""
+        with self._lock:
+            while self._queue and self._queue[0][0] <= play_target_us:
+                self._prev_frame = self._queue.popleft()
+            prev_f = self._prev_frame
+            next_f = self._queue[0] if self._queue else None
+
+        if prev_f is None:
+            return None
+
+        t0, f0 = prev_f
+        if next_f is not None:
+            t1, f1 = next_f
+            span = t1 - t0
+            if 0 < span <= 250_000 and len(f0) == len(f1):
+                alpha = max(0.0, min(1.0, (play_target_us - t0) / span))
+                return [
+                    (
+                        c0[0],
+                        c0[1] + (c1[1] - c0[1]) * alpha,
+                        c0[2] + (c1[2] - c0[2]) * alpha,
+                        c0[3] + (c1[3] - c0[3]) * alpha,
+                        c0[4] + (c1[4] - c0[4]) * alpha,
+                        c0[5] + (c1[5] - c0[5]) * alpha,
+                    )
+                    for c0, c1 in zip(f0, f1)
+                ]
+
+        return [(c[0], float(c[1]), float(c[2]), float(c[3]), float(c[4]), float(c[5])) for c in f0]
+
     def _run_loop(self) -> None:
         retry_after = 0.0
 
@@ -635,6 +726,9 @@ class HueEntertainmentStreamer:
                     self._disconnect(cfg)
                 with self._lock:
                     self._queue.clear()
+                    self._prev_frame = None
+                self._smooth_state.clear()
+                self._next_tick_us = 0
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()
                 continue
@@ -647,45 +741,52 @@ class HueEntertainmentStreamer:
                 if not self._connect(cfg):
                     retry_after = time.monotonic() + 5.0
                     continue
+                self._next_tick_us = 0
 
+            fps = max(5, min(60, cfg.max_fps))
+            period_us = 1_000_000 // fps
             now_us = master_clock_us()
+
+            # Drift-free fixed-cadence playout clock (eliminates beat/arrival jitter)
+            if self._next_tick_us == 0 or self._last_fps != fps or abs(now_us - self._next_tick_us) > 100_000:
+                self._next_tick_us = now_us
+                self._last_fps = fps
+
             lead_us = max(0, min(500, cfg.latency_offset_ms)) * 1000
+            play_target_us = now_us + lead_us
+            sampled = self._sample_interpolated_frame(play_target_us)
 
-            due_channels: Optional[List[Tuple[int, int, int, int, int, int]]] = None
-            wait_sec = 0.05
-
-            with self._lock:
-                # Pop latest frame whose pre-fire time (target_us - lead_us) has arrived
-                while self._queue:
-                    t_us, chs = self._queue[0]
-                    fire_us = t_us - lead_us
-                    if fire_us <= now_us:
-                        self._queue.popleft()
-                        due_channels = chs
-                    else:
-                        wait_sec = min(0.05, (fire_us - now_us) / 1_000_000.0)
-                        break
-
-            if due_channels is not None:
-                self._send_channels(cfg.area_id, due_channels)
-                self._last_frame_channels = due_channels
+            if sampled is not None:
+                dt_ms = (
+                    (now_us - self._last_send_us) / 1000.0
+                    if self._last_send_us > 0 and (now_us - self._last_send_us) < 250_000
+                    else (period_us / 1000.0)
+                )
+                xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=float(cfg.smoothing_ms))
+                self._send_xyb(cfg.area_id, xyb)
+                self._last_xyb_out = xyb
                 self._last_send_us = now_us
-            elif self._last_frame_channels and (now_us - self._last_send_us) >= 2_000_000:
+            elif self._last_xyb_out and (now_us - self._last_send_us) >= 2_000_000:
                 # Keepalive every 2s so Bridge does not auto-close the 10s Entertainment session
-                self._send_channels(cfg.area_id, self._last_frame_channels)
+                self._send_xyb(cfg.area_id, self._last_xyb_out)
                 self._last_send_us = now_us
-            else:
-                self._wake.wait(timeout=max(0.002, wait_sec))
-                self._wake.clear()
 
-    def _send_channels(
-        self, area_id: str, channels: List[Tuple[int, int, int, int, int, int]]
+            # Sleep precisely until next fixed-cadence tick
+            self._next_tick_us += period_us
+            wait_us = self._next_tick_us - master_clock_us()
+            if wait_us > 1500:
+                self._stop.wait(timeout=(wait_us - 1000) / 1_000_000.0)
+            while not self._stop.is_set() and master_clock_us() < self._next_tick_us:
+                time.sleep(0.0002)
+
+    def _send_xyb(
+        self, area_id: str, channels_xyb: List[Tuple[int, float, float, float]]
     ) -> None:
         if not self._dtls:
             return
         try:
             self._seq = (self._seq + 1) & 0xFF
-            pkt = build_huestream_v2_xy_packet(area_id, channels, seq=self._seq)
+            pkt = build_huestream_v2_xy_raw_packet(area_id, channels_xyb, seq=self._seq)
             self._dtls.send(pkt)
             self.packets_sent += 1
         except Exception as exc:

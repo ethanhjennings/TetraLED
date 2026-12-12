@@ -26,6 +26,7 @@ from tetramanager.effects import (
 from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
 from tetramanager.hue_streamer import (
+    HueEntertainmentStreamer,
     build_huestream_v2_packet,
     build_huestream_v2_xy_packet,
     rgbcct_to_hue_xy_bri,
@@ -211,6 +212,21 @@ def test_huestream_v2_packet() -> None:
     ch2_id, _, _, ch2_bri = struct.unpack("!BHHH", pkt_xy[66:73])
     assert ch0_id == 0 and ch0_bri == 65535 and ch0_x > 29000
     assert ch2_id == 2 and ch2_bri == 0
+
+    # Verify linear resampling + adaptive smoothing + strobe snap-through
+    from tetramanager.models import HueConfig
+    hs = HueEntertainmentStreamer(lambda: HueConfig(enabled=True, bridge_ip="1.2.3.4", area_id=area, client_key="00" * 16))
+    hs.submit_frame(100_000, [(0, 0, 0, 0, 0, 0)])
+    hs.submit_frame(200_000, [(0, 200, 0, 0, 0, 0)])
+    mid = hs._sample_interpolated_frame(150_000)
+    assert mid is not None and abs(mid[0][1] - 100.0) < 0.01
+    # Gentle fade is smoothed
+    s1 = hs._apply_smoothing([(0, 100.0, 0.0, 0.0, 0.0, 0.0)], dt_ms=20.0, smoothing_ms=40.0)
+    s2 = hs._apply_smoothing([(0, 140.0, 0.0, 0.0, 0.0, 0.0)], dt_ms=20.0, smoothing_ms=40.0)
+    assert s1[0][3] < s2[0][3] < (140.0 / 255.0)
+    # Hard strobe jump (>35%) snaps immediately to 100%
+    s3 = hs._apply_smoothing([(0, 255.0, 255.0, 255.0, 0.0, 0.0)], dt_ms=20.0, smoothing_ms=40.0)
+    assert s3[0][3] == 1.0
 
 
 def test_ddp_bridge_assembler() -> None:

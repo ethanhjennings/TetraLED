@@ -198,7 +198,11 @@
             </label>
             <label>
               <span>Max Hue Stream Rate (Hz)</span>
-              <input id="hueMaxFps" type="number" min="5" max="60" value="40" />
+              <input id="hueMaxFps" type="number" min="5" max="60" value="25" />
+            </label>
+            <label>
+              <span>Smoothing (ms · 0=off, snaps on strobes)</span>
+              <input id="hueSmoothingMs" type="number" min="0" max="200" value="35" />
             </label>
             <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
               <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Refresh Areas</button>

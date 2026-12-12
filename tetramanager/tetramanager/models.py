@@ -248,7 +248,9 @@ class HueConfig(BaseModel):
     fseq_mode: Literal["rgb_auto_white", "rgb_only", "native"] = "rgb_auto_white"
     # Pre-fire lead time in ms so Hue bulbs land in sync with ESP32 lookahead frames
     latency_offset_ms: int = Field(default=40, ge=0, le=300)
-    max_fps: int = Field(default=40, ge=5, le=60)
+    max_fps: int = Field(default=25, ge=5, le=60)
+    # Adaptive temporal smoothing in ms (0=raw, 25-60=silky fades with instant strobe snap)
+    smoothing_ms: int = Field(default=35, ge=0, le=200)
     channels: List[HueChannelConfig] = Field(default_factory=list)
 
     def fseq_channels_per_bulb(self) -> int:
