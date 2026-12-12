@@ -58,7 +58,10 @@ class ShowEngine:
         self.shimmer_effect = WarmWhiteShimmerEffect()
         self.media = MpvMediaPlayer(video_output=self.config.hdmi_video_output)
         self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
-        self.ddp_bridge = DdpBridgeReceiver(on_frame=self._on_bridge_frame)
+        self.ddp_bridge = DdpBridgeReceiver(
+            on_frame=self._on_bridge_frame,
+            idle_timeout_sec=float(self.config.bridge_idle_timeout_sec),
+        )
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,
             on_discovered=self.upsert_controller,
@@ -80,6 +83,8 @@ class ShowEngine:
         self._pending_seek: Optional[float] = None
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
+        self._was_bridge_active: bool = False
+        self._idle_fade_start_mono: float = 0.0
 
         # Live strip/zone visual preview overrides (keyed by controller_id)
         self._preview_lock = threading.Lock()
@@ -194,6 +199,11 @@ class ShowEngine:
             self.config = AppConfig(**merged)
             self.media.video_output = self.config.hdmi_video_output
             self.media.set_volume(self.config.volume)
+            self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
+            if "idle_mode" in updates:
+                self.ddp_bridge.clear_active()
+                self._was_bridge_active = False
+                self._idle_fade_start_mono = 0.0
             self._save_config_obj(self.config)
             return self.config.model_copy(deep=True)
 
@@ -503,11 +513,16 @@ class ShowEngine:
                 self._run_idle_step()
 
     def _run_idle_step(self) -> None:
-        # Yield control immediately when live xLights DDP Bridge is active
+        # Yield control immediately when live xLights DDP Bridge is active / holding
         if self.ddp_bridge.is_active():
+            self._was_bridge_active = True
             self._idle_next_target_us = 0
             self._stop.wait(timeout=0.05)
             return
+
+        if self._was_bridge_active:
+            self._was_bridge_active = False
+            self._idle_fade_start_mono = time.monotonic()
 
         active_previews = self._get_active_previews()
 
@@ -523,6 +538,14 @@ class ShowEngine:
             gamma = cfg.gamma
             warm_white = cfg.warm_white
             solid_color = cfg.solid_color
+
+        # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
+        if self._idle_fade_start_mono > 0.0:
+            elapsed = time.monotonic() - self._idle_fade_start_mono
+            if elapsed < 2.0:
+                global_brightness = int(round(global_brightness * max(0.0, elapsed / 2.0)))
+            else:
+                self._idle_fade_start_mono = 0.0
 
         frame_period_us = 1_000_000 // fps
         lookahead_us = lookahead_ms * 1000
@@ -813,6 +836,7 @@ class ShowEngine:
                     self._paused = False
                     self._show_pos_sec = 0.0
                     self._media_synced = False
+                    self._idle_fade_start_mono = time.monotonic()
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _on_bridge_frame(self, raw_frame: bytes, _source_ip: str) -> None:

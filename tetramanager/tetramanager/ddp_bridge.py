@@ -99,7 +99,7 @@ class DdpBridgeReceiver:
         self,
         on_frame: Callable[[bytes, str], None],
         port: int = DDP_BRIDGE_PORT,
-        idle_timeout_sec: float = 2.0,
+        idle_timeout_sec: float = 30.0,
     ) -> None:
         self._on_frame = on_frame
         self.port = port
@@ -145,6 +145,12 @@ class DdpBridgeReceiver:
         with self._lock:
             self._listening = False
 
+    def clear_active(self) -> None:
+        """Immediately release bridge hold so TetraManager returns to idle mode."""
+        with self._lock:
+            self._last_rx_mono = 0.0
+            self._rx_fps = 0.0
+
     def is_active(self, timeout_sec: Optional[float] = None) -> bool:
         t = self.idle_timeout_sec if timeout_sec is None else timeout_sec
         with self._lock:
@@ -155,13 +161,19 @@ class DdpBridgeReceiver:
     def get_status(self) -> Dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            active = self._last_rx_mono > 0.0 and (now - self._last_rx_mono) < self.idle_timeout_sec
+            age = (now - self._last_rx_mono) if self._last_rx_mono > 0.0 else 9999.0
+            active = self._last_rx_mono > 0.0 and age < self.idle_timeout_sec
+            streaming = active and age < 1.5
+            remaining = max(0.0, self.idle_timeout_sec - age) if active else 0.0
             return {
                 "listening": self._listening,
                 "port": self.port,
                 "active": active,
+                "streaming": streaming,
+                "hold_remaining_sec": round(remaining, 1),
+                "idle_timeout_sec": self.idle_timeout_sec,
                 "source_ip": self._source_ip if active else "",
-                "rx_fps": round(self._rx_fps, 1) if active else 0.0,
+                "rx_fps": round(self._rx_fps, 1) if streaming else 0.0,
                 "rx_frames": self._rx_frames,
                 "rx_packets": self._rx_packets,
                 "channels": self._channels,

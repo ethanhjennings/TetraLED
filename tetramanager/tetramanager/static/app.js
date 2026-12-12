@@ -131,6 +131,9 @@ function syncControlsFromConfig() {
 
   document.getElementById("lookaheadSlider").value = appConfig.lookahead_ms;
   document.getElementById("lookaheadVal").textContent = appConfig.lookahead_ms;
+  const bto = appConfig.bridge_idle_timeout_sec ?? 30;
+  document.getElementById("bridgeTimeoutSlider").value = bto;
+  document.getElementById("bridgeTimeoutVal").textContent = bto;
   document.getElementById("avOffsetSlider").value = appConfig.av_offset_ms;
   document.getElementById("avOffsetVal").textContent = appConfig.av_offset_ms;
   document.getElementById("volumeSlider").value = appConfig.volume;
@@ -191,6 +194,7 @@ function bindSlider(id, valId, formatter, buildPatch, mirrorId = null, mirrorVal
 
 bindSlider("globalBriSlider", "globalBriPct", (v) => pct(v), (v) => ({ global_brightness: +v }));
 bindSlider("lookaheadSlider", "lookaheadVal", (v) => v, (v) => ({ lookahead_ms: +v }));
+bindSlider("bridgeTimeoutSlider", "bridgeTimeoutVal", (v) => v, (v) => ({ bridge_idle_timeout_sec: +v }));
 bindSlider("avOffsetSlider", "avOffsetVal", (v) => v, (v) => ({ av_offset_ms: +v }));
 bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
@@ -288,7 +292,12 @@ async function pollStatus() {
     } else if (st.mode === "bridge" && st.bridge) {
       npCard.classList.add("hidden");
       const src = st.bridge.source_ip || "xLights";
-      badge.textContent = `Live xLights Bridge · ${src} · ${st.fps} Hz`;
+      if (st.bridge.streaming) {
+        badge.textContent = `Live xLights Bridge · ${src} · ${st.fps} Hz`;
+      } else {
+        const rem = Math.ceil(st.bridge.hold_remaining_sec || 0);
+        badge.textContent = `xLights Bridge · Holding (${rem}s)`;
+      }
     } else {
       npCard.classList.add("hidden");
       const modeNames = {
