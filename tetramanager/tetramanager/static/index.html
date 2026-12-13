@@ -54,7 +54,7 @@
       </div>
       <div class="np-av-wrap">
         <div class="np-av-head">
-          <span>Show A/V Delay <strong id="npAvVal">0 ms</strong></span>
+          <span>Show Lights &harr; Media Delay <strong id="npAvVal">0 ms</strong></span>
           <span class="muted">&larr; Lights earlier &middot; Lights later &rarr; (saved per show)</span>
         </div>
         <div class="np-av-controls">
@@ -64,6 +64,20 @@
           <button type="button" class="btn btn-sm" onclick="nudgeActiveShowAv(5)">+5</button>
           <button type="button" class="btn btn-sm" onclick="nudgeActiveShowAv(25)">+25</button>
           <button type="button" class="btn btn-sm btn-subtle" onclick="setActiveShowAv(0)">0</button>
+        </div>
+      </div>
+      <div id="npTvAvWrap" class="np-av-wrap hidden">
+        <div class="np-av-head">
+          <span>TV Audio &harr; Video Delay <strong id="npTvAvVal">0 ms</strong></span>
+          <span class="muted">&larr; Audio earlier &middot; Audio later &rarr; (global TV sync)</span>
+        </div>
+        <div class="np-av-controls">
+          <button type="button" class="btn btn-sm" onclick="nudgeTvAudioDelay(-25)">-25</button>
+          <button type="button" class="btn btn-sm" onclick="nudgeTvAudioDelay(-5)">-5</button>
+          <input id="npTvAvSlider" type="range" min="-1000" max="1000" step="5" value="0" />
+          <button type="button" class="btn btn-sm" onclick="nudgeTvAudioDelay(5)">+5</button>
+          <button type="button" class="btn btn-sm" onclick="nudgeTvAudioDelay(25)">+25</button>
+          <button type="button" class="btn btn-sm btn-subtle" onclick="setTvAudioDelay(0)">0</button>
         </div>
       </div>
     </div>
@@ -307,8 +321,12 @@
           </div>
           <div class="form-grid">
             <label>
-              <span>A/V Sync Offset (<strong id="avOffsetVal">0</strong> ms)</span>
+              <span>Global Lights &harr; Media Offset (<strong id="avOffsetVal">0</strong> ms)</span>
               <input id="avOffsetSlider" type="range" min="-500" max="500" step="5" value="0" />
+            </label>
+            <label>
+              <span>TV Audio &harr; Video Delay (<strong id="mediaAudioDelayVal">0 ms</strong> · &larr; audio earlier / later &rarr;)</span>
+              <input id="mediaAudioDelaySlider" type="range" min="-1000" max="1000" step="5" value="0" />
             </label>
             <label>
               <span>Audio / HDMI Volume (<strong id="volumeVal">85</strong>%)</span>

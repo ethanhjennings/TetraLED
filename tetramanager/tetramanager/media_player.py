@@ -150,7 +150,7 @@ def _ensure_hdmi_audio_sink(env: Dict[str, str]) -> None:
 class MpvMediaPlayer:
     """Manages HDMI fullscreen black screen + embedded libvlc (or mpv) playback."""
 
-    def __init__(self, video_output: str = "auto", black_screen: bool = True) -> None:
+    def __init__(self, video_output: str = "auto", black_screen: bool = True, audio_delay_ms: int = 0) -> None:
         self.video_output = video_output
         self.black_screen = bool(black_screen)
         self._proc: Optional[subprocess.Popen] = None          # Active playback proc (mpv or persistent vlc)
@@ -163,6 +163,7 @@ class MpvMediaPlayer:
         self._mpv_bin = shutil.which("mpv")
         self._libvlc_path = find_libvlc_path()
         self._volume = 85
+        self._audio_delay_ms = max(-2000, min(2000, int(audio_delay_ms)))
         self._req_id = 0
 
     def _refresh_backends(self) -> None:
@@ -272,10 +273,26 @@ class MpvMediaPlayer:
         elif self._active_backend == "vlc":
             self._send_vlc_cmd({"cmd": "volume", "value": self._volume})
 
-    def play(self, filepath: str, is_video: bool, volume: Optional[int] = None) -> bool:
+    def set_audio_delay_ms(self, delay_ms: int) -> None:
+        """Adjust TV audio vs. video sync delay in real time (ms; + delays audio, - advances audio)."""
+        self._audio_delay_ms = max(-2000, min(2000, int(delay_ms)))
+        if self._active_backend == "mpv":
+            self._send_mpv_cmd(["set_property", "audio-delay", self._audio_delay_ms / 1000.0])
+        elif self._active_backend == "vlc":
+            self._send_vlc_cmd({"cmd": "audio_delay", "value_ms": self._audio_delay_ms})
+
+    def play(
+        self,
+        filepath: str,
+        is_video: bool,
+        volume: Optional[int] = None,
+        audio_delay_ms: Optional[int] = None,
+    ) -> bool:
         self.stop()
         if volume is not None:
             self._volume = max(0, min(100, int(volume)))
+        if audio_delay_ms is not None:
+            self._audio_delay_ms = max(-2000, min(2000, int(audio_delay_ms)))
 
         backend = self.backend_name
         if backend == "none":
@@ -307,6 +324,7 @@ class MpvMediaPlayer:
                 "file": filepath,
                 "video": bool(is_video),
                 "volume": self._volume,
+                "audio_delay_ms": self._audio_delay_ms,
                 "keep_black": bool(self.black_screen),
             },
             timeout=2.0,
@@ -344,6 +362,7 @@ class MpvMediaPlayer:
             "--really-quiet",
             "--keep-open=no",
             f"--volume={self._volume}",
+            f"--audio-delay={self._audio_delay_ms / 1000.0:.3f}",
             f"--input-ipc-server={self._ipc_path}",
         ]
 
@@ -575,6 +594,8 @@ def _load_libvlc(libvlc_path: str):
     lib.libvlc_media_player_get_state.restype = ctypes.c_int
     lib.libvlc_audio_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.libvlc_audio_set_volume.restype = ctypes.c_int
+    lib.libvlc_audio_set_delay.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+    lib.libvlc_audio_set_delay.restype = ctypes.c_int
     lib.libvlc_media_player_set_xwindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     return lib
 
@@ -711,10 +732,12 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
 
     keep_black_after_stop = bool(show_black)
     active_video = False
+    desired_audio_delay_us = 0
+    audio_delay_applied = True
     should_quit = False
 
     def handle_cmd(req: Optional[dict[str, Any]]) -> None:
-        nonlocal should_quit, keep_black_after_stop, active_video
+        nonlocal should_quit, keep_black_after_stop, active_video, desired_audio_delay_us, audio_delay_applied
         if req is None:
             should_quit = True
             return
@@ -735,6 +758,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             filepath = str(req.get("file", ""))
             is_video = bool(req.get("video", False))
             vol = max(0, min(100, int(req.get("volume", volume))))
+            desired_audio_delay_us = max(-2000, min(2000, int(req.get("audio_delay_ms", 0)))) * 1000
+            audio_delay_applied = (desired_audio_delay_us == 0)
             keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
 
             lib.libvlc_media_player_stop(mp)
@@ -788,11 +813,22 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
         elif cmd == "seek":
             sec = max(0.0, float(req.get("seconds", 0.0)))
             lib.libvlc_media_player_set_time(mp, int(round(sec * 1000.0)))
+            if desired_audio_delay_us != 0:
+                audio_delay_applied = False
             reply({"ok": True})
         elif cmd == "volume":
             vol = max(0, min(100, int(req.get("value", 85))))
             lib.libvlc_audio_set_volume(mp, vol)
             reply({"ok": True})
+        elif cmd == "audio_delay":
+            desired_audio_delay_us = max(-2000, min(2000, int(req.get("value_ms", 0)))) * 1000
+            state = int(lib.libvlc_media_player_get_state(mp))
+            if state in (3, 4):
+                rc = int(lib.libvlc_audio_set_delay(mp, desired_audio_delay_us))
+                audio_delay_applied = (rc == 0)
+            else:
+                audio_delay_applied = False
+            reply({"ok": True, "delay_us": desired_audio_delay_us})
         elif cmd == "quit":
             reply({"ok": True})
             should_quit = True
@@ -813,6 +849,13 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                         break
             except queue.Empty:
                 pass
+
+            # Apply pending audio-vs-video delay as soon as libvlc enters Playing/Paused state
+            if not audio_delay_applied:
+                st_now = int(lib.libvlc_media_player_get_state(mp))
+                if st_now in (3, 4):
+                    if int(lib.libvlc_audio_set_delay(mp, desired_audio_delay_us)) == 0:
+                        audio_delay_applied = True
 
             # Auto-return to pure black if a video finished naturally while idle
             if active_video and int(lib.libvlc_media_player_get_state(mp)) in (6, 7):

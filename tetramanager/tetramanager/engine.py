@@ -59,6 +59,7 @@ class ShowEngine:
         self.media = MpvMediaPlayer(
             video_output=self.config.hdmi_video_output,
             black_screen=self.config.hdmi_black_screen,
+            audio_delay_ms=self.config.media_audio_delay_ms,
         )
         self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
         self.ddp_bridge = DdpBridgeReceiver(
@@ -206,6 +207,7 @@ class ShowEngine:
             self.media.video_output = self.config.hdmi_video_output
             self.media.set_black_screen(self.config.hdmi_black_screen)
             self.media.set_volume(self.config.volume)
+            self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
             self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
             if "idle_mode" in updates:
                 self.ddp_bridge.clear_active()
@@ -587,6 +589,7 @@ class ShowEngine:
             "gamma": cfg.gamma,
             "lookahead_ms": cfg.lookahead_ms,
             "av_offset_ms": cfg.av_offset_ms,
+            "media_audio_delay_ms": cfg.media_audio_delay_ms,
             "volume": cfg.volume,
             "packets_sent": self.streamer.packets_sent,
             "frames_sent": self.streamer.frames_sent,
@@ -787,7 +790,12 @@ class ShowEngine:
                 show.media_type == "none" and detect_media_type(show.media_file) == "video"
             )
             cfg = self.get_config()
-            media_active = self.media.play(media_path, is_video=is_video, volume=cfg.volume)
+            media_active = self.media.play(
+                media_path,
+                is_video=is_video,
+                volume=cfg.volume,
+                audio_delay_ms=cfg.media_audio_delay_ms,
+            )
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -853,6 +861,7 @@ class ShowEngine:
                     gamma = cfg.gamma
                     lookahead_ms = cfg.lookahead_ms
                     global_av_offset_ms = cfg.av_offset_ms
+                    media_audio_delay_ms = cfg.media_audio_delay_ms
                     volume = cfg.volume
 
                 total_av_offset_us = (global_av_offset_ms + active_show_av_ms) * 1000
@@ -899,7 +908,10 @@ class ShowEngine:
                                     detect_media_type(show.media_file) == "video"
                                 )
                                 media_active = self.media.play(
-                                    media_path, is_video=is_video, volume=volume
+                                    media_path,
+                                    is_video=is_video,
+                                    volume=volume,
+                                    audio_delay_ms=media_audio_delay_ms,
                                 )
                             continue
                         # Show completed cleanly

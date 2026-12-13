@@ -280,6 +280,7 @@ class AppConfig(BaseModel):
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
+    media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing

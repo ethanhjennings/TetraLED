@@ -33,7 +33,9 @@ let settingsTimer = null;
 let pendingOtaTarget = null;
 let activeShowId = "";
 let activeShowAvMs = 0;
+let tvAudioDelayMs = 0;
 let npAvDragging = false;
+let npTvAvDragging = false;
 const showAvTimers = {};
 const briTimers = {};
 
@@ -145,6 +147,7 @@ function syncControlsFromConfig() {
   document.getElementById("bridgeTimeoutVal").textContent = bto;
   document.getElementById("avOffsetSlider").value = appConfig.av_offset_ms;
   document.getElementById("avOffsetVal").textContent = appConfig.av_offset_ms;
+  syncTvAudioDelayUi(appConfig.media_audio_delay_ms ?? 0);
   document.getElementById("volumeSlider").value = appConfig.volume;
   document.getElementById("volumeVal").textContent = appConfig.volume;
   document.getElementById("gammaSlider").value = appConfig.gamma;
@@ -206,6 +209,19 @@ bindSlider("globalBriSlider", "globalBriPct", (v) => pct(v), (v) => ({ global_br
 bindSlider("lookaheadSlider", "lookaheadVal", (v) => v, (v) => ({ lookahead_ms: +v }));
 bindSlider("bridgeTimeoutSlider", "bridgeTimeoutVal", (v) => v, (v) => ({ bridge_idle_timeout_sec: +v }));
 bindSlider("avOffsetSlider", "avOffsetVal", (v) => v, (v) => ({ av_offset_ms: +v }));
+bindSlider(
+  "mediaAudioDelaySlider",
+  "mediaAudioDelayVal",
+  (v) => fmtSignedMs(v),
+  (v) => {
+    tvAudioDelayMs = Math.round(+v || 0);
+    const npS = document.getElementById("npTvAvSlider");
+    const npV = document.getElementById("npTvAvVal");
+    if (npS && !npTvAvDragging) npS.value = Math.max(-1000, Math.min(1000, tvAudioDelayMs));
+    if (npV) npV.textContent = fmtSignedMs(tvAudioDelayMs);
+    return { media_audio_delay_ms: tvAudioDelayMs };
+  }
+);
 bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
@@ -313,6 +329,13 @@ async function pollStatus() {
         activeShowAvMs = srvAv;
         npAvSlider.value = Math.max(-1000, Math.min(1000, srvAv));
         document.getElementById("npAvVal").textContent = fmtSignedMs(srvAv);
+      }
+      const isVideoShow = !!(st.active_show.media_file && st.active_show.media_type === "video");
+      const npTvWrap = document.getElementById("npTvAvWrap");
+      if (npTvWrap) npTvWrap.classList.toggle("hidden", !isVideoShow);
+      const npTvSlider = document.getElementById("npTvAvSlider");
+      if (isVideoShow && npTvSlider && !npTvAvDragging && !npTvSlider.matches(":active") && !settingsTimer) {
+        syncTvAudioDelayUi(st.media_audio_delay_ms ?? 0);
       }
     } else if (st.mode === "bridge" && st.bridge) {
       activeShowId = "";
@@ -443,6 +466,43 @@ if (npAvEl) {
     npAvDragging = false;
     if (!activeShowId) return;
     pushShowAvOffset(activeShowId, +e.target.value, true);
+  });
+}
+
+function syncTvAudioDelayUi(ms) {
+  const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
+  tvAudioDelayMs = clamped;
+  const s1 = document.getElementById("mediaAudioDelaySlider");
+  const v1 = document.getElementById("mediaAudioDelayVal");
+  const s2 = document.getElementById("npTvAvSlider");
+  const v2 = document.getElementById("npTvAvVal");
+  if (s1 && !s1.matches(":active")) s1.value = Math.max(-1000, Math.min(1000, clamped));
+  if (v1) v1.textContent = fmtSignedMs(clamped);
+  if (s2 && !s2.matches(":active")) s2.value = Math.max(-1000, Math.min(1000, clamped));
+  if (v2) v2.textContent = fmtSignedMs(clamped);
+}
+
+window.setTvAudioDelay = function (ms) {
+  const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
+  syncTvAudioDelayUi(clamped);
+  scheduleSettingsPatch({ media_audio_delay_ms: clamped });
+};
+
+window.nudgeTvAudioDelay = function (delta) {
+  setTvAudioDelay(tvAudioDelayMs + delta);
+};
+
+const npTvAvEl = document.getElementById("npTvAvSlider");
+if (npTvAvEl) {
+  npTvAvEl.addEventListener("pointerdown", () => { npTvAvDragging = true; });
+  npTvAvEl.addEventListener("pointerup", () => { npTvAvDragging = false; });
+  npTvAvEl.addEventListener("pointercancel", () => { npTvAvDragging = false; });
+  npTvAvEl.addEventListener("input", (e) => {
+    setTvAudioDelay(+e.target.value);
+  });
+  npTvAvEl.addEventListener("change", (e) => {
+    npTvAvDragging = false;
+    setTvAudioDelay(+e.target.value);
   });
 }
 
