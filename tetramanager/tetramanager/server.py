@@ -57,6 +57,10 @@ class ShowFseqUpdateRequest(BaseModel):
     fseq_file: str
 
 
+class FseqRenameRequest(BaseModel):
+    new_filename: str
+
+
 class PowerRequest(BaseModel):
     enabled: bool
 
@@ -479,8 +483,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         return {"fseq": fseq_files, "media": media_files}
 
-    async def _save_uploaded_fseq(file: UploadFile) -> Dict[str, Any]:
-        name = _safe_filename(file.filename or "show.fseq")
+    async def _save_uploaded_fseq(file: UploadFile, target_name: Optional[str] = None) -> Dict[str, Any]:
+        name = _safe_filename(target_name or file.filename or "show.fseq")
         if not name.lower().endswith(".fseq"):
             raise HTTPException(status_code=400, detail="File must end with .fseq")
         dest = os.path.join(engine.fseq_dir, name)
@@ -506,6 +510,37 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.post("/api/files/fseq")
     async def upload_fseq(file: UploadFile = File(...)):
         info = await _save_uploaded_fseq(file)
+        return {"ok": True, "file": info}
+
+    @app.patch("/api/files/fseq/{filename}")
+    async def rename_fseq_file(filename: str, req: FseqRenameRequest):
+        old_name = _safe_filename(filename)
+        raw_new = (req.new_filename or "").strip()
+        if not raw_new:
+            raise HTTPException(status_code=400, detail="New filename is required")
+        if not raw_new.lower().endswith(".fseq"):
+            raw_new += ".fseq"
+        new_name = _safe_filename(raw_new)
+        try:
+            updated_shows = engine.rename_fseq(old_name, new_name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        dest = os.path.join(engine.fseq_dir, new_name)
+        info = inspect_fseq(dest)
+        info["size_bytes"] = os.path.getsize(dest)
+        return {"ok": True, "filename": new_name, "updated_shows": updated_shows, "file": info}
+
+    @app.post("/api/files/fseq/{filename}/replace")
+    async def replace_fseq_file(filename: str, file: UploadFile = File(...)):
+        target_name = _safe_filename(filename)
+        if not target_name.lower().endswith(".fseq"):
+            raise HTTPException(status_code=400, detail="Target file must end with .fseq")
+        dest = os.path.join(engine.fseq_dir, target_name)
+        if not os.path.isfile(dest):
+            raise HTTPException(status_code=404, detail=f"FSEQ file not found: {target_name}")
+        info = await _save_uploaded_fseq(file, target_name=target_name)
         return {"ok": True, "file": info}
 
     @app.post("/api/files/media")

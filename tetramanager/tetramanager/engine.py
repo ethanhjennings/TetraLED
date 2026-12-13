@@ -441,6 +441,30 @@ class ShowEngine:
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
+    def rename_fseq(self, old_name: str, new_name: str) -> int:
+        """Rename a .fseq file on disk and update any shows that reference it."""
+        old_path = os.path.join(self.fseq_dir, old_name)
+        new_path = os.path.join(self.fseq_dir, new_name)
+        if not os.path.isfile(old_path):
+            raise FileNotFoundError(f"FSEQ file not found: {old_name}")
+        if old_name == new_name:
+            return 0
+        if os.path.exists(new_path):
+            raise FileExistsError(f"A sequence named '{new_name}' already exists")
+        os.rename(old_path, new_path)
+        updated = 0
+        with self._cfg_lock:
+            for s in self.config.shows:
+                if s.fseq_file == old_name:
+                    s.fseq_file = new_name
+                    updated += 1
+            if updated:
+                self._save_config_obj(self.config)
+        with self._state_lock:
+            if self._active_show is not None and self._active_show.fseq_file == old_name:
+                self._active_show.fseq_file = new_name
+        return updated
+
     def delete_show(self, show_id: str) -> bool:
         with self._cfg_lock:
             before = len(self.config.shows)

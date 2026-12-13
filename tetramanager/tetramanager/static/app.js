@@ -31,7 +31,6 @@ let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
-let pendingShowFseqTarget = null;
 let activeShowId = "";
 let activeShowAvMs = 0;
 let npAvDragging = false;
@@ -1490,7 +1489,6 @@ function renderShows() {
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654; Play</button>
             <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257; Loop</button>
-            <button class="btn btn-sm" onclick="startShowFseqUpload('${esc(s.id)}')">Update .fseq</button>
             <button class="btn btn-sm" onclick="editShow('${esc(s.id)}')">Edit</button>
             <button class="btn btn-danger btn-sm" onclick="deleteShow('${esc(s.id)}')">Delete</button>
           </div>
@@ -1498,33 +1496,6 @@ function renderShows() {
     })
     .join("");
 }
-
-window.startShowFseqUpload = function (showId) {
-  const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
-  pendingShowFseqTarget = { id: showId, name: (show && show.name) || showId };
-  const input = document.getElementById("replaceShowFseqInput");
-  input.value = "";
-  input.click();
-};
-
-document.getElementById("replaceShowFseqInput").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  if (!file || !pendingShowFseqTarget) return;
-  const { id, name } = pendingShowFseqTarget;
-  const fd = new FormData();
-  fd.append("file", file);
-  toast(`Uploading ${file.name} for "${name}"...`);
-  try {
-    const res = await api(`/api/shows/${encodeURIComponent(id)}/fseq`, { method: "POST", body: fd });
-    const f = res.file || {};
-    toast(`Updated "${name}" → ${f.filename || file.name} (${f.fps || "?"} Hz, ${f.duration_sec || "?"}s)`);
-    await Promise.all([loadConfig(), loadFiles()]);
-  } catch (err) {
-    toast("Update .fseq failed: " + err.message);
-  }
-  pendingShowFseqTarget = null;
-  e.target.value = "";
-});
 
 function populateShowFseqSelect(selectedName = "") {
   const fSel = document.getElementById("showFseqSelect");
@@ -1545,24 +1516,6 @@ function populateShowFseqSelect(selectedName = "") {
     fSel.innerHTML = `<option value="">-- Upload a .fseq file first --</option>`;
   }
 }
-
-document.getElementById("modalUploadFseqInput").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  const fd = new FormData();
-  fd.append("file", file);
-  toast("Uploading " + file.name + "...");
-  try {
-    const res = await api("/api/files/fseq", { method: "POST", body: fd });
-    const uploadedName = (res.file && res.file.filename) || file.name;
-    await loadFiles();
-    populateShowFseqSelect(uploadedName);
-    toast("Uploaded & selected " + uploadedName);
-  } catch (err) {
-    toast("Upload failed: " + err.message);
-  }
-  e.target.value = "";
-});
 
 window.editShow = async function (showId) {
   const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
@@ -1650,13 +1603,16 @@ async function loadFiles() {
   fl.innerHTML = filesCache.fseq.length
     ? filesCache.fseq
         .map(
-          (f) => `
+          (f, idx) => `
           <div class="list-item">
-            <div>
+            <div style="flex:1; min-width:0; word-break:break-word;">
               <strong>${esc(f.filename)}</strong>
               <div class="muted">${f.error ? esc(f.error) : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`}</div>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteFile('fseq', '${esc(f.filename)}')">Delete</button>
+            <div class="btn-row">
+              <button class="btn btn-sm" onclick="openEditFseq(${idx})">Edit</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteFile('fseq', '${esc(f.filename)}')">Delete</button>
+            </div>
           </div>`
         )
         .join("")
@@ -1668,7 +1624,7 @@ async function loadFiles() {
         .map(
           (m) => `
           <div class="list-item">
-            <div>
+            <div style="flex:1; min-width:0; word-break:break-word;">
               <strong>${esc(m.filename)}</strong>
               <div class="muted"><span class="badge ${m.media_type === "video" ? "badge-video" : "badge-ok"}">${m.media_type.toUpperCase()}</span> ${fmtBytes(m.size_bytes)}</div>
             </div>
@@ -1678,6 +1634,65 @@ async function loadFiles() {
         .join("")
     : `<div class="muted">No audio or video files uploaded yet.</div>`;
 }
+
+function setFseqModalDetails(f) {
+  document.getElementById("fseqOrigName").value = f.filename;
+  document.getElementById("fseqCurrentFilename").textContent = f.filename;
+  document.getElementById("fseqRenameInput").value = f.filename;
+  document.getElementById("fseqCurrentMeta").textContent = f.error
+    ? f.error
+    : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`;
+}
+
+window.openEditFseq = function (idx) {
+  const f = (filesCache.fseq || [])[idx];
+  if (!f) return;
+  setFseqModalDetails(f);
+  document.getElementById("fseqModal").classList.remove("hidden");
+};
+
+document.getElementById("fseqForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const orig = document.getElementById("fseqOrigName").value;
+  const newName = document.getElementById("fseqRenameInput").value.trim();
+  if (!orig || !newName) return;
+  try {
+    const res = await api(`/api/files/fseq/${encodeURIComponent(orig)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_filename: newName }),
+    });
+    if (res.file) setFseqModalDetails(res.file);
+    await Promise.all([loadConfig(), loadFiles()]);
+    const showMsg = res.updated_shows ? ` (updated ${res.updated_shows} show${res.updated_shows > 1 ? "s" : ""})` : "";
+    toast(`Renamed to ${res.filename}${showMsg}`);
+    closeModal("fseqModal");
+  } catch (err) {
+    toast("Rename failed: " + err.message);
+  }
+});
+
+document.getElementById("fseqReplaceInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  const orig = document.getElementById("fseqOrigName").value;
+  if (!file || !orig) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  toast(`Uploading replacement for ${orig}...`);
+  try {
+    const res = await api(`/api/files/fseq/${encodeURIComponent(orig)}/replace`, {
+      method: "POST",
+      body: fd,
+    });
+    if (res.file) setFseqModalDetails(res.file);
+    await loadFiles();
+    const f = res.file || {};
+    toast(`Replaced ${orig} (${f.fps || "?"} Hz, ${f.duration_sec || "?"}s)`);
+  } catch (err) {
+    toast("Replace failed: " + err.message);
+  }
+  e.target.value = "";
+});
 
 window.deleteFile = async function (kind, filename) {
   await api(`/api/files/${kind}/${encodeURIComponent(filename)}`, { method: "DELETE" });
