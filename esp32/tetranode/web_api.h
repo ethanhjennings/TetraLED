@@ -10,6 +10,7 @@
 #include "led_driver.h"
 #include "clock_sync.h"
 #include "ddp_receiver.h"
+#include "ota_rollback.h"
 
 #define DISCOVERY_PORT 4050
 
@@ -89,11 +90,12 @@ class NodeControlApi {
   typedef void (*IdentifyCb)();
   typedef void (*OtaStateCb)(bool active);
 
-  NodeControlApi(NodeConfig& cfg, MultiStripLedDriver& led, ClockSyncClient& sync, DdpReceiver& ddp)
+  NodeControlApi(NodeConfig& cfg, MultiStripLedDriver& led, ClockSyncClient& sync, DdpReceiver& ddp, OtaRollbackGuard& otaGuard)
       : _cfg(cfg),
         _led(led),
         _sync(sync),
         _ddp(ddp),
+        _otaGuard(otaGuard),
         _server(80),
         _discSock(-1),
         _hasPiIp(false),
@@ -166,6 +168,9 @@ class NodeControlApi {
     j += ",\"min_free_heap\":" + String(ESP.getMinFreeHeap());
     j += ",\"wifi_reconnects\":" + String(_wifiReconnects ? (unsigned long)(*_wifiReconnects) : 0UL);
     j += ",\"reset_reason\":\"" + String(_resetReason) + "\"";
+    j += ",\"boot_partition\":\"" + String(_otaGuard.partitionLabel()) + "\"";
+    j += ",\"ota_state\":\"" + String(_otaGuard.stateString()) + "\"";
+    j += ",\"can_rollback\":" + String(_otaGuard.canRollback() ? "true" : "false");
     j += ",\"total_leds\":" + String(_cfg.totalLeds());
     j += ",\"total_channels\":" + String(_cfg.totalChannels());
     j += ",\"max_strips\":" + String(MAX_STRIPS);
@@ -221,6 +226,7 @@ class NodeControlApi {
   MultiStripLedDriver& _led;
   ClockSyncClient& _sync;
   DdpReceiver& _ddp;
+  OtaRollbackGuard& _otaGuard;
   WebServer _server;
   int _discSock;
   String _macHex;
@@ -394,6 +400,20 @@ class NodeControlApi {
       _server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
       delay(250);
       ESP.restart();
+    });
+
+    _server.on("/api/rollback", HTTP_POST, [this]() {
+      sendCorsHeaders();
+      String targetPart, err;
+      if (!_otaGuard.prepareManualRollback(targetPart, err)) {
+        _server.send(400, "application/json",
+                     "{\"ok\":false,\"error\":\"" + MiniJson::escape(err.c_str()) + "\"}");
+        return;
+      }
+      _server.send(200, "application/json",
+                   "{\"ok\":true,\"rolling_back_to\":\"" + MiniJson::escape(targetPart.c_str()) + "\"}");
+      delay(250);
+      _otaGuard.executeRollbackReboot();
     });
 
     // Streaming HTTP multipart OTA firmware update (POST /api/ota with form field 'firmware')

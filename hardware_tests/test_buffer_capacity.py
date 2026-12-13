@@ -36,6 +36,8 @@ def evaluate_buffer_and_health(summary: WindowSummary) -> Dict[str, Any]:
             failures.append(f"{n.name}: low free heap ({n.free_heap_min} bytes < 40000)")
         if n.rssi_avg < -78:
             warnings.append(f"{n.name}: weak Wi-Fi signal ({n.rssi_avg:.1f} dBm)")
+        if n.ota_state and n.ota_state != "valid":
+            warnings.append(f"{n.name}: OTA state is '{n.ota_state}' on {n.boot_partition} (not yet confirmed valid)")
 
     return {
         "name": "buffer_and_health",

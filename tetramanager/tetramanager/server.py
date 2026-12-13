@@ -225,15 +225,20 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if not targets:
             raise HTTPException(status_code=400, detail="No online controllers found to update")
 
-        sem = asyncio.Semaphore(4)  # Update 4 ESP32s at a time to keep Wi-Fi clean
+        sem = asyncio.Semaphore(2)  # Update 2 ESP32s at a time to keep Wi-Fi congestion-free
 
         async def _update_one(ctrl: ControllerConfig) -> dict:
             async with sem:
-                try:
-                    resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
-                    return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": True, "response": resp}
-                except Exception as exc:
-                    return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": False, "error": str(exc)}
+                last_exc: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
+                        return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": True, "response": resp}
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt == 0:
+                            await asyncio.sleep(1.0)
+                return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": False, "error": str(last_exc)}
 
         results = await asyncio.gather(*(_update_one(c) for c in targets))
         ok_count = sum(1 for r in results if r["ok"])
@@ -310,7 +315,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.post("/api/controllers/{controller_id}/{action}")
     async def controller_action(controller_id: str, action: str):
-        if action not in ("identify", "resync", "reboot", "reset-stats"):
+        if action not in ("identify", "resync", "reboot", "reset-stats", "rollback"):
             raise HTTPException(status_code=400, detail="Unsupported action")
         cfg = engine.get_config()
         ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)

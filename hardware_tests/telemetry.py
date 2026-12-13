@@ -121,6 +121,8 @@ class NodeWindowSummary:
     min_free_heap_hw: int
     wifi_reconnects_delta: int
     reset_reason: str
+    boot_partition: str
+    ota_state: str
     reboots_detected: int
     uptime_s_last: int
 
@@ -256,6 +258,8 @@ def collect_window(
             min_free_heap_hw=int(s1.get("min_free_heap", 0)),
             wifi_reconnects_delta=delta("wifi_reconnects"),
             reset_reason=str(s1.get("reset_reason", "")),
+            boot_partition=str(s1.get("boot_partition", "")),
+            ota_state=str(s1.get("ota_state", "")),
             reboots_detected=reboots,
             uptime_s_last=uptimes[-1],
         )

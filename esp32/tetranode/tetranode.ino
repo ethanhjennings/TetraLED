@@ -11,6 +11,7 @@
 #include "led_driver.h"
 #include "clock_sync.h"
 #include "ddp_receiver.h"
+#include "ota_rollback.h"
 #include "web_api.h"
 
 // Global subsystems
@@ -18,7 +19,9 @@ static NodeConfig g_cfg;
 static MultiStripLedDriver g_ledDriver;
 static ClockSyncClient g_clockSync;
 static DdpReceiver g_ddp;
-static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp);
+static OtaRollbackGuard g_otaGuard;
+static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp, g_otaGuard);
+static bool g_ddpReady = false;
 
 static SemaphoreHandle_t g_ledMutex = nullptr;
 static String g_macHex;
@@ -284,6 +287,7 @@ static void printHelp() {
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
   Serial.println("  status                         - Show full status & sync telemetry");
+  Serial.println("  rollback                       - Roll back to previous OTA firmware slot");
   Serial.println("  reboot                         - Restart ESP32");
 }
 
@@ -381,6 +385,15 @@ static void processSerialCommand(String line) {
   } else if (cmd == "identify") {
     triggerIdentify();
     Serial.println("[CLI] Identifying (3s blink)...");
+  } else if (cmd == "rollback") {
+    String targetPart, err;
+    if (g_otaGuard.prepareManualRollback(targetPart, err)) {
+      Serial.printf("[CLI] Rolling back to partition '%s'...\n", targetPart.c_str());
+      delay(150);
+      g_otaGuard.executeRollbackReboot();
+    } else {
+      Serial.printf("[CLI] Rollback unavailable: %s\n", err.c_str());
+    }
   } else if (cmd == "reboot") {
     Serial.println("[CLI] Rebooting...");
     delay(100);
@@ -408,6 +421,7 @@ void setup() {
   Serial.begin(115200);
   delay(250);
   Serial.println("\n=== TetraNode (TetraLED) Firmware v" TETRANODE_FW_VERSION " ===");
+  g_otaGuard.begin();
 
   computeNodeIdentity();
   String macSuffix = g_macHex.substring(8);
@@ -427,7 +441,7 @@ void setup() {
 
   g_ledMutex = xSemaphoreCreateMutex();
   g_ledDriver.begin(g_cfg);
-  g_ddp.begin(g_cfg.totalChannels());
+  g_ddpReady = g_ddp.begin(g_cfg.totalChannels());
   g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec);
 
   startWifi();
@@ -479,6 +493,7 @@ void loop() {
   }
 
   g_api.poll();
+  g_otaGuard.poll(g_cfg.wifiSsid[0] != '\0', g_ledDriver.activeStripCount() > 0, g_ddpReady);
 
   // Auto-reset drop counters once clock sync locks after boot, power loss, OTA, or Pi restart
   uint32_t lockGen = g_clockSync.lockGeneration();

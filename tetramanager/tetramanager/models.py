@@ -189,6 +189,9 @@ class ControllerTelemetry(BaseModel):
     min_free_heap: int = 0
     wifi_reconnects: int = 0
     reset_reason: str = ""
+    boot_partition: str = ""
+    ota_state: str = ""
+    can_rollback: bool = False
     total_leds: int = 0
     total_channels: int = 0
     max_strips: int = 8
