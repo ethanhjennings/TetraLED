@@ -140,6 +140,51 @@ body {
 .progress-wrap input[type=range] { width: 100%; }
 .time-row { display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--muted); }
 
+.np-av-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.np-av-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  margin-bottom: 6px;
+}
+.np-av-head strong {
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.np-av-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.np-av-controls input[type=range] {
+  flex: 1;
+  min-width: 120px;
+}
+.show-av-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.show-av-inline input[type=range] {
+  width: 170px;
+  max-width: 45vw;
+}
+.show-av-inline strong {
+  min-width: 58px;
+  color: var(--accent);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
 .mode-bar-card { margin-bottom: 20px; }
 .mode-pills { display: flex; flex-wrap: wrap; gap: 7px; }
 .pill {

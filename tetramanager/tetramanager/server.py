@@ -49,6 +49,10 @@ class SeekRequest(BaseModel):
     seconds: float
 
 
+class ShowAvOffsetRequest(BaseModel):
+    av_offset_ms: int
+
+
 class PowerRequest(BaseModel):
     enabled: bool
 
@@ -528,6 +532,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             show.id = uuid.uuid4().hex[:10]
         saved = engine.upsert_show(show)
         return {"show": saved.model_dump()}
+
+    @app.patch("/api/shows/{show_id}/av-offset")
+    async def patch_show_av_offset(show_id: str, req: ShowAvOffsetRequest):
+        try:
+            saved = engine.set_show_av_offset(show_id, req.av_offset_ms)
+            return {"ok": True, "show": saved.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.delete("/api/shows/{show_id}")
     async def delete_show(show_id: str):

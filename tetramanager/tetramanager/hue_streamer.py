@@ -1053,7 +1053,7 @@ class HueEntertainmentStreamer:
                     continue
                 self._next_tick_us = 0
 
-            fps = max(5, min(60, cfg.max_fps))
+            fps = max(5, min(50, cfg.max_fps))
             period_us = 1_000_000 // fps
             now_us = master_clock_us()
 

@@ -31,7 +31,16 @@ let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
+let activeShowId = "";
+let activeShowAvMs = 0;
+let npAvDragging = false;
+const showAvTimers = {};
 const briTimers = {};
+
+function fmtSignedMs(ms) {
+  const n = Math.round(Number(ms) || 0);
+  return `${n > 0 ? "+" : ""}${n} ms`;
+}
 
 function stripTypeMeta(id) {
   return STRIP_TYPES.find((t) => t.id === id) || STRIP_TYPES[0];
@@ -286,6 +295,8 @@ async function pollStatus() {
     if (st.mode === "show" && st.active_show) {
       badge.textContent = `Playing · ${st.active_show.name}`;
       npCard.classList.remove("hidden");
+      activeShowId = st.active_show.id || "";
+      const srvAv = Math.round(Number(st.active_show.av_offset_ms) || 0);
       document.getElementById("npTitle").textContent = st.active_show.name;
       const mediaTag = st.active_show.media_file
         ? `${st.active_show.media_type.toUpperCase()}: ${st.active_show.media_file}`
@@ -297,7 +308,14 @@ async function pollStatus() {
       document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
       btnPause.textContent = st.paused ? "Resume" : "Pause";
       btnPause.dataset.paused = st.paused ? "1" : "0";
+      const npAvSlider = document.getElementById("npAvSlider");
+      if (npAvSlider && !npAvDragging && !npAvSlider.matches(":active") && !showAvTimers[activeShowId]) {
+        activeShowAvMs = srvAv;
+        npAvSlider.value = Math.max(-1000, Math.min(1000, srvAv));
+        document.getElementById("npAvVal").textContent = fmtSignedMs(srvAv);
+      }
     } else if (st.mode === "bridge" && st.bridge) {
+      activeShowId = "";
       npCard.classList.add("hidden");
       const src = st.bridge.source_ip || "xLights";
       if (st.bridge.streaming) {
@@ -307,6 +325,7 @@ async function pollStatus() {
         badge.textContent = `xLights Bridge · Holding (${rem}s)`;
       }
     } else {
+      activeShowId = "";
       npCard.classList.add("hidden");
       const modeNames = {
         warm_white_shimmer: "Warm White",
@@ -350,6 +369,82 @@ document.getElementById("seekBar").addEventListener("change", async (e) => {
     body: JSON.stringify({ seconds: +e.target.value }),
   });
 });
+
+function syncShowAvUi(showId, ms) {
+  const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
+  if (appConfig && appConfig.shows) {
+    const found = appConfig.shows.find((s) => s.id === showId);
+    if (found) found.av_offset_ms = clamped;
+  }
+  if (activeShowId === showId) {
+    activeShowAvMs = clamped;
+    const npSlider = document.getElementById("npAvSlider");
+    const npVal = document.getElementById("npAvVal");
+    if (npSlider) npSlider.value = Math.max(-1000, Math.min(1000, clamped));
+    if (npVal) npVal.textContent = fmtSignedMs(clamped);
+  }
+  const listSlider = document.getElementById(`showAvSlider-${showId}`);
+  const listVal = document.getElementById(`showAvVal-${showId}`);
+  if (listSlider && !listSlider.matches(":active")) {
+    listSlider.value = Math.max(-1000, Math.min(1000, clamped));
+  }
+  if (listVal) listVal.textContent = fmtSignedMs(clamped);
+}
+
+function pushShowAvOffset(showId, ms, immediate = false) {
+  if (!showId) return;
+  const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
+  syncShowAvUi(showId, clamped);
+  clearTimeout(showAvTimers[showId]);
+  const send = async () => {
+    try {
+      await api(`/api/shows/${encodeURIComponent(showId)}/av-offset`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ av_offset_ms: clamped }),
+      });
+    } catch (e) {
+      toast("A/V delay save failed: " + e.message);
+    } finally {
+      delete showAvTimers[showId];
+    }
+  };
+  if (immediate) {
+    showAvTimers[showId] = setTimeout(send, 0);
+  } else {
+    showAvTimers[showId] = setTimeout(send, 45);
+  }
+}
+
+window.onShowListAvInput = function (showId, val) {
+  pushShowAvOffset(showId, +val, false);
+};
+
+window.setActiveShowAv = function (ms) {
+  if (!activeShowId) return;
+  pushShowAvOffset(activeShowId, ms, true);
+};
+
+window.nudgeActiveShowAv = function (delta) {
+  if (!activeShowId) return;
+  pushShowAvOffset(activeShowId, activeShowAvMs + delta, true);
+};
+
+const npAvEl = document.getElementById("npAvSlider");
+if (npAvEl) {
+  npAvEl.addEventListener("pointerdown", () => { npAvDragging = true; });
+  npAvEl.addEventListener("pointerup", () => { npAvDragging = false; });
+  npAvEl.addEventListener("pointercancel", () => { npAvDragging = false; });
+  npAvEl.addEventListener("input", (e) => {
+    if (!activeShowId) return;
+    pushShowAvOffset(activeShowId, +e.target.value, false);
+  });
+  npAvEl.addEventListener("change", (e) => {
+    npAvDragging = false;
+    if (!activeShowId) return;
+    pushShowAvOffset(activeShowId, +e.target.value, true);
+  });
+}
 
 // ---------------- HOME TAB: Clean Strip Tiles ----------------
 async function loadControllers() {
@@ -1378,21 +1473,51 @@ function renderShows() {
       const mBadge = s.media_file
         ? `<span class="badge ${s.media_type === "video" ? "badge-video" : "badge-ok"}">${s.media_type === "video" ? "HDMI Video" : "Audio"}: ${esc(s.media_file)}</span>`
         : `<span class="badge">Lights Only</span>`;
+      const avMs = Math.round(Number(s.av_offset_ms) || 0);
       return `
         <div class="list-item">
-          <div>
+          <div style="flex:1; min-width:220px;">
             <strong>${esc(s.name)}</strong>
             <div class="muted" style="margin-top:3px;">${esc(s.fseq_file)} ${mBadge}</div>
+            <div class="show-av-inline">
+              <span>A/V Delay:</span>
+              <input id="showAvSlider-${esc(s.id)}" type="range" min="-1000" max="1000" step="5" value="${Math.max(-1000, Math.min(1000, avMs))}" oninput="onShowListAvInput('${esc(s.id)}', this.value)" />
+              <strong id="showAvVal-${esc(s.id)}">${fmtSignedMs(avMs)}</strong>
+              <button type="button" class="btn btn-sm btn-subtle" onclick="onShowListAvInput('${esc(s.id)}', 0)">0</button>
+            </div>
           </div>
           <div class="btn-row">
-            <button class="btn btn-primary btn-sm" onclick="playShow('${s.id}', false)">&#9654; Play</button>
-            <button class="btn btn-sm" onclick="playShow('${s.id}', true)">&#128257; Loop</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteShow('${s.id}')">Delete</button>
+            <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654; Play</button>
+            <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257; Loop</button>
+            <button class="btn btn-sm" onclick="editShow('${esc(s.id)}')">Edit</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteShow('${esc(s.id)}')">Delete</button>
           </div>
         </div>`;
     })
     .join("");
 }
+
+window.editShow = async function (showId) {
+  const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
+  if (!show) return;
+  await loadFiles();
+  document.querySelector("#showModal h2").textContent = "Edit Show";
+  document.getElementById("showId").value = show.id;
+  document.getElementById("showName").value = show.name;
+  document.getElementById("showAvOffset").value = Math.round(Number(show.av_offset_ms) || 0);
+
+  const fSel = document.getElementById("showFseqSelect");
+  fSel.innerHTML = filesCache.fseq.length
+    ? filesCache.fseq.map((f) => `<option value="${esc(f.filename)}" ${f.filename === show.fseq_file ? "selected" : ""}>${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`).join("")
+    : `<option value="${esc(show.fseq_file)}">${esc(show.fseq_file)}</option>`;
+
+  const mSel = document.getElementById("showMediaSelect");
+  mSel.innerHTML =
+    `<option value="">None (Lights only)</option>` +
+    filesCache.media.map((m) => `<option value="${esc(m.filename)}" ${m.filename === show.media_file ? "selected" : ""}>[${m.media_type.toUpperCase()}] ${esc(m.filename)}</option>`).join("");
+
+  document.getElementById("showModal").classList.remove("hidden");
+};
 
 window.playShow = async function (showId, loop) {
   try {
@@ -1416,6 +1541,7 @@ window.deleteShow = async function (showId) {
 
 document.getElementById("btnNewShow").addEventListener("click", async () => {
   await loadFiles();
+  document.querySelector("#showModal h2").textContent = "New Show";
   document.getElementById("showId").value = "";
   document.getElementById("showName").value = "";
   document.getElementById("showAvOffset").value = "0";
@@ -1546,11 +1672,11 @@ function renderHueCard() {
     dot.className = "status-dot on";
     badge.className = "badge badge-ok";
     badge.textContent = "NATIVE IDLE · Full Brightness";
-    sub.textContent = `${c.area_name || c.area_id} · Native Hue CLIP v2 (0 Zigbee stream traffic · ${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches to ${c.max_fps || 25} Hz DTLS for shows/effects`;
+    sub.textContent = `${c.area_name || c.area_id} · Native Hue CLIP v2 (0 Zigbee stream traffic · ${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches to ${c.max_fps || 50} Hz DTLS for shows/effects`;
   } else if (st.connected) {
     dot.className = "status-dot on";
     badge.className = "badge badge-ok";
-    badge.textContent = `STREAMING · ${c.max_fps || 25} Hz`;
+    badge.textContent = `STREAMING · ${c.max_fps || 50} Hz`;
     sub.textContent = `${c.area_name || c.area_id} · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
   } else if (c.paired) {
     dot.className = "status-dot off";
@@ -1578,7 +1704,7 @@ function renderHueCard() {
       document.getElementById("hueLatencyMs").value = c.latency_offset_ms ?? 40;
     }
     if (!document.getElementById("hueMaxFps").matches(":focus")) {
-      document.getElementById("hueMaxFps").value = c.max_fps || 25;
+      document.getElementById("hueMaxFps").value = c.max_fps || 50;
     }
     if (!document.getElementById("hueSmoothingMs").matches(":focus")) {
       document.getElementById("hueSmoothingMs").value = c.smoothing_ms ?? 35;
@@ -1695,7 +1821,7 @@ async function saveHueConfig() {
         fseq_start_channel: +document.getElementById("hueStartCh").value || 2601,
         fseq_mode: document.getElementById("hueFseqMode").value || "rgb_auto_white",
         latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
-        max_fps: +document.getElementById("hueMaxFps").value || 25,
+        max_fps: Math.min(50, +document.getElementById("hueMaxFps").value || 50),
         smoothing_ms: Math.max(0, +document.getElementById("hueSmoothingMs").value || 0),
         native_static_idle: document.getElementById("hueNativeStaticIdle").checked,
         channels,

@@ -34,7 +34,7 @@ from tetramanager.hue_streamer import (
     rgbcct_to_hue_xy_bri,
     warmth_to_mirek,
 )
-from tetramanager.models import ControllerConfig, StripConfig, StripZone, WarmWhiteConfig
+from tetramanager.models import ControllerConfig, HueConfig, ShowItem, StripConfig, StripZone, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
 
 
@@ -305,6 +305,24 @@ def test_xlights_networks_xml() -> None:
     assert parsed[1]["fseq_start_channel"] == 901
 
 
+def test_show_av_offset_persistence() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        show = eng.upsert_show(ShowItem(id="s1", name="Test Show", fseq_file="demo.fseq", av_offset_ms=15))
+        assert show.av_offset_ms == 15
+        # Simulate currently playing show and verify live + persisted update
+        eng._active_show = show.model_copy(deep=True)
+        updated = eng.set_show_av_offset("s1", -85)
+        assert updated.av_offset_ms == -85
+        assert eng._active_show.av_offset_ms == -85
+        # Reload from disk and verify persistence across restarts
+        eng2 = ShowEngine(base_dir=tmp)
+        assert eng2.get_config().shows[0].av_offset_ms == -85
+        assert HueConfig().max_fps == 50
+        eng.streamer.close()
+        eng2.streamer.close()
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -312,4 +330,5 @@ if __name__ == "__main__":
     test_huestream_v2_packet()
     test_ddp_bridge_assembler()
     test_xlights_networks_xml()
+    test_show_av_offset_persistence()
     print("ALL SMOKE TESTS PASSED")

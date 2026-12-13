@@ -396,14 +396,37 @@ class ShowEngine:
         if show.media_file and show.media_type == "none":
             show.media_type = detect_media_type(show.media_file)
         with self._cfg_lock:
+            saved = None
             for idx, existing in enumerate(self.config.shows):
                 if existing.id == show.id:
                     self.config.shows[idx] = show
                     self._save_config_obj(self.config)
-                    return show.model_copy(deep=True)
-            self.config.shows.append(show)
+                    saved = show.model_copy(deep=True)
+                    break
+            if saved is None:
+                self.config.shows.append(show)
+                self._save_config_obj(self.config)
+                saved = show.model_copy(deep=True)
+        with self._state_lock:
+            if self._active_show is not None and self._active_show.id == saved.id:
+                self._active_show.av_offset_ms = saved.av_offset_ms
+                self._active_show.name = saved.name
+        return saved
+
+    def set_show_av_offset(self, show_id: str, av_offset_ms: int) -> ShowItem:
+        """Update and persist a show's A/V offset (ms), taking effect immediately if playing."""
+        val = max(-2000, min(2000, int(av_offset_ms)))
+        with self._cfg_lock:
+            target = next((s for s in self.config.shows if s.id == show_id), None)
+            if target is None:
+                raise KeyError(f"Show '{show_id}' not found")
+            target.av_offset_ms = val
             self._save_config_obj(self.config)
-            return show.model_copy(deep=True)
+            saved = target.model_copy(deep=True)
+        with self._state_lock:
+            if self._active_show is not None and self._active_show.id == show_id:
+                self._active_show.av_offset_ms = val
+        return saved
 
     def delete_show(self, show_id: str) -> bool:
         with self._cfg_lock:
@@ -708,8 +731,16 @@ class ShowEngine:
         gc.disable()
 
         try:
+            init_cfg = self.get_config()
+            with self._state_lock:
+                init_show_av_ms = (
+                    self._active_show.av_offset_ms
+                    if self._active_show is not None
+                    else show.av_offset_ms
+                )
+            prev_total_av_offset_us = (init_cfg.av_offset_ms + init_show_av_ms) * 1000
             # Show origin on master clock (microseconds when show t=0 occurred)
-            show_origin_us = master_clock_us()
+            show_origin_us = master_clock_us() + prev_total_av_offset_us
             last_media_poll = 0.0
             last_sent_frame = -1
             pause_started_us: Optional[int] = None
@@ -722,13 +753,13 @@ class ShowEngine:
                     loop_enabled = self._loop_show
                     pending_seek = self._pending_seek
                     self._pending_seek = None
+                    active_show_av_ms = (
+                        self._active_show.av_offset_ms
+                        if self._active_show is not None
+                        else show.av_offset_ms
+                    )
 
                 now_us = master_clock_us()
-
-                # Handle manual seek
-                if pending_seek is not None:
-                    show_origin_us = now_us - int(pending_seek * 1_000_000)
-                    last_sent_frame = -1
 
                 # Handle pause cleanly without losing position
                 if paused:
@@ -741,8 +772,21 @@ class ShowEngine:
                     pause_started_us = None
 
                 cfg = self.get_config()
-                total_av_offset_us = (cfg.av_offset_ms + show.av_offset_ms) * 1000
+                total_av_offset_us = (cfg.av_offset_ms + active_show_av_ms) * 1000
                 lookahead_us = cfg.lookahead_ms * 1000
+
+                # Apply live global or per-show A/V offset slider adjustments immediately
+                if total_av_offset_us != prev_total_av_offset_us:
+                    delta_us = total_av_offset_us - prev_total_av_offset_us
+                    show_origin_us += delta_us
+                    prev_total_av_offset_us = total_av_offset_us
+                    if delta_us > 0:
+                        last_sent_frame = -1
+
+                # Handle manual seek (preserving current A/V offset)
+                if pending_seek is not None:
+                    show_origin_us = now_us - int(pending_seek * 1_000_000) + total_av_offset_us
+                    last_sent_frame = -1
 
                 # PLL lock show_origin_us to mpv's actual audio/HDMI playback clock
                 if media_active and (time.monotonic() - last_media_poll >= 0.25):
@@ -773,7 +817,7 @@ class ShowEngine:
                 if target_frame_idx >= frame_count:
                     if current_show_us >= int(duration_sec * 1_000_000):
                         if loop_enabled:
-                            show_origin_us = master_clock_us()
+                            show_origin_us = master_clock_us() + total_av_offset_us
                             last_sent_frame = -1
                             if show.media_file:
                                 media_path = os.path.join(self.media_dir, show.media_file)
