@@ -795,17 +795,24 @@ class ShowEngine:
         gc.disable()
 
         try:
-            init_cfg = self.get_config()
+            with self._cfg_lock:
+                init_global_av_ms = self.config.av_offset_ms
             with self._state_lock:
                 init_show_av_ms = (
                     self._active_show.av_offset_ms
                     if self._active_show is not None
                     else show.av_offset_ms
                 )
-            prev_total_av_offset_us = (init_cfg.av_offset_ms + init_show_av_ms) * 1000
+            prev_total_av_offset_us = (init_global_av_ms + init_show_av_ms) * 1000
             # Show origin on master clock (microseconds when show t=0 occurred)
             show_origin_us = master_clock_us() + prev_total_av_offset_us
             last_media_poll = 0.0
+            pll_locked = False
+            pll_err_ema_us = 0.0
+            pll_big_err_streak = 0
+            # Cap per-poll PLL slew to <= 8% of one frame (max 1.0 ms) so VLC's ~250 ms
+            # timestamp quantization can never compress frame spacing into RMT wire time.
+            max_pll_slew_us = min(1_000, max(250, int(step_ms * 1000 * 0.08)))
             last_sent_frame = -1
             pause_started_us: Optional[int] = None
 
@@ -834,16 +841,30 @@ class ShowEngine:
                 elif pause_started_us is not None:
                     show_origin_us += now_us - pause_started_us
                     pause_started_us = None
+                    pll_err_ema_us = 0.0
+                    pll_big_err_streak = 0
 
-                cfg = self.get_config()
-                total_av_offset_us = (cfg.av_offset_ms + active_show_av_ms) * 1000
-                lookahead_us = cfg.lookahead_ms * 1000
+                # Lightweight reference snapshot under lock (avoids deep-copying AppConfig at 100+ Hz)
+                with self._cfg_lock:
+                    cfg = self.config
+                    controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+                    hue_cfg = cfg.hue
+                    global_brightness = cfg.global_brightness
+                    gamma = cfg.gamma
+                    lookahead_ms = cfg.lookahead_ms
+                    global_av_offset_ms = cfg.av_offset_ms
+                    volume = cfg.volume
+
+                total_av_offset_us = (global_av_offset_ms + active_show_av_ms) * 1000
+                lookahead_us = lookahead_ms * 1000
 
                 # Apply live global or per-show A/V offset slider adjustments immediately
                 if total_av_offset_us != prev_total_av_offset_us:
                     delta_us = total_av_offset_us - prev_total_av_offset_us
                     show_origin_us += delta_us
                     prev_total_av_offset_us = total_av_offset_us
+                    pll_err_ema_us = 0.0
+                    pll_big_err_streak = 0
                     if delta_us > 0:
                         last_sent_frame = -1
 
@@ -851,24 +872,10 @@ class ShowEngine:
                 if pending_seek is not None:
                     show_origin_us = now_us - int(pending_seek * 1_000_000) + total_av_offset_us
                     last_sent_frame = -1
-
-                # PLL lock show_origin_us to mpv's actual audio/HDMI playback clock
-                if media_active and (time.monotonic() - last_media_poll >= 0.25):
+                    pll_locked = False
+                    pll_err_ema_us = 0.0
+                    pll_big_err_streak = 0
                     last_media_poll = time.monotonic()
-                    mpos = self.media.get_position_sec()
-                    if mpos is not None:
-                        observed_origin_us = now_us - int(mpos * 1_000_000) + total_av_offset_us
-                        err_us = observed_origin_us - show_origin_us
-                        if abs(err_us) > 300_000:
-                            # Seek or startup snap
-                            show_origin_us = observed_origin_us
-                        else:
-                            # Gentle PLL correction (absorbs HDMI/audio crystal drift)
-                            show_origin_us += int(err_us * 0.25)
-                        with self._state_lock:
-                            self._media_synced = True
-                    elif not self.media.is_running():
-                        media_active = False
 
                 current_show_us = now_us - show_origin_us
                 with self._state_lock:
@@ -883,13 +890,16 @@ class ShowEngine:
                         if loop_enabled:
                             show_origin_us = master_clock_us() + total_av_offset_us
                             last_sent_frame = -1
+                            pll_locked = False
+                            pll_err_ema_us = 0.0
+                            pll_big_err_streak = 0
                             if show.media_file:
                                 media_path = os.path.join(self.media_dir, show.media_file)
                                 is_video = (show.media_type == "video") or (
                                     detect_media_type(show.media_file) == "video"
                                 )
                                 media_active = self.media.play(
-                                    media_path, is_video=is_video, volume=cfg.volume
+                                    media_path, is_video=is_video, volume=volume
                                 )
                             continue
                         # Show completed cleanly
@@ -901,10 +911,10 @@ class ShowEngine:
                     # Wait until next frame boundary enters our lookahead window
                     next_frame_show_us = (last_sent_frame + 1) * step_ms * 1000
                     wait_us = (next_frame_show_us - lookahead_us) - current_show_us
-                    if wait_us > 1000:
-                        time.sleep(min(0.02, wait_us / 1_000_000.0))
+                    if wait_us > 1500:
+                        self._stop.wait(timeout=min(0.02, (wait_us - 1000) / 1_000_000.0))
                     else:
-                        time.sleep(0.0005)
+                        time.sleep(0.0002)
                     continue
 
                 # Avoid sending burst of skipped frames after a seek
@@ -918,9 +928,7 @@ class ShowEngine:
                 frame_target_ms = (frame_target_pi_us // 1000) & 0xFFFFFFFF
 
                 ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
-                for ctrl in cfg.controllers:
-                    if not ctrl.enabled or not ctrl.ip:
-                        continue
+                for ctrl in controllers:
                     mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
                         ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
@@ -929,19 +937,64 @@ class ShowEngine:
                     self.streamer.send_paced_frames(
                         ctrl_frames,
                         target_ms=frame_target_ms,
-                        brightness=cfg.global_brightness,
-                        gamma=cfg.gamma,
-                        pace_window_sec=step_sec * 0.55,
+                        brightness=global_brightness,
+                        gamma=gamma,
+                        pace_window_sec=step_sec * 0.45,
                     )
-                if cfg.hue.enabled and cfg.hue.channels:
+                if hue_cfg.enabled and hue_cfg.channels:
                     self._submit_hue_fseq_frame(
-                        hue_cfg=cfg.hue,
+                        hue_cfg=hue_cfg,
                         raw_frame=raw_frame,
                         target_us=frame_target_pi_us,
-                        global_brightness=cfg.global_brightness,
-                        gamma=cfg.gamma,
+                        global_brightness=global_brightness,
+                        gamma=gamma,
                     )
                 last_sent_frame = send_idx
+
+                # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame so
+                # IPC never delays frame delivery and VLC's ~250 ms quantization never causes stutter)
+                poll_interval = 0.5 if pll_locked else 0.15
+                if media_active and (time.monotonic() - last_media_poll >= poll_interval):
+                    last_media_poll = time.monotonic()
+                    mpos = self.media.get_position_sec()
+                    if mpos is not None:
+                        poll_now_us = master_clock_us()
+                        observed_origin_us = poll_now_us - int(mpos * 1_000_000) + total_av_offset_us
+                        err_us = observed_origin_us - show_origin_us
+                        if not pll_locked:
+                            # Initial lock right after media starts playing
+                            if err_us > 0:
+                                last_sent_frame = -1
+                            show_origin_us = observed_origin_us
+                            pll_locked = True
+                            pll_err_ema_us = 0.0
+                            pll_big_err_streak = 0
+                        elif abs(err_us) > 400_000:
+                            # Require 2 consecutive large-error reads before snapping mid-show
+                            pll_big_err_streak += 1
+                            if pll_big_err_streak >= 2:
+                                if err_us > 0:
+                                    last_sent_frame = -1
+                                show_origin_us = observed_origin_us
+                                pll_err_ema_us = 0.0
+                                pll_big_err_streak = 0
+                        else:
+                            pll_big_err_streak = 0
+                            # EMA averages out VLC's ~250 ms staircase steps; deadband + rate limit
+                            # absorb genuine crystal drift with zero frame-spacing compression.
+                            pll_err_ema_us = 0.85 * pll_err_ema_us + 0.15 * err_us
+                            if abs(pll_err_ema_us) > 8_000:
+                                step_us = int(pll_err_ema_us * 0.25)
+                                if step_us > max_pll_slew_us:
+                                    step_us = max_pll_slew_us
+                                elif step_us < -max_pll_slew_us:
+                                    step_us = -max_pll_slew_us
+                                show_origin_us += step_us
+                                pll_err_ema_us -= step_us
+                        with self._state_lock:
+                            self._media_synced = True
+                    elif not self.media.is_running():
+                        media_active = False
 
         finally:
             reader.close()

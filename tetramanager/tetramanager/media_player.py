@@ -803,7 +803,7 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
         while not should_quit:
             # Drain any pending JSON commands promptly
             try:
-                req = cmd_q.get(timeout=0.015)
+                req = cmd_q.get(timeout=0.01)
                 handle_cmd(req)
                 while not should_quit:
                     try:
