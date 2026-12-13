@@ -428,6 +428,19 @@ class ShowEngine:
                 self._active_show.av_offset_ms = val
         return saved
 
+    def set_show_fseq(self, show_id: str, fseq_file: str) -> ShowItem:
+        """Update and persist the .fseq sequence file used by an existing show."""
+        fseq_path = os.path.join(self.fseq_dir, fseq_file)
+        if not os.path.isfile(fseq_path):
+            raise FileNotFoundError(f"FSEQ file not found: {fseq_file}")
+        with self._cfg_lock:
+            target = next((s for s in self.config.shows if s.id == show_id), None)
+            if target is None:
+                raise KeyError(f"Show '{show_id}' not found")
+            target.fseq_file = fseq_file
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
+
     def delete_show(self, show_id: str) -> bool:
         with self._cfg_lock:
             before = len(self.config.shows)

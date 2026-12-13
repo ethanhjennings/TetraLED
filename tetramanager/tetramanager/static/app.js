@@ -31,6 +31,7 @@ let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
+let pendingShowFseqTarget = null;
 let activeShowId = "";
 let activeShowAvMs = 0;
 let npAvDragging = false;
@@ -1489,6 +1490,7 @@ function renderShows() {
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654; Play</button>
             <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257; Loop</button>
+            <button class="btn btn-sm" onclick="startShowFseqUpload('${esc(s.id)}')">Update .fseq</button>
             <button class="btn btn-sm" onclick="editShow('${esc(s.id)}')">Edit</button>
             <button class="btn btn-danger btn-sm" onclick="deleteShow('${esc(s.id)}')">Delete</button>
           </div>
@@ -1496,6 +1498,71 @@ function renderShows() {
     })
     .join("");
 }
+
+window.startShowFseqUpload = function (showId) {
+  const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
+  pendingShowFseqTarget = { id: showId, name: (show && show.name) || showId };
+  const input = document.getElementById("replaceShowFseqInput");
+  input.value = "";
+  input.click();
+};
+
+document.getElementById("replaceShowFseqInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file || !pendingShowFseqTarget) return;
+  const { id, name } = pendingShowFseqTarget;
+  const fd = new FormData();
+  fd.append("file", file);
+  toast(`Uploading ${file.name} for "${name}"...`);
+  try {
+    const res = await api(`/api/shows/${encodeURIComponent(id)}/fseq`, { method: "POST", body: fd });
+    const f = res.file || {};
+    toast(`Updated "${name}" → ${f.filename || file.name} (${f.fps || "?"} Hz, ${f.duration_sec || "?"}s)`);
+    await Promise.all([loadConfig(), loadFiles()]);
+  } catch (err) {
+    toast("Update .fseq failed: " + err.message);
+  }
+  pendingShowFseqTarget = null;
+  e.target.value = "";
+});
+
+function populateShowFseqSelect(selectedName = "") {
+  const fSel = document.getElementById("showFseqSelect");
+  const list = filesCache.fseq || [];
+  if (list.length) {
+    fSel.innerHTML = list
+      .map(
+        (f) =>
+          `<option value="${esc(f.filename)}" ${f.filename === selectedName ? "selected" : ""}>${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`
+      )
+      .join("");
+    if (selectedName && !list.some((f) => f.filename === selectedName)) {
+      fSel.innerHTML = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>` + fSel.innerHTML;
+    }
+  } else if (selectedName) {
+    fSel.innerHTML = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>`;
+  } else {
+    fSel.innerHTML = `<option value="">-- Upload a .fseq file first --</option>`;
+  }
+}
+
+document.getElementById("modalUploadFseqInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const fd = new FormData();
+  fd.append("file", file);
+  toast("Uploading " + file.name + "...");
+  try {
+    const res = await api("/api/files/fseq", { method: "POST", body: fd });
+    const uploadedName = (res.file && res.file.filename) || file.name;
+    await loadFiles();
+    populateShowFseqSelect(uploadedName);
+    toast("Uploaded & selected " + uploadedName);
+  } catch (err) {
+    toast("Upload failed: " + err.message);
+  }
+  e.target.value = "";
+});
 
 window.editShow = async function (showId) {
   const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
@@ -1506,10 +1573,7 @@ window.editShow = async function (showId) {
   document.getElementById("showName").value = show.name;
   document.getElementById("showAvOffset").value = Math.round(Number(show.av_offset_ms) || 0);
 
-  const fSel = document.getElementById("showFseqSelect");
-  fSel.innerHTML = filesCache.fseq.length
-    ? filesCache.fseq.map((f) => `<option value="${esc(f.filename)}" ${f.filename === show.fseq_file ? "selected" : ""}>${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`).join("")
-    : `<option value="${esc(show.fseq_file)}">${esc(show.fseq_file)}</option>`;
+  populateShowFseqSelect(show.fseq_file);
 
   const mSel = document.getElementById("showMediaSelect");
   mSel.innerHTML =
@@ -1546,10 +1610,7 @@ document.getElementById("btnNewShow").addEventListener("click", async () => {
   document.getElementById("showName").value = "";
   document.getElementById("showAvOffset").value = "0";
 
-  const fSel = document.getElementById("showFseqSelect");
-  fSel.innerHTML = filesCache.fseq.length
-    ? filesCache.fseq.map((f) => `<option value="${esc(f.filename)}">${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`).join("")
-    : `<option value="">-- Upload a .fseq file first --</option>`;
+  populateShowFseqSelect("");
 
   const mSel = document.getElementById("showMediaSelect");
   mSel.innerHTML =

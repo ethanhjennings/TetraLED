@@ -315,9 +315,16 @@ def test_show_av_offset_persistence() -> None:
         updated = eng.set_show_av_offset("s1", -85)
         assert updated.av_offset_ms == -85
         assert eng._active_show.av_offset_ms == -85
+        # Verify set_show_fseq persists new sequence filename
+        fseq_v2 = os.path.join(eng.fseq_dir, "demo_v2.fseq")
+        with open(fseq_v2, "wb") as f:
+            f.write(b"PSEQ")
+        updated_fseq = eng.set_show_fseq("s1", "demo_v2.fseq")
+        assert updated_fseq.fseq_file == "demo_v2.fseq"
         # Reload from disk and verify persistence across restarts
         eng2 = ShowEngine(base_dir=tmp)
         assert eng2.get_config().shows[0].av_offset_ms == -85
+        assert eng2.get_config().shows[0].fseq_file == "demo_v2.fseq"
         assert HueConfig().max_fps == 50
         eng.streamer.close()
         eng2.streamer.close()

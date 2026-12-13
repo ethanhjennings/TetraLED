@@ -241,6 +241,7 @@
           <button id="btnNewShow" class="btn btn-primary btn-sm">+ New Show</button>
         </div>
         <div id="showsList" class="file-list"></div>
+        <input id="replaceShowFseqInput" type="file" accept=".fseq" hidden />
       </div>
 
       <div class="grid-2" style="margin-top:16px;">
@@ -412,7 +413,13 @@
           </label>
           <label>
             <span>xLights Sequence (.fseq)</span>
-            <select id="showFseqSelect" required></select>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <select id="showFseqSelect" required style="flex:1; min-width:0;"></select>
+              <label class="btn btn-sm" style="margin:0; white-space:nowrap;">
+                Upload .fseq
+                <input id="modalUploadFseqInput" type="file" accept=".fseq" hidden />
+              </label>
+            </div>
           </label>
           <label>
             <span>Synced Audio or HDMI Video (optional)</span>

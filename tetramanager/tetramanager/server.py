@@ -53,6 +53,10 @@ class ShowAvOffsetRequest(BaseModel):
     av_offset_ms: int
 
 
+class ShowFseqUpdateRequest(BaseModel):
+    fseq_file: str
+
+
 class PowerRequest(BaseModel):
     enabled: bool
 
@@ -475,20 +479,33 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         return {"fseq": fseq_files, "media": media_files}
 
-    @app.post("/api/files/fseq")
-    async def upload_fseq(file: UploadFile = File(...)):
+    async def _save_uploaded_fseq(file: UploadFile) -> Dict[str, Any]:
         name = _safe_filename(file.filename or "show.fseq")
         if not name.lower().endswith(".fseq"):
             raise HTTPException(status_code=400, detail="File must end with .fseq")
         dest = os.path.join(engine.fseq_dir, name)
-        with open(dest, "wb") as out:
-            while chunk := await file.read(1024 * 1024):
-                out.write(chunk)
+        tmp = f"{dest}.tmp.{uuid.uuid4().hex[:8]}"
         try:
-            info = inspect_fseq(dest)
+            with open(tmp, "wb") as out:
+                while chunk := await file.read(1024 * 1024):
+                    out.write(chunk)
+            info = inspect_fseq(tmp)
+            os.replace(tmp, dest)
+            info["filename"] = name
+            info["size_bytes"] = os.path.getsize(dest)
+            return info
+        except HTTPException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
         except Exception as exc:
-            os.remove(dest)
+            if os.path.exists(tmp):
+                os.remove(tmp)
             raise HTTPException(status_code=400, detail=f"Invalid FSEQ file: {exc}")
+
+    @app.post("/api/files/fseq")
+    async def upload_fseq(file: UploadFile = File(...)):
+        info = await _save_uploaded_fseq(file)
         return {"ok": True, "file": info}
 
     @app.post("/api/files/media")
@@ -540,6 +557,26 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "show": saved.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.patch("/api/shows/{show_id}/fseq")
+    async def patch_show_fseq(show_id: str, req: ShowFseqUpdateRequest):
+        name = _safe_filename(req.fseq_file)
+        try:
+            saved = engine.set_show_fseq(show_id, name)
+            return {"ok": True, "show": saved.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/shows/{show_id}/fseq")
+    async def upload_show_fseq(show_id: str, file: UploadFile = File(...)):
+        # Verify show exists before saving file
+        if not any(s.id == show_id for s in engine.get_config().shows):
+            raise HTTPException(status_code=404, detail=f"Show '{show_id}' not found")
+        info = await _save_uploaded_fseq(file)
+        saved = engine.set_show_fseq(show_id, str(info["filename"]))
+        return {"ok": True, "show": saved.model_dump(), "file": info}
 
     @app.delete("/api/shows/{show_id}")
     async def delete_show(show_id: str):
