@@ -325,10 +325,22 @@ def test_show_av_offset_persistence() -> None:
         assert renamed_count == 1
         assert os.path.isfile(os.path.join(eng.fseq_dir, "demo_final.fseq"))
         assert not os.path.exists(fseq_v2)
+        # Verify rename_media works with parentheses in filename and updates show references
+        media_orig = os.path.join(eng.media_dir, "Song (Official Video).mp4")
+        with open(media_orig, "wb") as f:
+            f.write(b"MP4DATA")
+        eng.upsert_show(
+            ShowItem(id="s1", name="Test Show", fseq_file="demo_final.fseq", media_file="Song (Official Video).mp4", av_offset_ms=-85)
+        )
+        m_count = eng.rename_media("Song (Official Video).mp4", "Song.mp4")
+        assert m_count == 1
+        assert os.path.isfile(os.path.join(eng.media_dir, "Song.mp4"))
+        assert not os.path.exists(media_orig)
         # Reload from disk and verify persistence across restarts
         eng2 = ShowEngine(base_dir=tmp)
         assert eng2.get_config().shows[0].av_offset_ms == -85
         assert eng2.get_config().shows[0].fseq_file == "demo_final.fseq"
+        assert eng2.get_config().shows[0].media_file == "Song.mp4"
         assert HueConfig().max_fps == 50
         eng.streamer.close()
         eng2.streamer.close()

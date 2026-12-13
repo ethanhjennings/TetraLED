@@ -1610,8 +1610,8 @@ async function loadFiles() {
               <div class="muted">${f.error ? esc(f.error) : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`}</div>
             </div>
             <div class="btn-row">
-              <button class="btn btn-sm" onclick="openEditFseq(${idx})">Edit</button>
-              <button class="btn btn-danger btn-sm" onclick="deleteFile('fseq', '${esc(f.filename)}')">Delete</button>
+              <button class="btn btn-sm" onclick="openEditFile('fseq', ${idx})">Edit</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteFileByIndex('fseq', ${idx})">Delete</button>
             </div>
           </div>`
         )
@@ -1622,86 +1622,118 @@ async function loadFiles() {
   ml.innerHTML = filesCache.media.length
     ? filesCache.media
         .map(
-          (m) => `
+          (m, idx) => `
           <div class="list-item">
             <div style="flex:1; min-width:0; word-break:break-word;">
               <strong>${esc(m.filename)}</strong>
               <div class="muted"><span class="badge ${m.media_type === "video" ? "badge-video" : "badge-ok"}">${m.media_type.toUpperCase()}</span> ${fmtBytes(m.size_bytes)}</div>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteFile('media', '${esc(m.filename)}')">Delete</button>
+            <div class="btn-row">
+              <button class="btn btn-sm" onclick="openEditFile('media', ${idx})">Edit</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteFileByIndex('media', ${idx})">Delete</button>
+            </div>
           </div>`
         )
         .join("")
     : `<div class="muted">No audio or video files uploaded yet.</div>`;
 }
 
-function setFseqModalDetails(f) {
-  document.getElementById("fseqOrigName").value = f.filename;
-  document.getElementById("fseqRenameInput").value = f.filename;
-  document.getElementById("fseqCurrentMeta").textContent = f.error
+function setFileEditModalDetails(kind, f) {
+  const isFseq = kind === "fseq";
+  document.getElementById("fileEditKind").value = kind;
+  document.getElementById("fileEditOrigName").value = f.filename;
+  document.getElementById("fileEditTitle").textContent = isFseq ? "Edit Sequence" : "Edit Media";
+  const inputEl = document.getElementById("fileEditRenameInput");
+  inputEl.value = f.filename;
+  inputEl.placeholder = isFseq ? "MyShow.fseq" : "song.mp4";
+  document.getElementById("fileEditMeta").textContent = isFseq
     ? f.error
-    : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`;
+      ? f.error
+      : `v${f.version} · ${f.duration_sec}s @ ${f.fps} Hz · ${f.channels} ch · ${fmtBytes(f.size_bytes)}`
+    : `${(f.media_type || "media").toUpperCase()} · ${fmtBytes(f.size_bytes)}`;
+  document.getElementById("fileEditReplaceTitle").textContent = isFseq
+    ? "Replace Sequence Data"
+    : "Replace Media File";
+  document.getElementById("fileEditReplaceBtnText").textContent = isFseq
+    ? "Upload Replacement .fseq"
+    : "Upload Replacement Media";
+  document.getElementById("fileEditReplaceInput").accept = isFseq
+    ? ".fseq"
+    : ".mp3,.wav,.ogg,.flac,.m4a,.mp4,.mkv,.mov,.webm";
 }
 
-window.openEditFseq = function (idx) {
-  const f = (filesCache.fseq || [])[idx];
+window.openEditFile = function (kind, idx) {
+  const list = kind === "fseq" ? filesCache.fseq : filesCache.media;
+  const f = (list || [])[idx];
   if (!f) return;
-  setFseqModalDetails(f);
-  document.getElementById("fseqModal").classList.remove("hidden");
+  setFileEditModalDetails(kind, f);
+  document.getElementById("fileEditModal").classList.remove("hidden");
 };
 
-document.getElementById("fseqForm").addEventListener("submit", async (e) => {
+document.getElementById("fileEditForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const orig = document.getElementById("fseqOrigName").value;
-  const newName = document.getElementById("fseqRenameInput").value.trim();
-  if (!orig || !newName) return;
-  const normNew = newName.toLowerCase().endsWith(".fseq") ? newName : newName + ".fseq";
-  if (normNew === orig) {
-    closeModal("fseqModal");
+  const kind = document.getElementById("fileEditKind").value;
+  const orig = document.getElementById("fileEditOrigName").value;
+  const newName = document.getElementById("fileEditRenameInput").value.trim();
+  if (!kind || !orig || !newName) return;
+  if (newName === orig || (kind === "fseq" && (newName.toLowerCase().endsWith(".fseq") ? newName : newName + ".fseq") === orig)) {
+    closeModal("fileEditModal");
     return;
   }
   try {
-    const res = await api(`/api/files/fseq/${encodeURIComponent(orig)}`, {
+    const res = await api(`/api/files/${kind}/${encodeURIComponent(orig)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ new_filename: newName }),
     });
-    if (res.file) setFseqModalDetails(res.file);
+    if (res.file) setFileEditModalDetails(kind, res.file);
     await Promise.all([loadConfig(), loadFiles()]);
     const showMsg = res.updated_shows ? ` (updated ${res.updated_shows} show${res.updated_shows > 1 ? "s" : ""})` : "";
     toast(`Renamed to ${res.filename}${showMsg}`);
-    closeModal("fseqModal");
+    closeModal("fileEditModal");
   } catch (err) {
     toast("Rename failed: " + err.message);
   }
 });
 
-document.getElementById("fseqReplaceInput").addEventListener("change", async (e) => {
+document.getElementById("fileEditReplaceInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
-  const orig = document.getElementById("fseqOrigName").value;
-  if (!file || !orig) return;
+  const kind = document.getElementById("fileEditKind").value;
+  const orig = document.getElementById("fileEditOrigName").value;
+  if (!file || !kind || !orig) return;
   const fd = new FormData();
   fd.append("file", file);
   toast(`Uploading replacement for ${orig}...`);
   try {
-    const res = await api(`/api/files/fseq/${encodeURIComponent(orig)}/replace`, {
+    const res = await api(`/api/files/${kind}/${encodeURIComponent(orig)}/replace`, {
       method: "POST",
       body: fd,
     });
-    if (res.file) setFseqModalDetails(res.file);
+    if (res.file) setFileEditModalDetails(kind, res.file);
     await loadFiles();
     const f = res.file || {};
-    toast(`Replaced ${orig} (${f.fps || "?"} Hz, ${f.duration_sec || "?"}s)`);
+    toast(
+      kind === "fseq"
+        ? `Replaced ${orig} (${f.fps || "?"} Hz, ${f.duration_sec || "?"}s)`
+        : `Replaced ${orig} (${fmtBytes(f.size_bytes)})`
+    );
   } catch (err) {
     toast("Replace failed: " + err.message);
   }
   e.target.value = "";
 });
 
-window.deleteFile = async function (kind, filename) {
-  await api(`/api/files/${kind}/${encodeURIComponent(filename)}`, { method: "DELETE" });
-  await loadFiles();
-  toast("Deleted " + filename);
+window.deleteFileByIndex = async function (kind, idx) {
+  const list = kind === "fseq" ? filesCache.fseq : filesCache.media;
+  const item = (list || [])[idx];
+  if (!item) return;
+  try {
+    await api(`/api/files/${kind}/${encodeURIComponent(item.filename)}`, { method: "DELETE" });
+    await loadFiles();
+    toast("Deleted " + item.filename);
+  } catch (err) {
+    toast("Delete failed: " + err.message);
+  }
 };
 
 async function handleUpload(inputEl, endpoint) {

@@ -431,35 +431,36 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL: EDIT SEQUENCE (.fseq) ==================== -->
-  <div id="fseqModal" class="modal hidden">
+  <!-- ==================== MODAL: EDIT SEQUENCE / MEDIA FILE ==================== -->
+  <div id="fileEditModal" class="modal hidden">
     <div class="modal-card">
       <div class="card-head">
-        <h2>Edit Sequence</h2>
-        <button class="btn-icon" onclick="closeModal('fseqModal')">&times;</button>
+        <h2 id="fileEditTitle">Edit Sequence</h2>
+        <button class="btn-icon" onclick="closeModal('fileEditModal')">&times;</button>
       </div>
-      <form id="fseqForm">
-        <input type="hidden" id="fseqOrigName" />
+      <form id="fileEditForm">
+        <input type="hidden" id="fileEditKind" />
+        <input type="hidden" id="fileEditOrigName" />
         <div class="form-grid">
           <label>
             <span>Filename</span>
-            <input id="fseqRenameInput" type="text" required placeholder="MyShow.fseq" />
-            <div id="fseqCurrentMeta" class="muted" style="margin-top:2px;"></div>
+            <input id="fileEditRenameInput" type="text" required placeholder="MyShow.fseq" />
+            <div id="fileEditMeta" class="muted" style="margin-top:2px;"></div>
             <div class="muted">Renaming updates the file on disk and any shows using it.</div>
           </label>
           <div class="fseq-replace-row">
             <div class="fseq-file-info">
-              <strong style="font-size:0.86rem;">Replace Sequence Data</strong>
+              <strong id="fileEditReplaceTitle" style="font-size:0.86rem;">Replace Sequence Data</strong>
               <div class="muted" style="margin-top:2px;">Overwrites this file in-place (keeps filename &amp; show links).</div>
             </div>
             <label class="btn btn-sm" style="margin:0; flex-shrink:0; white-space:nowrap;">
-              Upload Replacement .fseq
-              <input id="fseqReplaceInput" type="file" accept=".fseq" hidden />
+              <span id="fileEditReplaceBtnText">Upload Replacement .fseq</span>
+              <input id="fileEditReplaceInput" type="file" accept=".fseq" hidden />
             </label>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn" onclick="closeModal('fseqModal')">Close</button>
+          <button type="button" class="btn" onclick="closeModal('fileEditModal')">Close</button>
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>

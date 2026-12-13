@@ -465,6 +465,33 @@ class ShowEngine:
                 self._active_show.fseq_file = new_name
         return updated
 
+    def rename_media(self, old_name: str, new_name: str) -> int:
+        """Rename a media file on disk and update any shows that reference it."""
+        old_path = os.path.join(self.media_dir, old_name)
+        new_path = os.path.join(self.media_dir, new_name)
+        if not os.path.isfile(old_path):
+            raise FileNotFoundError(f"Media file not found: {old_name}")
+        if old_name == new_name:
+            return 0
+        if os.path.exists(new_path):
+            raise FileExistsError(f"A media file named '{new_name}' already exists")
+        os.rename(old_path, new_path)
+        new_type = detect_media_type(new_name)
+        updated = 0
+        with self._cfg_lock:
+            for s in self.config.shows:
+                if s.media_file == old_name:
+                    s.media_file = new_name
+                    s.media_type = new_type
+                    updated += 1
+            if updated:
+                self._save_config_obj(self.config)
+        with self._state_lock:
+            if self._active_show is not None and self._active_show.media_file == old_name:
+                self._active_show.media_file = new_name
+                self._active_show.media_type = new_type
+        return updated
+
     def delete_show(self, show_id: str) -> bool:
         with self._cfg_lock:
             before = len(self.config.shows)

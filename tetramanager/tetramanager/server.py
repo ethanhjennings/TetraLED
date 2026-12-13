@@ -29,11 +29,24 @@ logger = logging.getLogger(__name__)
 
 
 def _safe_filename(name: str) -> str:
-    base = os.path.basename(name or "").strip()
-    base = re.sub(r"[^A-Za-z0-9._ -]", "_", base)
+    """Sanitize a newly uploaded or renamed filename while keeping readable punctuation like ()."""
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    base = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", base)
     if not base or base in (".", ".."):
         raise HTTPException(status_code=400, detail="Invalid filename")
     return base
+
+
+def _existing_filename(name: str, base_dir: str) -> str:
+    """Validate a path-parameter filename without mangling characters that already exist on disk."""
+    raw = (name or "").strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    full = os.path.realpath(os.path.join(base_dir, raw))
+    root = os.path.realpath(base_dir)
+    if os.path.dirname(full) != root:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return raw
 
 
 class PlayRequest(BaseModel):
@@ -514,7 +527,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.patch("/api/files/fseq/{filename}")
     async def rename_fseq_file(filename: str, req: FseqRenameRequest):
-        old_name = _safe_filename(filename)
+        old_name = _existing_filename(filename, engine.fseq_dir)
         raw_new = (req.new_filename or "").strip()
         if not raw_new:
             raise HTTPException(status_code=400, detail="New filename is required")
@@ -534,7 +547,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.post("/api/files/fseq/{filename}/replace")
     async def replace_fseq_file(filename: str, file: UploadFile = File(...)):
-        target_name = _safe_filename(filename)
+        target_name = _existing_filename(filename, engine.fseq_dir)
         if not target_name.lower().endswith(".fseq"):
             raise HTTPException(status_code=400, detail="Target file must end with .fseq")
         dest = os.path.join(engine.fseq_dir, target_name)
@@ -543,28 +556,71 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         info = await _save_uploaded_fseq(file, target_name=target_name)
         return {"ok": True, "file": info}
 
-    @app.post("/api/files/media")
-    async def upload_media(file: UploadFile = File(...)):
-        name = _safe_filename(file.filename or "audio.mp3")
+    async def _save_uploaded_media(file: UploadFile, target_name: Optional[str] = None) -> Dict[str, Any]:
+        name = target_name if target_name is not None else _safe_filename(file.filename or "audio.mp3")
         dest = os.path.join(engine.media_dir, name)
-        with open(dest, "wb") as out:
-            while chunk := await file.read(1024 * 1024):
-                out.write(chunk)
-        return {
-            "ok": True,
-            "file": {
+        tmp = f"{dest}.tmp.{uuid.uuid4().hex[:8]}"
+        try:
+            with open(tmp, "wb") as out:
+                while chunk := await file.read(1024 * 1024):
+                    out.write(chunk)
+            os.replace(tmp, dest)
+            return {
                 "filename": name,
                 "media_type": detect_media_type(name),
                 "size_bytes": os.path.getsize(dest),
-            },
+            }
+        except Exception:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+
+    @app.post("/api/files/media")
+    async def upload_media(file: UploadFile = File(...)):
+        info = await _save_uploaded_media(file)
+        return {"ok": True, "file": info}
+
+    @app.patch("/api/files/media/{filename}")
+    async def rename_media_file(filename: str, req: FseqRenameRequest):
+        old_name = _existing_filename(filename, engine.media_dir)
+        raw_new = (req.new_filename or "").strip()
+        if not raw_new:
+            raise HTTPException(status_code=400, detail="New filename is required")
+        # Preserve original media extension if user didn't type one
+        _, old_ext = os.path.splitext(old_name)
+        _, new_ext = os.path.splitext(raw_new)
+        if old_ext and not new_ext:
+            raw_new += old_ext
+        new_name = _safe_filename(raw_new)
+        try:
+            updated_shows = engine.rename_media(old_name, new_name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        dest = os.path.join(engine.media_dir, new_name)
+        info = {
+            "filename": new_name,
+            "media_type": detect_media_type(new_name),
+            "size_bytes": os.path.getsize(dest),
         }
+        return {"ok": True, "filename": new_name, "updated_shows": updated_shows, "file": info}
+
+    @app.post("/api/files/media/{filename}/replace")
+    async def replace_media_file(filename: str, file: UploadFile = File(...)):
+        target_name = _existing_filename(filename, engine.media_dir)
+        dest = os.path.join(engine.media_dir, target_name)
+        if not os.path.isfile(dest):
+            raise HTTPException(status_code=404, detail=f"Media file not found: {target_name}")
+        info = await _save_uploaded_media(file, target_name=target_name)
+        return {"ok": True, "file": info}
 
     @app.delete("/api/files/{kind}/{filename}")
     async def delete_file(kind: str, filename: str):
-        name = _safe_filename(filename)
         base = engine.fseq_dir if kind == "fseq" else engine.media_dir if kind == "media" else None
         if base is None:
             raise HTTPException(status_code=400, detail="Invalid file kind")
+        name = _existing_filename(filename, base)
         path = os.path.join(base, name)
         if not os.path.isfile(path):
             raise HTTPException(status_code=404, detail="File not found")
@@ -595,7 +651,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.patch("/api/shows/{show_id}/fseq")
     async def patch_show_fseq(show_id: str, req: ShowFseqUpdateRequest):
-        name = _safe_filename(req.fseq_file)
+        name = _existing_filename(req.fseq_file, engine.fseq_dir)
         try:
             saved = engine.set_show_fseq(show_id, name)
             return {"ok": True, "show": saved.model_dump()}
