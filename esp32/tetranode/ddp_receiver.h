@@ -20,10 +20,15 @@ struct DdpStats {
   uint32_t txFrames;
   uint32_t droppedLate;
   uint32_t droppedFull;
+  uint32_t framesIncomplete;
+  uint32_t framesSuperseded;
   uint16_t bufDepth;
   uint16_t bufCapacity;
   int64_t  lastPacketAgeMs;
   int32_t  lastLeadMs;
+  uint32_t lastFrameTs;
+  int32_t  playoutErrorUs;
+  uint32_t playoutErrorP99Us;
 };
 
 class DdpReceiver {
@@ -46,8 +51,14 @@ class DdpReceiver {
         _txFrames(0),
         _droppedLate(0),
         _droppedFull(0),
+        _framesIncomplete(0),
+        _framesSuperseded(0),
         _lastPacketLocalUs(0),
-        _lastLeadMs(0) {}
+        _lastLeadMs(0),
+        _lastFrameTs(0),
+        _playoutErrorUs(0),
+        _errRingHead(0),
+        _errRingCount(0) {}
 
   ~DdpReceiver() {
     freeBuffers();
@@ -95,6 +106,10 @@ class DdpReceiver {
       _immPending = false;
       _droppedLate = 0;
       _droppedFull = 0;
+      _framesIncomplete = 0;
+      _framesSuperseded = 0;
+      _errRingHead = 0;
+      _errRingCount = 0;
     } else {
       freeBuffers();
     }
@@ -147,6 +162,10 @@ class DdpReceiver {
         uint32_t targetMs = ((uint32_t)pkt[10] << 24) | ((uint32_t)pkt[11] << 16) |
                             ((uint32_t)pkt[12] << 8)  | (uint32_t)pkt[13];
 
+        if (_stagingValid && targetMs != _stagingTs) {
+          // Previous timestamped frame started arriving but never got PUSH before a newer frame arrived
+          _framesIncomplete++;
+        }
         if (!_stagingValid || targetMs != _stagingTs) {
           _stagingTs = targetMs;
           _stagingValid = true;
@@ -163,6 +182,7 @@ class DdpReceiver {
             _lastLeadMs = (int32_t)(targetMs - currentPiMs);
           }
           commitTimestampedFrame(targetMs, _stagingBuf);
+          _stagingValid = false;
           _rxFrames++;
         }
       } else {
@@ -184,10 +204,17 @@ class DdpReceiver {
     }
   }
 
-  // Called by Core 1 scheduler to fetch the next frame due at nowMs.
-  // Returns true if a frame was copied into outBuf; otherwise sets waitMsOut.
-  bool popDueFrame(uint32_t nowMs, bool isSynced, uint8_t* outBuf, size_t outBufSize, int32_t& waitMsOut) {
-    waitMsOut = 10;
+  // Called by Core 1 scheduler to fetch the next frame due at nowPiUs.
+  // Pre-fires RMT by wireTimeUs so strips of different lengths physically latch simultaneously.
+  // Caller MUST invoke recordTxResult() after hardware RMT completes.
+  bool popDueFrame(int64_t nowPiUs, bool isSynced, uint32_t wireTimeUs,
+                   uint8_t* outBuf, size_t outBufSize,
+                   int32_t& waitUsOut, uint32_t& outTargetMs,
+                   bool& outHasTs, int32_t& outPlayoutErrUs) {
+    waitUsOut = 10000;
+    outTargetMs = 0;
+    outHasTs = false;
+    outPlayoutErrUs = 0;
     if (!_mutex || !_slots) return false;
 
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) {
@@ -200,12 +227,11 @@ class DdpReceiver {
     if (_immPending) {
       memcpy(outBuf, _immFrame, copyLen);
       _immPending = false;
-      _txFrames++;
       xSemaphoreGive(_mutex);
       return true;
     }
 
-    // 2. Scan timestamped buffer for due frames (or earliest future frame)
+    // 2. Unsynced fallback: drain earliest queued frame once >= 3 frames buffered
     if (!isSynced) {
       int bestIdx = -1;
       uint32_t bestTs = 0;
@@ -221,48 +247,53 @@ class DdpReceiver {
       if (bestIdx >= 0 && occupiedCount >= 3) {
         memcpy(outBuf, _slots[bestIdx].data, copyLen);
         _slots[bestIdx].occupied = false;
-        _txFrames++;
+        outTargetMs = bestTs;
         xSemaphoreGive(_mutex);
         return true;
       }
-      waitMsOut = 5;
+      waitUsOut = 5000;
       xSemaphoreGive(_mutex);
       return false;
     }
 
-    // When synced:
-    // - Pick the LATEST frame that is already due (deltaMs <= 0) and drop any older superseded
-    //   due frames so strips operating above their physical wire FPS stay dead-locked in time.
-    // - Otherwise wait for the EARLIEST future frame (deltaMs > 0).
+    // 3. Synced microsecond scheduler with RMT wire-time latch pre-fire:
+    //    Start RMT at (targetMs * 1000 - wireTimeUs) so the LED reset latch occurs at targetMs.
+    uint32_t nowMs = (uint32_t)(nowPiUs / 1000LL);
+    int64_t subMsUs = nowPiUs % 1000LL;
+    if (subMsUs < 0) subMsUs += 1000LL;
+
     int latestDueIdx = -1;
     uint32_t latestDueTs = 0;
+    int64_t latestDueDeltaUs = 0;
     int earliestFutureIdx = -1;
-    int32_t earliestFutureDelta = INT32_MAX;
+    int64_t earliestFutureDeltaUs = INT64_MAX;
 
     for (size_t i = 0; i < _slotCount; i++) {
       if (!_slots[i].occupied) continue;
-      int32_t deltaMs = (int32_t)(_slots[i].targetMs - nowMs);
-      if (deltaMs < -120) {
+      int64_t deltaToTargetUs = (int64_t)(int32_t)(_slots[i].targetMs - nowMs) * 1000LL - subMsUs;
+      int64_t deltaToStartUs = deltaToTargetUs - (int64_t)wireTimeUs;
+
+      if (deltaToStartUs < -120000LL) {
         _slots[i].occupied = false;
         _droppedLate++;
         continue;
       }
-      if (deltaMs <= 0) {
+      if (deltaToStartUs <= 0) {
         if (latestDueIdx < 0 || (int32_t)(_slots[i].targetMs - latestDueTs) > 0) {
           if (latestDueIdx >= 0) {
-            // Supersede older due frame
             _slots[latestDueIdx].occupied = false;
-            _droppedLate++;
+            _framesSuperseded++;
           }
           latestDueIdx = (int)i;
           latestDueTs = _slots[i].targetMs;
+          latestDueDeltaUs = deltaToStartUs;
         } else {
           _slots[i].occupied = false;
-          _droppedLate++;
+          _framesSuperseded++;
         }
       } else {
-        if (deltaMs < earliestFutureDelta) {
-          earliestFutureDelta = deltaMs;
+        if (deltaToStartUs < earliestFutureDeltaUs) {
+          earliestFutureDeltaUs = deltaToStartUs;
           earliestFutureIdx = (int)i;
         }
       }
@@ -271,16 +302,34 @@ class DdpReceiver {
     if (latestDueIdx >= 0) {
       memcpy(outBuf, _slots[latestDueIdx].data, copyLen);
       _slots[latestDueIdx].occupied = false;
-      _txFrames++;
+      outTargetMs = latestDueTs;
+      outHasTs = true;
+      // Positive playoutErrUs = launched slightly late relative to ideal pre-fire start
+      outPlayoutErrUs = (int32_t)(-latestDueDeltaUs);
       xSemaphoreGive(_mutex);
       return true;
     }
 
     if (earliestFutureIdx >= 0) {
-      waitMsOut = (earliestFutureDelta > 20) ? 20 : earliestFutureDelta;
+      waitUsOut = (earliestFutureDeltaUs > 20000LL) ? 20000 : (int32_t)earliestFutureDeltaUs;
     }
     xSemaphoreGive(_mutex);
     return false;
+  }
+
+  // Called by Core 1 AFTER g_ledDriver.showFrame() finishes so txFrames reflects real HW output.
+  void recordTxResult(bool hwOk, bool hasTs, uint32_t targetMs, int32_t playoutErrUs) {
+    if (hwOk) {
+      _txFrames++;
+    }
+    if (hasTs) {
+      _lastFrameTs = targetMs;
+      _playoutErrorUs = playoutErrUs;
+      uint32_t absErr = (playoutErrUs < 0) ? (uint32_t)(-playoutErrUs) : (uint32_t)playoutErrUs;
+      _errRing[_errRingHead] = absErr;
+      _errRingHead = (_errRingHead + 1) & (ERR_RING_SIZE - 1);
+      if (_errRingCount < ERR_RING_SIZE) _errRingCount++;
+    }
   }
 
   DdpStats getStats() const {
@@ -297,9 +346,14 @@ class DdpReceiver {
     st.txFrames = _txFrames;
     st.droppedLate = _droppedLate;
     st.droppedFull = _droppedFull;
+    st.framesIncomplete = _framesIncomplete;
+    st.framesSuperseded = _framesSuperseded;
     st.bufDepth = depth;
     st.bufCapacity = (uint16_t)_slotCount;
     st.lastLeadMs = _lastLeadMs;
+    st.lastFrameTs = _lastFrameTs;
+    st.playoutErrorUs = _playoutErrorUs;
+    st.playoutErrorP99Us = computePlayoutP99Us();
     if (_lastPacketLocalUs > 0) {
       st.lastPacketAgeMs = (esp_timer_get_time() - _lastPacketLocalUs) / 1000LL;
     } else {
@@ -311,6 +365,10 @@ class DdpReceiver {
   void resetDropStats() {
     _droppedLate = 0;
     _droppedFull = 0;
+    _framesIncomplete = 0;
+    _framesSuperseded = 0;
+    _errRingHead = 0;
+    _errRingCount = 0;
   }
 
   void clearQueue() {
@@ -348,8 +406,38 @@ class DdpReceiver {
   volatile uint32_t _txFrames;
   volatile uint32_t _droppedLate;
   volatile uint32_t _droppedFull;
+  volatile uint32_t _framesIncomplete;
+  volatile uint32_t _framesSuperseded;
   volatile int64_t  _lastPacketLocalUs;
   volatile int32_t  _lastLeadMs;
+  volatile uint32_t _lastFrameTs;
+  volatile int32_t  _playoutErrorUs;
+
+  static const size_t ERR_RING_SIZE = 128;
+  uint32_t _errRing[ERR_RING_SIZE];
+  volatile size_t _errRingHead;
+  volatile size_t _errRingCount;
+
+  uint32_t computePlayoutP99Us() const {
+    size_t n = _errRingCount;
+    if (n == 0) return 0;
+    if (n > ERR_RING_SIZE) n = ERR_RING_SIZE;
+    uint32_t tmp[ERR_RING_SIZE];
+    for (size_t i = 0; i < n; i++) tmp[i] = _errRing[i];
+    // Simple insertion sort on <=128 samples (fast, zero heap alloc)
+    for (size_t i = 1; i < n; i++) {
+      uint32_t key = tmp[i];
+      int j = (int)i - 1;
+      while (j >= 0 && tmp[j] > key) {
+        tmp[j + 1] = tmp[j];
+        j--;
+      }
+      tmp[j + 1] = key;
+    }
+    size_t idx = (n * 99) / 100;
+    if (idx >= n) idx = n - 1;
+    return tmp[idx];
+  }
 
   void freeBuffers() {
     free(_slotPool);   _slotPool = nullptr;

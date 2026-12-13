@@ -7,6 +7,7 @@
 #include <lwip/sockets.h>
 #include <fcntl.h>
 #include "config.h"
+#include "led_driver.h"
 #include "clock_sync.h"
 #include "ddp_receiver.h"
 
@@ -88,19 +89,27 @@ class NodeControlApi {
   typedef void (*IdentifyCb)();
   typedef void (*OtaStateCb)(bool active);
 
-  NodeControlApi(NodeConfig& cfg, ClockSyncClient& sync, DdpReceiver& ddp)
+  NodeControlApi(NodeConfig& cfg, MultiStripLedDriver& led, ClockSyncClient& sync, DdpReceiver& ddp)
       : _cfg(cfg),
+        _led(led),
         _sync(sync),
         _ddp(ddp),
         _server(80),
         _discSock(-1),
         _hasPiIp(false),
         _lastHeartbeatMs(0),
+        _wifiReconnects(nullptr),
+        _resetReason("unknown"),
         _onApplyConfig(nullptr),
         _onIdentify(nullptr),
         _onOtaState(nullptr),
         _otaOk(false),
         _otaError("") {}
+
+  void setSystemTelemetry(const volatile uint32_t* wifiReconnects, const char* resetReason) {
+    _wifiReconnects = wifiReconnects;
+    _resetReason = resetReason ? resetReason : "unknown";
+  }
 
   void begin(const String& macHex, ApplyConfigCb applyCb, IdentifyCb identifyCb, OtaStateCb otaCb = nullptr) {
     _macHex = macHex;
@@ -145,7 +154,7 @@ class NodeControlApi {
     DdpStats ds = _ddp.getStats();
 
     String j;
-    j.reserve(768);
+    j.reserve(1024);
     j += "{\"type\":\"node_hello\"";
     j += ",\"id\":\"" + _macHex + "\"";
     j += ",\"name\":\"" + MiniJson::escape(_cfg.nodeName) + "\"";
@@ -154,6 +163,9 @@ class NodeControlApi {
     j += ",\"rssi\":" + String(WiFi.RSSI());
     j += ",\"uptime_s\":" + String(millis() / 1000);
     j += ",\"free_heap\":" + String(ESP.getFreeHeap());
+    j += ",\"min_free_heap\":" + String(ESP.getMinFreeHeap());
+    j += ",\"wifi_reconnects\":" + String(_wifiReconnects ? (unsigned long)(*_wifiReconnects) : 0UL);
+    j += ",\"reset_reason\":\"" + String(_resetReason) + "\"";
     j += ",\"total_leds\":" + String(_cfg.totalLeds());
     j += ",\"total_channels\":" + String(_cfg.totalChannels());
     j += ",\"max_strips\":" + String(MAX_STRIPS);
@@ -174,6 +186,14 @@ class NodeControlApi {
     j += ",\"tx_frames\":" + String(ds.txFrames);
     j += ",\"dropped_late\":" + String(ds.droppedLate);
     j += ",\"dropped_full\":" + String(ds.droppedFull);
+    j += ",\"frames_incomplete\":" + String(ds.framesIncomplete);
+    j += ",\"frames_superseded\":" + String(ds.framesSuperseded);
+    j += ",\"playout_error_us\":" + String((long)ds.playoutErrorUs);
+    j += ",\"playout_error_p99_us\":" + String((unsigned long)ds.playoutErrorP99Us);
+    j += ",\"wire_time_us\":" + String((unsigned long)_led.maxWireTimeUs());
+    j += ",\"rmt_duration_us\":" + String((unsigned long)_led.lastRmtDurationUs());
+    j += ",\"rmt_errors\":" + String((unsigned long)_led.rmtErrors());
+    j += ",\"last_frame_ts\":" + String((unsigned long)ds.lastFrameTs);
     j += ",\"last_pkt_age_ms\":" + String((long)ds.lastPacketAgeMs);
     j += ",\"strips\":";
     j += buildStripsJson();
@@ -198,6 +218,7 @@ class NodeControlApi {
 
  private:
   NodeConfig& _cfg;
+  MultiStripLedDriver& _led;
   ClockSyncClient& _sync;
   DdpReceiver& _ddp;
   WebServer _server;
@@ -206,6 +227,8 @@ class NodeControlApi {
   IPAddress _piIp;
   bool _hasPiIp;
   uint32_t _lastHeartbeatMs;
+  const volatile uint32_t* _wifiReconnects;
+  const char* _resetReason;
   ApplyConfigCb _onApplyConfig;
   IdentifyCb _onIdentify;
   OtaStateCb _onOtaState;

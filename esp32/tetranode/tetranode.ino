@@ -5,6 +5,7 @@
 #include <esp_wifi.h>
 #include <esp_mac.h>
 #include <esp_timer.h>
+#include <esp_system.h>
 
 #include "config.h"
 #include "led_driver.h"
@@ -17,7 +18,7 @@ static NodeConfig g_cfg;
 static MultiStripLedDriver g_ledDriver;
 static ClockSyncClient g_clockSync;
 static DdpReceiver g_ddp;
-static NodeControlApi g_api(g_cfg, g_clockSync, g_ddp);
+static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp);
 
 static SemaphoreHandle_t g_ledMutex = nullptr;
 static String g_macHex;
@@ -29,7 +30,25 @@ static volatile bool g_localTestMode = false;
 static volatile bool g_otaInProgress = false;
 static uint32_t g_lastWifiAttemptMs = 0;
 static bool g_otaStarted = false;
+static bool g_wifiWasConnected = false;
+static volatile uint32_t g_wifiReconnects = 0;
 static uint32_t g_lastLockGen = 0;
+
+static const char* resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "poweron";
+    case ESP_RST_EXT:      return "ext";
+    case ESP_RST_SW:       return "sw";
+    case ESP_RST_PANIC:    return "panic";
+    case ESP_RST_INT_WDT:  return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT:      return "wdt";
+    case ESP_RST_DEEPSLEEP:return "deepsleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO:     return "sdio";
+    default:               return "unknown";
+  }
+}
 static int64_t g_resetDropsAtUs = 0;
 static String g_serialLine;
 
@@ -167,21 +186,30 @@ static void ledOutputTask(void* param) {
       continue;
     }
 
-    // 3. Normal timestamped DDP playout
-    uint32_t nowPiMs = g_clockSync.nowPiMs();
+    // 3. Normal timestamped DDP playout with microsecond RMT wire-time latch pre-fire
+    int64_t nowPiUs = g_clockSync.nowPiUs();
     bool synced = g_clockSync.isSynced();
-    int32_t waitMs = 10;
+    uint32_t wireTimeUs = g_ledDriver.maxWireTimeUs();
+    int32_t waitUs = 10000;
+    uint32_t frameTargetMs = 0;
+    bool frameHasTs = false;
+    int32_t playoutErrUs = 0;
 
-    if (g_ddp.popDueFrame(nowPiMs, synced, frameBuf, MAX_TOTAL_CHANNELS, waitMs)) {
+    if (g_ddp.popDueFrame(nowPiUs, synced, wireTimeUs, frameBuf, MAX_TOTAL_CHANNELS,
+                          waitUs, frameTargetMs, frameHasTs, playoutErrUs)) {
+      bool hwOk = false;
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        g_ledDriver.showFrame(frameBuf, g_ddp.frameBytes());
+        hwOk = g_ledDriver.showFrame(frameBuf, g_ddp.frameBytes());
         xSemaphoreGive(g_ledMutex);
       }
+      g_ddp.recordTxResult(hwOk, frameHasTs, frameTargetMs, playoutErrUs);
     } else {
-      if (waitMs > 2) {
-        vTaskDelay(pdMS_TO_TICKS(waitMs - 1));
-      } else if (waitMs > 0) {
-        delayMicroseconds(150);
+      if (waitUs > 1500) {
+        vTaskDelay(pdMS_TO_TICKS((waitUs - 1000) / 1000));
+      } else if (waitUs > 120) {
+        delayMicroseconds((waitUs > 250) ? 250 : waitUs);
+      } else if (waitUs > 0) {
+        delayMicroseconds(50);
       } else {
         vTaskDelay(1);
       }
@@ -403,6 +431,7 @@ void setup() {
   g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec);
 
   startWifi();
+  g_api.setSystemTelemetry(&g_wifiReconnects, resetReasonStr(esp_reset_reason()));
   g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged);
 
 #if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
@@ -425,6 +454,10 @@ void loop() {
   // Wi-Fi connection monitoring + OTA / mDNS init
   if (WiFi.status() == WL_CONNECTED) {
     if (!g_otaStarted) {
+      if (g_wifiWasConnected) {
+        g_wifiReconnects++;
+      }
+      g_wifiWasConnected = true;
       esp_wifi_set_ps(WIFI_PS_NONE);
       String host = sanitizeHostname(g_cfg.nodeName);
       MDNS.begin(host.c_str());

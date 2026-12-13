@@ -143,6 +143,9 @@ class ControllerManager:
                 rssi=int(payload.get("rssi", 0)),
                 uptime_s=int(payload.get("uptime_s", 0)),
                 free_heap=int(payload.get("free_heap", 0)),
+                min_free_heap=int(payload.get("min_free_heap", 0)),
+                wifi_reconnects=int(payload.get("wifi_reconnects", 0)),
+                reset_reason=str(payload.get("reset_reason", "")),
                 total_leds=int(payload.get("total_leds", 0)),
                 total_channels=int(payload.get("total_channels", 0)),
                 max_strips=int(payload.get("max_strips", 8)),
@@ -160,6 +163,14 @@ class ControllerManager:
                 tx_frames=int(payload.get("tx_frames", 0)),
                 dropped_late=int(payload.get("dropped_late", 0)),
                 dropped_full=int(payload.get("dropped_full", 0)),
+                frames_incomplete=int(payload.get("frames_incomplete", 0)),
+                frames_superseded=int(payload.get("frames_superseded", 0)),
+                playout_error_us=int(payload.get("playout_error_us", 0)),
+                playout_error_p99_us=int(payload.get("playout_error_p99_us", 0)),
+                wire_time_us=int(payload.get("wire_time_us", 0)),
+                rmt_duration_us=int(payload.get("rmt_duration_us", 0)),
+                rmt_errors=int(payload.get("rmt_errors", 0)),
+                last_frame_ts=int(payload.get("last_frame_ts", 0)),
             )
 
             with self._lock:

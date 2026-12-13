@@ -122,6 +122,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.patch("/api/settings")
     async def patch_settings(payload: Dict[str, Any]):
+        logger.info("Settings updated via API: %s", payload)
         updated = engine.update_settings(payload)
         return updated.model_dump()
 

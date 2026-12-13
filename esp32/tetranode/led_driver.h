@@ -84,7 +84,7 @@ static size_t IRAM_ATTR ledEncodeCallback(
 
 class MultiStripLedDriver {
  public:
-  MultiStripLedDriver() : _activeCount(0), _maxBrightness(255) {
+  MultiStripLedDriver() : _activeCount(0), _maxBrightness(255), _maxWireTimeUs(0), _lastRmtDurationUs(0), _rmtErrors(0) {
     memset(_channels, 0, sizeof(_channels));
   }
 
@@ -111,6 +111,7 @@ class MultiStripLedDriver {
       _channels[i].active = false;
     }
     _activeCount = 0;
+    _maxWireTimeUs = 0;
   }
 
   bool begin(const NodeConfig& cfg) {
@@ -189,12 +190,18 @@ class MultiStripLedDriver {
       _channels[_activeCount].headerLen = headerLen;
       _channels[_activeCount].wireBpp = wireBpp;
       _channels[_activeCount].ddpCh = stripDdpChannels(sc.stripType);
+      // Compute exact RMT wire transmission duration (bits * bit_ns / 1000 + 300 us reset latch)
+      // At 20 MHz RMT clock: 800 kHz = 24 ticks/bit (1200 ns); 400 kHz = 50 ticks/bit (2500 ns)
+      uint32_t bitNs = (sc.stripType == STRIP_WS2811_400K) ? 2500U : 1200U;
+      uint32_t wireUs = (uint32_t)(((uint64_t)wireLen * 8ULL * bitNs) / 1000ULL) + 300U;
+      _channels[_activeCount].wireTimeUs = wireUs;
+      if (wireUs > _maxWireTimeUs) _maxWireTimeUs = wireUs;
       _activeCount++;
 
-      Serial.printf("[LED] Strip %d ready: GPIO %d, %u LEDs, type=%s, order=%s, swap=%s, ch_off=%u%s\n",
+      Serial.printf("[LED] Strip %d ready: GPIO %d, %u LEDs, type=%s, order=%s, swap=%s, ch_off=%u, wire=%uus%s\n",
                     _activeCount - 1, sc.pin, sc.count, stripTypeName(sc.stripType),
                     colorOrderName(sc.colorOrder), whiteSwapName(sc.swapWhite),
-                    sc.startChannel, sc.reversed ? " [REV]" : "");
+                    sc.startChannel, (unsigned)wireUs, sc.reversed ? " [REV]" : "");
     }
 
     clear();
@@ -234,8 +241,9 @@ class MultiStripLedDriver {
     transmitAll();
   }
 
-  // Show a raw DDP channel buffer across all configured strips in parallel hardware RMT
-  void showFrame(const uint8_t* frameData, size_t frameLen) {
+  // Show a raw DDP channel buffer across all configured strips in parallel hardware RMT.
+  // Returns true if all RMT channels completed cleanly.
+  bool showFrame(const uint8_t* frameData, size_t frameLen) {
     uint16_t scale = _maxBrightness;
     bool applyScale = (scale < 255);
 
@@ -273,10 +281,13 @@ class MultiStripLedDriver {
       }
     }
 
-    transmitAll();
+    return transmitAll();
   }
 
   int activeStripCount() const { return _activeCount; }
+  uint32_t maxWireTimeUs() const { return _maxWireTimeUs; }
+  uint32_t lastRmtDurationUs() const { return _lastRmtDurationUs; }
+  uint32_t rmtErrors() const { return _rmtErrors; }
 
  private:
   struct StripChannel {
@@ -289,11 +300,15 @@ class MultiStripLedDriver {
     size_t headerLen;
     size_t wireBpp;
     size_t ddpCh;
+    uint32_t wireTimeUs;
   };
 
   StripChannel _channels[MAX_STRIPS];
   int _activeCount;
   uint8_t _maxBrightness;
+  uint32_t _maxWireTimeUs;
+  volatile uint32_t _lastRmtDurationUs;
+  volatile uint32_t _rmtErrors;
 
   static inline void orderRgb(uint8_t order, uint8_t r, uint8_t g, uint8_t b,
                               uint8_t& c0, uint8_t& c1, uint8_t& c2) {
@@ -369,19 +384,31 @@ class MultiStripLedDriver {
     }
   }
 
-  void transmitAll() {
-    if (_activeCount == 0) return;
+  bool transmitAll() {
+    if (_activeCount == 0) return true;
     rmt_transmit_config_t txCfg = {};
     txCfg.loop_count = 0;
     txCfg.flags.eot_level = 0;
 
+    int64_t t0 = esp_timer_get_time();
+    bool ok = true;
+
     // Launch all strips in parallel across hardware RMT channels
     for (int s = 0; s < _activeCount; s++) {
-      rmt_transmit(_channels[s].chan, _channels[s].encoder,
-                   _channels[s].wireBuf, _channels[s].wireLen, &txCfg);
+      if (rmt_transmit(_channels[s].chan, _channels[s].encoder,
+                       _channels[s].wireBuf, _channels[s].wireLen, &txCfg) != ESP_OK) {
+        ok = false;
+        _rmtErrors++;
+      }
     }
     for (int s = 0; s < _activeCount; s++) {
-      rmt_tx_wait_all_done(_channels[s].chan, 200);
+      if (rmt_tx_wait_all_done(_channels[s].chan, 200) != ESP_OK) {
+        ok = false;
+        _rmtErrors++;
+      }
     }
+    int64_t dt = esp_timer_get_time() - t0;
+    if (dt >= 0) _lastRmtDurationUs = (uint32_t)dt;
+    return ok;
   }
 };

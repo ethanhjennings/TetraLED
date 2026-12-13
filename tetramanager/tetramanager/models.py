@@ -186,6 +186,9 @@ class ControllerTelemetry(BaseModel):
     rssi: int = 0
     uptime_s: int = 0
     free_heap: int = 0
+    min_free_heap: int = 0
+    wifi_reconnects: int = 0
+    reset_reason: str = ""
     total_leds: int = 0
     total_channels: int = 0
     max_strips: int = 8
@@ -203,6 +206,14 @@ class ControllerTelemetry(BaseModel):
     tx_frames: int = 0
     dropped_late: int = 0
     dropped_full: int = 0
+    frames_incomplete: int = 0
+    frames_superseded: int = 0
+    playout_error_us: int = 0
+    playout_error_p99_us: int = 0
+    wire_time_us: int = 0
+    rmt_duration_us: int = 0
+    rmt_errors: int = 0
+    last_frame_ts: int = 0
 
 
 class WarmWhiteConfig(BaseModel):

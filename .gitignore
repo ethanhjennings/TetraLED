@@ -11,9 +11,10 @@ __pycache__/
 .venv/
 venv/
 
-# Runtime config, uploaded shows, media & logs
+# Runtime config, uploaded shows, media, logs & test reports
 tetramanager/config/
 tetramanager/data/
+hardware_tests/reports/
 *.log
 
 # OS / Editor
