@@ -815,7 +815,7 @@ class ShowEngine:
             # Show origin on master clock (microseconds when show t=0 occurred)
             show_origin_us = master_clock_us() + prev_total_av_offset_us
             last_media_poll = 0.0
-            pll_locked = False
+            pll_lock_snaps = 0  # Allow 2 quick initial snaps (~0.5s & ~1.0s) as VLC settles
             pll_err_ema_us = 0.0
             pll_big_err_streak = 0
             # Cap per-poll PLL slew to <= 8% of one frame (max 1.0 ms) so VLC's ~250 ms
@@ -881,7 +881,7 @@ class ShowEngine:
                 if pending_seek is not None:
                     show_origin_us = now_us - int(pending_seek * 1_000_000) + total_av_offset_us
                     last_sent_frame = -1
-                    pll_locked = False
+                    pll_lock_snaps = 0
                     pll_err_ema_us = 0.0
                     pll_big_err_streak = 0
                     last_media_poll = time.monotonic()
@@ -899,7 +899,7 @@ class ShowEngine:
                         if loop_enabled:
                             show_origin_us = master_clock_us() + total_av_offset_us
                             last_sent_frame = -1
-                            pll_locked = False
+                            pll_lock_snaps = 0
                             pll_err_ema_us = 0.0
                             pll_big_err_streak = 0
                             if show.media_file:
@@ -963,9 +963,10 @@ class ShowEngine:
                     )
                 last_sent_frame = send_idx
 
-                # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame so
-                # IPC never delays frame delivery and VLC's ~250 ms quantization never causes stutter)
-                poll_interval = 0.5 if pll_locked else 0.15
+                # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame).
+                # media.get_position_sec() returns edge-interpolated libvlc time (accurate to ~3 ms).
+                # Allow 2 initial locks (~0.5s and ~1.0s) as VLC settles, then gentle rate-limited slew.
+                poll_interval = 0.5 if pll_lock_snaps >= 2 else (0.55 if pll_lock_snaps == 1 else 0.10)
                 if media_active and (time.monotonic() - last_media_poll >= poll_interval):
                     last_media_poll = time.monotonic()
                     mpos = self.media.get_position_sec()
@@ -973,15 +974,14 @@ class ShowEngine:
                         poll_now_us = master_clock_us()
                         observed_origin_us = poll_now_us - int(mpos * 1_000_000) + total_av_offset_us
                         err_us = observed_origin_us - show_origin_us
-                        if not pll_locked:
-                            # Initial lock right after media starts playing
+                        if pll_lock_snaps < 2:
                             if err_us > 0:
                                 last_sent_frame = -1
                             show_origin_us = observed_origin_us
-                            pll_locked = True
+                            pll_lock_snaps += 1
                             pll_err_ema_us = 0.0
                             pll_big_err_streak = 0
-                        elif abs(err_us) > 400_000:
+                        elif abs(err_us) > 350_000:
                             # Require 2 consecutive large-error reads before snapping mid-show
                             pll_big_err_streak += 1
                             if pll_big_err_streak >= 2:
@@ -992,11 +992,9 @@ class ShowEngine:
                                 pll_big_err_streak = 0
                         else:
                             pll_big_err_streak = 0
-                            # EMA averages out VLC's ~250 ms staircase steps; deadband + rate limit
-                            # absorb genuine crystal drift with zero frame-spacing compression.
-                            pll_err_ema_us = 0.85 * pll_err_ema_us + 0.15 * err_us
-                            if abs(pll_err_ema_us) > 8_000:
-                                step_us = int(pll_err_ema_us * 0.25)
+                            pll_err_ema_us = 0.70 * pll_err_ema_us + 0.30 * err_us
+                            if abs(pll_err_ema_us) > 5_000:
+                                step_us = int(pll_err_ema_us * 0.35)
                                 if step_us > max_pll_slew_us:
                                     step_us = max_pll_slew_us
                                 elif step_us < -max_pll_slew_us:

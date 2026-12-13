@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -338,9 +338,10 @@ class MpvMediaPlayer:
         while time.monotonic() < deadline:
             if not self.is_running():
                 return False
-            if self.get_position_sec() is not None:
+            resp = self._send_vlc_cmd({"cmd": "time"})
+            if resp and resp.get("ok") and resp.get("state") in (3, 4):
                 return True
-            time.sleep(0.05)
+            time.sleep(0.03)
         return self._playing
 
     def _play_mpv(self, filepath: str, is_video: bool, env: Dict[str, str]) -> bool:
@@ -497,7 +498,9 @@ class MpvMediaPlayer:
             if state in (5, 6, 7):  # Stopped / Ended / Error
                 self._playing = False
                 return None
-            if isinstance(resp.get("time_sec"), (int, float)):
+            # Only report a position once libvlc has emitted a real clock edge (t_ms > 0),
+            # never the frozen 0 ms startup placeholder that lasts ~450 ms!
+            if resp.get("edge_locked") and isinstance(resp.get("time_sec"), (int, float)):
                 return float(resp["time_sec"])
             return None
         return None
@@ -732,12 +735,57 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
 
     keep_black_after_stop = bool(show_black)
     active_video = False
+    is_playing_media = False
     desired_audio_delay_us = 0
     audio_delay_applied = True
+    # Edge-interpolated libvlc clock (eliminates libvlc's ~500 ms get_time() staircase!)
+    last_vlc_ms = -1
+    vlc_edge_ms = -1
+    vlc_edge_mono = 0.0
+    vlc_paused_sec: Optional[float] = None
     should_quit = False
 
+    def reset_vlc_clock() -> None:
+        nonlocal last_vlc_ms, vlc_edge_ms, vlc_edge_mono, vlc_paused_sec
+        last_vlc_ms = -1
+        vlc_edge_ms = -1
+        vlc_edge_mono = 0.0
+        vlc_paused_sec = None
+
+    def sample_vlc_clock() -> Tuple[int, Optional[float], bool]:
+        """Poll libvlc state/time and interpolate continuously from exact staircase edges."""
+        nonlocal last_vlc_ms, vlc_edge_ms, vlc_edge_mono, vlc_paused_sec
+        st_now = int(lib.libvlc_media_player_get_state(mp))
+        t_ms = int(lib.libvlc_media_player_get_time(mp))
+        now_m = time.monotonic()
+
+        if st_now == 3:  # Playing
+            if vlc_paused_sec is not None:
+                # Resumed from pause: re-anchor monotonic reference until next edge
+                vlc_edge_ms = int(round(vlc_paused_sec * 1000.0))
+                vlc_edge_mono = now_m
+                vlc_paused_sec = None
+            if t_ms > 0 and t_ms != last_vlc_ms:
+                # Exact libvlc staircase edge detected (~2-5 ms precision!)
+                vlc_edge_ms = t_ms
+                vlc_edge_mono = now_m
+                last_vlc_ms = t_ms
+            if vlc_edge_ms > 0:
+                return st_now, (vlc_edge_ms / 1000.0) + max(0.0, now_m - vlc_edge_mono), True
+            return st_now, (t_ms / 1000.0 if t_ms >= 0 else None), False
+
+        if st_now == 4:  # Paused
+            if vlc_paused_sec is None and vlc_edge_ms > 0:
+                vlc_paused_sec = (vlc_edge_ms / 1000.0) + max(0.0, now_m - vlc_edge_mono)
+            if vlc_paused_sec is not None:
+                return st_now, vlc_paused_sec, True
+            return st_now, (t_ms / 1000.0 if t_ms >= 0 else None), (t_ms > 0)
+
+        return st_now, None, False
+
     def handle_cmd(req: Optional[dict[str, Any]]) -> None:
-        nonlocal should_quit, keep_black_after_stop, active_video, desired_audio_delay_us, audio_delay_applied
+        nonlocal should_quit, keep_black_after_stop, active_video, is_playing_media
+        nonlocal desired_audio_delay_us, audio_delay_applied
         if req is None:
             should_quit = True
             return
@@ -763,6 +811,7 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
 
             lib.libvlc_media_player_stop(mp)
+            reset_vlc_clock()
             xid = recreate_black_frame()
             if is_video and root is not None:
                 set_screen_visible(True)
@@ -784,35 +833,41 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             lib.libvlc_media_release(media)
             lib.libvlc_audio_set_volume(mp, vol)
             rc = int(lib.libvlc_media_player_play(mp))
+            is_playing_media = (rc == 0)
             active_video = (rc == 0) and is_video
             reply({"ok": rc == 0, "rc": rc})
         elif cmd == "stop":
             keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
             lib.libvlc_media_player_stop(mp)
+            reset_vlc_clock()
+            is_playing_media = False
             active_video = False
             recreate_black_frame()
             set_screen_visible(keep_black_after_stop)
             reply({"ok": True})
         elif cmd == "time":
-            state = int(lib.libvlc_media_player_get_state(mp))
-            t_ms = int(lib.libvlc_media_player_get_time(mp))
+            state, smooth_sec, edge_locked = sample_vlc_clock()
             if state in (6, 7):  # Ended / Error -> immediately clear video back to black!
+                is_playing_media = False
+                reset_vlc_clock()
                 if active_video:
                     lib.libvlc_media_player_stop(mp)
                     active_video = False
                     recreate_black_frame()
                     set_screen_visible(keep_black_after_stop)
-                reply({"ok": True, "time_sec": None, "state": state})
-            elif state in (3, 4) and t_ms >= 0:
-                reply({"ok": True, "time_sec": t_ms / 1000.0, "state": state})
+                reply({"ok": True, "time_sec": None, "state": state, "edge_locked": False})
+            elif state in (3, 4) and smooth_sec is not None:
+                reply({"ok": True, "time_sec": smooth_sec, "state": state, "edge_locked": edge_locked})
             else:
-                reply({"ok": True, "time_sec": None, "state": state})
+                reply({"ok": True, "time_sec": None, "state": state, "edge_locked": False})
         elif cmd == "pause":
+            sample_vlc_clock()
             lib.libvlc_media_player_set_pause(mp, 1 if req.get("value") else 0)
             reply({"ok": True})
         elif cmd == "seek":
             sec = max(0.0, float(req.get("seconds", 0.0)))
             lib.libvlc_media_player_set_time(mp, int(round(sec * 1000.0)))
+            reset_vlc_clock()
             if desired_audio_delay_us != 0:
                 audio_delay_applied = False
             reply({"ok": True})
@@ -837,9 +892,10 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
 
     try:
         while not should_quit:
-            # Drain any pending JSON commands promptly
+            # Poll every 5 ms while playing media so libvlc staircase edges are timestamped to <=5 ms;
+            # sleep 25 ms when idle to keep CPU near 0%.
             try:
-                req = cmd_q.get(timeout=0.01)
+                req = cmd_q.get(timeout=0.005 if is_playing_media else 0.025)
                 handle_cmd(req)
                 while not should_quit:
                     try:
@@ -850,19 +906,21 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             except queue.Empty:
                 pass
 
-            # Apply pending audio-vs-video delay as soon as libvlc enters Playing/Paused state
-            if not audio_delay_applied:
-                st_now = int(lib.libvlc_media_player_get_state(mp))
-                if st_now in (3, 4):
+            if is_playing_media:
+                st_now, _, _ = sample_vlc_clock()
+                # Apply pending audio-vs-video delay as soon as libvlc enters Playing/Paused state
+                if not audio_delay_applied and st_now in (3, 4):
                     if int(lib.libvlc_audio_set_delay(mp, desired_audio_delay_us)) == 0:
                         audio_delay_applied = True
-
-            # Auto-return to pure black if a video finished naturally while idle
-            if active_video and int(lib.libvlc_media_player_get_state(mp)) in (6, 7):
-                lib.libvlc_media_player_stop(mp)
-                active_video = False
-                recreate_black_frame()
-                set_screen_visible(keep_black_after_stop)
+                # Auto-return to pure black if media finished naturally
+                if st_now in (6, 7):
+                    is_playing_media = False
+                    reset_vlc_clock()
+                    if active_video:
+                        lib.libvlc_media_player_stop(mp)
+                        active_video = False
+                        recreate_black_frame()
+                        set_screen_visible(keep_black_after_stop)
 
             if root is not None:
                 try:
