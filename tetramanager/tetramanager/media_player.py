@@ -597,6 +597,8 @@ def _load_libvlc(libvlc_path: str):
     lib.libvlc_media_player_get_state.restype = ctypes.c_int
     lib.libvlc_audio_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.libvlc_audio_set_volume.restype = ctypes.c_int
+    if hasattr(lib, "libvlc_audio_set_mute"):
+        lib.libvlc_audio_set_mute.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.libvlc_audio_set_delay.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.libvlc_audio_set_delay.restype = ctypes.c_int
     lib.libvlc_media_player_set_xwindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
@@ -832,6 +834,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
         lib.libvlc_video_set_mouse_input(mp, 0)
     if hasattr(lib, "libvlc_video_set_key_input"):
         lib.libvlc_video_set_key_input(mp, 0)
+    if hasattr(lib, "libvlc_audio_set_mute"):
+        lib.libvlc_audio_set_mute(mp, 0)
     lib.libvlc_audio_set_volume(mp, max(0, min(100, int(volume))))
     if cursor_hider is not None and root is not None:
         cursor_hider.hide_tree(int(root.winfo_id()))
@@ -952,6 +956,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                 lib.libvlc_media_add_option(media, b":no-video")
             lib.libvlc_media_player_set_media(mp, media)
             lib.libvlc_media_release(media)
+            if hasattr(lib, "libvlc_audio_set_mute"):
+                lib.libvlc_audio_set_mute(mp, 0)
             lib.libvlc_audio_set_volume(mp, vol)
             rc = int(lib.libvlc_media_player_play(mp))
             is_playing_media = (rc == 0)
@@ -995,6 +1001,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             reply({"ok": True})
         elif cmd == "volume":
             vol = max(0, min(100, int(req.get("value", 85))))
+            if hasattr(lib, "libvlc_audio_set_mute"):
+                lib.libvlc_audio_set_mute(mp, 0)
             lib.libvlc_audio_set_volume(mp, vol)
             reply({"ok": True})
         elif cmd == "audio_delay":
