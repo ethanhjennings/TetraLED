@@ -442,21 +442,20 @@
         <input type="hidden" id="fseqOrigName" />
         <div class="form-grid">
           <label>
-            <span>Name (.fseq)</span>
+            <span>Filename</span>
             <input id="fseqRenameInput" type="text" required placeholder="MyShow.fseq" />
+            <div id="fseqCurrentMeta" class="muted" style="margin-top:2px;"></div>
+            <div class="muted">Renaming updates the file on disk and any shows using it.</div>
           </label>
-          <div>
-            <div class="muted" style="margin-bottom:5px;">Sequence File</div>
-            <div class="fseq-replace-row">
-              <div class="fseq-file-info">
-                <div id="fseqCurrentFilename" class="fseq-filename-inline"></div>
-                <div id="fseqCurrentMeta" class="muted" style="margin-top:3px;"></div>
-              </div>
-              <label class="btn btn-primary btn-sm" style="margin:0; flex-shrink:0; white-space:nowrap;">
-                Upload New .fseq
-                <input id="fseqReplaceInput" type="file" accept=".fseq" hidden />
-              </label>
+          <div class="fseq-replace-row">
+            <div class="fseq-file-info">
+              <strong style="font-size:0.86rem;">Replace Sequence Data</strong>
+              <div class="muted" style="margin-top:2px;">Overwrites this file in-place (keeps filename &amp; show links).</div>
             </div>
+            <label class="btn btn-sm" style="margin:0; flex-shrink:0; white-space:nowrap;">
+              Upload Replacement .fseq
+              <input id="fseqReplaceInput" type="file" accept=".fseq" hidden />
+            </label>
           </div>
         </div>
         <div class="modal-footer">

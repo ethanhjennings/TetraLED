@@ -1637,7 +1637,6 @@ async function loadFiles() {
 
 function setFseqModalDetails(f) {
   document.getElementById("fseqOrigName").value = f.filename;
-  document.getElementById("fseqCurrentFilename").textContent = f.filename;
   document.getElementById("fseqRenameInput").value = f.filename;
   document.getElementById("fseqCurrentMeta").textContent = f.error
     ? f.error
@@ -1656,6 +1655,11 @@ document.getElementById("fseqForm").addEventListener("submit", async (e) => {
   const orig = document.getElementById("fseqOrigName").value;
   const newName = document.getElementById("fseqRenameInput").value.trim();
   if (!orig || !newName) return;
+  const normNew = newName.toLowerCase().endsWith(".fseq") ? newName : newName + ".fseq";
+  if (normNew === orig) {
+    closeModal("fseqModal");
+    return;
+  }
   try {
     const res = await api(`/api/files/fseq/${encodeURIComponent(orig)}`, {
       method: "PATCH",
