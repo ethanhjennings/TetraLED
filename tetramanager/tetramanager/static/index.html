@@ -441,29 +441,27 @@
       <form id="fseqForm">
         <input type="hidden" id="fseqOrigName" />
         <div class="form-grid">
-          <div>
-            <div class="muted" style="margin-bottom:4px;">Current Filename</div>
-            <div id="fseqCurrentFilename" class="fseq-filename-box"></div>
-            <div id="fseqCurrentMeta" class="muted" style="margin-top:5px;"></div>
-          </div>
           <label>
-            <span>Rename Sequence (.fseq)</span>
+            <span>Name (.fseq)</span>
             <input id="fseqRenameInput" type="text" required placeholder="MyShow.fseq" />
           </label>
-          <div class="fseq-replace-row">
-            <div>
-              <strong style="font-size:0.86rem;">Replace Sequence File</strong>
-              <div class="muted">Replaces this .fseq in-place for all shows using it.</div>
+          <div>
+            <div class="muted" style="margin-bottom:5px;">Sequence File</div>
+            <div class="fseq-replace-row">
+              <div class="fseq-file-info">
+                <div id="fseqCurrentFilename" class="fseq-filename-inline"></div>
+                <div id="fseqCurrentMeta" class="muted" style="margin-top:3px;"></div>
+              </div>
+              <label class="btn btn-primary btn-sm" style="margin:0; flex-shrink:0; white-space:nowrap;">
+                Upload New .fseq
+                <input id="fseqReplaceInput" type="file" accept=".fseq" hidden />
+              </label>
             </div>
-            <label class="btn btn-primary btn-sm" style="margin:0;">
-              Upload New .fseq
-              <input id="fseqReplaceInput" type="file" accept=".fseq" hidden />
-            </label>
           </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('fseqModal')">Close</button>
-          <button type="submit" class="btn btn-primary">Save Name</button>
+          <button type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>
     </div>
