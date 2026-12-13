@@ -265,6 +265,9 @@ class HueConfig(BaseModel):
     max_fps: int = Field(default=25, ge=5, le=60)
     # Adaptive temporal smoothing in ms (0=raw, 25-60=silky fades with instant strobe snap)
     smoothing_ms: int = Field(default=35, ge=0, le=200)
+    # Exit Entertainment DTLS during static idle (off/solid/steady warm white) and drive bulbs via
+    # native CLIP v2 color_temperature/xy for full brightness and zero Zigbee streaming traffic.
+    native_static_idle: bool = True
     channels: List[HueChannelConfig] = Field(default_factory=list)
 
     def fseq_channels_per_bulb(self) -> int:

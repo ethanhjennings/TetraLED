@@ -27,9 +27,12 @@ from tetramanager.engine import ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
 from tetramanager.hue_streamer import (
     HueEntertainmentStreamer,
+    _quantize_native_target,
+    _xyb_changed,
     build_huestream_v2_packet,
     build_huestream_v2_xy_packet,
     rgbcct_to_hue_xy_bri,
+    warmth_to_mirek,
 )
 from tetramanager.models import ControllerConfig, StripConfig, StripZone, WarmWhiteConfig
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
@@ -254,6 +257,26 @@ def test_huestream_v2_packet() -> None:
     # Hard strobe jump (>35%) snaps immediately to 100%
     s3 = hs._apply_smoothing([(0, 255.0, 255.0, 255.0, 0.0, 0.0)], dt_ms=20.0, smoothing_ms=40.0)
     assert s3[0][3] == 1.0
+
+    # Static-frame deduplication + native CLIP v2 helpers
+    assert not _xyb_changed([(0, 0.4500, 0.4100, 0.8000)], [(0, 0.4501, 0.4101, 0.8002)])
+    assert _xyb_changed([(0, 0.4500, 0.4100, 0.8000)], [(0, 0.4500, 0.4100, 0.8050)])
+    assert 248 <= warmth_to_mirek(0.0) <= 255
+    assert 368 <= warmth_to_mirek(0.733) <= 372
+    assert 450 <= warmth_to_mirek(1.0) <= 458
+    assert _quantize_native_target({"on": False}) == {"on": False}
+    assert _quantize_native_target({"on": True, "brightness": 99.8, "mirek": 319.4}) == {
+        "on": True,
+        "brightness": 100.0,
+        "mirek": 319,
+    }
+    hs2 = HueEntertainmentStreamer(
+        lambda: HueConfig(enabled=True, bridge_ip="1.2.3.4", area_id=area, username="u", client_key="00" * 16)
+    )
+    hs2.submit_native_idle({0: {"on": True, "brightness": 100.0, "mirek": 320}})
+    assert hs2._desired_mode == "native_idle"
+    hs2.prepare_entertainment()
+    assert hs2._desired_mode == "entertainment"
 
 
 def test_ddp_bridge_assembler() -> None:

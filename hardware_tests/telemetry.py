@@ -137,8 +137,10 @@ class WindowSummary:
     pi_effective_fps: float
     hue_enabled: bool
     hue_connected_all: bool
+    hue_mode: str
     hue_packets_delta: int
     hue_effective_fps: float
+    hue_native_updates_delta: int
     hue_last_error: str
     mpv_available: bool
     media_backend: str
@@ -175,7 +177,11 @@ def collect_window(
     hue_first = snapshots[0]["hue"].get("status", {})
     hue_last = snapshots[-1]["hue"].get("status", {})
     hue_connected_all = all(bool(s["hue"].get("status", {}).get("connected")) for s in snapshots)
+    hue_mode = str(hue_last.get("mode") or ("entertainment" if hue_last.get("connected") else "disconnected"))
     hue_packets_delta = max(0, int(hue_last.get("packets_sent", 0)) - int(hue_first.get("packets_sent", 0)))
+    hue_native_updates_delta = max(
+        0, int(hue_last.get("native_updates_sent", 0)) - int(hue_first.get("native_updates_sent", 0))
+    )
 
     # Measure max inter-node last_frame_ts spread within simultaneous snapshots
     max_ts_spread = 0
@@ -273,8 +279,10 @@ def collect_window(
         pi_effective_fps=round(pi_frames_delta / actual_dur, 1),
         hue_enabled=bool(hue_cfg.get("enabled")),
         hue_connected_all=hue_connected_all,
+        hue_mode=hue_mode,
         hue_packets_delta=hue_packets_delta,
         hue_effective_fps=round(hue_packets_delta / actual_dur, 1),
+        hue_native_updates_delta=hue_native_updates_delta,
         hue_last_error=str(hue_last.get("last_error", "")),
         mpv_available=bool(last_pi.get("mpv_available")),
         media_backend=str(last_pi.get("media_backend", "none")),

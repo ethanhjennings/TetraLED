@@ -491,11 +491,61 @@ async def list_hue_entertainment_areas(bridge_ip: str, username: str) -> List[Di
         return areas
 
 
+def _xyb_changed(
+    a: List[Tuple[int, float, float, float]],
+    b: List[Tuple[int, float, float, float]],
+) -> bool:
+    """Return True if any channel's CIE xy or brightness changed meaningfully."""
+    if len(a) != len(b):
+        return True
+    for (id1, x1, y1, b1), (id2, x2, y2, b2) in zip(a, b):
+        if (
+            id1 != id2
+            or abs(x1 - x2) > 0.0004
+            or abs(y1 - y2) > 0.0004
+            or abs(b1 - b2) > 0.0008
+        ):
+            return True
+    return False
+
+
+def _quantize_native_target(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Quantize a native CLIP v2 light target to eliminate spurious bridge PUTs."""
+    if not target.get("on", False):
+        return {"on": False}
+    bri = round(max(1.0, min(100.0, float(target.get("brightness", 100.0)))) * 2.0) / 2.0
+    if "mirek" in target and target["mirek"] is not None:
+        return {"on": True, "brightness": bri, "mirek": int(round(float(target["mirek"])))}
+    xy = target.get("xy") or (0.3127, 0.3290)
+    return {
+        "on": True,
+        "brightness": bri,
+        "xy": (round(max(0.0, min(1.0, float(xy[0]))), 3), round(max(0.0, min(1.0, float(xy[1]))), 3)),
+    }
+
+
+def warmth_to_mirek(warmth: float) -> int:
+    """Convert TetraManager WarmWhiteConfig warmth (0..1) to Hue CLIP v2 mirek (153..500).
+
+    Tracks the same color temperature curve as FW1906 RGBCCT strips:
+    0.0 -> ~4000K (251 mirek), 0.55 -> ~2940K (340), 0.733 -> 2700K (370), 1.0 -> 2200K (454).
+    """
+    w = max(0.0, min(1.0, float(warmth)))
+    if w <= 0.733:
+        ww = min(1.0, 0.45 + 0.75 * w)
+        cw = max(0.0, 0.55 - 0.75 * w)
+        tot = max(1e-6, ww + cw)
+        return int(round((ww * 370.0 + cw * 153.0) / tot))
+    extra = (w - 0.733) / 0.267
+    return int(round(370.0 + extra * 84.0))
+
+
 # ------------------------------------------------------------------
 # Lookahead Pre-Fire Hue Entertainment Streamer Thread
 # ------------------------------------------------------------------
 class HueEntertainmentStreamer:
-    """Streams lookahead-scheduled frames over DTLS 1.2 PSK to a Philips Hue Bridge."""
+    """Streams lookahead-scheduled frames over DTLS 1.2 PSK to a Philips Hue Bridge,
+    with automatic static-frame deduplication and native CLIP v2 full-brightness idle mode."""
 
     def __init__(self, get_hue_config) -> None:
         self._get_hue_config = get_hue_config
@@ -506,18 +556,30 @@ class HueEntertainmentStreamer:
         self._thread: Optional[threading.Thread] = None
 
         self._dtls: Optional[OpenSslDtlsClient] = None
+        self._http: Optional[httpx.Client] = None
         self._active_key: Tuple[str, str, str] = ("", "", "")
         self._seq: int = 0
         self._prev_frame: Optional[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = None
         self._smooth_state: Dict[int, Tuple[float, float, float]] = {}
         self._last_xyb_out: List[Tuple[int, float, float, float]] = []
         self._last_send_us: int = 0
+        self._last_sample_us: int = 0
         self._next_tick_us: int = 0
         self._last_fps: int = 0
 
+        # Native CLIP v2 static idle state
+        self._desired_mode: str = ""  # "" (boot wait) | "entertainment" | "native_idle"
+        self._native_targets: Dict[int, Dict[str, Any]] = {}
+        self._last_applied_native: Dict[int, Dict[str, Any]] = {}
+        self._last_native_sync_mono: float = 0.0
+        self._channel_lights_key: Tuple[str, str] = ("", "")
+        self._channel_lights: Dict[int, List[Tuple[str, int, int]]] = {}
+
         # Live telemetry
         self.connected: bool = False
+        self.mode: str = "disconnected"  # "disconnected" | "entertainment" | "native_idle"
         self.packets_sent: int = 0
+        self.native_updates_sent: int = 0
         self.last_error: str = ""
 
     def start(self) -> None:
@@ -536,6 +598,41 @@ class HueEntertainmentStreamer:
             self._thread.join(timeout=3.0)
             self._thread = None
         self._disconnect()
+        self._close_http()
+
+    def notify_config_changed(self) -> None:
+        """Wake worker thread immediately after Hue configuration changes."""
+        self._wake.set()
+
+    def prepare_entertainment(self) -> None:
+        """Request immediate transition into Entertainment DTLS mode (e.g. before a show starts)."""
+        with self._lock:
+            changed = self._desired_mode != "entertainment"
+            self._desired_mode = "entertainment"
+        if changed or self.mode != "entertainment":
+            self._wake.set()
+
+    def submit_native_idle(self, targets: Dict[int, Dict[str, Any]]) -> None:
+        """Request static full-brightness control via native Hue CLIP v2 light endpoints.
+
+        Safe to call at high idle frame rates: compares quantized targets under lock and
+        only wakes the worker thread when switching modes or when a bulb's target changed.
+        """
+        cfg: HueConfig = self._get_hue_config()
+        if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.username:
+            return
+        quantized = {int(ch_id): _quantize_native_target(t) for ch_id, t in targets.items()}
+        with self._lock:
+            mode_changed = self._desired_mode != "native_idle"
+            data_changed = quantized != self._native_targets
+            self._desired_mode = "native_idle"
+            if data_changed:
+                self._native_targets = quantized
+            if mode_changed:
+                self._queue.clear()
+                self._prev_frame = None
+        if mode_changed or data_changed:
+            self._wake.set()
 
     def submit_frame(self, target_us: int, channels: List[Tuple[int, ...]]) -> None:
         """Queue a timestamped Hue RGBCCT frame for fixed-cadence 16-bit resampling.
@@ -555,19 +652,168 @@ class HueEntertainmentStreamer:
         ]
 
         with self._lock:
+            mode_changed = self._desired_mode != "entertainment"
+            self._desired_mode = "entertainment"
             # Keep timestamps monotonic in case mode/bridge switches
             if self._queue and target_us < self._queue[-1][0]:
                 self._queue.clear()
                 self._prev_frame = None
             self._queue.append((target_us, norm))
-        self._wake.set()
+        if mode_changed or not self.connected:
+            self._wake.set()
 
     def get_status(self) -> Dict[str, Any]:
         return {
             "connected": self.connected,
+            "mode": self.mode,
             "packets_sent": self.packets_sent,
+            "native_updates_sent": self.native_updates_sent,
             "last_error": self.last_error,
         }
+
+    def _get_http(self) -> httpx.Client:
+        if self._http is None:
+            self._http = httpx.Client(verify=False, timeout=4.0)
+        return self._http
+
+    def _close_http(self) -> None:
+        if self._http is not None:
+            try:
+                self._http.close()
+            except Exception:
+                pass
+            self._http = None
+
+    def _resolve_channel_lights(
+        self, cfg: HueConfig
+    ) -> Dict[int, List[Tuple[str, int, int]]]:
+        """Resolve Entertainment channel_id -> list of (light_rid, min_mirek, max_mirek)."""
+        key = (cfg.bridge_ip, cfg.area_id)
+        if self._channel_lights_key == key and self._channel_lights:
+            return self._channel_lights
+
+        base = f"https://{cfg.bridge_ip}"
+        headers = {"hue-application-key": cfg.username}
+        client = self._get_http()
+
+        area_resp = client.get(
+            f"{base}/clip/v2/resource/entertainment_configuration/{cfg.area_id}",
+            headers=headers,
+        )
+        area_resp.raise_for_status()
+        area_list = area_resp.json().get("data") or []
+        if not area_list:
+            raise RuntimeError(f"Entertainment area {cfg.area_id} not found on Hue Bridge")
+        area = area_list[0]
+
+        ent_resp = client.get(f"{base}/clip/v2/resource/entertainment", headers=headers)
+        ent_resp.raise_for_status()
+        ent_to_owner: Dict[str, str] = {}
+        for ent in ent_resp.json().get("data") or []:
+            eid = ent.get("id")
+            owner = (ent.get("owner") or {}).get("rid")
+            if eid and owner:
+                ent_to_owner[eid] = owner
+
+        light_resp = client.get(f"{base}/clip/v2/resource/light", headers=headers)
+        light_resp.raise_for_status()
+        owner_to_lights: Dict[str, List[Tuple[str, int, int]]] = {}
+        for light in light_resp.json().get("data") or []:
+            lid = light.get("id")
+            owner = (light.get("owner") or {}).get("rid")
+            if not lid or not owner:
+                continue
+            schema = (light.get("color_temperature") or {}).get("mirek_schema") or {}
+            min_m = int(schema.get("mirek_minimum", 153))
+            max_m = int(schema.get("mirek_maximum", 500))
+            owner_to_lights.setdefault(owner, []).append((lid, min_m, max_m))
+
+        mapping: Dict[int, List[Tuple[str, int, int]]] = {}
+        for ch in area.get("channels") or []:
+            ch_id = int(ch.get("channel_id", 0))
+            seen: set[str] = set()
+            entries: List[Tuple[str, int, int]] = []
+            for member in ch.get("members") or []:
+                svc_rid = (member.get("service") or {}).get("rid")
+                owner_rid = ent_to_owner.get(svc_rid or "", "")
+                for item in owner_to_lights.get(owner_rid, []):
+                    if item[0] not in seen:
+                        seen.add(item[0])
+                        entries.append(item)
+            if entries:
+                mapping[ch_id] = entries
+
+        self._channel_lights_key = key
+        self._channel_lights = mapping
+        logger.info("Resolved %d Hue Entertainment channels to native CLIP v2 lights", len(mapping))
+        return mapping
+
+    def _sync_native_idle(
+        self, cfg: HueConfig, targets: Dict[int, Dict[str, Any]], duration_ms: int = 250
+    ) -> bool:
+        """Push only changed native light states to Hue Bridge via CLIP v2 REST."""
+        try:
+            mapping = self._resolve_channel_lights(cfg)
+            base = f"https://{cfg.bridge_ip}"
+            headers = {"hue-application-key": cfg.username}
+            client = self._get_http()
+
+            for ch_id, target in sorted(targets.items()):
+                if self._stop.is_set():
+                    return False
+                with self._lock:
+                    if self._desired_mode != "entertainment":
+                        pass
+                    else:
+                        # Abort mid-sync immediately if a show or effect started!
+                        return False
+                if self._last_applied_native.get(ch_id) == target:
+                    continue
+                lights = mapping.get(ch_id)
+                if not lights:
+                    continue
+
+                for lid, min_m, max_m in lights:
+                    if not target.get("on", False):
+                        payload: Dict[str, Any] = {
+                            "on": {"on": False},
+                            "dynamics": {"duration": duration_ms},
+                        }
+                    else:
+                        payload = {
+                            "on": {"on": True},
+                            "dimming": {"brightness": float(target["brightness"])},
+                            "dynamics": {"duration": duration_ms},
+                        }
+                        if "mirek" in target:
+                            m = max(min_m, min(max_m, int(target["mirek"])))
+                            payload["color_temperature"] = {"mirek": m}
+                        elif "xy" in target:
+                            x, y = target["xy"]
+                            payload["color"] = {"xy": {"x": float(x), "y": float(y)}}
+
+                    resp = client.put(
+                        f"{base}/clip/v2/resource/light/{lid}",
+                        headers=headers,
+                        json=payload,
+                    )
+                    resp.raise_for_status()
+                    self.native_updates_sent += 1
+
+                self._last_applied_native[ch_id] = dict(target)
+
+            self.connected = True
+            self.mode = "native_idle"
+            self.last_error = ""
+            self._last_native_sync_mono = time.monotonic()
+            return True
+        except Exception as exc:
+            self.last_error = f"Native CLIP v2 sync failed: {exc}"
+            logger.warning("Hue native idle sync failed: %s", exc)
+            self._close_http()
+            self._channel_lights_key = ("", "")
+            self._channel_lights = {}
+            return False
 
     def _set_bridge_stream_state(self, cfg: HueConfig, action: str) -> None:
         url = f"https://{cfg.bridge_ip}/clip/v2/resource/entertainment_configuration/{cfg.area_id}"
@@ -602,7 +848,11 @@ class HueEntertainmentStreamer:
                 client.connect(timeout=3.0)
                 self._dtls = client
                 self._active_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key)
+                self._last_xyb_out = []
+                self._last_send_us = 0
+                self._last_sample_us = 0
                 self.connected = True
+                self.mode = "entertainment"
                 self.last_error = ""
                 logger.info("Hue Entertainment DTLS connected to %s (area=%s)", cfg.bridge_ip, cfg.area_id)
                 return True
@@ -619,8 +869,11 @@ class HueEntertainmentStreamer:
         if self._dtls:
             self._dtls.close()
             self._dtls = None
-        self.connected = False
+        if self.mode == "entertainment":
+            self.connected = False
+            self.mode = "disconnected"
         self._active_key = ("", "", "")
+        self._last_xyb_out = []
         if was_connected:
             cfg = prev_cfg or self._get_hue_config()
             if cfg.bridge_ip and cfg.area_id and cfg.username:
@@ -724,14 +977,71 @@ class HueEntertainmentStreamer:
             if not ready:
                 if self._dtls is not None:
                     self._disconnect(cfg)
+                self._close_http()
+                self.connected = False
+                self.mode = "disconnected"
                 with self._lock:
                     self._queue.clear()
                     self._prev_frame = None
                 self._smooth_state.clear()
+                self._last_applied_native.clear()
                 self._next_tick_us = 0
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()
                 continue
+
+            with self._lock:
+                desired_mode = self._desired_mode
+                native_targets = dict(self._native_targets) if desired_mode == "native_idle" else {}
+
+            # Wait briefly on boot for ShowEngine to tell us whether we're starting in static idle or streaming
+            if not desired_mode:
+                self._wake.wait(timeout=0.5)
+                self._wake.clear()
+                continue
+
+            # Native CLIP v2 full-brightness static idle mode (zero Zigbee streaming traffic)
+            if desired_mode == "native_idle" and cfg.native_static_idle:
+                came_from_dtls = self._dtls is not None
+                if came_from_dtls:
+                    self._disconnect(cfg)
+                    self._smooth_state.clear()
+                    self._last_applied_native.clear()
+                    self._next_tick_us = 0
+                    # Brief settle so Bridge finishes releasing Entertainment lock before light PUTs
+                    self._stop.wait(timeout=0.08)
+
+                if native_targets:
+                    needs_sync = (
+                        self.mode != "native_idle"
+                        or any(self._last_applied_native.get(k) != v for k, v in native_targets.items())
+                    )
+                    if needs_sync:
+                        now_mono = time.monotonic()
+                        if now_mono < retry_after:
+                            self._wake.wait(timeout=0.25)
+                            self._wake.clear()
+                            continue
+                        # Gently coalesce rapid UI slider drags (max 1 batch per 0.25s)
+                        if not came_from_dtls and (now_mono - self._last_native_sync_mono) < 0.25:
+                            self._wake.wait(timeout=0.25 - (now_mono - self._last_native_sync_mono))
+                            self._wake.clear()
+                            continue
+                        dur_ms = 400 if came_from_dtls else 200
+                        if not self._sync_native_idle(cfg, native_targets, duration_ms=dur_ms):
+                            retry_after = time.monotonic() + 3.0
+                            continue
+
+                self._wake.wait(timeout=0.5)
+                self._wake.clear()
+                continue
+
+            # Entertainment API v2 (DTLS 1.2 PSK) streaming mode
+            if self.mode == "native_idle":
+                self._last_applied_native.clear()
+                self._close_http()
+                self.connected = False
+                self.mode = "disconnected"
 
             desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key)
             if self._dtls is None or self._active_key != desired_key:
@@ -758,24 +1068,39 @@ class HueEntertainmentStreamer:
 
             if sampled is not None:
                 dt_ms = (
-                    (now_us - self._last_send_us) / 1000.0
-                    if self._last_send_us > 0 and (now_us - self._last_send_us) < 250_000
+                    (now_us - self._last_sample_us) / 1000.0
+                    if self._last_sample_us > 0 and (now_us - self._last_sample_us) < 250_000
                     else (period_us / 1000.0)
                 )
+                self._last_sample_us = now_us
                 xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=float(cfg.smoothing_ms))
-                self._send_xyb(cfg.area_id, xyb)
-                self._last_xyb_out = xyb
-                self._last_send_us = now_us
-            elif self._last_xyb_out and (now_us - self._last_send_us) >= 2_000_000:
-                # Keepalive every 2s so Bridge does not auto-close the 10s Entertainment session
+                # Static-frame deduplication: only transmit when changed, or 1 Hz keepalive
+                if _xyb_changed(xyb, self._last_xyb_out) or (now_us - self._last_send_us) >= 1_000_000:
+                    self._send_xyb(cfg.area_id, xyb)
+                    self._last_xyb_out = xyb
+                    self._last_send_us = now_us
+            elif self._last_xyb_out and (now_us - self._last_send_us) >= 1_000_000:
+                # 1 Hz keepalive so Bridge does not auto-close the 10s Entertainment session
                 self._send_xyb(cfg.area_id, self._last_xyb_out)
                 self._last_send_us = now_us
 
-            # Sleep precisely until next fixed-cadence tick
+            # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config change)
             self._next_tick_us += period_us
-            wait_us = self._next_tick_us - master_clock_us()
-            if wait_us > 1500:
-                self._stop.wait(timeout=(wait_us - 1000) / 1_000_000.0)
+            while not self._stop.is_set():
+                wait_us = self._next_tick_us - master_clock_us()
+                if wait_us <= 1500:
+                    break
+                if self._wake.wait(timeout=(wait_us - 1000) / 1_000_000.0):
+                    self._wake.clear()
+                    with self._lock:
+                        if self._desired_mode == "native_idle":
+                            break
+                    if not self._get_hue_config().enabled:
+                        break
+            with self._lock:
+                switching_native = self._desired_mode == "native_idle" and cfg.native_static_idle
+            if switching_native:
+                continue
             while not self._stop.is_set() and master_clock_us() < self._next_tick_us:
                 time.sleep(0.0002)
 

@@ -85,6 +85,7 @@ class HueConfigUpdate(BaseModel):
     latency_offset_ms: Optional[int] = None
     max_fps: Optional[int] = None
     smoothing_ms: Optional[int] = None
+    native_static_idle: Optional[bool] = None
     channels: Optional[List[HueChannelConfig]] = None
 
 

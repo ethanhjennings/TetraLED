@@ -30,7 +30,7 @@ from .effects import (
     render_sync_strobe_controller,
 )
 from .fseq import FseqReader
-from .hue_streamer import HueEntertainmentStreamer
+from .hue_streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth_to_mirek
 from .media_player import MpvMediaPlayer, detect_media_type
 from .models import AppConfig, ControllerConfig, HueConfig, ShowItem, StripConfig
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
@@ -169,7 +169,9 @@ class ShowEngine:
                     merged[k] = v
             self.config.hue = HueConfig(**merged)
             self._save_config_obj(self.config)
-            return self.config.hue.model_copy(deep=True)
+            saved = self.config.hue.model_copy(deep=True)
+        self.hue.notify_config_changed()
+        return saved
 
     def update_hue_channel(
         self,
@@ -432,6 +434,8 @@ class ShowEngine:
             self._pending_seek = None
             self._mode = "show"
             self._command_seq += 1
+        if self.get_hue_config_snapshot().enabled:
+            self.hue.prepare_entertainment()
         return target
 
     def stop_show(self) -> None:
@@ -640,7 +644,7 @@ class ShowEngine:
                     pace_window_sec=0.002,
                 )
 
-        # Stream synchronized Hue Entertainment frame if enabled
+        # Stream synchronized Hue Entertainment frame (or native CLIP v2 static idle) if enabled
         with self._cfg_lock:
             hue_cfg = self.config.hue
         if hue_cfg.enabled and hue_cfg.channels:
@@ -654,6 +658,7 @@ class ShowEngine:
                 solid_color=solid_color,
                 global_brightness=global_brightness,
                 gamma=gamma,
+                is_fading=(self._idle_fade_start_mono > 0.0),
             )
 
         # Sleep precisely until the next fixed-grid send time (sub-ms accuracy at up to 200 Hz)
@@ -667,6 +672,8 @@ class ShowEngine:
     def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)
         logger.info("Starting show '%s' (%s)", show.name, show.fseq_file)
+        if self.get_hue_config_snapshot().enabled:
+            self.hue.prepare_entertainment()
 
         try:
             reader = FseqReader(fseq_path)
@@ -861,6 +868,8 @@ class ShowEngine:
 
         # Keep live preview snappy (~80-100ms) while still leaving enough headroom
         # for synchronized ESP32 jitter buffering + Hue pre-fire sync lead!
+        if hue_cfg.enabled and hue_cfg.channels:
+            self.hue.prepare_entertainment()
         hue_lead = hue_cfg.latency_offset_ms if (hue_cfg.enabled and hue_cfg.channels) else 0
         bridge_lead_ms = min(lookahead_ms, max(80, hue_lead + 20))
         target_us = master_clock_us() + bridge_lead_ms * 1000
@@ -902,7 +911,57 @@ class ShowEngine:
         solid_color: List[int],
         global_brightness: int,
         gamma: float,
+        is_fading: bool = False,
     ) -> None:
+        # Native CLIP v2 full-brightness mode during steady static idle
+        is_static_idle = (not is_fading) and (
+            idle_mode in ("off", "solid")
+            or (idle_mode == "warm_white_shimmer" and warm_white.shimmer_amount <= 0.001)
+        )
+        if hue_cfg.native_static_idle and is_static_idle:
+            targets: Dict[int, Dict[str, Any]] = {}
+            if idle_mode == "off" or global_brightness <= 0:
+                for ch in hue_cfg.channels:
+                    targets[ch.channel_id] = {"on": False}
+            elif idle_mode == "warm_white_shimmer":
+                mirek = warmth_to_mirek(warm_white.warmth)
+                base_bri = (warm_white.brightness / 255.0) * (global_brightness / 255.0)
+                for ch in hue_cfg.channels:
+                    eff = base_bri * (ch.brightness / 255.0)
+                    if not ch.power or eff <= 0.002:
+                        targets[ch.channel_id] = {"on": False}
+                    else:
+                        targets[ch.channel_id] = {
+                            "on": True,
+                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "mirek": mirek,
+                        }
+            else:  # idle_mode == "solid"
+                lut = build_brightness_gamma_lut(global_brightness, gamma)
+                r0 = max(0, min(255, solid_color[0] if len(solid_color) > 0 else 255))
+                g0 = max(0, min(255, solid_color[1] if len(solid_color) > 1 else 190))
+                b0 = max(0, min(255, solid_color[2] if len(solid_color) > 2 else 100))
+                x, y, bri = rgbcct_to_hue_xy_bri(lut[r0], lut[g0], lut[b0], 0.0, 0.0)
+                pure_white = (r0 == g0 == b0 and r0 > 0)
+                for ch in hue_cfg.channels:
+                    eff = bri * (ch.brightness / 255.0)
+                    if not ch.power or eff <= 0.002:
+                        targets[ch.channel_id] = {"on": False}
+                    elif pure_white:
+                        targets[ch.channel_id] = {
+                            "on": True,
+                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "mirek": 153,
+                        }
+                    else:
+                        targets[ch.channel_id] = {
+                            "on": True,
+                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "xy": (x, y),
+                        }
+            self.hue.submit_native_idle(targets)
+            return
+
         n = len(hue_cfg.channels)
         # Render Hue bulbs as a virtual 5-channel FW1906 RGBCCT strip so Warm White,
         # Solid, and Chase effects use the exact same WW/CW interpolation as FW1906 strips!

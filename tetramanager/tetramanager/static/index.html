@@ -204,6 +204,10 @@
               <span>Smoothing (ms · 0=off, snaps on strobes)</span>
               <input id="hueSmoothingMs" type="number" min="0" max="200" value="35" />
             </label>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
+              <input id="hueNativeStaticIdle" type="checkbox" checked style="width:auto;" />
+              <span>Native full-brightness mode during static idle</span>
+            </label>
             <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
               <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Refresh Areas</button>
               <button type="button" id="btnHueSave" class="btn btn-primary btn-sm">Save Hue Config</button>

@@ -60,7 +60,7 @@ def render_markdown_report(
         f"- **Overall Result:** **{'PASS' if overall_pass else 'FAIL'}**",
         f"- **Active Nodes:** `{len(baseline.nodes)}` | **Baseline FPS:** `{baseline.target_fps:.0f} Hz` (Pi actual `{baseline.pi_effective_fps:.1f} Hz`) | **Lookahead:** `{baseline.lookahead_ms} ms`",
         f"- **Inter-Node Frame Alignment Spread (max):** `{baseline.inter_node_frame_ts_spread_ms_max} ms`",
-        f"- **Philips Hue DTLS:** `{'CONNECTED' if baseline.hue_connected_all else 'DISCONNECTED'}` (`{baseline.hue_effective_fps:.1f} Hz`)",
+        f"- **Philips Hue:** `{'CONNECTED' if baseline.hue_connected_all else 'DISCONNECTED'}` (`mode={baseline.hue_mode}`, `{baseline.hue_effective_fps:.1f} Hz` DTLS)",
         f"- **HDMI / Audio Backend:** `{baseline.media_backend}` (`ready={baseline.mpv_available}`)",
         "",
         "## Check Summary",

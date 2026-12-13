@@ -13,13 +13,17 @@ def evaluate_hue_and_media(summary: WindowSummary) -> Dict[str, Any]:
 
     if summary.hue_enabled:
         if not summary.hue_connected_all:
-            failures.append(f"Philips Hue DTLS was not connected for entire window (last_error={summary.hue_last_error!r})")
+            failures.append(
+                f"Philips Hue was not connected for entire window "
+                f"(mode={summary.hue_mode}, last_error={summary.hue_last_error!r})"
+            )
         if summary.hue_last_error:
             warnings.append(f"Philips Hue reported last_error: {summary.hue_last_error}")
-        if summary.pi_frames_delta > 10 and summary.hue_packets_delta == 0:
-            failures.append("Philips Hue sent 0 DTLS packets while TetraManager was streaming")
-        elif summary.hue_effective_fps < 15.0 and summary.pi_frames_delta > 10:
-            warnings.append(f"Philips Hue effective rate low ({summary.hue_effective_fps:.1f} Hz)")
+        if summary.hue_mode == "native_idle":
+            # Native CLIP v2 full-brightness idle intentionally sends 0 DTLS packets!
+            pass
+        elif summary.pi_frames_delta > 10 and summary.hue_packets_delta == 0:
+            failures.append("Philips Hue sent 0 DTLS packets while streaming in Entertainment mode")
     else:
         warnings.append("Philips Hue Entertainment is disabled in config")
 
@@ -31,7 +35,9 @@ def evaluate_hue_and_media(summary: WindowSummary) -> Dict[str, Any]:
         "passed": len(failures) == 0,
         "hue_enabled": summary.hue_enabled,
         "hue_connected_all": summary.hue_connected_all,
+        "hue_mode": summary.hue_mode,
         "hue_effective_fps": summary.hue_effective_fps,
+        "hue_native_updates_delta": summary.hue_native_updates_delta,
         "media_backend": summary.media_backend,
         "mpv_available": summary.mpv_available,
         "failures": failures,

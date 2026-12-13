@@ -1542,10 +1542,15 @@ function renderHueCard() {
   toggle.checked = !!c.enabled;
   if (!ipEl.matches(":focus") && c.bridge_ip) ipEl.value = c.bridge_ip;
 
-  if (st.connected) {
+  if (st.connected && st.mode === "native_idle") {
     dot.className = "status-dot on";
     badge.className = "badge badge-ok";
-    badge.textContent = `STREAMING · ${c.max_fps || 40} Hz`;
+    badge.textContent = "NATIVE IDLE · Full Brightness";
+    sub.textContent = `${c.area_name || c.area_id} · Native Hue CLIP v2 (0 Zigbee stream traffic · ${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches to ${c.max_fps || 25} Hz DTLS for shows/effects`;
+  } else if (st.connected) {
+    dot.className = "status-dot on";
+    badge.className = "badge badge-ok";
+    badge.textContent = `STREAMING · ${c.max_fps || 25} Hz`;
     sub.textContent = `${c.area_name || c.area_id} · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
   } else if (c.paired) {
     dot.className = "status-dot off";
@@ -1577,6 +1582,10 @@ function renderHueCard() {
     }
     if (!document.getElementById("hueSmoothingMs").matches(":focus")) {
       document.getElementById("hueSmoothingMs").value = c.smoothing_ms ?? 35;
+    }
+    const nativeCb = document.getElementById("hueNativeStaticIdle");
+    if (nativeCb && !nativeCb.matches(":focus")) {
+      nativeCb.checked = c.native_static_idle !== false;
     }
 
     const sel = document.getElementById("hueAreaSelect");
@@ -1650,6 +1659,7 @@ document.getElementById("btnHueRefreshAreas").addEventListener("click", async ()
 
 document.getElementById("btnHueSave").addEventListener("click", saveHueConfig);
 document.getElementById("hueEnabledToggle").addEventListener("change", saveHueConfig);
+document.getElementById("hueNativeStaticIdle").addEventListener("change", saveHueConfig);
 
 async function saveHueConfig() {
   const areaId = document.getElementById("hueAreaSelect").value || (hueState?.config?.area_id || "");
@@ -1687,6 +1697,7 @@ async function saveHueConfig() {
         latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
         max_fps: +document.getElementById("hueMaxFps").value || 25,
         smoothing_ms: Math.max(0, +document.getElementById("hueSmoothingMs").value || 0),
+        native_static_idle: document.getElementById("hueNativeStaticIdle").checked,
         channels,
       }),
     });
