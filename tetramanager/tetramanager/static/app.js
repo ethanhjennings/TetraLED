@@ -26,6 +26,7 @@ let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
 let hueState = null;
 let hueAreasCache = [];
+let hueLightsCache = [];
 let editingStrips = [];
 let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
@@ -858,17 +859,21 @@ function getAllHomeLights() {
   }
 
   if (hueState && hueState.config && hueState.config.enabled && (hueState.config.channels || []).length) {
-    const hueOnline = !!(hueState.status && hueState.status.connected);
+    const entOnline = !!(hueState.status && hueState.status.connected);
+    const extraOnline = !!(hueState.status && (hueState.status.extra_connected || hueState.status.connected));
     const areaLabel = hueState.config.area_name || "Hue";
     for (const ch of hueState.config.channels) {
+      const isEnt = ch.in_entertainment !== false;
       const ownPrivate = !!ch.private;
+      const roomLabel = ch.room_name ? `Hue · ${ch.room_name}` : "Hue · Extra";
+      const parentLabel = isEnt ? `Hue · ${areaLabel}` : `${roomLabel} · Non-Show`;
       lights.push({
         id: `hue:${ch.channel_id}`,
         kind: "hue",
         name: ch.name,
-        parent: `Hue · ${areaLabel}`,
-        parentHint: `Hue · ${areaLabel}`,
-        online: hueOnline,
+        parent: parentLabel,
+        parentHint: parentLabel,
+        online: isEnt ? entOnline : extraOnline,
         isSingle: false,
         power: ch.power !== false,
         brightness: ch.brightness ?? 255,
@@ -877,6 +882,7 @@ function getAllHomeLights() {
         parentPrivate: false,
         isPrivate: ownPrivate,
         channelId: ch.channel_id,
+        inEntertainment: isEnt,
       });
     }
   }
@@ -3150,23 +3156,33 @@ function renderHueCard() {
   toggle.checked = !!c.enabled;
   if (!ipEl.matches(":focus") && c.bridge_ip) ipEl.value = c.bridge_ip;
 
-  if (st.connected && st.mode === "native_idle") {
+  const chsAll = c.channels || [];
+  const entChs = chsAll.filter((ch) => ch.in_entertainment !== false);
+  const extraChs = chsAll.filter((ch) => ch.in_entertainment === false);
+  const extraSummary = extraChs.length ? ` + ${extraChs.length} extra CLIP v2 light(s)` : "";
+
+  if (st.connected && st.mode === "native_only") {
+    dot.className = "status-dot on";
+    badge.className = "badge badge-ok";
+    badge.textContent = "NATIVE CLIP v2 · Extra Only";
+    sub.textContent = `${extraChs.length} extra Hue light(s) via native CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Excluded from shows & Sequencer`;
+  } else if (st.connected && st.mode === "native_idle") {
     dot.className = "status-dot on";
     badge.className = "badge badge-ok";
     badge.textContent = "NATIVE IDLE · Full Brightness";
-    sub.textContent = `${c.area_name || c.area_id} · Native Hue CLIP v2 (0 Zigbee stream traffic · ${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches to ${c.max_fps || 50} Hz DTLS for shows/effects`;
+    sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · Native Hue CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches show bulbs to ${c.max_fps || 50} Hz DTLS`;
   } else if (st.connected) {
     dot.className = "status-dot on";
     badge.className = "badge badge-ok";
     badge.textContent = `STREAMING · ${c.max_fps || 50} Hz`;
-    sub.textContent = `${c.area_name || c.area_id} · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
+    sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
   } else if (c.paired) {
     dot.className = "status-dot off";
     badge.className = c.enabled ? "badge badge-warn" : "badge";
     badge.textContent = c.enabled ? "CONNECTING" : "PAIRED";
     sub.textContent = st.last_error
       ? `Error: ${st.last_error}`
-      : `Paired with ${c.bridge_ip}. Select an Entertainment Area and toggle streaming ON.`;
+      : `Paired with ${c.bridge_ip}. Click Sync All Hue Lights and toggle Hue ON.`;
   } else {
     dot.className = "status-dot off";
     badge.className = "badge";
@@ -3195,30 +3211,52 @@ function renderHueCard() {
     if (nativeCb && !nativeCb.matches(":focus")) {
       nativeCb.checked = c.native_static_idle !== false;
     }
+    const extraCb = document.getElementById("hueIncludeExtraLights");
+    if (extraCb && !extraCb.matches(":focus")) {
+      extraCb.checked = c.include_extra_lights !== false;
+    }
 
     const sel = document.getElementById("hueAreaSelect");
     if (!hueAreasCache.length && c.area_id) {
-      sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option>`;
+      sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option><option value="">-- None (Extra Lights Only) --</option>`;
     } else if (hueAreasCache.length) {
       sel.innerHTML =
-        `<option value="">-- Select Entertainment Area --</option>` +
+        `<option value="">-- None (Extra Lights Only · No Shows) --</option>` +
         hueAreasCache
           .map((a) => `<option value="${esc(a.id)}" ${a.id === c.area_id ? "selected" : ""}>${esc(a.name)} (${a.channels.length} bulbs)</option>`)
           .join("");
+    } else {
+      sel.innerHTML = `<option value="">-- Click Sync All Hue Lights --</option>`;
     }
 
     const startBase = c.fseq_start_channel || 2601;
     const chPerBulb = c.fseq_mode === "native" ? 5 : 3;
     const chList = document.getElementById("hueChannelsList");
-    const chs = c.channels || [];
-    chList.innerHTML = chs.length
-      ? chs
-          .map((ch, idx) => {
-            const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
-            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`;
-          })
-          .join("")
-      : `<span class="muted">Select an Entertainment Area and click Save Hue Config to load bulbs.</span>`;
+    if (!chsAll.length) {
+      chList.innerHTML = `<span class="muted">Click Sync All Hue Lights to load your Entertainment Area and extra Bridge lights.</span>`;
+    } else {
+      const htmlParts = [];
+      if (entChs.length) {
+        htmlParts.push(`<div class="hue-ch-group-label">Entertainment Area · Sequenceable in Shows (${entChs.length})</div>`);
+        entChs.forEach((ch, idx) => {
+          const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
+          htmlParts.push(
+            `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`
+          );
+        });
+      }
+      if (extraChs.length) {
+        htmlParts.push(`<div class="hue-ch-group-label">Extra Bridge Lights · Home / Groups / Scenes Only · Not Sequenced (${extraChs.length})</div>`);
+        extraChs.forEach((ch) => {
+          const roomBit = ch.room_name ? `${esc(ch.room_name)} · ` : "";
+          const capBit = ch.supports_color === false ? (ch.supports_ct === false ? "Dim" : "White") : "Color";
+          htmlParts.push(
+            `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${roomBit}${capBit} · CLIP v2</span></span>`
+          );
+        });
+      }
+      chList.innerHTML = htmlParts.join("");
+    }
   }
 }
 
@@ -3247,51 +3285,133 @@ document.getElementById("btnHuePair").addEventListener("click", async () => {
       body: JSON.stringify({ bridge_ip }),
     });
     hueAreasCache = res.areas || [];
-    toast("Paired with Hue Bridge!");
+    hueLightsCache = res.lights || [];
+    toast(`Paired with Hue Bridge! (${hueAreasCache.length} area(s), ${hueLightsCache.length} light(s))`);
     await loadHueStatus();
   } catch (e) {
     toast("Pair failed: " + e.message);
   }
 });
 
-document.getElementById("btnHueRefreshAreas").addEventListener("click", async () => {
+async function syncAllHueLights(silent = false) {
   try {
-    const res = await api("/api/hue/areas");
+    const res = await api("/api/hue/sync-lights", { method: "POST" });
     hueAreasCache = res.areas || [];
+    hueLightsCache = res.lights || [];
+    hueState = { config: res.config, status: res.status };
     renderHueCard();
-    toast(`Loaded ${hueAreasCache.length} Entertainment Area(s)`);
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+    if (!silent) {
+      toast(`Synced ${res.ent_count} Entertainment + ${res.extra_count} extra Hue light(s)`);
+    }
   } catch (e) {
-    toast("Refresh failed: " + e.message);
+    toast("Hue sync failed: " + e.message);
   }
-});
+}
+
+document.getElementById("btnHueRefreshAreas").addEventListener("click", () => syncAllHueLights(false));
 
 document.getElementById("btnHueSave").addEventListener("click", saveHueConfig);
 document.getElementById("hueEnabledToggle").addEventListener("change", saveHueConfig);
 document.getElementById("hueNativeStaticIdle").addEventListener("change", saveHueConfig);
+document.getElementById("hueIncludeExtraLights").addEventListener("change", async () => {
+  const checked = document.getElementById("hueIncludeExtraLights").checked;
+  await saveHueConfig();
+  if (checked) {
+    await syncAllHueLights(false);
+  }
+});
 
 async function saveHueConfig() {
-  const areaId = document.getElementById("hueAreaSelect").value || (hueState?.config?.area_id || "");
+  const selEl = document.getElementById("hueAreaSelect");
+  const areaId = selEl ? selEl.value : (hueState?.config?.area_id || "");
   const areaObj = hueAreasCache.find((a) => a.id === areaId);
   const existingChs = hueState?.config?.channels || [];
+  const includeExtra = document.getElementById("hueIncludeExtraLights")?.checked !== false;
 
-  let channels = existingChs;
-  let areaName = hueState?.config?.area_name || "";
+  const existingEnt = existingChs.filter((x) => x.in_entertainment !== false);
+  const existingExtra = existingChs.filter((x) => x.in_entertainment === false);
+
+  let entChannels = areaId ? existingEnt : [];
+  let areaName = areaId ? (hueState?.config?.area_name || "") : "";
+  const usedLids = new Set();
+
   if (areaObj) {
     areaName = areaObj.name;
-    // Preserve power/brightness for matching channel_ids
-    channels = areaObj.channels.map((ch) => {
-      const prev = existingChs.find((x) => x.channel_id === ch.channel_id);
+    entChannels = (areaObj.channels || []).map((ch) => {
+      const lids = ch.light_ids || (ch.light_id ? [ch.light_id] : []);
+      lids.forEach((l) => { if (l) usedLids.add(l); });
+      const prev = (ch.light_id && existingChs.find((x) => x.light_id === ch.light_id))
+        || existingEnt.find((x) => x.channel_id === ch.channel_id);
       return {
         channel_id: ch.channel_id,
         name: ch.name,
         power: prev ? prev.power : true,
         brightness: prev ? prev.brightness : 255,
-        fseq_start_channel: prev ? prev.fseq_start_channel : 0,
+        fseq_start_channel: prev && prev.in_entertainment !== false ? prev.fseq_start_channel : 0,
         effect: prev ? prev.effect || null : null,
         private: prev ? !!prev.private : false,
+        in_entertainment: true,
+        light_id: ch.light_id || (prev?.light_id || ""),
+        room_name: ch.room_name || (prev?.room_name || ""),
+        supports_color: ch.supports_color !== false,
+        supports_ct: ch.supports_ct !== false,
+        supports_dimming: ch.supports_dimming !== false,
       };
     });
+  } else {
+    entChannels.forEach((c) => { if (c.light_id) usedLids.add(c.light_id); });
   }
+
+  let extraChannels = [];
+  if (includeExtra) {
+    if (hueLightsCache.length) {
+      const usedChIds = new Set(entChannels.map((c) => c.channel_id));
+      const candidates = hueLightsCache.filter((li) => li.light_id && !usedLids.has(li.light_id));
+      const matched = candidates.map((li) => {
+        const prev = existingChs.find((x) => x.light_id && x.light_id === li.light_id)
+          || existingExtra.find((x) => (x.name || "").trim().toLowerCase() === (li.name || "").trim().toLowerCase());
+        let assignedId = null;
+        if (prev && prev.in_entertainment === false && prev.channel_id >= 100 && prev.channel_id <= 255 && !usedChIds.has(prev.channel_id)) {
+          assignedId = prev.channel_id;
+          usedChIds.add(assignedId);
+        }
+        return { li, prev, assignedId };
+      });
+      let nextId = 100;
+      for (const item of matched) {
+        let cid = item.assignedId;
+        if (cid === null) {
+          while (usedChIds.has(nextId) && nextId <= 255) nextId++;
+          if (nextId > 255) continue;
+          cid = nextId++;
+          usedChIds.add(cid);
+        }
+        const { li, prev } = item;
+        extraChannels.push({
+          channel_id: cid,
+          name: li.name || `Hue Light ${cid}`,
+          power: prev ? prev.power : !!li.on,
+          brightness: prev ? prev.brightness : Math.max(1, Math.min(255, Number(li.brightness) || 255)),
+          fseq_start_channel: 0,
+          effect: prev ? prev.effect || null : null,
+          private: prev ? !!prev.private : false,
+          in_entertainment: false,
+          light_id: li.light_id,
+          room_name: li.room_name || "",
+          supports_color: li.supports_color !== false,
+          supports_ct: li.supports_ct !== false,
+          supports_dimming: li.supports_dimming !== false,
+        });
+      }
+    } else {
+      extraChannels = existingExtra.filter((c) => !c.light_id || !usedLids.has(c.light_id));
+    }
+  }
+
+  const channels = [...entChannels, ...extraChannels];
 
   try {
     await api("/api/hue/config", {
@@ -3308,10 +3428,11 @@ async function saveHueConfig() {
         max_fps: Math.min(50, +document.getElementById("hueMaxFps").value || 50),
         smoothing_ms: Math.max(0, +document.getElementById("hueSmoothingMs").value || 0),
         native_static_idle: document.getElementById("hueNativeStaticIdle").checked,
+        include_extra_lights: includeExtra,
         channels,
       }),
     });
-    toast("Hue Entertainment config saved");
+    toast("Hue config saved");
     await loadHueStatus();
   } catch (e) {
     toast("Hue save failed: " + e.message);

@@ -1301,6 +1301,187 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
         app.state.engine.streamer.close()
 
 
+def test_hue_extra_lights_and_show_exclusion():
+    """Verify full Hue Bridge light support outside Entertainment Areas + strict show/Sequencer exclusion."""
+    from fastapi.testclient import TestClient
+    from tetramanager.hue_streamer import (
+        build_clip_v2_light_payload,
+        merge_hue_channels_with_bridge,
+    )
+    from tetramanager.models import EffectOverride, HueChannelConfig, HueConfig, LightGroup
+    from tetramanager.sequencer_engine import build_room_layout
+    from tetramanager.server import create_app
+
+    # 1. Capability-safe CLIP v2 payloads (White Ambiance, Dimmable-only, Smart Plug, Full Color)
+    p_col = build_clip_v2_light_payload(
+        {"on": True, "brightness": 80.0, "xy": (0.45, 0.41)},
+        duration_ms=100, supports_color=True, supports_ct=True, supports_dimming=True,
+    )
+    assert "color" in p_col and "dimming" in p_col
+
+    p_wa = build_clip_v2_light_payload(
+        {"on": True, "brightness": 65.0, "xy": (0.45, 0.41)},
+        duration_ms=100, min_m=153, max_m=454, supports_color=False, supports_ct=True, supports_dimming=True,
+    )
+    assert "color" not in p_wa and "color_temperature" in p_wa
+    assert 153 <= p_wa["color_temperature"]["mirek"] <= 454
+
+    p_dim = build_clip_v2_light_payload(
+        {"on": True, "brightness": 50.0, "mirek": 340},
+        duration_ms=100, supports_color=False, supports_ct=False, supports_dimming=True,
+    )
+    assert "color" not in p_dim and "color_temperature" not in p_dim and p_dim["dimming"]["brightness"] == 50.0
+
+    p_plug = build_clip_v2_light_payload(
+        {"on": True, "brightness": 100.0, "mirek": 340},
+        duration_ms=100, supports_color=False, supports_ct=False, supports_dimming=False,
+    )
+    assert p_plug == {"on": {"on": True}}
+
+    # 2. Bridge light merge: deduplicates Entertainment Area lights, preserves off state for new rooms, keeps stable >=100 IDs
+    area_obj = {
+        "id": "area-1",
+        "name": "Living Room Show",
+        "channels": [
+            {"channel_id": 0, "name": "Lounge 1", "light_id": "lid-ent-0", "light_ids": ["lid-ent-0"], "room_name": "Living Room", "supports_color": True, "supports_ct": True, "supports_dimming": True},
+            {"channel_id": 1, "name": "Lounge 2", "light_id": "lid-ent-1", "light_ids": ["lid-ent-1"], "room_name": "Living Room", "supports_color": True, "supports_ct": True, "supports_dimming": True},
+        ],
+    }
+    all_lights = [
+        {"light_id": "lid-ent-0", "name": "Lounge 1", "room_name": "Living Room", "supports_color": True, "supports_ct": True, "supports_dimming": True, "on": True, "brightness": 255},
+        {"light_id": "lid-ent-1", "name": "Lounge 2", "room_name": "Living Room", "supports_color": True, "supports_ct": True, "supports_dimming": True, "on": True, "brightness": 255},
+        {"light_id": "lid-ext-a", "name": "Edison Bulb", "room_name": "Living Room", "supports_color": False, "supports_ct": True, "supports_dimming": True, "on": True, "brightness": 180},
+        {"light_id": "lid-ext-b", "name": "Left Nightstand", "room_name": "Bedroom", "supports_color": False, "supports_ct": True, "supports_dimming": True, "on": False, "brightness": 120},
+    ]
+    merged1 = merge_hue_channels_with_bridge([], area_obj, all_lights, include_extra_lights=True)
+    assert len(merged1) == 4
+    ent_m = [c for c in merged1 if c.in_entertainment]
+    ext_m = [c for c in merged1 if not c.in_entertainment]
+    assert [c.channel_id for c in ent_m] == [0, 1]
+    assert len(ext_m) == 2 and all(c.channel_id >= 100 for c in ext_m)
+    bed_light = next(c for c in ext_m if c.light_id == "lid-ext-b")
+    edison = next(c for c in ext_m if c.light_id == "lid-ext-a")
+    assert bed_light.power is False and bed_light.supports_color is False
+    assert edison.power is True and edison.brightness == 180
+
+    # Mutate extra light state & re-merge -> preserves channel_id, power, brightness, private, effect!
+    bed_light.power = True
+    bed_light.private = True
+    bed_light.effect = EffectOverride(mode="solid", solid_color=[255, 100, 50])
+    old_bed_id = bed_light.channel_id
+    merged2 = merge_hue_channels_with_bridge(merged1, area_obj, all_lights, include_extra_lights=True)
+    bed_again = next(c for c in merged2 if c.light_id == "lid-ext-b")
+    assert bed_again.channel_id == old_bed_id and bed_again.power is True and bed_again.private is True
+    assert bed_again.effect is not None and bed_again.effect.mode == "solid"
+
+    # include_extra_lights=False removes extra lights cleanly
+    merged_no_extra = merge_hue_channels_with_bridge(merged2, area_obj, all_lights, include_extra_lights=False)
+    assert len(merged_no_extra) == 2 and all(c.in_entertainment for c in merged_no_extra)
+
+    # Extra-only mode (no Entertainment Area selected)
+    merged_extra_only = merge_hue_channels_with_bridge([], None, all_lights, include_extra_lights=True)
+    assert len(merged_extra_only) == 4 and all(not c.in_entertainment for c in merged_extra_only)
+
+    # 3. End-to-end Engine, Sequencer, DTLS, FSEQ, Groups, Scenes & Guest Privacy verification
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminHue!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        eng.upsert_controller(
+            ControllerConfig(
+                id="c1", name="Tree", ip="192.168.0.201", fseq_start_channel=1,
+                strips=[StripConfig(pin=16, count=10, strip_type="ws281x")],
+            )
+        )
+        eng.update_hue_config(
+            {
+                "enabled": True,
+                "bridge_ip": "192.168.0.245",
+                "username": "test-user",
+                "client_key": "00112233445566778899aabbccddeeff",
+                "area_id": "area-1",
+                "area_name": "Living Room Show",
+                "fseq_start_channel": 101,
+                "include_extra_lights": True,
+                "channels": [c.model_dump() for c in merged2],
+            }
+        )
+        # Groups: one Bedroom group (extra Hue only), one Mixed group (Tree + Edison)
+        eng.upsert_group(LightGroup(id="g_bed", name="Bedroom", members=[f"hue:{old_bed_id}"]))
+        eng.upsert_group(LightGroup(id="g_mix", name="Mixed", members=["strip:c1:0", f"hue:{edison.channel_id}"]))
+
+        cfg_now = eng.get_config()
+        # A. Sequencer RoomLayout & default tracks MUST strictly exclude extra Hue lights & extra-only groups!
+        layout = build_room_layout(cfg_now)
+        assert "hue:0" in layout.targets and "hue:1" in layout.targets
+        assert f"hue:{edison.channel_id}" not in layout.targets
+        assert f"hue:{old_bed_id}" not in layout.targets
+        assert "group:g_bed" not in layout.targets
+        assert "group:g_mix" in layout.targets and layout.targets["group:g_mix"].indices.size == 10
+        assert layout.total_leds == 12  # 10 Tree LEDs + 2 Entertainment Hue bulbs (0 extra!)
+
+        tracks = eng.sequencer.create_default_tracks(cfg_now)
+        track_tids = {t.target_id for t in tracks}
+        assert "hue:0" in track_tids and "hue:1" in track_tids
+        assert f"hue:{edison.channel_id}" not in track_tids
+        assert f"hue:{old_bed_id}" not in track_tids
+        assert "group:g_bed" not in track_tids
+
+        # B. FSEQ show frame & live _send_fseq_frame MUST ONLY submit Entertainment channels (0, 1) to DTLS!
+        eng.hue._queue.clear()
+        fake_fseq = bytes([255] * 200)
+        eng._submit_hue_fseq_frame(cfg_now.hue, fake_fseq, target_us=1_000_000, global_brightness=255, gamma=1.0)
+        assert len(eng.hue._queue) == 1
+        sent_ids = [row[0] for row in eng.hue._queue[-1][1]]
+        assert sent_ids == [0, 1], f"Extra Hue lights leaked into FSEQ/DTLS: {sent_ids}"
+
+        # Defensive check directly on HueEntertainmentStreamer.submit_frame
+        eng.hue._queue.clear()
+        eng.hue.submit_frame(2_000_000, [(0, 255, 0, 0, 0, 0), (100, 255, 255, 255, 0, 0)])
+        assert [row[0] for row in eng.hue._queue[-1][1]] == [0]
+
+        # C. Idle frame: Entertainment bulbs can switch to DTLS shimmer while Extra lights go strictly to native CLIP v2!
+        shimmer_eff = EffectOverride(mode="shimmer")
+        eng._submit_hue_idle_frame(
+            hue_cfg=cfg_now.hue,
+            t_sec=1.5,
+            target_us=3_000_000,
+            global_eff=shimmer_eff,
+            group_map={},
+            global_brightness=220,
+            gamma=2.2,
+            raw_global_brightness=220,
+        )
+        # Extra targets captured in _extra_targets (both Edison & Bedroom)
+        assert edison.channel_id in eng.hue._extra_targets and old_bed_id in eng.hue._extra_targets
+        assert 0 not in eng.hue._extra_targets and 1 not in eng.hue._extra_targets
+        # DTLS queue still contains ONLY Entertainment channels (0, 1)
+        assert [row[0] for row in eng.hue._queue[-1][1]] == [0, 1]
+
+        # D. REST API: Admin controls + Guest Privacy on extra Hue lights
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminHue!1"}).status_code == 200
+        # Capture scene including extra lights
+        r_sc = admin.post("/api/scenes/capture", json={"name": "Night"})
+        assert r_sc.status_code == 200
+        assert f"hue:{edison.channel_id}" in r_sc.json()["scene"]["lights"]
+        assert f"hue:{old_bed_id}" in r_sc.json()["scene"]["lights"]
+
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        g_hue = guest.get("/api/hue/status").json()
+        g_ch_ids = {c["channel_id"] for c in g_hue["config"]["channels"]}
+        assert edison.channel_id in g_ch_ids and old_bed_id not in g_ch_ids
+        # Guest can toggle public extra light (Edison) and gets 403 on private extra light (Bedroom)
+        assert guest.patch(f"/api/hue/channels/{edison.channel_id}", json={"power": False, "brightness": 100}).status_code == 200
+        assert guest.patch(f"/api/hue/channels/{old_bed_id}", json={"power": False}).status_code == 403
+
+        eng.streamer.close()
+    print("test_hue_extra_lights_and_show_exclusion OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1314,4 +1495,5 @@ if __name__ == "__main__":
     test_security_crypto_and_auth()
     test_guest_privacy_filtering()
     test_sequencer_ai_shader_subms_and_3d_mapper()
+    test_hue_extra_lights_and_show_exclusion()
     print("ALL SMOKE TESTS PASSED")

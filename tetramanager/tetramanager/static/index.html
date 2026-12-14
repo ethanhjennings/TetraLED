@@ -267,10 +267,10 @@
               <span id="hueStatusBadge" class="badge">NOT PAIRED</span>
             </div>
             <div id="hueStatusSub" class="muted" style="margin-top:2px;">
-              Streams Entertainment API v2 (DTLS-UDP 2100) pre-fired ahead of ESP32s so Hue bulbs stay synced with xLights &amp; effects.
+              Entertainment Area bulbs stream via DTLS-UDP 2100 in shows &amp; effects; extra Hue lights outside the Entertainment Area are controlled via native CLIP v2 (Home, Groups &amp; Scenes only — never sequenced in shows).
             </div>
           </div>
-          <label class="power-switch" title="Enable Hue Entertainment streaming">
+          <label class="power-switch" title="Enable Philips Hue Bridge control">
             <input id="hueEnabledToggle" type="checkbox" />
             <span class="power-slider"></span>
           </label>
@@ -290,7 +290,7 @@
         <div id="huePairedPanel" class="hidden" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
           <div class="form-grid-3">
             <label>
-              <span>Entertainment Area</span>
+              <span>Entertainment Area (Shows &amp; Sequencer)</span>
               <select id="hueAreaSelect"></select>
             </label>
             <label>
@@ -321,8 +321,12 @@
               <input id="hueNativeStaticIdle" type="checkbox" checked style="width:auto;" />
               <span>Native full-brightness mode during static idle</span>
             </label>
+            <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
+              <input id="hueIncludeExtraLights" type="checkbox" checked style="width:auto;" />
+              <span>Include extra Hue lights outside Entertainment Area <span class="muted">(non-show)</span></span>
+            </label>
             <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-              <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Refresh Areas</button>
+              <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Sync All Hue Lights</button>
               <button type="button" id="btnHueSave" class="btn btn-primary btn-sm">Save Hue Config</button>
             </div>
           </div>

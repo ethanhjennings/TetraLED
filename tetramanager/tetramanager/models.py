@@ -343,15 +343,28 @@ class ShowItem(BaseModel):
 
 
 class HueChannelConfig(BaseModel):
-    """One Philips Hue light channel inside an Entertainment Area (maps to 3 xLights RGB channels)."""
-    channel_id: int = Field(ge=0, le=19)
+    """One Philips Hue light managed by TetraLED.
+
+    - `in_entertainment=True` (`channel_id` 0..19): inside the selected Entertainment Area;
+      streams over DTLS UDP 2100 and maps into xLights `.fseq` / Sequencer shows.
+    - `in_entertainment=False` (`channel_id` >= 100): extra Hue Bridge light outside the
+      Entertainment Area; controllable in Home, Groups, Scenes, and ambient modes via
+      native CLIP v2 REST, and strictly excluded from shows & Sequencer.
+    """
+    channel_id: int = Field(ge=0, le=255)
     name: str = Field(default="Hue Bulb")
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
-    # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel)
+    # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel; entertainment only)
     fseq_start_channel: int = Field(default=0, ge=0)
     effect: Optional[EffectOverride] = None
     private: bool = False
+    in_entertainment: bool = True
+    light_id: str = Field(default="")
+    room_name: str = Field(default="")
+    supports_color: bool = True
+    supports_ct: bool = True
+    supports_dimming: bool = True
 
 
 class HueConfig(BaseModel):
@@ -376,10 +389,19 @@ class HueConfig(BaseModel):
     # Exit Entertainment DTLS during static idle (off/solid/steady warm white) and drive bulbs via
     # native CLIP v2 color_temperature/xy for full brightness and zero Zigbee streaming traffic.
     native_static_idle: bool = True
+    # Also discover & control all Hue Bridge lights outside the Entertainment Area
+    # (Home/Groups/Scenes/ambient only — strictly excluded from shows & Sequencer).
+    include_extra_lights: bool = True
     channels: List[HueChannelConfig] = Field(default_factory=list)
 
     def fseq_channels_per_bulb(self) -> int:
         return 5 if self.fseq_mode == "native" else 3
+
+    def entertainment_channels(self) -> List[HueChannelConfig]:
+        return [c for c in self.channels if c.in_entertainment]
+
+    def extra_channels(self) -> List[HueChannelConfig]:
+        return [c for c in self.channels if not c.in_entertainment]
 
 
 class AppConfig(BaseModel):

@@ -22,7 +22,9 @@ from .engine import ShowEngine
 from .fseq import inspect_fseq, parse_xlights_networks_xml
 from .hue_streamer import (
     discover_hue_bridges,
+    list_hue_areas_and_lights,
     list_hue_entertainment_areas,
+    merge_hue_channels_with_bridge,
     pair_hue_bridge,
 )
 from .media_player import detect_media_type
@@ -172,6 +174,7 @@ class HueConfigUpdate(BaseModel):
     max_fps: Optional[int] = None
     smoothing_ms: Optional[int] = None
     native_static_idle: Optional[bool] = None
+    include_extra_lights: Optional[bool] = None
     channels: Optional[List[HueChannelConfig]] = None
 
 
@@ -1415,11 +1418,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         saved = engine.update_hue_config(creds)
         areas = []
+        lights = []
         try:
-            areas = await list_hue_entertainment_areas(saved.bridge_ip, saved.username)
+            areas, lights = await list_hue_areas_and_lights(saved.bridge_ip, saved.username)
         except Exception as exc:
-            logger.warning("Paired Hue Bridge, but failed to list areas: %s", exc)
-        return {"ok": True, "bridge_ip": saved.bridge_ip, "areas": areas}
+            logger.warning("Paired Hue Bridge, but failed to list areas/lights: %s", exc)
+        return {"ok": True, "bridge_ip": saved.bridge_ip, "areas": areas, "lights": lights}
 
     @app.get("/api/hue/areas")
     async def api_hue_areas():
@@ -1427,10 +1431,46 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if not h.bridge_ip or not h.username:
             raise HTTPException(status_code=400, detail="Pair a Hue Bridge first")
         try:
-            areas = await list_hue_entertainment_areas(h.bridge_ip, h.username)
-            return {"areas": areas}
+            areas, lights = await list_hue_areas_and_lights(h.bridge_ip, h.username)
+            return {"areas": areas, "lights": lights}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Failed to query Hue Bridge: {exc}")
+
+    @app.post("/api/hue/sync-lights")
+    async def api_hue_sync_lights():
+        """Fetch all Entertainment Areas & CLIP v2 lights from the Bridge and merge into Hue config."""
+        h = engine.get_hue_config_snapshot()
+        if not h.bridge_ip or not h.username:
+            raise HTTPException(status_code=400, detail="Pair a Hue Bridge first")
+        try:
+            areas, lights = await list_hue_areas_and_lights(h.bridge_ip, h.username)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to query Hue Bridge: {exc}")
+
+        area_obj = next((a for a in areas if a.get("id") == h.area_id), None) if h.area_id else None
+        merged = merge_hue_channels_with_bridge(
+            existing_channels=h.channels,
+            area_obj=area_obj,
+            all_lights=lights,
+            include_extra_lights=bool(h.include_extra_lights),
+        )
+        updates: Dict[str, Any] = {"channels": [c.model_dump() for c in merged]}
+        if area_obj is not None:
+            updates["area_name"] = area_obj.get("name") or h.area_name
+        saved = engine.update_hue_config(updates)
+        cfg_safe = saved.model_dump()
+        cfg_safe["paired"] = bool(saved.username and saved.client_key)
+        cfg_safe["client_key"] = "***" if saved.client_key else ""
+        cfg_safe["username"] = "***" if saved.username else ""
+        return {
+            "ok": True,
+            "areas": areas,
+            "lights": lights,
+            "ent_count": len(saved.entertainment_channels()),
+            "extra_count": len(saved.extra_channels()),
+            "config": cfg_safe,
+            "status": engine.hue.get_status(),
+        }
 
     @app.post("/api/hue/config")
     async def api_update_hue_config(req: HueConfigUpdate):

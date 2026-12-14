@@ -1236,6 +1236,26 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   gap: 3px;
   flex-shrink: 0;
 }
+.badge-nonshow {
+  background: rgba(56, 228, 255, 0.10);
+  color: var(--cyan);
+  border-color: rgba(56, 228, 255, 0.30);
+  font-size: 0.66rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.hue-ch-group-label {
+  width: 100%;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-top: 4px;
+}
 .tile-private-btn {
   background: transparent;
   border: 1px solid var(--border);

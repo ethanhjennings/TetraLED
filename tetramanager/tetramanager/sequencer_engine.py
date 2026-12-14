@@ -90,8 +90,9 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
     max_fseq_ch = 0
 
     # Collect enabled controllers and auto-layout positions if not calibrated
+    ent_hue_channels = cfg.hue.entertainment_channels() if cfg.hue.enabled else []
     active_ctrls = [c for c in cfg.controllers if any(s.enabled and s.count > 0 for s in c.strips)]
-    n_rows = max(1, len(active_ctrls) + (1 if (cfg.hue.enabled and cfg.hue.channels) else 0))
+    n_rows = max(1, len(active_ctrls) + (1 if ent_hue_channels else 0))
 
     for c_i, ctrl in enumerate(cfg.controllers):
         fseq_cursor = max(0, int(ctrl.fseq_start_channel) - 1)
@@ -183,11 +184,11 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
 
             cursor_led = end_led
 
-    # Philips Hue bulbs
-    if cfg.hue.enabled and cfg.hue.channels:
+    # Philips Hue bulbs (STRICTLY Entertainment Area bulbs ONLY; extra lights cannot be sequenced)
+    if ent_hue_channels:
         hue_bpp = cfg.hue.fseq_channels_per_bulb()
-        n_hue = len(cfg.hue.channels)
-        for h_i, ch in enumerate(cfg.hue.channels):
+        n_hue = len(ent_hue_channels)
+        for h_i, ch in enumerate(ent_hue_channels):
             h_key = f"hue:{ch.channel_id}"
             idx_led = cursor_led
             strip_ranges[h_key] = (idx_led, idx_led + 1)
@@ -439,7 +440,8 @@ class SequencerManager:
             f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
             for c in cfg.controllers
         ]
-        sig_parts.append(f"hue:{cfg.hue.enabled}:{cfg.hue.fseq_start_channel}:{cfg.hue.fseq_mode}:{[(h.channel_id, h.fseq_start_channel) for h in cfg.hue.channels]}")
+        ent_hue_sig = [(h.channel_id, h.fseq_start_channel) for h in cfg.hue.channels if h.in_entertainment]
+        sig_parts.append(f"hue:{cfg.hue.enabled}:{cfg.hue.fseq_start_channel}:{cfg.hue.fseq_mode}:{ent_hue_sig}")
         sig_parts.append(f"grp:{[(g.id, tuple(g.members)) for g in cfg.groups]}")
         sig_parts.append(f"smap:{self._spatial_map.updated_at}:{self._spatial_map.mapped_leds}")
         sig = "|".join(sig_parts)
@@ -520,8 +522,12 @@ class SequencerManager:
         tracks: List[TimelineTrack] = [
             TimelineTrack(id="trk_all", target_id="all", target_kind="all", name="All Lights (Master)", color="#38e4ff", layers_count=2)
         ]
+        layout = self.get_room_layout(cfg)
         ci = 1
         for g in cfg.groups:
+            # Skip groups that only contain non-sequenceable lights (e.g. extra Hue rooms)
+            if f"group:{g.id}" not in layout.targets:
+                continue
             tracks.append(
                 TimelineTrack(
                     id=f"trk_grp_{g.id}",
@@ -563,19 +569,19 @@ class SequencerManager:
                         )
                     )
                     ci += 1
-        if cfg.hue.enabled and cfg.hue.channels:
-            for ch in cfg.hue.channels:
-                tracks.append(
-                    TimelineTrack(
-                        id=f"trk_hue_{ch.channel_id}",
-                        target_id=f"hue:{ch.channel_id}",
-                        target_kind="hue",
-                        name=f"Hue · {ch.name}",
-                        color=palette_cols[ci % len(palette_cols)],
-                        layers_count=1,
-                    )
+        ent_hue = cfg.hue.entertainment_channels() if cfg.hue.enabled else []
+        for ch in ent_hue:
+            tracks.append(
+                TimelineTrack(
+                    id=f"trk_hue_{ch.channel_id}",
+                    target_id=f"hue:{ch.channel_id}",
+                    target_kind="hue",
+                    name=f"Hue · {ch.name}",
+                    color=palette_cols[ci % len(palette_cols)],
+                    layers_count=1,
                 )
-                ci += 1
+            )
+            ci += 1
         return tracks
 
     def save_project(self, proj: SequenceProject, cfg: Optional[AppConfig] = None) -> SequenceProject:
