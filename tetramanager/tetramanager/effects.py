@@ -275,12 +275,13 @@ class ShimmerEffect:
         else:
             room_off = 0.15
 
-        # High-rate continuous burst/glitch surge envelope (42-140 Hz smooth attack/decay instead of 14 Hz blocks)
-        burst_rate = min(140.0, 42.0 + 10.0 * speed)
+        # High-rate continuous burst/glitch surge envelope (smooth bell-curve fade-in & fade-out at full FPS)
+        burst_rate = min(120.0, 12.0 + 10.0 * speed)
         burst_pos = t_sec * burst_rate
         burst_tick = int(burst_pos)
         burst_frac = burst_pos - burst_tick
-        burst_env = (1.0 - burst_frac) ** 1.6
+        # Smooth bell curve (0 -> 1 -> 0) so bursts fade in and out at full 140 Hz instead of hard-blinking!
+        burst_env = math.sin(burst_frac * math.pi) ** 1.4
         burst_hash = (((burst_tick * 1103515245 + 12345) >> 16) & 0xFF) / 255.0
         global_surge = burst_env if (burst > 0.05 and burst_hash < burst * 0.36) else 0.0
         burst_drop_amt = burst_env if ((burst > 0.45) and (burst_hash > 0.92 - 0.20 * burst)) else 0.0
@@ -291,8 +292,9 @@ class ShimmerEffect:
         # Flip initial spatial error polarity (+0.25 / -0.25) every single frame -> 70 Hz @ 140 FPS!
         init_err = 0.25 if ((f_idx & 1) == 0) else -0.25
         global_pixel_offset = (controller.fseq_start_channel - 1) // 3
-        t_drift = t_sec * (0.08 + 0.22 * speed * (0.25 + 0.75 * spread))
-        t_tw = t_sec * (2.2 + 3.2 * speed)
+        t_drift = t_sec * (0.04 + 0.24 * speed * (0.25 + 0.75 * spread))
+        # Scale twinkle clock proportionally with speed (no fast hardcoded floor at low speed!)
+        t_tw = t_sec * (1.85 * speed)
 
         cursor = 0
         for strip_idx, strip in enumerate(controller.strips):
@@ -327,14 +329,20 @@ class ShimmerEffect:
                 shaped = wave01 ** sharpness
                 base_lvl = (1.0 - intensity) * 0.88 + intensity * shaped
 
+                # 3. Silky diamond sparkle bursts with C2 quintic smoothstep fade-in & fade-out at full FPS!
                 spark_val = 0.0
                 if sparkle > 0.01:
                     tw_s = 0.5 + 0.5 * sin(t_tw * (0.85 + 0.55 * pspd) + p3)
                     tw_s2 = 0.5 + 0.5 * sin(t_tw * 1.73 * pspd + p1 * 1.7)
-                    tw_peak = (tw_s * tw_s2) ** (2.5 + 0.85 * sharpness)
-                    thresh = 0.62 - 0.56 * sparkle
+                    tw_peak = (tw_s * tw_s2) ** (1.6 + 0.65 * sharpness)
+                    thresh = 0.58 - 0.52 * sparkle
                     if tw_peak > thresh:
-                        spark_val = min(1.0, ((tw_peak - thresh) / max(0.08, 1.0 - thresh)) * (0.65 + 0.65 * sparkle))
+                        su = (tw_peak - thresh) / max(0.08, 1.0 - thresh)
+                        if su > 1.0:
+                            su = 1.0
+                        # Quintic smoothstep (zero slope & curvature at both 0 and 1 -> velvety bloom!)
+                        s_env = su * su * su * (su * (su * 6.0 - 15.0) + 10.0)
+                        spark_val = min(1.0, s_env * (0.55 + 0.55 * sparkle))
 
                 # 4. Extreme burst / chaos overlay (smooth high-rate cluster flashes & shutter contrast!)
                 burst_white = 0.0
@@ -431,10 +439,10 @@ class ShimmerEffect:
 
         _pal_name, stops, is_white_family, is_cool_ice = self._resolve_palette(cfg)
 
-        burst_rate = min(140.0, 42.0 + 10.0 * speed)
+        burst_rate = min(120.0, 12.0 + 10.0 * speed)
         burst_pos = t_sec * burst_rate
         burst_tick = int(burst_pos)
-        burst_env = (1.0 - (burst_pos - burst_tick)) ** 1.6
+        burst_env = math.sin((burst_pos - burst_tick) * math.pi) ** 1.4
         burst_hash = (((burst_tick * 1103515245 + 12345) >> 16) & 0xFF) / 255.0
         global_surge = burst_env if (burst > 0.05 and burst_hash < burst * 0.36) else 0.0
         burst_drop_amt = burst_env if ((burst > 0.45) and (burst_hash > 0.92 - 0.20 * burst)) else 0.0
@@ -443,8 +451,8 @@ class ShimmerEffect:
         tau = math.tau
         global_pixel_offset = max(0, (fseq_start_channel - 1) // 3)
         hashes = self._get_pixel_hashes(n + global_pixel_offset)
-        t_drift = t_sec * (0.08 + 0.22 * speed * (0.25 + 0.75 * spread))
-        t_tw = t_sec * (2.2 + 3.2 * speed)
+        t_drift = t_sec * (0.04 + 0.24 * speed * (0.25 + 0.75 * spread))
+        t_tw = t_sec * (1.85 * speed)
         inv_n = 1.0 / max(1, n - 1)
         room_off = 0.15
 
@@ -467,10 +475,12 @@ class ShimmerEffect:
             if sparkle > 0.01:
                 tw_s = 0.5 + 0.5 * sin(t_tw * (0.85 + 0.55 * pspd) + p3)
                 tw_s2 = 0.5 + 0.5 * sin(t_tw * 1.73 * pspd + p1 * 1.7)
-                tw_peak = (tw_s * tw_s2) ** (2.5 + 0.85 * sharpness)
-                thresh = 0.62 - 0.56 * sparkle
+                tw_peak = (tw_s * tw_s2) ** (1.6 + 0.65 * sharpness)
+                thresh = 0.58 - 0.52 * sparkle
                 if tw_peak > thresh:
-                    spark_val = min(1.0, ((tw_peak - thresh) / max(0.08, 1.0 - thresh)) * (0.65 + 0.65 * sparkle))
+                    su = min(1.0, (tw_peak - thresh) / max(0.08, 1.0 - thresh))
+                    s_env = su * su * su * (su * (su * 6.0 - 15.0) + 10.0)
+                    spark_val = min(1.0, s_env * (0.55 + 0.55 * sparkle))
 
             burst_white = 0.0
             if burst > 0.01:
