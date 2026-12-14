@@ -183,7 +183,15 @@ class ShowEngine:
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, self.config_path)
+        try:
+            os.chmod(self.config_path, 0o600)
+        except OSError:
+            pass
         # Keep a fsynced backup copy so a mid-write power cut can never wipe saved light states
         bak_tmp = self.config_path + ".bak.tmp"
         try:
@@ -191,7 +199,15 @@ class ShowEngine:
                 bf.write(payload)
                 bf.flush()
                 os.fsync(bf.fileno())
+            try:
+                os.chmod(bak_tmp, 0o600)
+            except OSError:
+                pass
             os.replace(bak_tmp, self.config_path + ".bak")
+            try:
+                os.chmod(self.config_path + ".bak", 0o600)
+            except OSError:
+                pass
         except OSError:
             pass
         # Fsync directory entry so the atomic rename is durable across sudden power cuts

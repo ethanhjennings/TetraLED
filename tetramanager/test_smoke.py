@@ -636,9 +636,14 @@ def test_security_crypto_and_auth() -> None:
         ok2, rl2 = sm.verify_ui_login("AdminPass!99", "10.0.0.6")
         assert ok2 and not rl2
 
-        # TLS Root CA + Server Certificate auto-generation & stability
+        # TLS Root CA + Server Certificate auto-generation, NameConstraints & stability
+        from cryptography import x509 as _x509
         tls1 = ensure_tls_certificates(tmp)
         assert os.path.isfile(tls1["cert_path"]) and os.path.isfile(tls1["key_path"]) and os.path.isfile(tls1["ca_cert_path"])
+        ca_obj = _x509.load_pem_x509_certificate(open(tls1["ca_cert_path"], "rb").read())
+        nc_ext = ca_obj.extensions.get_extension_for_class(_x509.NameConstraints)
+        assert nc_ext.critical is True
+        assert any(isinstance(x, _x509.DNSName) and x.value == "local" for x in nc_ext.value.permitted_subtrees)
         tls2 = ensure_tls_certificates(tmp)
         assert tls1["ca_sha256"] == tls2["ca_sha256"] and tls1["cert_sha256"] == tls2["cert_sha256"]
 

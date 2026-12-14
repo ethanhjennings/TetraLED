@@ -362,13 +362,26 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
 
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    # 1. Load or generate local Root CA
+    # 1. Load or generate local Root CA (strictly locked with RFC 5280 NameConstraints
+    # so it can ONLY ever validate local/LAN hosts and NEVER any public internet domain!)
+    need_ca = True
+    ca_cert = None
+    ca_key = None
     if os.path.isfile(ca_cert_path) and os.path.isfile(ca_key_path):
-        with open(ca_cert_path, "rb") as f:
-            ca_cert = x509.load_pem_x509_certificate(f.read())
-        with open(ca_key_path, "rb") as f:
-            ca_key = serialization.load_pem_private_key(f.read(), password=None)
-    else:
+        try:
+            with open(ca_cert_path, "rb") as f:
+                ca_cert = x509.load_pem_x509_certificate(f.read())
+            with open(ca_key_path, "rb") as f:
+                ca_key = serialization.load_pem_private_key(f.read(), password=None)
+            # Upgrade legacy unconstrained CA automatically so NameConstraints is always enforced
+            ca_cert.extensions.get_extension_for_class(x509.NameConstraints)
+            need_ca = False
+        except Exception:
+            need_ca = True
+
+    dns_names, ip_addrs = _collect_local_sans()
+
+    if need_ca:
         ca_key = ec.generate_private_key(ec.SECP256R1())
         ca_subject = x509.Name(
             [
@@ -376,6 +389,22 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
                 x509.NameAttribute(NameOID.COMMON_NAME, "TetraLED Local Root CA"),
             ]
         )
+        # RFC 5280 NameConstraints: DNS names have no leading dot ("local" matches *.local);
+        # IP constraints cover private LAN & loopback subnets only.
+        permitted_subtrees: List[x509.GeneralName] = [
+            x509.DNSName("local"),
+            x509.DNSName("localhost"),
+            x509.IPAddress(ipaddress.ip_network("192.168.0.0/16")),
+            x509.IPAddress(ipaddress.ip_network("10.0.0.0/8")),
+            x509.IPAddress(ipaddress.ip_network("172.16.0.0/12")),
+            x509.IPAddress(ipaddress.ip_network("127.0.0.0/8")),
+            x509.IPAddress(ipaddress.ip_network("::1/128")),
+        ]
+        # Also allow bare local hostname (e.g. "homepi") if present
+        for dn in dns_names:
+            if "." not in dn and dn != "localhost":
+                permitted_subtrees.append(x509.DNSName(dn))
+
         ca_cert = (
             x509.CertificateBuilder()
             .subject_name(ca_subject)
@@ -385,6 +414,10 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
             .not_valid_before(now - datetime.timedelta(days=1))
             .not_valid_after(now + datetime.timedelta(days=3650))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.NameConstraints(permitted_subtrees=permitted_subtrees, excluded_subtrees=None),
+                critical=True,
+            )
             .add_extension(
                 x509.KeyUsage(
                     digital_signature=True,
@@ -416,13 +449,14 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
             pass
         with open(ca_cert_path, "wb") as f:
             f.write(ca_cert.public_bytes(serialization.Encoding.PEM))
-        logger.info("Generated TetraLED ECDSA P-256 Local Root CA at %s", ca_cert_path)
+        logger.info("Generated Name-Constrained TetraLED ECDSA P-256 Local Root CA at %s", ca_cert_path)
 
-    # 2. Check whether existing leaf cert covers all current SANs & is not near expiry
-    dns_names, ip_addrs = _collect_local_sans()
-    need_leaf = True
+    assert ca_cert is not None and ca_key is not None
+
+    # 2. Check whether existing leaf cert is issued by current CA, covers all SANs, and is not near expiry
+    need_leaf = need_ca
     leaf_cert = None
-    if os.path.isfile(cert_path) and os.path.isfile(key_path):
+    if not need_leaf and os.path.isfile(cert_path) and os.path.isfile(key_path):
         try:
             with open(cert_path, "rb") as f:
                 leaf_cert = x509.load_pem_x509_certificate(f.read())
@@ -430,10 +464,12 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
             cur_dns = set(san_ext.get_values_for_type(x509.DNSName))
             cur_ips = set(san_ext.get_values_for_type(x509.IPAddress))
             expires = leaf_cert.not_valid_after_utc
-            if set(dns_names).issubset(cur_dns) and set(ip_addrs).issubset(cur_ips) and expires > now + datetime.timedelta(days=30):
-                need_leaf = False
+            if not (set(dns_names).issubset(cur_dns) and set(ip_addrs).issubset(cur_ips) and expires > now + datetime.timedelta(days=30)):
+                need_leaf = True
         except Exception:
             need_leaf = True
+    else:
+        need_leaf = True
 
     if need_leaf:
         srv_key = ec.generate_private_key(ec.SECP256R1())
