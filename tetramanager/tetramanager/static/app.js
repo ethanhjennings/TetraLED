@@ -217,10 +217,6 @@ function syncControlsFromConfig() {
   document.getElementById("wwBriVal").textContent = ww.brightness;
   document.getElementById("wwWarmthSlider").value = Math.round(ww.warmth * 100);
   document.getElementById("wwWarmthVal").textContent = Math.round(ww.warmth * 100) + "%";
-  document.getElementById("wwShimmerSlider").value = Math.round(ww.shimmer_amount * 100);
-  document.getElementById("wwShimmerVal").textContent = Math.round(ww.shimmer_amount * 100) + "%";
-  document.getElementById("wwSpeedSlider").value = Math.round(ww.shimmer_speed * 100);
-  document.getElementById("wwSpeedVal").textContent = ww.shimmer_speed.toFixed(2) + "x";
 
   const tSpeed = Number(appConfig.test_speed || 1.0);
   document.getElementById("testSpeedSlider").value = Math.round(tSpeed * 100);
@@ -333,8 +329,6 @@ bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
-bindSlider("wwShimmerSlider", "wwShimmerVal", (v) => v + "%", (v) => ({ warm_white: { shimmer_amount: +v / 100 } }));
-bindSlider("wwSpeedSlider", "wwSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ warm_white: { shimmer_speed: +v / 100 } }));
 bindSlider("smIntSlider", "smIntVal", (v) => v + "%", (v) => ({ shimmer: { intensity: +v / 100 } }));
 bindSlider("smSpdSlider", "smSpdVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ shimmer: { speed: +v / 100 } }));
 bindSlider("smSpkSlider", "smSpkVal", (v) => v + "%", (v) => ({ shimmer: { sparkle_density: +v / 100 } }));
@@ -1237,8 +1231,8 @@ function buildDefaultEffectFromGlobal(mode = "global") {
     warm_white: {
       brightness: g.warm_white?.brightness ?? 255,
       warmth: g.warm_white?.warmth ?? 0.55,
-      shimmer_amount: g.warm_white?.shimmer_amount ?? 0.22,
-      shimmer_speed: g.warm_white?.shimmer_speed ?? 0.85,
+      shimmer_amount: 0.0,
+      shimmer_speed: 0.85,
       fps: g.warm_white?.fps ?? 40,
     },
     shimmer: {
@@ -1293,10 +1287,6 @@ function syncEffectModalUi() {
   const ww = d.warm_white;
   document.getElementById("effWwWarmthSlider").value = Math.round(ww.warmth * 100);
   document.getElementById("effWwWarmthVal").textContent = Math.round(ww.warmth * 100) + "%";
-  document.getElementById("effWwShimmerSlider").value = Math.round(ww.shimmer_amount * 100);
-  document.getElementById("effWwShimmerVal").textContent = Math.round(ww.shimmer_amount * 100) + "%";
-  document.getElementById("effWwSpeedSlider").value = Math.round(ww.shimmer_speed * 100);
-  document.getElementById("effWwSpeedVal").textContent = Number(ww.shimmer_speed).toFixed(2) + "x";
   document.getElementById("effWwBriSlider").value = ww.brightness;
   document.getElementById("effWwBriVal").textContent = ww.brightness;
 
@@ -1456,8 +1446,6 @@ function bindEffSlider(id, applyFn) {
 }
 
 bindEffSlider("effWwWarmthSlider", (v, d) => { d.warm_white.warmth = +v / 100; });
-bindEffSlider("effWwShimmerSlider", (v, d) => { d.warm_white.shimmer_amount = +v / 100; });
-bindEffSlider("effWwSpeedSlider", (v, d) => { d.warm_white.shimmer_speed = +v / 100; });
 bindEffSlider("effWwBriSlider", (v, d) => { d.warm_white.brightness = +v; });
 
 bindEffSlider("effSmIntSlider", (v, d) => { d.shimmer.intensity = +v / 100; });

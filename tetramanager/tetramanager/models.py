@@ -29,8 +29,8 @@ STRIP_TYPE_LABELS = {
 class WarmWhiteConfig(BaseModel):
     brightness: int = Field(default=180, ge=0, le=255)
     warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
-    shimmer_amount: float = Field(default=0.22, ge=0.0, le=0.8)  # Light shimmer depth
-    shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)
+    shimmer_amount: float = Field(default=0.0, ge=0.0, le=0.8)  # Legacy field kept for config compatibility
+    shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)  # Legacy field kept for config compatibility
     fps: int = Field(default=40, ge=10, le=200)
 
 

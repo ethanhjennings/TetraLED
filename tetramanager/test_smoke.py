@@ -142,11 +142,11 @@ def test_warm_white_shimmer_and_lut() -> None:
     assert ctrl.total_channels() == 700  # 300 + 200 + 200 (5 DDP ch/LED for FW1906)
 
     eff = WarmWhiteShimmerEffect()
-    cfg = WarmWhiteConfig(brightness=200, warmth=0.6, shimmer_amount=0.22, shimmer_speed=0.85)
+    cfg = WarmWhiteConfig(brightness=200, warmth=0.6)
     f1 = eff.render_controller(ctrl, 0.0, cfg)
     f2 = eff.render_controller(ctrl, 0.5, cfg)
     assert len(f1) == 700
-    assert f1 != f2  # Shimmer varies smoothly over time
+    assert f1 == f2  # Steady pure warm white (no shimmer modulation)
     # Verify FW1906 RGBCCT warm white channel (offset 500 + 3) is actively driven!
     assert f1[503] > 50
 

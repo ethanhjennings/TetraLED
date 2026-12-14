@@ -1888,10 +1888,7 @@ class ShowEngine:
         ]
 
         def _is_static_eff(eff: EffectOverride) -> bool:
-            return (
-                eff.mode in ("off", "solid")
-                or (eff.mode == "warm_white_shimmer" and eff.warm_white.shimmer_amount <= 0.001)
-            )
+            return eff.mode in ("off", "solid", "warm_white_shimmer")
 
         # Native CLIP v2 full-brightness mode whenever EVERY active Hue bulb is in a static idle mode!
         if hue_cfg.native_static_idle and (not is_fading) and all(

@@ -41,12 +41,10 @@ class WarmWhiteShimmerEffect:
 
         buf = bytearray(total_ch)
         w = max(0.0, min(1.0, cfg.warmth))
-        bri = cfg.brightness / 255.0
-        shimmer = max(0.0, min(0.8, cfg.shimmer_amount))
-        speed = max(0.1, cfg.shimmer_speed)
+        level = max(0.0, min(1.0, cfg.brightness / 255.0))
 
         # Pre-encode linear optical brightness with 1/gamma so ddp_streamer's ^gamma
-        # preserves full brightness and natural shimmer depth without crushing mid-tones.
+        # preserves full steady warm-white brightness without crushing mid-tones.
         lut = _get_inv_gamma_lut(gamma)
 
         # Bright linear-light warm white RGB (2700K tungsten -> 2200K warm candlelight)
@@ -60,30 +58,15 @@ class WarmWhiteShimmerEffect:
         cct_amber_r = max(0.0, (w - 0.65) / 0.35) * 0.28
         cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
 
-        sin = math.sin
-        global_pixel_offset = (controller.fseq_start_channel - 1) // 3
-
         cursor = 0
         for strip in controller.strips:
             if not strip.enabled or strip.count <= 0:
                 continue
             bpp = strip.ddp_channels_per_led()
             start = strip.start_channel if strip.start_channel >= 0 else cursor
-            phases = self._get_pixel_phases(strip.count + global_pixel_offset)
             stype = strip.strip_type
 
             for p in range(strip.count):
-                p1, p2, spd = phases[p + global_pixel_offset]
-                w1 = sin(t_sec * 1.45 * speed * spd + p1)
-                w2 = sin(t_sec * 2.65 * speed * (1.2 - 0.2 * spd) + p2)
-                # Map to 0..1 and bias upward slightly so bulbs stay bright while shimmering
-                wave01 = (0.5 + 0.25 * (w1 + w2)) ** 0.75
-                level = bri * (1.0 - shimmer * (1.0 - wave01))
-                if level < 0.0:
-                    level = 0.0
-                elif level > 1.0:
-                    level = 1.0
-
                 off = start + p * bpp
                 if off + bpp > total_ch:
                     break
