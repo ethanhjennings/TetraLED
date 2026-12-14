@@ -464,7 +464,15 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
             cur_dns = set(san_ext.get_values_for_type(x509.DNSName))
             cur_ips = set(san_ext.get_values_for_type(x509.IPAddress))
             expires = leaf_cert.not_valid_after_utc
-            if not (set(dns_names).issubset(cur_dns) and set(ip_addrs).issubset(cur_ips) and expires > now + datetime.timedelta(days=30)):
+            lifetime_days = (expires - leaf_cert.not_valid_before_utc).days
+            ku = leaf_cert.extensions.get_extension_for_class(x509.KeyUsage).value
+            if not (
+                set(dns_names).issubset(cur_dns)
+                and set(ip_addrs).issubset(cur_ips)
+                and expires > now + datetime.timedelta(days=30)
+                and lifetime_days <= 820
+                and not ku.key_encipherment
+            ):
                 need_leaf = True
         except Exception:
             need_leaf = True
@@ -489,16 +497,16 @@ def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
             .public_key(srv_key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=1825))
+            .not_valid_after(now + datetime.timedelta(days=395))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
             .add_extension(
                 x509.KeyUsage(
                     digital_signature=True,
-                    key_encipherment=True,
+                    key_encipherment=False,
                     content_commitment=False,
                     data_encipherment=False,
-                    key_agreement=True,
+                    key_agreement=False,
                     key_cert_sign=False,
                     crl_sign=False,
                     encipher_only=False,
