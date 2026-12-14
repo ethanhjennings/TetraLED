@@ -91,10 +91,10 @@ def normalize_domain(raw: str) -> str:
 
 
 def split_domain_host_and_apex(domain: str) -> Tuple[str, str]:
-    """Split a DNS name like `lights.ethanj.house` or `_acme-challenge.lights.ethanj.house`
-    into (`lights`, `ethanj.house`) or (`_acme-challenge.lights`, `ethanj.house`).
+    """Split a DNS name like `lights.example.house` or `_acme-challenge.lights.example.house`
+    into (`lights`, `example.house`) or (`_acme-challenge.lights`, `example.house`).
 
-    For 2-label domains like `ethanj.house`, returns (`@`, `ethanj.house`).
+    For 2-label domains like `example.house`, returns (`@`, `example.house`).
     """
     clean = (domain or "").strip().lower().rstrip(".")
     if "://" in clean:
@@ -242,7 +242,7 @@ def hostname_matches_sans(hostname: str, sans: List[str]) -> bool:
             return True
         if p.startswith("*.") and h.count(".") >= 2:
             suffix = p[2:]
-            # Single-label wildcard match: `lights.ethanj.house` matches `*.ethanj.house`
+            # Single-label wildcard match: `lights.example.house` matches `*.example.house`
             if h.endswith("." + suffix) and "." not in h[: -(len(suffix) + 1)]:
                 return True
     return False
@@ -1094,7 +1094,7 @@ class TlsCertificateRouter:
     def _desired_domains(self, dcfg: Dict[str, Any]) -> List[str]:
         dom = normalize_domain(str(dcfg.get("domain") or ""))
         if not dom:
-            raise ValueError("Please enter a valid domain name (e.g. lights.ethanj.house)")
+            raise ValueError("Please enter a valid domain name (e.g. lights.example.com)")
         if dcfg.get("wildcard"):
             return [dom, f"*.{dom}"]
         return [dom]

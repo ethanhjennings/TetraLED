@@ -1636,19 +1636,19 @@ def test_custom_domain_acme_and_sni_router():
     from tetramanager.server import create_app
 
     # 1. Domain normalization & host/apex splitting
-    assert normalize_domain("https://Lights.EthanJ.House:8443/home") == "lights.ethanj.house"
-    assert normalize_domain("*.ethanj.house.") == "ethanj.house"
+    assert normalize_domain("https://Lights.Example.House:8443/home") == "lights.example.house"
+    assert normalize_domain("*.example.house.") == "example.house"
     assert normalize_domain("192.168.0.53") == ""
     assert normalize_domain("not a domain!") == ""
-    assert split_domain_host_and_apex("lights.ethanj.house") == ("lights", "ethanj.house")
-    assert split_domain_host_and_apex("_acme-challenge.lights.ethanj.house") == ("_acme-challenge.lights", "ethanj.house")
-    assert split_domain_host_and_apex("ethanj.house") == ("@", "ethanj.house")
+    assert split_domain_host_and_apex("lights.example.house") == ("lights", "example.house")
+    assert split_domain_host_and_apex("_acme-challenge.lights.example.house") == ("_acme-challenge.lights", "example.house")
+    assert split_domain_host_and_apex("example.house") == ("@", "example.house")
 
     # 2. RFC 6125 SAN matching
-    assert hostname_matches_sans("lights.ethanj.house", ["lights.ethanj.house"])
-    assert hostname_matches_sans("lights.ethanj.house", ["*.ethanj.house"])
-    assert not hostname_matches_sans("deep.lights.ethanj.house", ["*.ethanj.house"])
-    assert not hostname_matches_sans("evil.com", ["*.ethanj.house"])
+    assert hostname_matches_sans("lights.example.house", ["lights.example.house"])
+    assert hostname_matches_sans("lights.example.house", ["*.example.house"])
+    assert not hostname_matches_sans("deep.lights.example.house", ["*.example.house"])
+    assert not hostname_matches_sans("evil.com", ["*.example.house"])
 
     # 3. Synthetic ECDSA cert + mismatched key rejection + ACME client key/TXT derivation + API & Guest RBAC
     key_a = _ec.generate_private_key(_ec.SECP256R1())
@@ -1656,13 +1656,13 @@ def test_custom_domain_acme_and_sni_router():
     now = _dt.datetime.now(_dt.timezone.utc)
     cert_a = (
         _x509.CertificateBuilder()
-        .subject_name(_x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "lights.ethanj.house")]))
+        .subject_name(_x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "lights.example.house")]))
         .issuer_name(_x509.Name([_x509.NameAttribute(_NameOID.ORGANIZATION_NAME, "Let's Encrypt"), _x509.NameAttribute(_NameOID.COMMON_NAME, "E6")]))
         .public_key(key_a.public_key())
         .serial_number(_x509.random_serial_number())
         .not_valid_before(now - _dt.timedelta(minutes=5))
         .not_valid_after(now + _dt.timedelta(days=89))
-        .add_extension(_x509.SubjectAlternativeName([_x509.DNSName("lights.ethanj.house")]), critical=False)
+        .add_extension(_x509.SubjectAlternativeName([_x509.DNSName("lights.example.house")]), critical=False)
         .sign(key_a, _hashes.SHA256())
     )
     cert_pem = cert_a.public_bytes(_ser.Encoding.PEM)
@@ -1670,7 +1670,7 @@ def test_custom_domain_acme_and_sni_router():
     key_b_pem = key_b.private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption())
 
     meta = validate_cert_key_pair(cert_pem, key_a_pem)
-    assert "lights.ethanj.house" in meta["sans"] and meta["days_remaining"] > 80.0 and not meta["is_expired"]
+    assert "lights.example.house" in meta["sans"] and meta["days_remaining"] > 80.0 and not meta["is_expired"]
     try:
         validate_cert_key_pair(cert_pem, key_b_pem)
         assert False, "Mismatched key must be rejected"
@@ -1700,18 +1700,18 @@ def test_custom_domain_acme_and_sni_router():
             "/api/domain/config",
             json={
                 "enabled": True,
-                "domain": "https://Lights.EthanJ.House/",
+                "domain": "https://Lights.Example.House/",
                 "provider": "cloudflare",
                 "api_token": "cf_super_secret_token_999",
-                "email": "ethan@ethanj.house",
+                "email": "admin@example.house",
             },
         )
         assert r_save.status_code == 200, r_save.text
         assert "cf_super_secret_token_999" not in r_save.text
-        assert r_save.json()["config"]["domain"] == "lights.ethanj.house"
+        assert r_save.json()["config"]["domain"] == "lights.example.house"
         assert r_save.json()["config"]["has_api_token"] is True
         assert r_save.json()["dns_hint"]["host"] == "lights"
-        assert r_save.json()["dns_hint"]["apex"] == "ethanj.house"
+        assert r_save.json()["dns_hint"]["apex"] == "example.house"
 
         # Upload valid cert/key -> hot-reloads SNI immediately; mismatched key returns 400
         assert admin.post("/api/domain/cert/upload", json={"cert_pem": cert_pem.decode(), "key_pem": key_b_pem.decode()}).status_code == 400
