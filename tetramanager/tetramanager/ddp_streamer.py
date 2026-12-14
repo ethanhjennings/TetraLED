@@ -167,8 +167,8 @@ class DdpStreamer:
         gamma: float,
         pace_window_sec: float = 0.012,
     ) -> None:
-        """Send frames to all active controllers, evenly paced to prevent Wi-Fi bursts."""
-        active = [(c, d) for c, d in controller_frames if c.enabled and c.ip and d]
+        """Send frames to all provided controllers, evenly paced to prevent Wi-Fi bursts."""
+        active = [(c, d) for c, d in controller_frames if c.ip and d]
         count = len(active)
         if count == 0:
             return

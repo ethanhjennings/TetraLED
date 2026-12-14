@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -51,6 +52,90 @@ from .security import SecurityManager, VALID_SEC_MODES
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
 logger = logging.getLogger(__name__)
+
+
+class IncandescentFader:
+    """Physically inspired incandescent dimmer envelope for On/Off buttons and brightness sliders.
+
+    - Power OFF: ~550 ms filament cool-down (perceptual ramp mapped via level^2.2 to linear optical PWM)
+    - Power ON:  ~280 ms filament warm-up (perceptual ramp mapped via level^2.2 to linear optical PWM)
+    - Brightness sliders: snappy exponential smoothing (tau ~38 ms; ~95% settled in ~115 ms)
+    """
+
+    POWER_OFF_SEC: float = 0.55
+    POWER_ON_SEC: float = 0.28
+    SLIDER_TAU_SEC: float = 0.038
+    OPTICAL_GAMMA: float = 2.2
+
+    def __init__(self) -> None:
+        self._power: Dict[str, float] = {}
+        self._slider: Dict[str, float] = {}
+
+    def step_power(self, key: str, is_on: bool, dt_sec: float) -> float:
+        """Advance power state for `key` and return linear optical gain in [0.0, 1.0]."""
+        target = 1.0 if is_on else 0.0
+        cur = self._power.get(key)
+        if cur is None:
+            self._power[key] = target
+            return target
+        dt = max(0.0, min(0.15, float(dt_sec)))
+        if target > cur:
+            cur = min(1.0, cur + dt / self.POWER_ON_SEC)
+        elif target < cur:
+            cur = max(0.0, cur - dt / self.POWER_OFF_SEC)
+        self._power[key] = cur
+        if cur <= 0.0:
+            return 0.0
+        if cur >= 1.0:
+            return 1.0
+        return cur ** self.OPTICAL_GAMMA
+
+    def sync_power(self, key: str, is_on: bool) -> None:
+        """Snap power tracker (used when native Hue hardware handles the transition directly)."""
+        self._power[key] = 1.0 if is_on else 0.0
+
+    def step_slider(
+        self,
+        key: str,
+        target_val: float,
+        dt_sec: float,
+        min_val: float = 0.0,
+        max_val: float = 255.0,
+    ) -> float:
+        """Advance brightness slider state with snappy exponential smoothing."""
+        target = max(min_val, min(max_val, float(target_val)))
+        cur = self._slider.get(key)
+        if cur is None:
+            self._slider[key] = target
+            return target
+        diff = target - cur
+        if abs(diff) <= 0.25:
+            cur = target
+        else:
+            dt = max(0.0, min(0.15, float(dt_sec)))
+            alpha = 1.0 - math.exp(-dt / self.SLIDER_TAU_SEC)
+            cur = cur + diff * alpha
+            if abs(target - cur) <= 0.25:
+                cur = target
+        cur = max(min_val, min(max_val, cur))
+        self._slider[key] = cur
+        return cur
+
+    def sync_slider(self, key: str, val: float) -> None:
+        self._slider[key] = float(val)
+
+    def has_active_power_fade(self, key: str, is_on: bool) -> bool:
+        cur = self._power.get(key)
+        if cur is None:
+            return False
+        target = 1.0 if is_on else 0.0
+        return abs(cur - target) > 1e-4
+
+    def has_active_slider_fade(self, key: str, target_val: float) -> bool:
+        cur = self._slider.get(key)
+        if cur is None:
+            return False
+        return abs(cur - float(target_val)) > 0.25
 
 
 class ShowEngine:
@@ -115,6 +200,11 @@ class ShowEngine:
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
+        self._fader = IncandescentFader()
+        self._last_idle_fade_mono: float = 0.0
+        self._last_hue_fade_mono: float = 0.0
+        self._last_active_eff: Dict[str, EffectOverride] = {}
+        self._ctrl_blackout_tail: Dict[str, int] = {}
 
         # Live strip/zone visual preview overrides (keyed by controller_id)
         self._preview_lock = threading.Lock()
@@ -343,8 +433,6 @@ class ShowEngine:
                     send_off = True
             self._save_config_obj(self.config)
             saved = ctrl.model_copy(deep=True)
-        if send_off:
-            self.blackout_controller(saved)
         return saved
 
     def set_controller_security_mode(self, controller_id: str, mode: str) -> ControllerConfig:
@@ -364,10 +452,7 @@ class ShowEngine:
                 raise KeyError(f"Controller '{controller_id}' not found")
             target.enabled = bool(enabled)
             self._save_config_obj(self.config)
-            saved = target.model_copy(deep=True)
-        if not saved.enabled:
-            self.blackout_controller(saved)
-        return saved
+            return target.model_copy(deep=True)
 
     def set_controller_brightness(self, controller_id: str, brightness: int) -> ControllerConfig:
         with self._cfg_lock:
@@ -581,8 +666,6 @@ class ShowEngine:
                     )
             self._save_config_obj(self.config)
             saved = grp.model_copy(deep=True)
-        for ctrl in blackout_targets:
-            self.blackout_controller(ctrl)
         return saved
 
     def reset_all_effect_overrides(self) -> AppConfig:
@@ -804,8 +887,6 @@ class ShowEngine:
             self._save_config_obj(cfg)
             saved = cfg.model_copy(deep=True)
 
-        for ctrl in blackout_targets:
-            self.blackout_controller(ctrl)
         return saved
 
     def blackout_controller(self, ctrl: ControllerConfig) -> None:
@@ -1232,6 +1313,99 @@ class ShowEngine:
             return raw.translate(wire_lut)
         return raw
 
+    def _step_controller_fades(
+        self,
+        ctrl: ControllerConfig,
+        dt_sec: float,
+        group_map: Optional[Dict[str, EffectOverride]] = None,
+        global_eff: Optional[EffectOverride] = None,
+    ) -> Tuple[Dict[str, int], Dict[str, EffectOverride], bool, bool]:
+        """Advance incandescent power & snappy slider envelopes for all lights on `ctrl`.
+
+        Returns (scale_map, render_eff_map, should_send, any_fading).
+        """
+        scale_map: Dict[str, int] = {}
+        render_eff_map: Dict[str, EffectOverride] = {}
+        any_lit = False
+        any_fading = False
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            if s.zones:
+                for zi, z in enumerate(s.zones):
+                    tid = f"zone:{ctrl.id}:{si}:{zi}"
+                    if group_map is not None and global_eff is not None:
+                        eff = self._resolve_effect(z.effect, tid, group_map, global_eff)
+                        is_on = bool(ctrl.enabled and s.power and z.power and eff.mode != "off")
+                        if eff.mode != "off":
+                            self._last_active_eff[tid] = eff
+                    else:
+                        eff = None
+                        is_on = bool(ctrl.enabled and s.power and z.power)
+                    pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, dt_sec)
+                    target_bri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
+                    smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
+                    if (
+                        self._fader.has_active_power_fade(f"pwr:{tid}", is_on)
+                        or self._fader.has_active_slider_fade(f"bri:{tid}", target_bri)
+                    ):
+                        any_fading = True
+                    eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
+                    scale_map[tid] = eff_scale
+                    if eff is not None:
+                        if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
+                            render_eff_map[tid] = self._last_active_eff[tid]
+                        else:
+                            render_eff_map[tid] = eff
+                    if eff_scale > 0:
+                        any_lit = True
+            else:
+                tid = f"strip:{ctrl.id}:{si}"
+                if group_map is not None and global_eff is not None:
+                    eff = self._resolve_effect(s.effect, tid, group_map, global_eff)
+                    is_on = bool(ctrl.enabled and s.power and eff.mode != "off")
+                    if eff.mode != "off":
+                        self._last_active_eff[tid] = eff
+                else:
+                    eff = None
+                    is_on = bool(ctrl.enabled and s.power)
+                pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, dt_sec)
+                target_bri = (s.brightness * ctrl.brightness) / 255.0
+                smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
+                if (
+                    self._fader.has_active_power_fade(f"pwr:{tid}", is_on)
+                    or self._fader.has_active_slider_fade(f"bri:{tid}", target_bri)
+                ):
+                    any_fading = True
+                eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
+                scale_map[tid] = eff_scale
+                if eff is not None:
+                    if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
+                        render_eff_map[tid] = self._last_active_eff[tid]
+                    else:
+                        render_eff_map[tid] = eff
+                if eff_scale > 0:
+                    any_lit = True
+
+        if ctrl.enabled:
+            self._ctrl_blackout_tail.pop(ctrl.id, None)
+            should_send = True
+        elif any_lit:
+            # Keep streaming smooth incandescent cool-down frames after controller is switched OFF
+            self._ctrl_blackout_tail[ctrl.id] = 3
+            should_send = True
+        elif self._ctrl_blackout_tail.get(ctrl.id, 0) > 0:
+            # Send 3 final clean zero frames once fade reaches 0 so ESP32 reliably latches blackout
+            self._ctrl_blackout_tail[ctrl.id] -= 1
+            if self._ctrl_blackout_tail[ctrl.id] <= 0:
+                self._ctrl_blackout_tail.pop(ctrl.id, None)
+            should_send = True
+        else:
+            should_send = False
+
+        return scale_map, render_eff_map, should_send, any_fading
+
     def _render_controller_idle_frame(
         self,
         ctrl: ControllerConfig,
@@ -1244,13 +1418,15 @@ class ShowEngine:
         fps: int,
         group_map: Dict[str, EffectOverride],
         global_eff: EffectOverride,
+        scale_map: Optional[Dict[str, int]] = None,
+        render_eff_map: Optional[Dict[str, EffectOverride]] = None,
     ) -> bytes:
         """Render a controller supporting per-strip and per-zone mixed effects cleanly."""
         total_ch = ctrl.total_channels()
         if total_ch <= 0:
             return b""
 
-        # Collect resolved effect per active strip / zone
+        # Collect resolved effect per active/fading strip / zone
         unique_effs: Dict[int, EffectOverride] = {}
         strip_effs: List[Optional[EffectOverride]] = []
         zone_effs_by_strip: Dict[int, List[EffectOverride]] = {}
@@ -1263,15 +1439,35 @@ class ShowEngine:
                 strip_effs.append(None)
                 zlist: List[EffectOverride] = []
                 for zi, z in enumerate(s.zones):
-                    eff = self._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", group_map, global_eff)
+                    tid = f"zone:{ctrl.id}:{si}:{zi}"
+                    eff = (
+                        render_eff_map[tid]
+                        if (render_eff_map is not None and tid in render_eff_map)
+                        else self._resolve_effect(z.effect, tid, group_map, global_eff)
+                    )
                     zlist.append(eff)
-                    if z.power and s.power and ctrl.brightness > 0:
+                    active = (
+                        scale_map.get(tid, 0) > 0
+                        if scale_map is not None
+                        else (z.power and s.power and ctrl.brightness > 0)
+                    )
+                    if active:
                         unique_effs[id(eff)] = eff
                 zone_effs_by_strip[si] = zlist
             else:
-                eff = self._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", group_map, global_eff)
+                tid = f"strip:{ctrl.id}:{si}"
+                eff = (
+                    render_eff_map[tid]
+                    if (render_eff_map is not None and tid in render_eff_map)
+                    else self._resolve_effect(s.effect, tid, group_map, global_eff)
+                )
                 strip_effs.append(eff)
-                if s.power and ctrl.brightness > 0:
+                active = (
+                    scale_map.get(tid, 0) > 0
+                    if scale_map is not None
+                    else (s.power and ctrl.brightness > 0)
+                )
+                if active:
                     unique_effs[id(eff)] = eff
 
         if not unique_effs:
@@ -1283,7 +1479,7 @@ class ShowEngine:
             wire = self._render_effect_wire_buffer(
                 ctrl, sole_eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
             )
-            return self._apply_strip_postprocess(ctrl, wire)
+            return self._apply_strip_postprocess(ctrl, wire, scale_map=scale_map)
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
         rendered_by_id: Dict[int, bytes] = {
@@ -1305,29 +1501,46 @@ class ShowEngine:
             span = s.count * bpp
             end = min(start + span, total_ch)
 
-            if start < total_ch and s.power and s.brightness > 0 and ctrl.brightness > 0:
+            if start < total_ch:
                 if not s.zones:
-                    eff = strip_effs[si]
-                    src_full = rendered_by_id.get(id(eff)) if eff is not None else None
-                    if src_full is not None:
-                        seg = bytearray(src_full[start:end])
-                        if s.reversed and s.pin in shared and len(seg) == span:
-                            rev = bytearray(span)
-                            for p in range(s.count):
-                                so = (s.count - 1 - p) * bpp
-                                do = p * bpp
-                                rev[do : do + bpp] = seg[so : so + bpp]
-                            seg = rev
-                        eff_bri = (s.brightness * ctrl.brightness) // 255
-                        if eff_bri < 255:
-                            seg = bytearray(bytes(seg).translate(self._get_strip_bri_lut(eff_bri)))
-                        out[start:end] = seg
+                    tid = f"strip:{ctrl.id}:{si}"
+                    eff_bri = (
+                        scale_map.get(tid, 0)
+                        if scale_map is not None
+                        else ((s.brightness * ctrl.brightness) // 255 if s.power else 0)
+                    )
+                    if eff_bri > 0:
+                        eff = strip_effs[si]
+                        src_full = rendered_by_id.get(id(eff)) if eff is not None else None
+                        if src_full is not None:
+                            seg = bytearray(src_full[start:end])
+                            if s.reversed and s.pin in shared and len(seg) == span:
+                                rev = bytearray(span)
+                                for p in range(s.count):
+                                    so = (s.count - 1 - p) * bpp
+                                    do = p * bpp
+                                    rev[do : do + bpp] = seg[so : so + bpp]
+                                seg = rev
+                            if eff_bri < 255:
+                                seg = bytearray(bytes(seg).translate(self._get_strip_bri_lut(eff_bri)))
+                            out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
                     zlist = zone_effs_by_strip.get(si, [])
                     rev_shared = s.reversed and s.pin in shared and (end - start == span)
                     for zi, zone in enumerate(s.zones):
-                        if not zone.power or zone.brightness <= 0 or zi >= len(zlist):
+                        if zi >= len(zlist):
+                            continue
+                        tid = f"zone:{ctrl.id}:{si}:{zi}"
+                        if scale_map is not None:
+                            z_eff_bri = scale_map.get(tid, 0)
+                        else:
+                            z_eff_bri = (
+                                (zone.brightness * s.brightness * ctrl.brightness) // (255 * 255)
+                                if (s.power and zone.power)
+                                else 0
+                            )
+                        if z_eff_bri <= 0:
                             continue
                         src_full = rendered_by_id.get(id(zlist[zi]))
                         if src_full is None:
@@ -1336,7 +1549,7 @@ class ShowEngine:
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        z_lut = self._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
+                        z_lut = self._get_strip_bri_lut(z_eff_bri) if z_eff_bri < 255 else None
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -1353,9 +1566,6 @@ class ShowEngine:
                                     val = z_lut[val]
                                 if val > masked[dst_off + ch]:
                                     masked[dst_off + ch] = val
-                    eff_bri = (s.brightness * ctrl.brightness) // 255
-                    if eff_bri < 255:
-                        masked = bytearray(bytes(masked).translate(self._get_strip_bri_lut(eff_bri)))
                     out[start:end] = masked
 
             cursor = start + span
@@ -1448,16 +1658,61 @@ class ShowEngine:
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
             fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
-            # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-200 Hz
-            max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
-            lookahead_ms = min(cfg.lookahead_ms, max_safe_lookahead_ms)
-            global_brightness = cfg.global_brightness
+            raw_global_brightness = cfg.global_brightness
+            raw_ww_brightness = cfg.warm_white.brightness
+            idle_mode_snap = cfg.idle_mode
+            cfg_lookahead_ms = cfg.lookahead_ms
             gamma = cfg.gamma
             hue_cfg = cfg.hue
 
+        now_mono = time.monotonic()
+        dt_sec = (
+            min(0.15, max(0.0, now_mono - self._last_idle_fade_mono))
+            if self._last_idle_fade_mono > 0.0
+            else (1.0 / max(1, fps))
+        )
+        self._last_idle_fade_mono = now_mono
+
+        # Fast-track brightness sliders (much less delay than On/Off incandescent bulb fades)
+        smooth_global_bri = int(round(self._fader.step_slider("global_bri", float(raw_global_brightness), dt_sec)))
+        smooth_ww_bri = int(round(self._fader.step_slider("ww_bri", float(raw_ww_brightness), dt_sec)))
+        if smooth_ww_bri != raw_ww_brightness:
+            global_eff = global_eff.model_copy(
+                update={"warm_white": global_eff.warm_white.model_copy(update={"brightness": smooth_ww_bri})}
+            )
+
+        any_fade_active = (
+            self._fader.has_active_slider_fade("global_bri", float(raw_global_brightness))
+            or self._fader.has_active_slider_fade("ww_bri", float(raw_ww_brightness))
+        )
+
+        # Advance per-light incandescent On/Off & snappy slider fades for all non-previewed controllers
+        ctrl_fade_data: Dict[str, Tuple[Dict[str, int], Dict[str, EffectOverride]]] = {}
+        normal_controllers: List[ControllerConfig] = []
+        for ctrl in all_controllers:
+            if ctrl.id in active_previews:
+                continue
+            s_map, e_map, should_send, c_fading = self._step_controller_fades(
+                ctrl, dt_sec, group_map=group_map, global_eff=global_eff
+            )
+            if c_fading:
+                any_fade_active = True
+            if should_send:
+                normal_controllers.append(ctrl)
+                ctrl_fade_data[ctrl.id] = (s_map, e_map)
+
+        # Keep fades buttery smooth (>= 40 Hz) if user lowered ambient FPS below 40 (never alters test modes)
+        if any_fade_active and fps < 40 and idle_mode_snap not in ("fast_chase", "chase_strobe", "sync_strobe"):
+            fps = 40
+
+        # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-256 Hz
+        max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
+        lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms)
+
+        global_brightness = smooth_global_bri
         # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
         if self._idle_fade_start_mono > 0.0:
-            elapsed = time.monotonic() - self._idle_fade_start_mono
+            elapsed = now_mono - self._idle_fade_start_mono
             if elapsed < 2.0:
                 global_brightness = int(round(global_brightness * max(0.0, elapsed / 2.0)))
             else:
@@ -1491,7 +1746,6 @@ class ShowEngine:
 
         # Separate previewed controllers (rendered with bright boundary markers, even if node is off)
         preview_frames: List[Tuple[ControllerConfig, bytes]] = []
-        normal_controllers: List[ControllerConfig] = []
         for ctrl in all_controllers:
             pv = active_previews.get(ctrl.id)
             if pv is not None:
@@ -1504,8 +1758,6 @@ class ShowEngine:
                 )
                 if pv_data:
                     preview_frames.append((ctrl, pv_data))
-            elif ctrl.enabled:
-                normal_controllers.append(ctrl)
 
         wire_lut = (
             build_brightness_gamma_lut(global_brightness, gamma)
@@ -1516,6 +1768,7 @@ class ShowEngine:
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             for ctrl in normal_controllers:
+                s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl,
                     t_sec=t_sec,
@@ -1527,6 +1780,8 @@ class ShowEngine:
                     fps=fps,
                     group_map=group_map,
                     global_eff=global_eff,
+                    scale_map=s_map,
+                    render_eff_map=e_map,
                 )
                 if data:
                     frames.append((ctrl, data))
@@ -1562,6 +1817,7 @@ class ShowEngine:
                 global_eff=global_eff,
                 group_map=group_map,
                 global_brightness=global_brightness,
+                raw_global_brightness=raw_global_brightness,
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
             )
@@ -1670,7 +1926,7 @@ class ShowEngine:
                 # Lightweight reference snapshot under lock (avoids deep-copying AppConfig at 100+ Hz)
                 with self._cfg_lock:
                     cfg = self.config
-                    controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+                    controllers = [c for c in cfg.controllers if c.ip]
                     hue_cfg = cfg.hue
                     global_brightness = cfg.global_brightness
                     gamma = cfg.gamma
@@ -1754,17 +2010,25 @@ class ShowEngine:
                 frame_target_pi_us = show_origin_us + send_idx * step_ms * 1000
                 frame_target_ms = (frame_target_pi_us // 1000) & 0xFFFFFFFF
 
+                smooth_show_bri = int(
+                    round(self._fader.step_slider("global_bri", float(global_brightness), step_sec))
+                )
                 ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
                 for ctrl in controllers:
+                    s_map, _, should_send, _ = self._step_controller_fades(ctrl, step_sec)
+                    if not should_send:
+                        continue
                     mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
-                        ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
+                        ctrl_frames.append(
+                            (ctrl, self._apply_strip_postprocess(ctrl, mapped, scale_map=s_map))
+                        )
 
                 with self._tx_lock:
                     self.streamer.send_paced_frames(
                         ctrl_frames,
                         target_ms=frame_target_ms,
-                        brightness=global_brightness,
+                        brightness=smooth_show_bri,
                         gamma=gamma,
                         pace_window_sec=step_sec * 0.45,
                     )
@@ -1773,7 +2037,7 @@ class ShowEngine:
                         hue_cfg=hue_cfg,
                         raw_frame=raw_frame,
                         target_us=frame_target_pi_us,
-                        global_brightness=global_brightness,
+                        global_brightness=smooth_show_bri,
                         gamma=gamma,
                     )
                 last_sent_frame = send_idx
@@ -1896,11 +2160,20 @@ class ShowEngine:
         global_brightness: int,
         gamma: float,
         is_fading: bool = False,
+        raw_global_brightness: Optional[int] = None,
     ) -> None:
         channels = hue_cfg.channels
         n = len(channels)
         if n <= 0:
             return
+
+        now_mono = time.monotonic()
+        hue_dt = (
+            min(0.15, max(0.0, now_mono - self._last_hue_fade_mono))
+            if self._last_hue_fade_mono > 0.0
+            else 0.025
+        )
+        self._last_hue_fade_mono = now_mono
 
         # Resolve per-bulb effect (individual override -> group override -> global mode)
         bulb_effs: List[EffectOverride] = [
@@ -1912,17 +2185,25 @@ class ShowEngine:
             return eff.mode in ("off", "solid", "warm_white_shimmer")
 
         # Native CLIP v2 full-brightness mode whenever EVERY active Hue bulb is in a static idle mode!
+        # Hue Bridge performs the incandescent 550 ms Off / 280 ms On / 100 ms slider ramp natively.
         if hue_cfg.native_static_idle and (not is_fading) and all(
             (not ch.power) or _is_static_eff(eff) for ch, eff in zip(channels, bulb_effs)
         ):
-            lut = build_brightness_gamma_lut(global_brightness, gamma)
+            native_gb = raw_global_brightness if raw_global_brightness is not None else global_brightness
+            lut = build_brightness_gamma_lut(native_gb, gamma)
             targets: Dict[int, Dict[str, Any]] = {}
             for ch, eff in zip(channels, bulb_effs):
-                if (not ch.power) or ch.brightness <= 0 or global_brightness <= 0 or eff.mode == "off":
+                tid = f"hue:{ch.channel_id}"
+                is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
+                self._fader.sync_power(f"pwr:{tid}", is_on)
+                self._fader.sync_slider(f"bri:{tid}", float(ch.brightness))
+                if eff.mode != "off":
+                    self._last_active_eff[tid] = eff
+                if not is_on:
                     targets[ch.channel_id] = {"on": False}
                 elif eff.mode == "warm_white_shimmer":
                     mirek = warmth_to_mirek(eff.warm_white.warmth)
-                    eff_bri = (eff.warm_white.brightness / 255.0) * (global_brightness / 255.0) * (ch.brightness / 255.0)
+                    eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (ch.brightness / 255.0)
                     if eff_bri <= 0.002:
                         targets[ch.channel_id] = {"on": False}
                     else:
@@ -1956,27 +2237,49 @@ class ShowEngine:
             self.hue.submit_native_idle(targets)
             return
 
-        # Render each unique active Hue effect once, then composite per bulb!
+        # Entertainment DTLS path: apply matching per-bulb incandescent On/Off & snappy slider envelopes!
+        bulb_scales: List[float] = []
+        render_effs: List[EffectOverride] = []
         unique_effs: Dict[int, EffectOverride] = {}
         for ch, eff in zip(channels, bulb_effs):
-            if ch.power and ch.brightness > 0:
-                unique_effs[id(eff)] = eff
+            tid = f"hue:{ch.channel_id}"
+            is_on = bool(ch.power and eff.mode != "off")
+            if eff.mode != "off":
+                self._last_active_eff[tid] = eff
+            pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, hue_dt)
+            smooth_bri = self._fader.step_slider(f"bri:{tid}", float(ch.brightness), hue_dt)
+            scale_f = max(0.0, min(1.0, pwr_gain * (smooth_bri / 255.0)))
+            bulb_scales.append(scale_f)
+            r_eff = (
+                self._last_active_eff[tid]
+                if (eff.mode == "off" and scale_f > 0.001 and tid in self._last_active_eff)
+                else eff
+            )
+            render_effs.append(r_eff)
+            if scale_f > 0.001:
+                unique_effs[id(r_eff)] = r_eff
 
         if not unique_effs:
             self.hue.submit_frame(target_us, [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels])
             return
 
-        # Fast path: every active bulb shares the same Shimmer effect -> pure 16-bit float output
+        full_channels = [ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels]
+
+        # Fast path: every active/fading bulb shares the same Shimmer effect -> pure 16-bit float output
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
             if sole_eff.mode == "shimmer":
-                out_f = self.rich_shimmer_effect.render_hue_channels(
-                    channels,
+                raw_f = self.rich_shimmer_effect.render_hue_channels(
+                    full_channels,
                     hue_cfg.fseq_start_channel,
                     t_sec,
                     sole_eff.shimmer,
                     global_brightness=global_brightness,
                 )
+                out_f = [
+                    (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
+                    for row, s in zip(raw_f, bulb_scales)
+                ]
                 self.hue.submit_frame(target_us, out_f)
                 return
 
@@ -1992,13 +2295,17 @@ class ShowEngine:
 
         for eid, eff in unique_effs.items():
             if eff.mode == "shimmer":
-                rendered_tables[eid] = self.rich_shimmer_effect.render_hue_channels(
-                    channels,
+                raw_f = self.rich_shimmer_effect.render_hue_channels(
+                    full_channels,
                     hue_cfg.fseq_start_channel,
                     t_sec,
                     eff.shimmer,
                     global_brightness=global_brightness,
                 )
+                rendered_tables[eid] = [
+                    (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
+                    for row, s in zip(raw_f, bulb_scales)
+                ]
                 continue
 
             if eff.mode == "warm_white_shimmer":
@@ -2025,11 +2332,11 @@ class ShowEngine:
             scaled = raw.translate(lut)
             rows: List[Tuple[int, float, float, float, float, float]] = []
             for idx, ch in enumerate(channels):
-                if not ch.power or ch.brightness <= 0:
+                cb = bulb_scales[idx]
+                if cb <= 0.001:
                     rows.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
                 else:
                     off = idx * 5
-                    cb = ch.brightness / 255.0
                     rows.append((
                         ch.channel_id,
                         scaled[off] * cb,
@@ -2041,8 +2348,8 @@ class ShowEngine:
             rendered_tables[eid] = rows
 
         out: List[Tuple[int, float, float, float, float, float]] = []
-        for idx, (ch, eff) in enumerate(zip(channels, bulb_effs)):
-            if not ch.power or ch.brightness <= 0:
+        for idx, (ch, eff) in enumerate(zip(channels, render_effs)):
+            if bulb_scales[idx] <= 0.001:
                 out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
             else:
                 table = rendered_tables.get(id(eff))
@@ -2117,20 +2424,31 @@ class ShowEngine:
         return lut
 
     @classmethod
-    def _apply_strip_postprocess(cls, ctrl: ControllerConfig, frame_data: bytes) -> bytes:
+    def _apply_strip_postprocess(
+        cls,
+        ctrl: ControllerConfig,
+        frame_data: bytes,
+        scale_map: Optional[Dict[str, int]] = None,
+    ) -> bytes:
         """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
-        logical strips (zones). When a GPIO output defines zones, any pixels on that
-        output not covered by an active zone stay strictly black."""
+        logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
+        fade scales (0..255) per strip/zone instead of raw binary power/brightness."""
         if not frame_data:
             return frame_data
 
         shared = ctrl.shared_pins()
-        needs_work = ctrl.brightness < 255 or any(
-            s.enabled
-            and s.count > 0
-            and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
-            for s in ctrl.strips
-        )
+        if scale_map is not None:
+            needs_work = any(v < 255 for v in scale_map.values()) or any(
+                s.enabled and s.count > 0 and (bool(s.zones) or (s.reversed and s.pin in shared))
+                for s in ctrl.strips
+            )
+        else:
+            needs_work = ctrl.brightness < 255 or any(
+                s.enabled
+                and s.count > 0
+                and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
+                for s in ctrl.strips
+            )
         if not needs_work:
             return frame_data
 
@@ -2138,7 +2456,7 @@ class ShowEngine:
         total_len = len(out)
         cursor = 0
 
-        for s in ctrl.strips:
+        for si, s in enumerate(ctrl.strips):
             if not s.enabled or s.count <= 0:
                 continue
             bpp = s.ddp_channels_per_led()
@@ -2147,7 +2465,7 @@ class ShowEngine:
             end = min(start + span, total_len)
 
             if start < total_len:
-                if not s.power or s.brightness <= 0 or ctrl.brightness <= 0:
+                if scale_map is None and (not s.power or s.brightness <= 0 or ctrl.brightness <= 0):
                     out[start:end] = bytes(end - start)
                 else:
                     # 1. Apply software reversal if multiple outputs share one GPIO pin
@@ -2163,14 +2481,18 @@ class ShowEngine:
                     # 2. Apply logical strips (zones) on this GPIO output if any are defined
                     if s.zones:
                         masked = bytearray(end - start)  # Uncovered pixels stay strictly black (0)
-                        for zone in s.zones:
-                            if not zone.power or zone.brightness <= 0:
+                        for zi, zone in enumerate(s.zones):
+                            if scale_map is not None:
+                                z_scale = scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0)
+                            else:
+                                z_scale = zone.brightness if zone.power else 0
+                            if z_scale <= 0:
                                 continue
                             z_start = max(0, min(s.count, zone.start_led))
                             z_stop = max(z_start, min(s.count, zone.stop_led))
                             if z_stop <= z_start:
                                 continue
-                            z_lut = cls._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
+                            z_lut = cls._get_strip_bri_lut(z_scale) if z_scale < 255 else None
                             z_len = z_stop - z_start
                             for k in range(z_len):
                                 dst_px = z_start + k
@@ -2186,12 +2508,22 @@ class ShowEngine:
                                     if val > masked[dst_off + ch]:
                                         masked[dst_off + ch] = val
                         out[start:end] = masked
-
-                    # 3. Apply output-level and node-level brightness scaling
-                    eff_bri = (s.brightness * ctrl.brightness) // 255
-                    if eff_bri < 255:
-                        lut = cls._get_strip_bri_lut(eff_bri)
-                        out[start:end] = bytes(out[start:end]).translate(lut)
+                        if scale_map is None:
+                            eff_bri = (s.brightness * ctrl.brightness) // 255
+                            if eff_bri < 255:
+                                lut = cls._get_strip_bri_lut(eff_bri)
+                                out[start:end] = bytes(out[start:end]).translate(lut)
+                    else:
+                        # 3. Apply output-level and node-level brightness / incandescent fade scaling
+                        if scale_map is not None:
+                            eff_bri = scale_map.get(f"strip:{ctrl.id}:{si}", 0)
+                        else:
+                            eff_bri = (s.brightness * ctrl.brightness) // 255
+                        if eff_bri <= 0:
+                            out[start:end] = bytes(end - start)
+                        elif eff_bri < 255:
+                            lut = cls._get_strip_bri_lut(eff_bri)
+                            out[start:end] = bytes(out[start:end]).translate(lut)
 
             cursor = start + span
 

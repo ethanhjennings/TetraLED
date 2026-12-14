@@ -23,7 +23,7 @@ from tetramanager.effects import (
     render_strip_preview_controller,
     render_sync_strobe_controller,
 )
-from tetramanager.engine import ShowEngine
+from tetramanager.engine import IncandescentFader, ShowEngine
 from tetramanager.fseq import FseqReader, parse_xlights_networks_xml
 from tetramanager.hue_streamer import (
     HueEntertainmentStreamer,
@@ -772,10 +772,56 @@ def test_security_crypto_and_auth() -> None:
         app.state.engine.streamer.close()
 
 
+def test_incandescent_fader() -> None:
+    fader = IncandescentFader()
+    # Initial observation snaps without false boot fade
+    assert fader.step_power("pwr:l1", True, 0.02) == 1.0
+    assert fader.step_slider("bri:l1", 255.0, 0.02) == 255.0
+
+    # Power OFF: smooth tungsten cool-down over ~550 ms (nonlinear perceptual^2.2 optical curve)
+    g100 = fader.step_power("pwr:l1", False, 0.11)
+    assert 0.55 < g100 < 0.70  # ~0.612 at 20% elapsed
+    g275 = fader.step_power("pwr:l1", False, 0.165)
+    assert 0.15 < g275 < 0.30  # ~0.218 at 50% elapsed (convex incandescent tail)
+    assert fader.has_active_power_fade("pwr:l1", False)
+    # Reversing mid-fade back ON warms up smoothly from current level (zero jump)
+    g_rev = fader.step_power("pwr:l1", True, 0.028)
+    assert g_rev > g275 and g_rev < 0.50
+    # Finish warming up to 1.0, then complete full 550 ms turn-off cleanly to 0.0
+    for _ in range(15):
+        fader.step_power("pwr:l1", True, 0.025)
+    assert fader.step_power("pwr:l1", True, 0.025) == 1.0
+    for _ in range(25):
+        val = fader.step_power("pwr:l1", False, 0.025)
+    assert val == 0.0 and not fader.has_active_power_fade("pwr:l1", False)
+
+    # Brightness slider: much faster response than power Off (~92%+ settled within 100 ms)
+    s0 = fader.step_slider("bri:l1", 0.0, 0.04)
+    assert 70.0 < s0 < 120.0  # >60% moved after just 40 ms
+    s1 = fader.step_slider("bri:l1", 0.0, 0.06)
+    assert s1 < 25.0          # >90% moved after 100 ms total
+    for _ in range(8):
+        s_end = fader.step_slider("bri:l1", 0.0, 0.025)
+    assert s_end == 0.0
+
+    # Verify scale_map overrides raw power during fade-out in _apply_strip_postprocess
+    node = ControllerConfig(
+        id="fade1",
+        name="FadeNode",
+        ip="127.0.0.1",
+        enabled=False,
+        strips=[StripConfig(pin=16, count=2, strip_type="ws281x", power=False, start_channel=0)],
+    )
+    lit = bytes([200, 100, 50, 200, 100, 50])
+    dimmed = ShowEngine._apply_strip_postprocess(node, lit, scale_map={"strip:fade1:0": 128})
+    assert list(dimmed) == [100, 50, 25, 100, 50, 25]
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
     test_warm_white_shimmer_and_lut()
+    test_incandescent_fader()
     test_huestream_v2_packet()
     test_ddp_bridge_assembler()
     test_xlights_networks_xml()

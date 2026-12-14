@@ -753,9 +753,19 @@ class HueEntertainmentStreamer:
         return mapping
 
     def _sync_native_idle(
-        self, cfg: HueConfig, targets: Dict[int, Dict[str, Any]], duration_ms: int = 250
+        self,
+        cfg: HueConfig,
+        targets: Dict[int, Dict[str, Any]],
+        duration_ms: int = 100,
+        came_from_dtls: bool = False,
     ) -> bool:
-        """Push only changed native light states to Hue Bridge via CLIP v2 REST."""
+        """Push only changed native light states to Hue Bridge via CLIP v2 REST.
+
+        Uses incandescent-style transition durations:
+        - Power OFF: ~550 ms filament cool-down
+        - Power ON:  ~280 ms filament warm-up
+        - Brightness / color slider moves: ~100 ms snappy smooth glide
+        """
         try:
             mapping = self._resolve_channel_lights(cfg)
             base = f"https://{cfg.bridge_ip}"
@@ -771,23 +781,38 @@ class HueEntertainmentStreamer:
                     else:
                         # Abort mid-sync immediately if a show or effect started!
                         return False
-                if self._last_applied_native.get(ch_id) == target:
+                prev = self._last_applied_native.get(ch_id)
+                if prev == target:
                     continue
                 lights = mapping.get(ch_id)
                 if not lights:
                     continue
 
+                prev_on = bool(prev.get("on", False)) if prev is not None else None
+                new_on = bool(target.get("on", False))
+                if not new_on:
+                    # Turning OFF (including from DTLS or already on): incandescent 550 ms cool-down
+                    ch_dur_ms = 550 if (came_from_dtls or prev_on is True) else duration_ms
+                elif prev_on is False:
+                    # Turning ON from off: smooth 280 ms filament warm-up
+                    ch_dur_ms = 280
+                elif came_from_dtls:
+                    ch_dur_ms = 350
+                else:
+                    # Brightness / warmth / color slider move while already ON: much snappier
+                    ch_dur_ms = duration_ms
+
                 for lid, min_m, max_m in lights:
-                    if not target.get("on", False):
+                    if not new_on:
                         payload: Dict[str, Any] = {
                             "on": {"on": False},
-                            "dynamics": {"duration": duration_ms},
+                            "dynamics": {"duration": ch_dur_ms},
                         }
                     else:
                         payload = {
                             "on": {"on": True},
                             "dimming": {"brightness": float(target["brightness"])},
-                            "dynamics": {"duration": duration_ms},
+                            "dynamics": {"duration": ch_dur_ms},
                         }
                         if "mirek" in target:
                             m = max(min_m, min(max_m, int(target["mirek"])))
@@ -1033,16 +1058,31 @@ class HueEntertainmentStreamer:
                             self._wake.wait(timeout=0.25)
                             self._wake.clear()
                             continue
-                        # Gently coalesce rapid UI slider drags (max 1 batch per 0.25s)
-                        if not came_from_dtls and not boot_resync_due and (now_mono - self._last_native_sync_mono) < 0.25:
-                            self._wake.wait(timeout=0.25 - (now_mono - self._last_native_sync_mono))
+                        # Fire power On/Off immediately so Hue starts its incandescent fade in lockstep
+                        # with ESP32 LED strips; coalesce rapid brightness slider drags to ~120 ms.
+                        power_changed = any(
+                            bool((self._last_applied_native.get(k) or {}).get("on", False)) != bool(v.get("on", False))
+                            for k, v in native_targets.items()
+                            if k in self._last_applied_native
+                        )
+                        if (
+                            not came_from_dtls
+                            and not boot_resync_due
+                            and not power_changed
+                            and (now_mono - self._last_native_sync_mono) < 0.12
+                        ):
+                            self._wake.wait(timeout=0.12 - (now_mono - self._last_native_sync_mono))
                             self._wake.clear()
                             continue
                         if boot_resync_due:
                             # Force full re-apply of every bulb so any Zigbee bulb that booted late restores its saved state
                             self._last_applied_native.clear()
-                        dur_ms = 400 if came_from_dtls else 200
-                        if not self._sync_native_idle(cfg, native_targets, duration_ms=dur_ms):
+                        if not self._sync_native_idle(
+                            cfg,
+                            native_targets,
+                            duration_ms=100,
+                            came_from_dtls=came_from_dtls,
+                        ):
                             retry_after = time.monotonic() + 3.0
                             continue
                         if boot_resync_due:
