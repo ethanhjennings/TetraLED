@@ -954,11 +954,15 @@
               <span class="step-num-badge">1</span>
               <strong style="font-size:0.9rem;">Run Live Gray-Code Pattern &amp; Film with Phone</strong>
             </div>
-            <p class="muted">Hold your phone steady at Angle 1 (e.g. Front), hit Record, and start the calibration pattern (~8s per angle). With <strong>Auto-Repeat</strong> ON, you can walk to 2–3 angles (~60° apart) in <strong>one continuous video</strong>, pausing 8s at each spot!</p>
-            <div class="form-grid-2">
+            <p class="muted">Hold your phone steady at Angle 1 (e.g. Front), hit Record, and start the calibration pattern (~3s per burst). With <strong>Auto-Repeat</strong> ON, bursts repeat rapidly so you can capture 2–4 angles (~60° apart) in <strong>one continuous video</strong>!</p>
+            <div class="form-grid-3">
               <label>
                 <span>Bit Hold Speed (ms)</span>
-                <input id="mapperSlotMs" type="number" min="120" max="600" step="20" value="240" />
+                <input id="mapperSlotMs" type="number" min="60" max="500" step="10" value="110" />
+              </label>
+              <label>
+                <span>Repeat Pause (ms)</span>
+                <input id="mapperPauseMs" type="number" min="200" max="5000" step="100" value="800" />
               </label>
               <label>
                 <span>Phone Lens HFOV (deg)</span>
@@ -967,7 +971,7 @@
             </div>
             <label class="checkbox-row">
               <input id="mapperAutoRepeat" type="checkbox" checked />
-              <span>Auto-repeat bursts (3s dark pause to walk to next camera angle)</span>
+              <span>Auto-repeat bursts continuously (brief dark gap between angles)</span>
             </label>
             <div class="btn-row">
               <button type="button" id="btnMapperStartCalib" class="btn btn-primary btn-sm">&#9654; Start Calibration Pattern</button>

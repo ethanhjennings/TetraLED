@@ -67,18 +67,18 @@ class SpatialCalibrationSession:
         self,
         layout: RoomLayout,
         mode: str = "graycode",  # "graycode" | "ping"
-        slot_ms: int = 240,
+        slot_ms: int = 110,
         repeat: bool = True,
-        pause_between_ms: int = 2800,
+        pause_between_ms: int = 800,
         brightness: int = 235,
         ping_led_idx: int = -1,
         ping_duration_sec: float = 6.0,
     ) -> None:
         self.layout = layout
         self.mode = mode
-        self.slot_ms = max(100, min(800, int(slot_ms)))
+        self.slot_ms = max(60, min(600, int(slot_ms)))
         self.repeat = bool(repeat)
-        self.pause_between_ms = max(600, int(pause_between_ms))
+        self.pause_between_ms = max(200, min(8000, int(pause_between_ms)))
         self.brightness = max(40, min(255, int(brightness)))
         self.ping_led_idx = int(ping_led_idx)
         self.ping_duration_sec = float(ping_duration_sec)
@@ -108,7 +108,7 @@ class SpatialCalibrationSession:
         for b in range(self.num_bits):
             self._schedule.append((f"pos_{b}", 1))
             self._schedule.append((f"neg_{b}", 1))
-        self._schedule.append(("tail_dark", 2))
+        self._schedule.append(("tail_dark", 1))
 
         self.burst_slots = sum(d for _, d in self._schedule)
         self.burst_ms = self.burst_slots * self.slot_ms
@@ -129,7 +129,9 @@ class SpatialCalibrationSession:
             "total_leds": self.total_leds,
             "num_bits": self.num_bits,
             "slot_ms": self.slot_ms,
+            "pause_between_ms": self.pause_between_ms,
             "burst_sec": round(self.burst_ms / 1000.0, 2),
+            "cycle_sec": round((self.burst_ms + (self.pause_between_ms if self.repeat else 0)) / 1000.0, 2),
             "repeat": self.repeat,
             "state": self._last_state_name,
             "cycle": self._cycle_count,
@@ -295,7 +297,7 @@ def find_sync_beacons(
 
     # Slide template with normalized cross-correlation
     n_t = luma_trace.shape[0]
-    burst_total_f = (8 + 2 * num_bits + 2) * slot_f
+    burst_total_f = (8 + 2 * num_bits + 1) * slot_f
     max_start = int(n_t - burst_total_f + slot_f * 2.0)
     if max_start <= 1:
         max_start = n_t - tpl_len
@@ -309,8 +311,8 @@ def find_sync_beacons(
         denom = float(np.linalg.norm(s0)) * tpl_norm + 1e-6
         scores[i] = float(np.dot(s0, tpl)) / denom
 
-    # Pick local maxima > 0.58 separated by at least 80% of one full burst length
-    min_sep = max(10, int(round(burst_total_f * 0.8)))
+    # Pick local maxima > 0.58 separated by at least 78% of one full burst length
+    min_sep = max(8, int(round(burst_total_f * 0.78)))
     peaks: List[float] = []
     order = np.argsort(scores)[::-1]
     for idx in order:
@@ -423,7 +425,7 @@ def decode_burst_2d(
 def decode_graycode_video(
     video_path: str,
     total_leds: int,
-    slot_ms: int = 240,
+    slot_ms: int = 110,
     fov_deg: float = 68.0,
     base_name: str = "Video",
     progress_cb: Optional[Callable[[str, float], None]] = None,
@@ -432,7 +434,9 @@ def decode_graycode_video(
     num_bits = bits_needed_for_leds(total_leds)
     if progress_cb:
         progress_cb(f"Decoding frames from {base_name}...", 0.1)
-    frames, w, h, fps = extract_video_gray_frames(video_path, target_max_dim=640, sample_fps=20.0)
+    # Dynamically scale decode FPS so fast 60-110ms slots keep ~3.5-4.5 clean frames per slot
+    target_fps = max(20.0, min(60.0, 4500.0 / max(50, int(slot_ms))))
+    frames, w, h, fps = extract_video_gray_frames(video_path, target_max_dim=640, sample_fps=target_fps)
     if progress_cb:
         progress_cb(f"Detecting calibration beacons in {base_name}...", 0.45)
 

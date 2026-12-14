@@ -1255,7 +1255,7 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
         codes = bin_to_gray(_np.arange(1, n_tot + 1, dtype=_np.uint32))
 
         def _make_vid(dest: str, cam_pos) -> None:
-            W, H, fps_v = 280, 200, 20
+            W, H, fps_v = 280, 200, 30
             C = _np.array(cam_pos, dtype=_np.float64)
             fwd = -C / _np.linalg.norm(C)
             right = _np.cross(fwd, _np.array([0.0, 1.0, 0.0])); right /= _np.linalg.norm(right)
@@ -1272,7 +1272,7 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
             sched = [("lead_dark", 2), ("sync_1", 2), ("sync_gap", 1), ("sync_2", 1), ("ref_off", 1), ("ref_on", 1)]
             for b in range(bits):
                 sched += [(f"pos_{b}", 1), (f"neg_{b}", 1)]
-            sched.append(("tail_dark", 2))
+            sched.append(("tail_dark", 1))
             proc = _sp.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", str(fps_v), "-i", "pipe:0", "-c:v", "mpeg4", "-q:v", "2", dest], stdin=_sp.PIPE)
             for sname, cnt in sched:
                 img = amb.copy()
@@ -1287,16 +1287,21 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
                     for i in range(n_tot):
                         if not ((codes[i] >> b) & 1): img = _np.maximum(img, amb + patches[i])
                 raw_b = _np.clip(img * 255.0, 0, 255).astype(_np.uint8).tobytes()
-                for _ in range(cnt * 4):
+                for _ in range(cnt * 3):
                     proc.stdin.write(raw_b)
             proc.stdin.close()
             proc.wait()
+
+        # Verify faster default calibration session timing
+        rcal = admin.post("/api/spatial/calibration/start", json={"mode": "graycode"})
+        assert rcal.status_code == 200 and rcal.json()["calibration"]["slot_ms"] == 110 and rcal.json()["calibration"]["pause_between_ms"] == 800
+        assert admin.post("/api/spatial/calibration/stop").status_code == 200
 
         v1, v2 = os.path.join(tmp, "a1.mp4"), os.path.join(tmp, "a2.mp4")
         _make_vid(v1, [0.0, 0.2, 3.0])
         _make_vid(v2, [2.5, 0.3, 1.6])
         with open(v1, "rb") as f1, open(v2, "rb") as f2:
-            rmap = admin.post("/api/spatial/reconstruct-videos?slot_ms=200&fov_deg=68", files=[("files", ("a1.mp4", f1, "video/mp4")), ("files", ("a2.mp4", f2, "video/mp4"))])
+            rmap = admin.post("/api/spatial/reconstruct-videos?slot_ms=100&fov_deg=68", files=[("files", ("a1.mp4", f1, "video/mp4")), ("files", ("a2.mp4", f2, "video/mp4"))])
         assert rmap.status_code == 200, rmap.text
         smap = rmap.json()["spatial_map"]
         assert smap["source"] == "video_3d" and smap["mapped_leds"] >= 35 and smap["median_reproj_err_px"] < 1.0

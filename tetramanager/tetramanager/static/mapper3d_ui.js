@@ -111,16 +111,17 @@
 
   function bindMapperControls() {
     document.getElementById("btnMapperStartCalib")?.addEventListener("click", async () => {
-      const slot_ms = Math.max(120, Math.min(600, +document.getElementById("mapperSlotMs").value || 240));
+      const slot_ms = Math.max(60, Math.min(500, +document.getElementById("mapperSlotMs").value || 110));
+      const pause_between_ms = Math.max(200, Math.min(5000, +document.getElementById("mapperPauseMs")?.value || 800));
       const repeat = !!document.getElementById("mapperAutoRepeat")?.checked;
       try {
         const res = await api("/api/spatial/calibration/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: "graycode", slot_ms, repeat, pause_between_ms: 3000, brightness: 235 }),
+          body: JSON.stringify({ mode: "graycode", slot_ms, repeat, pause_between_ms, brightness: 235 }),
         });
         updateCalibUi(res.calibration);
-        toast(`Gray-code calibration live (${res.calibration.burst_sec}s per angle) — film with your phone!`);
+        toast(`Gray-code calibration live (${res.calibration.burst_sec}s/burst, repeats every ${res.calibration.cycle_sec}s)`);
         clearInterval(calibPollTimer);
         calibPollTimer = setInterval(async () => {
           if (!mapActive) return;
@@ -129,7 +130,7 @@
             updateCalibUi(r.calibration);
             if (!r.calibration?.active) clearInterval(calibPollTimer);
           }
-        }, 1200);
+        }, 600);
       } catch (err) {
         toast("Calibration start failed: " + err.message);
       }
@@ -161,7 +162,7 @@
 
     document.getElementById("btnMapperReconstruct")?.addEventListener("click", async () => {
       if (!selectedFiles.length) return;
-      const slot_ms = Math.max(120, Math.min(600, +document.getElementById("mapperSlotMs").value || 240));
+      const slot_ms = Math.max(60, Math.min(500, +document.getElementById("mapperSlotMs").value || 110));
       const fov_deg = Math.max(35, Math.min(115, +document.getElementById("mapperFovDeg").value || 68));
       const btn = document.getElementById("btnMapperReconstruct");
       const wrap = document.getElementById("mapperProgressWrap");

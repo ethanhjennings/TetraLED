@@ -314,9 +314,9 @@ class BakeSequenceRequest(BaseModel):
 
 class CalibrationStartRequest(BaseModel):
     mode: str = "graycode"  # "graycode" | "ping"
-    slot_ms: int = 240
+    slot_ms: int = 110
     repeat: bool = True
-    pause_between_ms: int = 2800
+    pause_between_ms: int = 800
     brightness: int = 235
     ping_led_idx: int = -1
     ping_duration_sec: float = 6.0
@@ -2498,7 +2498,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.post("/api/spatial/reconstruct-videos")
     async def reconstruct_spatial_from_videos(
         files: List[UploadFile] = File(...),
-        slot_ms: int = Query(default=240, ge=100, le=800),
+        slot_ms: int = Query(default=110, ge=60, le=600),
         fov_deg: float = Query(default=68.0, ge=30.0, le=120.0),
     ):
         """Accept 1 continuous walk-around video OR 2-6 multi-angle phone videos -> 3D LED Map."""

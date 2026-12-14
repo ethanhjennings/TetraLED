@@ -2125,9 +2125,9 @@ class ShowEngine:
                     self._calib_driver = None
             self._stop.wait(timeout=0.02)
             return
-        target_us = master_clock_us() + 70_000
+        target_us = master_clock_us() + 45_000
         self._send_fseq_frame(raw_frame, target_us)
-        self._stop.wait(timeout=0.025)
+        self._stop.wait(timeout=0.010)
 
     def _run_sequencer_session(self, cmd_seq: int) -> None:
         """Direct real-time high-FPS playback of the active Sequencer project on the Pi."""
