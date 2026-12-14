@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 # DDP channels per pixel expected by TetraNode for each strip protocol
@@ -26,6 +26,80 @@ STRIP_TYPE_LABELS = {
 }
 
 
+class WarmWhiteConfig(BaseModel):
+    brightness: int = Field(default=180, ge=0, le=255)
+    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
+    shimmer_amount: float = Field(default=0.22, ge=0.0, le=0.8)  # Light shimmer depth
+    shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)
+    fps: int = Field(default=40, ge=10, le=200)
+
+
+class ShimmerConfig(BaseModel):
+    """Expressive Shimmer mode ranging from subtle candlelight to extreme crystalline chaos."""
+    palette: str = Field(default="warm_gold")  # warm_gold | cool_ice | prism_rainbow | aurora | sunset_fire | custom
+    base_color: List[int] = Field(default_factory=lambda: [255, 185, 110])
+    intensity: float = Field(default=0.45, ge=0.05, le=1.0)       # Contrast / modulation depth (0.05 subtle -> 1.0 full black-to-peak)
+    speed: float = Field(default=1.2, ge=0.1, le=12.0)            # Shimmer & wave speed (0.1x dreamy -> 12x frantic)
+    sparkle_density: float = Field(default=0.30, ge=0.0, le=1.0)  # Pinpoint diamond twinkle bursts
+    sharpness: float = Field(default=2.0, ge=0.5, le=10.0)        # Curve exponent (0.5 silky glow -> 10 razor pinpoint glints)
+    color_spread: float = Field(default=0.35, ge=0.0, le=1.0)     # Per-pixel color & iridescence variation
+    wave_flow: float = Field(default=0.30, ge=0.0, le=1.0)        # Blend of traveling room waves vs independent pixel twinkles
+    strobe_burst: float = Field(default=0.0, ge=0.0, le=1.0)      # Extreme chaos: random surge pops & hyper-flicker clusters
+
+
+class EffectOverride(BaseModel):
+    """Per-light or per-group idle effect configuration.
+
+    mode == "global" inherits from the parent group (if any) or the global room mode bar.
+    """
+    mode: str = Field(default="global")
+    solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
+    warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
+    shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+
+
+class LightGroup(BaseModel):
+    """User-defined group of LED strips, zones, and/or Philips Hue bulbs."""
+    id: str = Field(default="")
+    name: str = Field(default="Group")
+    # Canonical member IDs:
+    # - "strip:<ctrl_id>:<strip_idx>"
+    # - "zone:<ctrl_id>:<strip_idx>:<zone_idx>"
+    # - "hue:<channel_id>"
+    members: List[str] = Field(default_factory=list)
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    effect: Optional[EffectOverride] = None
+
+
+class SceneLightState(BaseModel):
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    effect: Optional[EffectOverride] = None
+
+
+class SceneGroupState(BaseModel):
+    power: bool = True
+    brightness: int = Field(default=255, ge=0, le=255)
+    effect: Optional[EffectOverride] = None
+
+
+class SceneItem(BaseModel):
+    """Saved room-wide lighting snapshot (global mode + per-light & per-group states/effects)."""
+    id: str = Field(default="")
+    name: str = Field(default="Scene")
+    accent_color: str = Field(default="#f5b95b")
+    global_brightness: Optional[int] = Field(default=None, ge=0, le=255)
+    idle_mode: str = Field(default="warm_white_shimmer")
+    solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
+    warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
+    shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    lights: Dict[str, SceneLightState] = Field(default_factory=dict)
+    groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
+
+
 class StripZone(BaseModel):
     """Logical strip / pixel-range segment within a GPIO output (start inclusive, stop exclusive)."""
     name: str = Field(default="Strip")
@@ -34,6 +108,7 @@ class StripZone(BaseModel):
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
     reversed: bool = False
+    effect: Optional[EffectOverride] = None
 
 
 class StripConfig(BaseModel):
@@ -54,6 +129,7 @@ class StripConfig(BaseModel):
     # Optional logical strips within this GPIO output (0-based relative to this output).
     # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
     zones: List[StripZone] = Field(default_factory=list)
+    effect: Optional[EffectOverride] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -219,14 +295,6 @@ class ControllerTelemetry(BaseModel):
     last_frame_ts: int = 0
 
 
-class WarmWhiteConfig(BaseModel):
-    brightness: int = Field(default=180, ge=0, le=255)
-    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
-    shimmer_amount: float = Field(default=0.22, ge=0.0, le=0.8)  # Light shimmer depth
-    shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)
-    fps: int = Field(default=40, ge=10, le=200)
-
-
 class ShowItem(BaseModel):
     id: str
     name: str
@@ -244,6 +312,7 @@ class HueChannelConfig(BaseModel):
     brightness: int = Field(default=255, ge=0, le=255)
     # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel)
     fseq_start_channel: int = Field(default=0, ge=0)
+    effect: Optional[EffectOverride] = None
 
 
 class HueConfig(BaseModel):
@@ -274,19 +343,6 @@ class HueConfig(BaseModel):
         return 5 if self.fseq_mode == "native" else 3
 
 
-class ShimmerConfig(BaseModel):
-    """Expressive Shimmer mode ranging from subtle candlelight to extreme crystalline chaos."""
-    palette: str = Field(default="warm_gold")  # warm_gold | cool_ice | prism_rainbow | aurora | sunset_fire | custom
-    base_color: List[int] = Field(default_factory=lambda: [255, 185, 110])
-    intensity: float = Field(default=0.45, ge=0.05, le=1.0)       # Contrast / modulation depth (0.05 subtle -> 1.0 full black-to-peak)
-    speed: float = Field(default=1.2, ge=0.1, le=12.0)            # Shimmer & wave speed (0.1x dreamy -> 12x frantic)
-    sparkle_density: float = Field(default=0.30, ge=0.0, le=1.0)  # Pinpoint diamond twinkle bursts
-    sharpness: float = Field(default=2.0, ge=0.5, le=10.0)        # Curve exponent (0.5 silky glow -> 10 razor pinpoint glints)
-    color_spread: float = Field(default=0.35, ge=0.0, le=1.0)     # Per-pixel color & iridescence variation
-    wave_flow: float = Field(default=0.30, ge=0.0, le=1.0)        # Blend of traveling room waves vs independent pixel twinkles
-    strobe_burst: float = Field(default=0.0, ge=0.0, le=1.0)      # Extreme chaos: random surge pops & hyper-flicker clusters
-
-
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -303,5 +359,7 @@ class AppConfig(BaseModel):
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
     controllers: List[ControllerConfig] = Field(default_factory=list)
+    groups: List[LightGroup] = Field(default_factory=list)
+    scenes: List[SceneItem] = Field(default_factory=list)
     hue: HueConfig = Field(default_factory=HueConfig)
     shows: List[ShowItem] = Field(default_factory=list)

@@ -32,12 +32,49 @@ let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
 let activeShowId = "";
+let activeSceneId = "";
 let activeShowAvMs = 0;
 let tvAudioDelayMs = 0;
 let npAvDragging = false;
 let npTvAvDragging = false;
 const showAvTimers = {};
 const briTimers = {};
+const groupBriTimers = {};
+let effModalTarget = null;
+let effModalDraft = null;
+let effModalTimer = null;
+
+const EFFECT_MODE_LABELS = {
+  global: "Global",
+  warm_white_shimmer: "Warm White",
+  shimmer: "Shimmer",
+  chase_strobe: "Chase + Strobe",
+  fast_chase: "Fast Chase",
+  sync_strobe: "Sync Strobe",
+  solid: "Solid",
+  rainbow: "Rainbow",
+  off: "Off",
+};
+
+const SHIMMER_PALETTE_LABELS = {
+  warm_gold: "Warm Gold",
+  cool_ice: "Cool Ice",
+  prism_rainbow: "Prism",
+  aurora: "Aurora",
+  sunset_fire: "Sunset",
+  custom: "Custom",
+};
+
+const SCENE_SWATCHES = [
+  "#f5b95b",
+  "#38e4ff",
+  "#ff5c8a",
+  "#3ddc84",
+  "#9b6bff",
+  "#ff7a3d",
+  "#68a0ff",
+  "#ffffff",
+];
 
 function fmtSignedMs(ms) {
   const n = Math.round(Number(ms) || 0);
@@ -132,6 +169,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
 async function loadConfig() {
   appConfig = await api("/api/config");
   syncControlsFromConfig();
+  renderHomeScenes();
+  renderHomeGroups();
+  renderHomeStrips();
+  updateOverridesBar();
   renderShows();
 }
 
@@ -331,8 +372,12 @@ document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
 
 document.getElementById("btnAllOff").addEventListener("click", async () => {
   await api("/api/playback/stop", { method: "POST" });
+  await api("/api/effects/reset-overrides", { method: "POST" });
   updateIdleModeUi("off");
   scheduleSettingsPatch({ idle_mode: "off" });
+  activeSceneId = "";
+  await Promise.all([loadControllers(), loadHueStatus()]);
+  renderHomeScenes();
   toast("All lights off");
 });
 
@@ -421,6 +466,10 @@ async function pollStatus() {
     } else {
       activeShowId = "";
       npCard.classList.add("hidden");
+      if (st.active_scene_id !== undefined && st.active_scene_id !== activeSceneId) {
+        activeSceneId = st.active_scene_id || "";
+        renderHomeScenes();
+      }
       const modeNames = {
         warm_white_shimmer: "Warm White",
         shimmer: "Shimmer",
@@ -431,7 +480,8 @@ async function pollStatus() {
         rainbow: "Rainbow",
         off: "Off",
       };
-      badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode} · ${st.fps} Hz`;
+      const ovSuffix = st.custom_effects_count > 0 ? ` · ${st.custom_effects_count} custom` : "";
+      badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix} · ${st.fps} Hz`;
     }
 
     document.getElementById("statsInline").textContent =
@@ -582,9 +632,839 @@ if (npTvAvEl) {
 async function loadControllers() {
   const data = await api("/api/controllers");
   controllersCache = data.controllers || [];
+  renderHomeGroups();
   renderHomeStrips();
+  updateOverridesBar();
   renderNodesTree();
 }
+
+function rgbToHex(rgb, fallback = "#ffbe64") {
+  if (!Array.isArray(rgb) || rgb.length < 3) return fallback;
+  return (
+    "#" +
+    rgb
+      .slice(0, 3)
+      .map((v) => Math.max(0, Math.min(255, Math.round(Number(v) || 0))).toString(16).padStart(2, "0"))
+      .join("")
+  );
+}
+
+function hexToRgb(hex) {
+  const h = String(hex || "#ffbe64").replace("#", "");
+  if (h.length !== 6) return [255, 190, 100];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+function hasCustomEffect(eff) {
+  return !!(eff && eff.mode && eff.mode !== "global");
+}
+
+function describeEffect(eff) {
+  if (!hasCustomEffect(eff)) return "Global";
+  const base = EFFECT_MODE_LABELS[eff.mode] || eff.mode;
+  if (eff.mode === "shimmer" && eff.shimmer && eff.shimmer.palette) {
+    const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
+    return `${base} · ${pal}`;
+  }
+  return base;
+}
+
+function effectDotStyle(eff) {
+  if (!hasCustomEffect(eff)) return "background:var(--muted);";
+  switch (eff.mode) {
+    case "solid":
+      return `background:${rgbToHex(eff.solid_color)};`;
+    case "rainbow":
+      return "background:conic-gradient(#ff2e4c,#ffaa00,#3ddc84,#38e4ff,#9b6bff,#ff2e4c);";
+    case "shimmer": {
+      const pal = eff.shimmer?.palette || "warm_gold";
+      if (pal === "prism_rainbow") return "background:conic-gradient(#ff2e4c,#ffaa00,#3ddc84,#38e4ff,#9b6bff,#ff2e4c);";
+      if (pal === "cool_ice") return "background:#58dcff;";
+      if (pal === "aurora") return "background:linear-gradient(135deg,#00f57a,#7d3cff);";
+      if (pal === "sunset_fire") return "background:linear-gradient(135deg,#ff3b1f,#ffbe2e);";
+      if (pal === "custom") return `background:${rgbToHex(eff.shimmer?.base_color)};`;
+      return "background:#f5b95b;";
+    }
+    case "warm_white_shimmer":
+      return "background:#ffd89b;";
+    case "off":
+      return "background:#495264;";
+    default:
+      return "background:var(--accent);";
+  }
+}
+
+function getAllHomeLights() {
+  const lights = [];
+  for (const item of controllersCache) {
+    const c = item.config;
+    const online = !!(item.telemetry && item.telemetry.online);
+    const nodeLabel = cleanNodeDisplayName(c.name);
+    const stripTotalOnNode = countLogicalStrips(c);
+
+    (c.strips || []).forEach((s, sIdx) => {
+      if (!s.enabled || !s.count) return;
+      const zones = s.zones || [];
+      if (zones.length === 0) {
+        const isSingle = stripTotalOnNode === 1;
+        const label = s.name || (isSingle ? nodeLabel : `${nodeLabel} · GPIO ${s.pin}`);
+        const parentHint = !isSingle && s.name ? nodeLabel : "";
+        lights.push({
+          id: `strip:${c.id}:${sIdx}`,
+          kind: "strip",
+          name: label,
+          parent: parentHint || nodeLabel,
+          parentHint,
+          online,
+          isSingle,
+          power: c.enabled && s.power !== false,
+          brightness: s.brightness ?? 255,
+          effect: s.effect || null,
+          ctrlId: c.id,
+          stripIdx: sIdx,
+          zoneIdx: -1,
+        });
+      } else {
+        zones.forEach((z, zIdx) => {
+          const isSingle = stripTotalOnNode === 1;
+          lights.push({
+            id: `zone:${c.id}:${sIdx}:${zIdx}`,
+            kind: "zone",
+            name: z.name || `Strip ${zIdx + 1}`,
+            parent: nodeLabel,
+            parentHint: nodeLabel,
+            online,
+            isSingle,
+            power: c.enabled && s.power !== false && z.power !== false,
+            brightness: z.brightness ?? 255,
+            effect: z.effect || null,
+            ctrlId: c.id,
+            stripIdx: sIdx,
+            zoneIdx: zIdx,
+          });
+        });
+      }
+    });
+  }
+
+  if (hueState && hueState.config && hueState.config.enabled && (hueState.config.channels || []).length) {
+    const hueOnline = !!(hueState.status && hueState.status.connected);
+    const areaLabel = hueState.config.area_name || "Hue";
+    for (const ch of hueState.config.channels) {
+      lights.push({
+        id: `hue:${ch.channel_id}`,
+        kind: "hue",
+        name: ch.name,
+        parent: `Hue · ${areaLabel}`,
+        parentHint: `Hue · ${areaLabel}`,
+        online: hueOnline,
+        isSingle: false,
+        power: ch.power !== false,
+        brightness: ch.brightness ?? 255,
+        effect: ch.effect || null,
+        channelId: ch.channel_id,
+      });
+    }
+  }
+  return lights;
+}
+
+function findGroupOverrideForLight(targetId) {
+  const groups = (appConfig && appConfig.groups) || [];
+  let match = null;
+  for (const g of groups) {
+    if (hasCustomEffect(g.effect) && (g.members || []).includes(targetId)) {
+      match = g;
+    }
+  }
+  return match;
+}
+
+function updateOverridesBar() {
+  const bar = document.getElementById("customOverridesBar");
+  const txt = document.getElementById("customOverridesText");
+  if (!bar || !txt) return;
+  let count = 0;
+  for (const l of getAllHomeLights()) {
+    if (hasCustomEffect(l.effect)) count++;
+  }
+  for (const g of (appConfig && appConfig.groups) || []) {
+    if (hasCustomEffect(g.effect)) count++;
+  }
+  bar.classList.toggle("hidden", count === 0);
+  txt.textContent = count === 1 ? "1 custom effect" : `${count} custom effects`;
+}
+
+document.getElementById("btnResetOverrides")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/effects/reset-overrides", { method: "POST" });
+    if (res.config) appConfig = res.config;
+    activeSceneId = "";
+    await Promise.all([loadControllers(), loadHueStatus()]);
+    renderHomeScenes();
+    toast("All lights & groups reset to Global mode");
+  } catch (e) {
+    toast("Reset failed: " + e.message);
+  }
+});
+
+// ---------------- HOME TAB: SCENES BAR ----------------
+function renderHomeScenes() {
+  const wrap = document.getElementById("homeScenesList");
+  if (!wrap) return;
+  const scenes = (appConfig && appConfig.scenes) || [];
+  if (!scenes.length) {
+    wrap.innerHTML = `<div class="muted">No saved scenes yet — dial in your lights, groups &amp; effects and click <strong>+ Save Scene</strong>.</div>`;
+    return;
+  }
+
+  wrap.innerHTML = scenes
+    .map((sc) => {
+      const isActive = activeSceneId && activeSceneId === sc.id;
+      const customCount =
+        Object.values(sc.lights || {}).filter((x) => hasCustomEffect(x?.effect)).length +
+        Object.values(sc.groups || {}).filter((x) => hasCustomEffect(x?.effect)).length;
+      const modeLbl = EFFECT_MODE_LABELS[sc.idle_mode] || sc.idle_mode || "Ambient";
+      const sub = customCount > 0 ? `${modeLbl} · ${customCount} custom` : modeLbl;
+      const col = esc(sc.accent_color || "#f5b95b");
+      return `
+        <div class="scene-chip ${isActive ? "active" : ""}" style="--scene-accent:${col};" onclick="activateScene('${esc(sc.id)}')">
+          <span class="scene-dot"></span>
+          <div class="scene-chip-text">
+            <span class="scene-chip-name">${esc(sc.name)}</span>
+            <span class="scene-chip-sub">${esc(sub)}</span>
+          </div>
+          <button type="button" class="scene-edit-btn" title="Edit or update scene" onclick="event.stopPropagation(); openSceneModal('${esc(sc.id)}')">&#9998;</button>
+        </div>`;
+    })
+    .join("");
+}
+
+function renderSceneSwatches(selectedColor) {
+  const wrap = document.getElementById("sceneSwatches");
+  if (!wrap) return;
+  const sel = (selectedColor || "#f5b95b").toLowerCase();
+  wrap.innerHTML = SCENE_SWATCHES.map(
+    (c) =>
+      `<button type="button" class="color-swatch-btn ${c.toLowerCase() === sel ? "active" : ""}" style="background:${c};" onclick="pickSceneSwatch('${c}')"></button>`
+  ).join("");
+}
+
+window.pickSceneSwatch = function (color) {
+  document.getElementById("sceneColorPicker").value = color;
+  renderSceneSwatches(color);
+};
+
+document.getElementById("sceneColorPicker")?.addEventListener("input", (e) => {
+  renderSceneSwatches(e.target.value);
+});
+
+document.getElementById("btnSaveScene")?.addEventListener("click", () => openSceneModal(null));
+
+window.openSceneModal = function (sceneId) {
+  const existing = sceneId ? ((appConfig && appConfig.scenes) || []).find((s) => s.id === sceneId) : null;
+  document.getElementById("sceneModalTitle").textContent = existing ? `Edit Scene` : "Save Current Room as Scene";
+  document.getElementById("sceneId").value = existing ? existing.id : "";
+  document.getElementById("sceneName").value = existing ? existing.name : "";
+  const col = existing ? existing.accent_color || "#f5b95b" : "#f5b95b";
+  document.getElementById("sceneColorPicker").value = col;
+  renderSceneSwatches(col);
+  document.getElementById("sceneIncludeBri").checked = existing ? existing.global_brightness !== null : true;
+  document.getElementById("sceneIncludeBriRow").classList.toggle("hidden", !!existing);
+  document.getElementById("sceneRecaptureWrap").classList.toggle("hidden", !existing);
+  document.getElementById("sceneHint").classList.toggle("hidden", !!existing);
+  document.getElementById("btnDeleteScene").classList.toggle("hidden", !existing);
+  document.getElementById("btnSubmitScene").textContent = existing ? "Save Changes" : "Save Scene";
+  document.getElementById("sceneModal").classList.remove("hidden");
+  setTimeout(() => document.getElementById("sceneName").focus(), 30);
+};
+
+document.getElementById("sceneForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = document.getElementById("sceneId").value.trim();
+  const name = document.getElementById("sceneName").value.trim();
+  const accent_color = document.getElementById("sceneColorPicker").value || "#f5b95b";
+  const include_global_brightness = document.getElementById("sceneIncludeBri").checked;
+  if (!name) return;
+
+  try {
+    if (id) {
+      await api(`/api/scenes/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, accent_color }),
+      });
+      toast(`Updated scene "${name}"`);
+    } else {
+      const res = await api("/api/scenes/capture", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, accent_color, include_global_brightness }),
+      });
+      activeSceneId = res.scene?.id || "";
+      toast(`Saved scene "${name}"`);
+    }
+    closeModal("sceneModal");
+    await loadConfig();
+  } catch (err) {
+    toast("Save scene failed: " + err.message);
+  }
+});
+
+document.getElementById("btnRecaptureScene")?.addEventListener("click", async () => {
+  const id = document.getElementById("sceneId").value.trim();
+  const name = document.getElementById("sceneName").value.trim();
+  const accent_color = document.getElementById("sceneColorPicker").value || "#f5b95b";
+  if (!id || !name) return;
+  try {
+    await api("/api/scenes/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, name, accent_color, include_global_brightness: true }),
+    });
+    activeSceneId = id;
+    closeModal("sceneModal");
+    await loadConfig();
+    toast(`Re-captured current lights into "${name}"`);
+  } catch (err) {
+    toast("Capture failed: " + err.message);
+  }
+});
+
+document.getElementById("btnDeleteScene")?.addEventListener("click", async () => {
+  const id = document.getElementById("sceneId").value.trim();
+  if (!id) return;
+  try {
+    await api(`/api/scenes/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (activeSceneId === id) activeSceneId = "";
+    closeModal("sceneModal");
+    await loadConfig();
+    toast("Scene deleted");
+  } catch (err) {
+    toast("Delete failed: " + err.message);
+  }
+});
+
+window.activateScene = async function (sceneId) {
+  try {
+    const res = await api(`/api/scenes/${encodeURIComponent(sceneId)}/activate`, { method: "POST" });
+    if (res.config) appConfig = res.config;
+    activeSceneId = sceneId;
+    syncControlsFromConfig();
+    renderHomeScenes();
+    await Promise.all([loadControllers(), loadHueStatus()]);
+    const sc = (appConfig.scenes || []).find((s) => s.id === sceneId);
+    toast(`Scene "${sc ? sc.name : sceneId}" active`);
+    pollStatus();
+  } catch (err) {
+    toast("Activate scene failed: " + err.message);
+  }
+};
+
+// ---------------- HOME TAB: LIGHT GROUPS & POPUP GROUP EDITOR ----------------
+function renderHomeGroups() {
+  const grid = document.getElementById("homeGroupsGrid");
+  if (!grid) return;
+  const groups = (appConfig && appConfig.groups) || [];
+  if (!groups.length) {
+    grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group strips and Hue bulbs together.</div>`;
+    return;
+  }
+
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  grid.innerHTML = groups
+    .map((g) => {
+      const members = (g.members || []).map((id) => lightMap.get(id)).filter(Boolean);
+      const anyOn = members.length ? members.some((m) => m.power) : g.power !== false;
+      const bri = g.brightness ?? 255;
+      const previewNames = members.slice(0, 3).map((m) => m.name).join(", ");
+      const extra = members.length > 3 ? ` +${members.length - 3}` : "";
+      const subTxt = members.length ? `${previewNames}${extra}` : "No lights selected";
+      const customEff = hasCustomEffect(g.effect);
+      const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
+      const dotSt = effectDotStyle(g.effect);
+      return `
+        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"}">
+          <div class="strip-tile-head">
+            <div style="min-width:0;">
+              <div class="strip-tile-name">
+                <span class="group-badge">${members.length}</span>
+                <span class="txt">${esc(g.name)}</span>
+              </div>
+              <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
+            </div>
+            <label class="power-switch">
+              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
+              <span class="power-slider"></span>
+            </label>
+          </div>
+          <div class="strip-tile-bri">
+            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value)" />
+            <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
+          </div>
+          <div class="tile-effect-row">
+            <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
+              <span class="effect-dot" style="${dotSt}"></span>
+              <span class="eff-label">${esc(effLabel)}</span>
+            </button>
+            ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
+            <button type="button" class="btn btn-sm" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+document.getElementById("btnNewGroup")?.addEventListener("click", () => openGroupEditor(null));
+
+let groupDraftMembers = new Set();
+
+function renderGroupMembersPicker() {
+  const wrap = document.getElementById("groupMembersPicker");
+  const countEl = document.getElementById("groupSelCount");
+  if (!wrap) return;
+  const lights = getAllHomeLights();
+  const strips = lights.filter((l) => l.kind !== "hue");
+  const hues = lights.filter((l) => l.kind === "hue");
+  if (countEl) countEl.textContent = String(groupDraftMembers.size);
+
+  const renderSection = (title, items) => {
+    if (!items.length) return "";
+    return `
+      <div>
+        <div class="member-cat-title">${esc(title)}</div>
+        <div class="member-grid">
+          ${items
+            .map((l) => {
+              const sel = groupDraftMembers.has(l.id);
+              return `
+                <label class="member-check-card ${sel ? "selected" : ""}">
+                  <input type="checkbox" ${sel ? "checked" : ""} onchange="toggleGroupMember('${esc(l.id)}', this.checked)" />
+                  <span class="member-check-meta">
+                    <span class="member-check-name">${esc(l.name)}</span>
+                    <span class="member-check-sub">${esc(l.parent)}</span>
+                  </span>
+                </label>`;
+            })
+            .join("")}
+        </div>
+      </div>`;
+  };
+
+  wrap.innerHTML =
+    renderSection("LED Strips & Zones", strips) + renderSection("Philips Hue Bulbs", hues) ||
+    `<div class="muted">No lights configured yet.</div>`;
+}
+
+window.toggleGroupMember = function (id, checked) {
+  if (checked) groupDraftMembers.add(id);
+  else groupDraftMembers.delete(id);
+  renderGroupMembersPicker();
+};
+
+window.groupSelectHelper = function (mode) {
+  const lights = getAllHomeLights();
+  if (mode === "none") {
+    groupDraftMembers.clear();
+  } else if (mode === "all") {
+    groupDraftMembers = new Set(lights.map((l) => l.id));
+  } else if (mode === "strips") {
+    for (const l of lights) {
+      if (l.kind !== "hue") groupDraftMembers.add(l.id);
+    }
+  } else if (mode === "hue") {
+    for (const l of lights) {
+      if (l.kind === "hue") groupDraftMembers.add(l.id);
+    }
+  }
+  renderGroupMembersPicker();
+};
+
+window.openGroupEditor = function (groupId) {
+  const existing = groupId ? ((appConfig && appConfig.groups) || []).find((g) => g.id === groupId) : null;
+  document.getElementById("groupModalTitle").textContent = existing ? `Edit Group · ${existing.name}` : "New Light Group";
+  document.getElementById("groupId").value = existing ? existing.id : "";
+  document.getElementById("groupName").value = existing ? existing.name : "";
+  groupDraftMembers = new Set(existing ? existing.members || [] : []);
+  document.getElementById("btnDeleteGroup").classList.toggle("hidden", !existing);
+  renderGroupMembersPicker();
+  document.getElementById("groupModal").classList.remove("hidden");
+  setTimeout(() => document.getElementById("groupName").focus(), 30);
+};
+
+document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = document.getElementById("groupId").value.trim();
+  const name = document.getElementById("groupName").value.trim();
+  if (!name) return;
+  const existing = id ? ((appConfig && appConfig.groups) || []).find((g) => g.id === id) : null;
+  const payload = {
+    id,
+    name,
+    members: Array.from(groupDraftMembers),
+    power: existing ? existing.power : true,
+    brightness: existing ? existing.brightness : 255,
+    effect: existing ? existing.effect || null : null,
+  };
+  try {
+    await api("/api/groups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    closeModal("groupModal");
+    await loadConfig();
+    toast(existing ? `Saved group "${name}"` : `Created group "${name}"`);
+  } catch (err) {
+    toast("Save group failed: " + err.message);
+  }
+});
+
+document.getElementById("btnDeleteGroup")?.addEventListener("click", async () => {
+  const id = document.getElementById("groupId").value.trim();
+  if (!id) return;
+  try {
+    await api(`/api/groups/${encodeURIComponent(id)}`, { method: "DELETE" });
+    closeModal("groupModal");
+    await loadConfig();
+    toast("Group deleted");
+  } catch (err) {
+    toast("Delete group failed: " + err.message);
+  }
+});
+
+window.homeToggleGroup = async function (groupId, power) {
+  try {
+    await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ power }),
+    });
+    activeSceneId = "";
+    await Promise.all([loadConfig(), loadControllers(), loadHueStatus()]);
+  } catch (err) {
+    toast("Group toggle failed: " + err.message);
+  }
+};
+
+window.homeBriGroup = function (groupId, brightness) {
+  const lbl = document.getElementById(`gbri-${groupId}`);
+  if (lbl) lbl.textContent = pct(brightness);
+  clearTimeout(groupBriTimers[groupId]);
+  groupBriTimers[groupId] = setTimeout(async () => {
+    try {
+      await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brightness }),
+      });
+      const g = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+      if (g) g.brightness = brightness;
+      await Promise.all([loadControllers(), loadHueStatus()]);
+    } catch (err) {
+      toast("Group brightness failed: " + err.message);
+    }
+  }, 75);
+};
+
+window.clearGroupEffect = async function (groupId) {
+  try {
+    await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_effect: true }),
+    });
+    activeSceneId = "";
+    await loadConfig();
+    toast("Group reset to Global mode");
+  } catch (err) {
+    toast("Clear group effect failed: " + err.message);
+  }
+};
+
+window.clearLightEffect = async function (kind, ctrlId, stripIdx, zoneIdx, channelId) {
+  try {
+    let url = "";
+    if (kind === "hue") {
+      url = `/api/hue/channels/${channelId}`;
+    } else if (kind === "zone") {
+      url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
+    } else {
+      url = `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+    }
+    await api(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_effect: true }),
+    });
+    activeSceneId = "";
+    if (kind === "hue") await loadHueStatus();
+    else await loadControllers();
+    renderHomeScenes();
+    toast("Light reset to inherit effect");
+  } catch (err) {
+    toast("Clear effect failed: " + err.message);
+  }
+};
+
+// ---------------- POPUP PER-LIGHT / GROUP EFFECT EDITOR ----------------
+function buildDefaultEffectFromGlobal(mode = "global") {
+  const g = appConfig || {};
+  return {
+    mode,
+    solid_color: [...(g.solid_color || [255, 190, 100])],
+    test_speed: Number(g.test_speed ?? 1.0),
+    warm_white: {
+      brightness: g.warm_white?.brightness ?? 255,
+      warmth: g.warm_white?.warmth ?? 0.55,
+      shimmer_amount: g.warm_white?.shimmer_amount ?? 0.22,
+      shimmer_speed: g.warm_white?.shimmer_speed ?? 0.85,
+      fps: g.warm_white?.fps ?? 40,
+    },
+    shimmer: {
+      palette: g.shimmer?.palette || "warm_gold",
+      base_color: [...(g.shimmer?.base_color || [255, 185, 110])],
+      intensity: Number(g.shimmer?.intensity ?? 0.45),
+      speed: Number(g.shimmer?.speed ?? 1.2),
+      sparkle_density: Number(g.shimmer?.sparkle_density ?? 0.3),
+      sharpness: Number(g.shimmer?.sharpness ?? 2.0),
+      color_spread: Number(g.shimmer?.color_spread ?? 0.35),
+      wave_flow: Number(g.shimmer?.wave_flow ?? 0.3),
+      strobe_burst: Number(g.shimmer?.strobe_burst ?? 0.0),
+    },
+  };
+}
+
+function mergeEffectDraft(existing) {
+  const base = buildDefaultEffectFromGlobal("global");
+  if (!existing) return base;
+  return {
+    mode: existing.mode || "global",
+    solid_color: [...(existing.solid_color || base.solid_color)],
+    test_speed: Number(existing.test_speed ?? base.test_speed),
+    warm_white: { ...base.warm_white, ...(existing.warm_white || {}) },
+    shimmer: {
+      ...base.shimmer,
+      ...(existing.shimmer || {}),
+      base_color: [...(existing.shimmer?.base_color || base.shimmer.base_color)],
+    },
+  };
+}
+
+function syncEffectModalUi() {
+  if (!effModalDraft || !effModalTarget) return;
+  const d = effModalDraft;
+  const mode = d.mode || "global";
+
+  document.querySelectorAll("#effModePills .pill").forEach((p) => {
+    p.classList.toggle("active", p.dataset.mode === mode);
+  });
+
+  document.getElementById("effGlobalNote").classList.toggle("hidden", mode !== "global");
+  document.getElementById("effWarmWhiteControls").classList.toggle("hidden", mode !== "warm_white_shimmer");
+  document.getElementById("effShimmerControls").classList.toggle("hidden", mode !== "shimmer");
+  document.getElementById("effTestControls").classList.toggle(
+    "hidden",
+    !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
+  );
+  document.getElementById("effSolidControls").classList.toggle("hidden", mode !== "solid");
+
+  // Warm White
+  const ww = d.warm_white;
+  document.getElementById("effWwWarmthSlider").value = Math.round(ww.warmth * 100);
+  document.getElementById("effWwWarmthVal").textContent = Math.round(ww.warmth * 100) + "%";
+  document.getElementById("effWwShimmerSlider").value = Math.round(ww.shimmer_amount * 100);
+  document.getElementById("effWwShimmerVal").textContent = Math.round(ww.shimmer_amount * 100) + "%";
+  document.getElementById("effWwSpeedSlider").value = Math.round(ww.shimmer_speed * 100);
+  document.getElementById("effWwSpeedVal").textContent = Number(ww.shimmer_speed).toFixed(2) + "x";
+  document.getElementById("effWwBriSlider").value = ww.brightness;
+  document.getElementById("effWwBriVal").textContent = ww.brightness;
+
+  // Shimmer
+  const sm = d.shimmer;
+  document.getElementById("effSmPaletteSelect").value = sm.palette || "warm_gold";
+  document.getElementById("effSmCustomColorWrap").classList.toggle("hidden", sm.palette !== "custom");
+  document.getElementById("effSmColorPicker").value = rgbToHex(sm.base_color, "#ffb96e");
+  document.getElementById("effSmIntSlider").value = Math.round(sm.intensity * 100);
+  document.getElementById("effSmIntVal").textContent = Math.round(sm.intensity * 100) + "%";
+  document.getElementById("effSmSpdSlider").value = Math.round(sm.speed * 100);
+  document.getElementById("effSmSpdVal").textContent = Number(sm.speed).toFixed(2) + "x";
+  document.getElementById("effSmSpkSlider").value = Math.round(sm.sparkle_density * 100);
+  document.getElementById("effSmSpkVal").textContent = Math.round(sm.sparkle_density * 100) + "%";
+  document.getElementById("effSmShpSlider").value = Math.round(sm.sharpness * 10);
+  document.getElementById("effSmShpVal").textContent = Number(sm.sharpness).toFixed(1);
+  document.getElementById("effSmSprSlider").value = Math.round(sm.color_spread * 100);
+  document.getElementById("effSmSprVal").textContent = Math.round(sm.color_spread * 100) + "%";
+  document.getElementById("effSmFlwSlider").value = Math.round(sm.wave_flow * 100);
+  document.getElementById("effSmFlwVal").textContent = Math.round(sm.wave_flow * 100) + "%";
+  document.getElementById("effSmBstSlider").value = Math.round(sm.strobe_burst * 100);
+  document.getElementById("effSmBstVal").textContent = Math.round(sm.strobe_burst * 100) + "%";
+
+  // Test Speed & Solid Color
+  document.getElementById("effTestSpeedSlider").value = Math.round(d.test_speed * 100);
+  document.getElementById("effTestSpeedVal").textContent = Number(d.test_speed).toFixed(2) + "x";
+  document.getElementById("effSolidColorPicker").value = rgbToHex(d.solid_color, "#ffbe64");
+}
+
+function pushEffectModalLive(immediate = false) {
+  if (!effModalTarget || !effModalDraft) return;
+  clearTimeout(effModalTimer);
+  const target = { ...effModalTarget };
+  const draft = JSON.parse(JSON.stringify(effModalDraft));
+  const isClear = !draft.mode || draft.mode === "global";
+
+  const send = async () => {
+    try {
+      activeSceneId = "";
+      if (target.kind === "group") {
+        const applyMembers = document.getElementById("effGroupApplyMembers")?.checked ?? true;
+        await api(`/api/groups/${encodeURIComponent(target.groupId)}/state`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            effect: isClear ? null : draft,
+            clear_effect: isClear,
+            apply_to_members: applyMembers,
+          }),
+        });
+        await Promise.all([loadConfig(), loadControllers(), loadHueStatus()]);
+      } else if (target.kind === "hue") {
+        await api(`/api/hue/channels/${target.channelId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
+        });
+        await loadHueStatus();
+      } else if (target.kind === "zone") {
+        await api(`/api/controllers/${target.ctrlId}/strips/${target.stripIdx}/zones/${target.zoneIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
+        });
+        await loadControllers();
+      } else {
+        await api(`/api/controllers/${target.ctrlId}/strips/${target.stripIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
+        });
+        await loadControllers();
+      }
+      renderHomeScenes();
+    } catch (err) {
+      toast("Effect update failed: " + err.message);
+    }
+  };
+
+  effModalTimer = setTimeout(send, immediate ? 0 : 75);
+}
+
+window.openLightEffectEditor = function (targetId) {
+  const light = getAllHomeLights().find((l) => l.id === targetId);
+  if (!light) return;
+  const grpOv = findGroupOverrideForLight(targetId);
+  effModalTarget = {
+    kind: light.kind,
+    id: light.id,
+    ctrlId: light.ctrlId,
+    stripIdx: light.stripIdx,
+    zoneIdx: light.zoneIdx,
+    channelId: light.channelId,
+    name: light.name,
+  };
+  effModalDraft = mergeEffectDraft(light.effect);
+  document.getElementById("effModalTitle").textContent = `Effect · ${light.name}`;
+  document.getElementById("effModalSub").textContent = grpOv
+    ? `${light.parent} · Currently inherits "${grpOv.name}" (${describeEffect(grpOv.effect)}) when set to Follow`
+    : `${light.parent} · Changes apply live to this light`;
+  const inheritLbl = grpOv ? `Follow Group (${grpOv.name})` : "Follow Global";
+  document.getElementById("effInheritPill").textContent = inheritLbl;
+  document.getElementById("btnEffResetGlobal").textContent = inheritLbl;
+  document.getElementById("effGroupApplyRow").classList.add("hidden");
+  syncEffectModalUi();
+  document.getElementById("effectModal").classList.remove("hidden");
+};
+
+window.openGroupEffectEditor = function (groupId) {
+  const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === groupId);
+  if (!grp) return;
+  effModalTarget = { kind: "group", groupId: grp.id, name: grp.name };
+  effModalDraft = mergeEffectDraft(grp.effect);
+  document.getElementById("effModalTitle").textContent = `Group Effect · ${grp.name}`;
+  document.getElementById("effModalSub").textContent = `${(grp.members || []).length} light(s) · Changes apply live`;
+  document.getElementById("effInheritPill").textContent = "Follow Global";
+  document.getElementById("btnEffResetGlobal").textContent = "Follow Global";
+  document.getElementById("effGroupApplyRow").classList.remove("hidden");
+  syncEffectModalUi();
+  document.getElementById("effectModal").classList.remove("hidden");
+};
+
+window.applyModalShimmerPreset = function (name) {
+  const p = SHIMMER_PRESETS[name];
+  if (!p || !effModalDraft) return;
+  effModalDraft.mode = "shimmer";
+  effModalDraft.shimmer = { ...effModalDraft.shimmer, ...p };
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+};
+
+document.querySelectorAll("#effModePills .pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    if (!effModalDraft) return;
+    effModalDraft.mode = pill.dataset.mode;
+    syncEffectModalUi();
+    pushEffectModalLive(true);
+  });
+});
+
+document.getElementById("btnEffResetGlobal")?.addEventListener("click", () => {
+  if (!effModalDraft) return;
+  effModalDraft.mode = "global";
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+});
+
+function bindEffSlider(id, applyFn) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener("input", () => {
+    if (!effModalDraft) return;
+    applyFn(el.value, effModalDraft);
+    syncEffectModalUi();
+    pushEffectModalLive(false);
+  });
+}
+
+bindEffSlider("effWwWarmthSlider", (v, d) => { d.warm_white.warmth = +v / 100; });
+bindEffSlider("effWwShimmerSlider", (v, d) => { d.warm_white.shimmer_amount = +v / 100; });
+bindEffSlider("effWwSpeedSlider", (v, d) => { d.warm_white.shimmer_speed = +v / 100; });
+bindEffSlider("effWwBriSlider", (v, d) => { d.warm_white.brightness = +v; });
+
+bindEffSlider("effSmIntSlider", (v, d) => { d.shimmer.intensity = +v / 100; });
+bindEffSlider("effSmSpdSlider", (v, d) => { d.shimmer.speed = +v / 100; });
+bindEffSlider("effSmSpkSlider", (v, d) => { d.shimmer.sparkle_density = +v / 100; });
+bindEffSlider("effSmShpSlider", (v, d) => { d.shimmer.sharpness = +v / 10; });
+bindEffSlider("effSmSprSlider", (v, d) => { d.shimmer.color_spread = +v / 100; });
+bindEffSlider("effSmFlwSlider", (v, d) => { d.shimmer.wave_flow = +v / 100; });
+bindEffSlider("effSmBstSlider", (v, d) => { d.shimmer.strobe_burst = +v / 100; });
+document.getElementById("effSmPaletteSelect")?.addEventListener("change", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.shimmer.palette = e.target.value;
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+});
+document.getElementById("effSmColorPicker")?.addEventListener("input", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.shimmer.base_color = hexToRgb(e.target.value);
+  pushEffectModalLive(false);
+});
+
+bindEffSlider("effTestSpeedSlider", (v, d) => { d.test_speed = +v / 100; });
+document.getElementById("effSolidColorPicker")?.addEventListener("input", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.solid_color = hexToRgb(e.target.value);
+  pushEffectModalLive(false);
+});
 
 function countLogicalStrips(ctrl) {
   let n = 0;
@@ -595,112 +1475,94 @@ function countLogicalStrips(ctrl) {
   return n;
 }
 
+function renderLightEffectRow(light) {
+  const ownCustom = hasCustomEffect(light.effect);
+  const grpOv = !ownCustom ? findGroupOverrideForLight(light.id) : null;
+  let pillClass = "";
+  let label = "Effect · Global";
+  let dotStyle = "background:var(--muted);";
+
+  if (ownCustom) {
+    pillClass = "is-custom";
+    label = describeEffect(light.effect);
+    dotStyle = effectDotStyle(light.effect);
+  } else if (grpOv) {
+    pillClass = "is-group-inherited";
+    label = `${grpOv.name} · ${describeEffect(grpOv.effect)}`;
+    dotStyle = effectDotStyle(grpOv.effect);
+  }
+
+  const clearBtn = ownCustom
+    ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(light.ctrlId || "")}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
+    : "";
+
+  return `
+    <div class="tile-effect-row">
+      <button type="button" class="effect-pill-btn ${pillClass}" onclick="openLightEffectEditor('${esc(light.id)}')">
+        <span class="effect-dot" style="${dotStyle}"></span>
+        <span class="eff-label">${esc(label)}</span>
+      </button>
+      ${clearBtn}
+    </div>`;
+}
+
 function renderHomeStrips() {
   const grid = document.getElementById("homeStripsGrid");
   if (!grid) return;
 
-  const tiles = [];
-  for (const item of controllersCache) {
-    const c = item.config;
-    const t = item.telemetry;
-    const online = !!(t && t.online);
-    const nodeLabel = cleanNodeDisplayName(c.name);
-    const stripTotalOnNode = countLogicalStrips(c);
-
-    (c.strips || []).forEach((s, sIdx) => {
-      if (!s.enabled || !s.count) return;
-      const zones = s.zones || [];
-
-      if (zones.length === 0) {
-        const isSingle = stripTotalOnNode === 1;
-        const label = s.name || (isSingle ? nodeLabel : `${nodeLabel} · GPIO ${s.pin}`);
-        const parentHint = (!isSingle && s.name) ? nodeLabel : "";
-        const isOn = c.enabled && s.power !== false;
-        const bri = s.brightness ?? 255;
-        tiles.push(`
-          <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
-            <div class="strip-tile-head">
-              <div style="min-width:0;">
-                <div class="strip-tile-name">
-                  <span class="status-dot ${online ? "on" : "off"}"></span>
-                  <span class="txt">${esc(label)}</span>
-                </div>
-                ${parentHint ? `<div class="strip-tile-parent">${esc(parentHint)}</div>` : ""}
-              </div>
-              <label class="power-switch">
-                <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${c.id}', ${sIdx}, -1, ${isSingle}, this.checked)" />
-                <span class="power-slider"></span>
-              </label>
-            </div>
-            <div class="strip-tile-bri">
-              <input type="range" min="0" max="255" value="${bri}" oninput="homeBriStrip('${c.id}', ${sIdx}, -1, +this.value)" />
-              <strong id="hbri-${c.id}-${sIdx}">${pct(bri)}</strong>
-            </div>
-          </div>`);
-      } else {
-        zones.forEach((z, zIdx) => {
-          const isSingle = stripTotalOnNode === 1;
-          const label = z.name || `Strip ${zIdx + 1}`;
-          const isOn = c.enabled && s.power !== false && z.power !== false;
-          const bri = z.brightness ?? 255;
-          tiles.push(`
-            <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
-              <div class="strip-tile-head">
-                <div style="min-width:0;">
-                  <div class="strip-tile-name">
-                    <span class="status-dot ${online ? "on" : "off"}"></span>
-                    <span class="txt">${esc(label)}</span>
-                  </div>
-                  <div class="strip-tile-parent">${esc(nodeLabel)}</div>
-                </div>
-                <label class="power-switch">
-                  <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${c.id}', ${sIdx}, ${zIdx}, ${isSingle}, this.checked)" />
-                  <span class="power-slider"></span>
-                </label>
-              </div>
-              <div class="strip-tile-bri">
-                <input type="range" min="0" max="255" value="${bri}" oninput="homeBriStrip('${c.id}', ${sIdx}, ${zIdx}, +this.value)" />
-                <strong id="hbri-${c.id}-${sIdx}-${zIdx}">${pct(bri)}</strong>
-              </div>
-            </div>`);
-        });
-      }
-    });
-  }
-
-  // Append enabled Philips Hue Entertainment bulbs cleanly alongside strips on Home
-  if (hueState && hueState.config && hueState.config.enabled && (hueState.config.channels || []).length) {
-    const hueOnline = !!(hueState.status && hueState.status.connected);
-    const areaLabel = hueState.config.area_name || "Hue";
-    for (const ch of hueState.config.channels) {
-      const isOn = ch.power !== false;
-      const bri = ch.brightness ?? 255;
-      tiles.push(`
-        <div class="strip-tile ${isOn ? "is-on" : "is-off"}">
+  const lights = getAllHomeLights();
+  const tiles = lights.map((l) => {
+    const effRow = renderLightEffectRow(l);
+    if (l.kind === "hue") {
+      return `
+        <div class="strip-tile ${l.power ? "is-on" : "is-off"}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
-                <span class="status-dot ${hueOnline ? "on" : "off"}"></span>
-                <span class="txt">${esc(ch.name)}</span>
+                <span class="status-dot ${l.online ? "on" : "off"}"></span>
+                <span class="txt">${esc(l.name)}</span>
               </div>
-              <div class="strip-tile-parent">Hue · ${esc(areaLabel)}</div>
+              <div class="strip-tile-parent">${esc(l.parentHint)}</div>
             </div>
             <label class="power-switch">
-              <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleHue(${ch.channel_id}, this.checked)" />
+              <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleHue(${l.channelId}, this.checked)" />
               <span class="power-slider"></span>
             </label>
           </div>
           <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriHue(${ch.channel_id}, +this.value)" />
-            <strong id="huebri-${ch.channel_id}">${pct(bri)}</strong>
+            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriHue(${l.channelId}, +this.value)" />
+            <strong id="huebri-${l.channelId}">${pct(l.brightness)}</strong>
           </div>
-        </div>`);
+          ${effRow}
+        </div>`;
     }
-  }
+    const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
+    return `
+      <div class="strip-tile ${l.power ? "is-on" : "is-off"}">
+        <div class="strip-tile-head">
+          <div style="min-width:0;">
+            <div class="strip-tile-name">
+              <span class="status-dot ${l.online ? "on" : "off"}"></span>
+              <span class="txt">${esc(l.name)}</span>
+            </div>
+            ${l.parentHint ? `<div class="strip-tile-parent">${esc(l.parentHint)}</div>` : ""}
+          </div>
+          <label class="power-switch">
+            <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
+            <span class="power-slider"></span>
+          </label>
+        </div>
+        <div class="strip-tile-bri">
+          <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value)" />
+          <strong id="${briId}">${pct(l.brightness)}</strong>
+        </div>
+        ${effRow}
+      </div>`;
+  });
 
   grid.innerHTML = tiles.length
     ? tiles.join("")
-    : `<div class="muted">No strips yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
+    : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
 }
 
 window.homeToggleHue = async function (channelId, power) {
@@ -1892,7 +2754,9 @@ async function loadHueStatus() {
   try {
     hueState = await api("/api/hue/status");
     renderHueCard();
+    renderHomeGroups();
     renderHomeStrips();
+    updateOverridesBar();
   } catch {
     // Ignore transient errors
   }
@@ -2049,6 +2913,7 @@ async function saveHueConfig() {
         power: prev ? prev.power : true,
         brightness: prev ? prev.brightness : 255,
         fseq_start_channel: prev ? prev.fseq_start_channel : 0,
+        effect: prev ? prev.effect || null : null,
       };
     });
   }

@@ -15,6 +15,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from .controller_mgr import ControllerManager
@@ -33,7 +34,18 @@ from .effects import (
 from .fseq import FseqReader
 from .hue_streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth_to_mirek
 from .media_player import MpvMediaPlayer, detect_media_type
-from .models import AppConfig, ControllerConfig, HueConfig, ShowItem, StripConfig
+from .models import (
+    AppConfig,
+    ControllerConfig,
+    EffectOverride,
+    HueConfig,
+    LightGroup,
+    SceneGroupState,
+    SceneItem,
+    SceneLightState,
+    ShowItem,
+    StripConfig,
+)
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
 logger = logging.getLogger(__name__)
@@ -91,6 +103,7 @@ class ShowEngine:
         self._idle_last_fps: int = 0
         self._idle_last_hue_us: int = 0
         self._idle_shimmer_frame: int = 0
+        self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
 
@@ -201,15 +214,27 @@ class ShowEngine:
 
     def update_hue_config(self, updates: dict) -> HueConfig:
         with self._cfg_lock:
+            prev_effects = {c.channel_id: c.effect for c in self.config.hue.channels if c.effect is not None}
             merged = self.config.hue.model_dump()
             for k, v in updates.items():
                 if k in merged and v is not None:
                     merged[k] = v
-            self.config.hue = HueConfig(**merged)
+            new_hue = HueConfig(**merged)
+            # Preserve per-bulb effect overrides when areas/channels are refreshed without effect fields
+            for ch in new_hue.channels:
+                if ch.effect is None and ch.channel_id in prev_effects:
+                    ch.effect = prev_effects[ch.channel_id]
+            self.config.hue = new_hue
             self._save_config_obj(self.config)
             saved = self.config.hue.model_copy(deep=True)
         self.hue.notify_config_changed()
         return saved
+
+    @staticmethod
+    def _normalize_effect(effect: Optional[EffectOverride], clear_effect: bool = False) -> Optional[EffectOverride]:
+        if clear_effect or effect is None or not effect.mode or effect.mode == "global":
+            return None
+        return effect
 
     def update_hue_channel(
         self,
@@ -217,6 +242,8 @@ class ShowEngine:
         power: Optional[bool] = None,
         brightness: Optional[int] = None,
         name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
     ) -> HueConfig:
         with self._cfg_lock:
             ch = next((c for c in self.config.hue.channels if c.channel_id == channel_id), None)
@@ -228,6 +255,8 @@ class ShowEngine:
                 ch.brightness = max(0, min(255, int(brightness)))
             if name is not None:
                 ch.name = str(name).strip() or ch.name
+            if clear_effect or effect is not None:
+                ch.effect = self._normalize_effect(effect, clear_effect)
             self._save_config_obj(self.config)
             return self.config.hue.model_copy(deep=True)
 
@@ -235,7 +264,7 @@ class ShowEngine:
         with self._cfg_lock:
             merged = self.config.model_dump()
             for key, val in updates.items():
-                if key in merged and key not in ("controllers", "shows"):
+                if key in merged and key not in ("controllers", "shows", "groups", "scenes"):
                     if key in ("warm_white", "shimmer") and isinstance(val, dict):
                         merged[key].update(val)
                     else:
@@ -250,6 +279,7 @@ class ShowEngine:
                 self.ddp_bridge.clear_active()
                 self._was_bridge_active = False
                 self._idle_fade_start_mono = 0.0
+                self._active_scene_id = ""
             self._save_config_obj(self.config)
             return self.config.model_copy(deep=True)
 
@@ -261,6 +291,17 @@ class ShowEngine:
                 if existing.id == ctrl.id:
                     if existing.enabled and not ctrl.enabled:
                         send_off = True
+                    # Preserve per-strip and per-zone effect overrides when hardware config is saved
+                    for si, s_new in enumerate(ctrl.strips):
+                        if si < len(existing.strips):
+                            s_old = existing.strips[si]
+                            if s_new.effect is None and s_old.effect is not None:
+                                s_new.effect = s_old.effect
+                            for zi, z_new in enumerate(s_new.zones):
+                                if zi < len(s_old.zones):
+                                    z_old = s_old.zones[zi]
+                                    if z_new.effect is None and z_old.effect is not None:
+                                        z_new.effect = z_old.effect
                     self.config.controllers[idx] = ctrl
                     found = True
                     break
@@ -303,6 +344,8 @@ class ShowEngine:
         power: Optional[bool] = None,
         brightness: Optional[int] = None,
         name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -320,6 +363,8 @@ class ShowEngine:
                 zone.brightness = max(0, min(255, int(brightness)))
             if name is not None:
                 zone.name = str(name).strip() or zone.name
+            if clear_effect or effect is not None:
+                zone.effect = self._normalize_effect(effect, clear_effect)
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
@@ -330,6 +375,8 @@ class ShowEngine:
         power: Optional[bool] = None,
         brightness: Optional[int] = None,
         name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -344,8 +391,380 @@ class ShowEngine:
                 strip.brightness = max(0, min(255, int(brightness)))
             if name is not None:
                 strip.name = str(name).strip()
+            if clear_effect or effect is not None:
+                strip.effect = self._normalize_effect(effect, clear_effect)
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Light Groups & Per-Light Effect Overrides
+    # ------------------------------------------------------------------
+    def upsert_group(self, group: LightGroup) -> LightGroup:
+        group.name = (group.name or "").strip() or "Group"
+        # Deduplicate members while preserving order
+        seen = set()
+        deduped: List[str] = []
+        for m in group.members:
+            if m and m not in seen:
+                seen.add(m)
+                deduped.append(m)
+        group.members = deduped
+        group.effect = self._normalize_effect(group.effect)
+        with self._cfg_lock:
+            for idx, existing in enumerate(self.config.groups):
+                if existing.id == group.id:
+                    self.config.groups[idx] = group
+                    self._save_config_obj(self.config)
+                    return group.model_copy(deep=True)
+            self.config.groups.append(group)
+            self._save_config_obj(self.config)
+            return group.model_copy(deep=True)
+
+    def delete_group(self, group_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.groups)
+            self.config.groups = [g for g in self.config.groups if g.id != group_id]
+            changed = len(self.config.groups) != before
+            if changed:
+                self._save_config_obj(self.config)
+            return changed
+
+    def _apply_member_state(
+        self,
+        member_id: str,
+        power: Optional[bool],
+        brightness: Optional[int],
+        clear_member_effect: bool,
+        blackout_targets: List[ControllerConfig],
+    ) -> None:
+        parts = member_id.split(":")
+        if len(parts) == 2 and parts[0] == "hue":
+            try:
+                ch_id = int(parts[1])
+            except ValueError:
+                return
+            ch = next((c for c in self.config.hue.channels if c.channel_id == ch_id), None)
+            if ch is not None:
+                if power is not None:
+                    ch.power = bool(power)
+                if brightness is not None:
+                    ch.brightness = max(0, min(255, int(brightness)))
+                if clear_member_effect:
+                    ch.effect = None
+        elif len(parts) == 3 and parts[0] == "strip":
+            cid = parts[1]
+            try:
+                si = int(parts[2])
+            except ValueError:
+                return
+            ctrl = next((c for c in self.config.controllers if c.id == cid), None)
+            if ctrl is None or si < 0 or si >= len(ctrl.strips):
+                return
+            strip = ctrl.strips[si]
+            if power is not None:
+                single_logical = sum(
+                    len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
+                ) == 1
+                if power:
+                    ctrl.enabled = True
+                    strip.power = True
+                elif single_logical:
+                    ctrl.enabled = False
+                    blackout_targets.append(ctrl.model_copy(deep=True))
+                else:
+                    strip.power = False
+            if brightness is not None:
+                strip.brightness = max(0, min(255, int(brightness)))
+            if clear_member_effect:
+                strip.effect = None
+        elif len(parts) == 4 and parts[0] == "zone":
+            cid = parts[1]
+            try:
+                si, zi = int(parts[2]), int(parts[3])
+            except ValueError:
+                return
+            ctrl = next((c for c in self.config.controllers if c.id == cid), None)
+            if ctrl is None or si < 0 or si >= len(ctrl.strips):
+                return
+            strip = ctrl.strips[si]
+            if zi < 0 or zi >= len(strip.zones):
+                return
+            zone = strip.zones[zi]
+            if power is not None:
+                single_logical = sum(
+                    len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
+                ) == 1
+                if power:
+                    ctrl.enabled = True
+                    strip.power = True
+                    zone.power = True
+                elif single_logical:
+                    ctrl.enabled = False
+                    blackout_targets.append(ctrl.model_copy(deep=True))
+                else:
+                    zone.power = False
+            if brightness is not None:
+                zone.brightness = max(0, min(255, int(brightness)))
+            if clear_member_effect:
+                zone.effect = None
+
+    def update_group_state(
+        self,
+        group_id: str,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
+        apply_to_members: bool = False,
+    ) -> LightGroup:
+        blackout_targets: List[ControllerConfig] = []
+        with self._cfg_lock:
+            grp = next((g for g in self.config.groups if g.id == group_id), None)
+            if grp is None:
+                raise KeyError(f"Group '{group_id}' not found")
+            if power is not None:
+                grp.power = bool(power)
+            if brightness is not None:
+                grp.brightness = max(0, min(255, int(brightness)))
+            if clear_effect or effect is not None:
+                grp.effect = self._normalize_effect(effect, clear_effect)
+            if power is not None or brightness is not None or apply_to_members:
+                for member_id in grp.members:
+                    self._apply_member_state(
+                        member_id=member_id,
+                        power=power,
+                        brightness=brightness,
+                        clear_member_effect=apply_to_members,
+                        blackout_targets=blackout_targets,
+                    )
+            self._save_config_obj(self.config)
+            saved = grp.model_copy(deep=True)
+        for ctrl in blackout_targets:
+            self.blackout_controller(ctrl)
+        return saved
+
+    def reset_all_effect_overrides(self) -> AppConfig:
+        """Clear every individual light and group effect override back to Global."""
+        with self._cfg_lock:
+            for ctrl in self.config.controllers:
+                for s in ctrl.strips:
+                    s.effect = None
+                    for z in s.zones:
+                        z.effect = None
+            for ch in self.config.hue.channels:
+                ch.effect = None
+            for g in self.config.groups:
+                g.effect = None
+            self._save_config_obj(self.config)
+            return self.config.model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Scenes (capture, edit, activate, delete)
+    # ------------------------------------------------------------------
+    def capture_scene(
+        self,
+        name: str,
+        accent_color: str = "#f5b95b",
+        scene_id: str = "",
+        include_global_brightness: bool = True,
+    ) -> SceneItem:
+        """Snapshot the current room state (global mode + every light & group) into a Scene."""
+        clean_name = (name or "").strip() or "Scene"
+        clean_color = (accent_color or "#f5b95b").strip()
+        if not (clean_color.startswith("#") and len(clean_color) in (4, 7)):
+            clean_color = "#f5b95b"
+
+        with self._cfg_lock:
+            cfg = self.config
+            lights: Dict[str, SceneLightState] = {}
+            for ctrl in cfg.controllers:
+                for si, s in enumerate(ctrl.strips):
+                    if not s.enabled or s.count <= 0:
+                        continue
+                    if s.zones:
+                        for zi, z in enumerate(s.zones):
+                            lights[f"zone:{ctrl.id}:{si}:{zi}"] = SceneLightState(
+                                power=bool(ctrl.enabled and s.power and z.power),
+                                brightness=int(z.brightness),
+                                effect=z.effect.model_copy(deep=True) if z.effect else None,
+                            )
+                    else:
+                        lights[f"strip:{ctrl.id}:{si}"] = SceneLightState(
+                            power=bool(ctrl.enabled and s.power),
+                            brightness=int(s.brightness),
+                            effect=s.effect.model_copy(deep=True) if s.effect else None,
+                        )
+            for ch in cfg.hue.channels:
+                lights[f"hue:{ch.channel_id}"] = SceneLightState(
+                    power=bool(ch.power),
+                    brightness=int(ch.brightness),
+                    effect=ch.effect.model_copy(deep=True) if ch.effect else None,
+                )
+
+            groups: Dict[str, SceneGroupState] = {}
+            for g in cfg.groups:
+                groups[g.id] = SceneGroupState(
+                    power=bool(g.power),
+                    brightness=int(g.brightness),
+                    effect=g.effect.model_copy(deep=True) if g.effect else None,
+                )
+
+            sid = (scene_id or "").strip() or uuid.uuid4().hex[:10]
+            scene = SceneItem(
+                id=sid,
+                name=clean_name,
+                accent_color=clean_color,
+                global_brightness=int(cfg.global_brightness) if include_global_brightness else None,
+                idle_mode=cfg.idle_mode,
+                solid_color=list(cfg.solid_color),
+                test_speed=float(cfg.test_speed),
+                warm_white=cfg.warm_white.model_copy(deep=True),
+                shimmer=cfg.shimmer.model_copy(deep=True),
+                lights=lights,
+                groups=groups,
+            )
+
+            replaced = False
+            for idx, existing in enumerate(cfg.scenes):
+                if existing.id == sid:
+                    cfg.scenes[idx] = scene
+                    replaced = True
+                    break
+            if not replaced:
+                cfg.scenes.append(scene)
+            self._active_scene_id = sid
+            self._save_config_obj(cfg)
+            return scene.model_copy(deep=True)
+
+    def update_scene_meta(
+        self,
+        scene_id: str,
+        name: Optional[str] = None,
+        accent_color: Optional[str] = None,
+    ) -> SceneItem:
+        with self._cfg_lock:
+            sc = next((s for s in self.config.scenes if s.id == scene_id), None)
+            if sc is None:
+                raise KeyError(f"Scene '{scene_id}' not found")
+            if name is not None and name.strip():
+                sc.name = name.strip()
+            if accent_color is not None:
+                cc = accent_color.strip()
+                if cc.startswith("#") and len(cc) in (4, 7):
+                    sc.accent_color = cc
+            self._save_config_obj(self.config)
+            return sc.model_copy(deep=True)
+
+    def delete_scene(self, scene_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.scenes)
+            self.config.scenes = [s for s in self.config.scenes if s.id != scene_id]
+            changed = len(self.config.scenes) != before
+            if changed:
+                if self._active_scene_id == scene_id:
+                    self._active_scene_id = ""
+                self._save_config_obj(self.config)
+            return changed
+
+    def activate_scene(self, scene_id: str) -> AppConfig:
+        """Apply a saved Scene atomically across global settings, groups, strips, zones, and Hue."""
+        # If a show is playing, stop it cleanly so the scene takes over immediately
+        with self._state_lock:
+            was_show = self._mode == "show"
+        if was_show:
+            self.stop_show()
+
+        blackout_targets: List[ControllerConfig] = []
+        with self._cfg_lock:
+            sc = next((s for s in self.config.scenes if s.id == scene_id), None)
+            if sc is None:
+                raise KeyError(f"Scene '{scene_id}' not found")
+
+            cfg = self.config
+            cfg.idle_mode = sc.idle_mode
+            cfg.solid_color = list(sc.solid_color)
+            cfg.test_speed = float(sc.test_speed)
+            cfg.warm_white = sc.warm_white.model_copy(deep=True)
+            cfg.shimmer = sc.shimmer.model_copy(deep=True)
+            if sc.global_brightness is not None:
+                cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))
+
+            # Restore saved group states/effects
+            for g in cfg.groups:
+                gs = sc.groups.get(g.id)
+                if gs is not None:
+                    g.power = bool(gs.power)
+                    g.brightness = max(0, min(255, int(gs.brightness)))
+                    g.effect = gs.effect.model_copy(deep=True) if gs.effect else None
+                else:
+                    g.effect = None
+
+            # Restore saved per-light power/brightness/effect across all strips & zones
+            for ctrl in cfg.controllers:
+                was_enabled = ctrl.enabled
+                any_member_found = False
+                any_member_on = False
+                for si, s in enumerate(ctrl.strips):
+                    if not s.enabled or s.count <= 0:
+                        continue
+                    if s.zones:
+                        s.effect = None
+                        strip_has_on = False
+                        for zi, z in enumerate(s.zones):
+                            ls = sc.lights.get(f"zone:{ctrl.id}:{si}:{zi}")
+                            if ls is not None:
+                                any_member_found = True
+                                z.power = bool(ls.power)
+                                z.brightness = max(0, min(255, int(ls.brightness)))
+                                z.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+                                if z.power:
+                                    strip_has_on = True
+                                    any_member_on = True
+                            else:
+                                z.effect = None
+                                if z.power:
+                                    strip_has_on = True
+                                    any_member_on = True
+                        if any_member_found:
+                            s.power = strip_has_on
+                    else:
+                        ls = sc.lights.get(f"strip:{ctrl.id}:{si}")
+                        if ls is not None:
+                            any_member_found = True
+                            s.power = bool(ls.power)
+                            s.brightness = max(0, min(255, int(ls.brightness)))
+                            s.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+                            if s.power:
+                                any_member_on = True
+                        else:
+                            s.effect = None
+                            if s.power:
+                                any_member_on = True
+                if any_member_found:
+                    ctrl.enabled = any_member_on
+                    if was_enabled and not ctrl.enabled:
+                        blackout_targets.append(ctrl.model_copy(deep=True))
+
+            # Restore Hue bulbs
+            for ch in cfg.hue.channels:
+                ls = sc.lights.get(f"hue:{ch.channel_id}")
+                if ls is not None:
+                    ch.power = bool(ls.power)
+                    ch.brightness = max(0, min(255, int(ls.brightness)))
+                    ch.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+                else:
+                    ch.effect = None
+
+            self.ddp_bridge.clear_active()
+            self._was_bridge_active = False
+            self._idle_fade_start_mono = 0.0
+            self._active_scene_id = sc.id
+            self._save_config_obj(cfg)
+            saved = cfg.model_copy(deep=True)
+
+        for ctrl in blackout_targets:
+            self.blackout_controller(ctrl)
+        return saved
 
     def blackout_controller(self, ctrl: ControllerConfig) -> None:
         """Immediately send blackout frames to one TetraNode so its LEDs turn off cleanly."""
@@ -589,6 +1008,277 @@ class ShowEngine:
             self._pending_seek = max(0.0, float(seconds))
         self.media.seek(seconds)
 
+    @staticmethod
+    def _global_effect_from_cfg(cfg: AppConfig) -> EffectOverride:
+        return EffectOverride(
+            mode=cfg.idle_mode,
+            solid_color=cfg.solid_color,
+            test_speed=cfg.test_speed,
+            warm_white=cfg.warm_white,
+            shimmer=cfg.shimmer,
+        )
+
+    @staticmethod
+    def _build_group_effect_map(groups: List[LightGroup]) -> Dict[str, EffectOverride]:
+        gmap: Dict[str, EffectOverride] = {}
+        for g in groups:
+            if g.effect is not None and g.effect.mode and g.effect.mode != "global":
+                for m in g.members:
+                    gmap[m] = g.effect
+        return gmap
+
+    @staticmethod
+    def _resolve_effect(
+        own: Optional[EffectOverride],
+        target_id: str,
+        group_map: Dict[str, EffectOverride],
+        global_eff: EffectOverride,
+    ) -> EffectOverride:
+        if own is not None and own.mode and own.mode != "global":
+            return own
+        g_eff = group_map.get(target_id)
+        if g_eff is not None and g_eff.mode and g_eff.mode != "global":
+            return g_eff
+        return global_eff
+
+    @classmethod
+    def _effect_required_fps(cls, eff: EffectOverride, base_fps: int) -> int:
+        if eff.mode == "shimmer":
+            return max(140, min(200, base_fps))
+        return max(10, min(200, base_fps))
+
+    @classmethod
+    def _compute_idle_fps(
+        cls,
+        cfg: AppConfig,
+        group_map: Optional[Dict[str, EffectOverride]] = None,
+        global_eff: Optional[EffectOverride] = None,
+    ) -> int:
+        base_fps = max(10, min(200, int(cfg.warm_white.fps)))
+        gmap = group_map if group_map is not None else cls._build_group_effect_map(cfg.groups)
+        geff = global_eff if global_eff is not None else cls._global_effect_from_cfg(cfg)
+
+        best_fps = 0
+        for ctrl in cfg.controllers:
+            if not ctrl.ip or not ctrl.enabled:
+                continue
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0 or not s.power:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if not z.power:
+                            continue
+                        eff = cls._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", gmap, geff)
+                        req = cls._effect_required_fps(eff, base_fps)
+                        if req > best_fps:
+                            best_fps = req
+                else:
+                    eff = cls._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", gmap, geff)
+                    req = cls._effect_required_fps(eff, base_fps)
+                    if req > best_fps:
+                        best_fps = req
+        if best_fps == 0:
+            best_fps = cls._effect_required_fps(geff, base_fps)
+        return best_fps
+
+    @staticmethod
+    def _count_custom_effects(cfg: AppConfig) -> int:
+        n = 0
+        for ctrl in cfg.controllers:
+            for s in ctrl.strips:
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for z in s.zones:
+                        if z.effect is not None and z.effect.mode and z.effect.mode != "global":
+                            n += 1
+                else:
+                    if s.effect is not None and s.effect.mode and s.effect.mode != "global":
+                        n += 1
+        for ch in cfg.hue.channels:
+            if ch.effect is not None and ch.effect.mode and ch.effect.mode != "global":
+                n += 1
+        for g in cfg.groups:
+            if g.effect is not None and g.effect.mode and g.effect.mode != "global":
+                n += 1
+        return n
+
+    def _render_effect_wire_buffer(
+        self,
+        ctrl: ControllerConfig,
+        eff: EffectOverride,
+        t_sec: float,
+        global_brightness: int,
+        gamma: float,
+        wire_lut: Optional[bytes],
+        shimmer_frame: int,
+        current_tick: int,
+        fps: int,
+    ) -> bytes:
+        """Render `ctrl` under a single EffectOverride and return wire-ready (brightness+gamma applied) bytes."""
+        mode = eff.mode
+        if mode == "shimmer":
+            return self.rich_shimmer_effect.render_controller(
+                ctrl,
+                t_sec,
+                eff.shimmer,
+                gamma=1.0,
+                brightness=global_brightness,
+                frame_idx=shimmer_frame,
+            )
+        if mode == "off":
+            return bytes(ctrl.total_channels())
+
+        if mode == "warm_white_shimmer":
+            raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
+        elif mode == "fast_chase":
+            raw = render_fast_chase_controller(ctrl, t_sec, eff.test_speed, gamma)
+        elif mode == "sync_strobe":
+            raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
+        elif mode == "chase_strobe":
+            raw = render_chase_strobe_controller(ctrl, t_sec, eff.test_speed, gamma)
+        elif mode == "solid":
+            raw = render_solid_controller(ctrl, eff.solid_color)
+        elif mode == "rainbow":
+            raw = render_rainbow_controller(ctrl, t_sec)
+        else:
+            raw = bytes(ctrl.total_channels())
+
+        if wire_lut is not None:
+            return raw.translate(wire_lut)
+        return raw
+
+    def _render_controller_idle_frame(
+        self,
+        ctrl: ControllerConfig,
+        t_sec: float,
+        global_brightness: int,
+        gamma: float,
+        wire_lut: Optional[bytes],
+        shimmer_frame: int,
+        current_tick: int,
+        fps: int,
+        group_map: Dict[str, EffectOverride],
+        global_eff: EffectOverride,
+    ) -> bytes:
+        """Render a controller supporting per-strip and per-zone mixed effects cleanly."""
+        total_ch = ctrl.total_channels()
+        if total_ch <= 0:
+            return b""
+
+        # Collect resolved effect per active strip / zone
+        unique_effs: Dict[int, EffectOverride] = {}
+        strip_effs: List[Optional[EffectOverride]] = []
+        zone_effs_by_strip: Dict[int, List[EffectOverride]] = {}
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                strip_effs.append(None)
+                continue
+            if s.zones:
+                strip_effs.append(None)
+                zlist: List[EffectOverride] = []
+                for zi, z in enumerate(s.zones):
+                    eff = self._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", group_map, global_eff)
+                    zlist.append(eff)
+                    if z.power and s.power and ctrl.brightness > 0:
+                        unique_effs[id(eff)] = eff
+                zone_effs_by_strip[si] = zlist
+            else:
+                eff = self._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", group_map, global_eff)
+                strip_effs.append(eff)
+                if s.power and ctrl.brightness > 0:
+                    unique_effs[id(eff)] = eff
+
+        if not unique_effs:
+            return bytes(total_ch)
+
+        # Fast path: all active strips & zones on this controller share one effect!
+        if len(unique_effs) == 1:
+            sole_eff = next(iter(unique_effs.values()))
+            wire = self._render_effect_wire_buffer(
+                ctrl, sole_eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+            )
+            return self._apply_strip_postprocess(ctrl, wire)
+
+        # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
+        rendered_by_id: Dict[int, bytes] = {
+            eid: self._render_effect_wire_buffer(
+                ctrl, eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+            )
+            for eid, eff in unique_effs.items()
+        }
+
+        shared = ctrl.shared_pins()
+        out = bytearray(total_ch)
+        cursor = 0
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            span = s.count * bpp
+            end = min(start + span, total_ch)
+
+            if start < total_ch and s.power and s.brightness > 0 and ctrl.brightness > 0:
+                if not s.zones:
+                    eff = strip_effs[si]
+                    src_full = rendered_by_id.get(id(eff)) if eff is not None else None
+                    if src_full is not None:
+                        seg = bytearray(src_full[start:end])
+                        if s.reversed and s.pin in shared and len(seg) == span:
+                            rev = bytearray(span)
+                            for p in range(s.count):
+                                so = (s.count - 1 - p) * bpp
+                                do = p * bpp
+                                rev[do : do + bpp] = seg[so : so + bpp]
+                            seg = rev
+                        eff_bri = (s.brightness * ctrl.brightness) // 255
+                        if eff_bri < 255:
+                            seg = bytearray(bytes(seg).translate(self._get_strip_bri_lut(eff_bri)))
+                        out[start:end] = seg
+                else:
+                    masked = bytearray(end - start)
+                    zlist = zone_effs_by_strip.get(si, [])
+                    rev_shared = s.reversed and s.pin in shared and (end - start == span)
+                    for zi, zone in enumerate(s.zones):
+                        if not zone.power or zone.brightness <= 0 or zi >= len(zlist):
+                            continue
+                        src_full = rendered_by_id.get(id(zlist[zi]))
+                        if src_full is None:
+                            continue
+                        z_start = max(0, min(s.count, zone.start_led))
+                        z_stop = max(z_start, min(s.count, zone.stop_led))
+                        if z_stop <= z_start:
+                            continue
+                        z_lut = self._get_strip_bri_lut(zone.brightness) if zone.brightness < 255 else None
+                        z_len = z_stop - z_start
+                        for k in range(z_len):
+                            dst_px = z_start + k
+                            src_px = (z_stop - 1 - k) if zone.reversed else dst_px
+                            if rev_shared:
+                                src_px = s.count - 1 - src_px
+                            src_off = start + src_px * bpp
+                            dst_off = dst_px * bpp
+                            if src_off + bpp > end or dst_off + bpp > len(masked):
+                                continue
+                            for ch in range(bpp):
+                                val = src_full[src_off + ch]
+                                if z_lut is not None:
+                                    val = z_lut[val]
+                                if val > masked[dst_off + ch]:
+                                    masked[dst_off + ch] = val
+                    eff_bri = (s.brightness * ctrl.brightness) // 255
+                    if eff_bri < 255:
+                        masked = bytearray(bytes(masked).translate(self._get_strip_bri_lut(eff_bri)))
+                    out[start:end] = masked
+
+            cursor = start + span
+
+        return bytes(out)
+
     def get_status(self) -> Dict[str, object]:
         cfg = self.get_config()
         with self._state_lock:
@@ -603,10 +1293,7 @@ class ShowEngine:
 
         bridge_st = self.ddp_bridge.get_status()
         eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
-        if cfg.idle_mode == "shimmer":
-            idle_eff_fps = float(max(140, cfg.warm_white.fps))
-        else:
-            idle_eff_fps = float(cfg.warm_white.fps)
+        idle_eff_fps = float(self._compute_idle_fps(cfg))
         eff_fps = (
             fps
             if mode == "show"
@@ -616,6 +1303,8 @@ class ShowEngine:
         return {
             "mode": eff_mode,
             "idle_mode": cfg.idle_mode,
+            "active_scene_id": self._active_scene_id,
+            "custom_effects_count": self._count_custom_effects(cfg),
             "active_show": active,
             "position_sec": pos,
             "duration_sec": dur,
@@ -670,19 +1359,13 @@ class ShowEngine:
         with self._cfg_lock:
             cfg = self.config
             all_controllers = [c for c in cfg.controllers if c.ip]
-            controllers = [c for c in all_controllers if c.enabled]
-            idle_mode = cfg.idle_mode
-            shimmer_cfg = cfg.shimmer
-            if idle_mode == "shimmer":
-                fps = max(140, min(200, cfg.warm_white.fps))
-            else:
-                fps = max(10, min(200, cfg.warm_white.fps))
+            global_eff = self._global_effect_from_cfg(cfg)
+            group_map = self._build_group_effect_map(cfg.groups)
+            fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
             lookahead_ms = cfg.lookahead_ms
-            test_speed = cfg.test_speed
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
-            warm_white = cfg.warm_white
-            solid_color = cfg.solid_color
+            hue_cfg = cfg.hue
 
         # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
         if self._idle_fade_start_mono > 0.0:
@@ -710,6 +1393,8 @@ class ShowEngine:
 
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
+        self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
+        f_idx = self._idle_shimmer_frame
 
         # Separate previewed controllers (rendered with bright boundary markers, even if node is off)
         preview_frames: List[Tuple[ControllerConfig, bytes]] = []
@@ -729,60 +1414,37 @@ class ShowEngine:
             elif ctrl.enabled:
                 normal_controllers.append(ctrl)
 
+        wire_lut = (
+            build_brightness_gamma_lut(global_brightness, gamma)
+            if (global_brightness < 255 or gamma > 1.01)
+            else None
+        )
+
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
-            if idle_mode == "warm_white_shimmer":
-                for ctrl in normal_controllers:
-                    frames.append(
-                        (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white, gamma))
-                    )
-            elif idle_mode == "shimmer":
-                self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
-                f_idx = self._idle_shimmer_frame
-                for ctrl in normal_controllers:
-                    frames.append(
-                        (
-                            ctrl,
-                            self.rich_shimmer_effect.render_controller(
-                                ctrl,
-                                t_sec,
-                                shimmer_cfg,
-                                gamma=1.0,
-                                brightness=global_brightness,
-                                frame_idx=f_idx,
-                            ),
-                        )
-                    )
-            elif idle_mode == "fast_chase":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed, gamma)))
-            elif idle_mode == "sync_strobe":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, render_sync_strobe_controller(ctrl, t_sec, test_speed)))
-            elif idle_mode == "chase_strobe":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, render_chase_strobe_controller(ctrl, t_sec, test_speed, gamma)))
-            elif idle_mode == "solid":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, render_solid_controller(ctrl, solid_color)))
-            elif idle_mode == "rainbow":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, render_rainbow_controller(ctrl, t_sec)))
-            elif idle_mode == "off":
-                for ctrl in normal_controllers:
-                    frames.append((ctrl, bytes(ctrl.total_channels())))
+            for ctrl in normal_controllers:
+                data = self._render_controller_idle_frame(
+                    ctrl=ctrl,
+                    t_sec=t_sec,
+                    global_brightness=global_brightness,
+                    gamma=gamma,
+                    wire_lut=wire_lut,
+                    shimmer_frame=f_idx,
+                    current_tick=0,
+                    fps=fps,
+                    group_map=group_map,
+                    global_eff=global_eff,
+                )
+                if data:
+                    frames.append((ctrl, data))
 
             if frames:
-                frames = [
-                    (ctrl, self._apply_strip_postprocess(ctrl, data))
-                    for ctrl, data in frames
-                ]
                 with self._tx_lock:
                     self.streamer.send_paced_frames(
                         frames,
                         target_ms=target_ms,
-                        brightness=255 if idle_mode == "shimmer" else global_brightness,
-                        gamma=1.0 if idle_mode == "shimmer" else gamma,
+                        brightness=255,
+                        gamma=1.0,
                         pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                     )
 
@@ -797,18 +1459,15 @@ class ShowEngine:
                 )
 
         # Stream synchronized Hue Entertainment frame (or native CLIP v2 static idle) if enabled
-        with self._cfg_lock:
-            hue_cfg = self.config.hue
-        if hue_cfg.enabled and hue_cfg.channels:
+        # Throttle submissions during high-FPS modes to <= 100 Hz (Hue caps at 50 Hz)
+        if hue_cfg.enabled and hue_cfg.channels and (fps <= 100 or (target_us - self._idle_last_hue_us) >= 9_500):
+            self._idle_last_hue_us = target_us
             self._submit_hue_idle_frame(
                 hue_cfg=hue_cfg,
-                idle_mode=idle_mode,
                 t_sec=t_sec,
                 target_us=target_us,
-                warm_white=warm_white,
-                shimmer_cfg=shimmer_cfg,
-                test_speed=test_speed,
-                solid_color=solid_color,
+                global_eff=global_eff,
+                group_map=group_map,
                 global_brightness=global_brightness,
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
@@ -1137,81 +1796,100 @@ class ShowEngine:
     def _submit_hue_idle_frame(
         self,
         hue_cfg: HueConfig,
-        idle_mode: str,
         t_sec: float,
         target_us: int,
-        warm_white,
-        shimmer_cfg,
-        test_speed: float,
-        solid_color: List[int],
+        global_eff: EffectOverride,
+        group_map: Dict[str, EffectOverride],
         global_brightness: int,
         gamma: float,
         is_fading: bool = False,
     ) -> None:
-        # Native CLIP v2 full-brightness mode during steady static idle
-        is_static_idle = (not is_fading) and (
-            idle_mode in ("off", "solid")
-            or (idle_mode == "warm_white_shimmer" and warm_white.shimmer_amount <= 0.001)
-        )
-        if hue_cfg.native_static_idle and is_static_idle:
+        channels = hue_cfg.channels
+        n = len(channels)
+        if n <= 0:
+            return
+
+        # Resolve per-bulb effect (individual override -> group override -> global mode)
+        bulb_effs: List[EffectOverride] = [
+            self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
+            for ch in channels
+        ]
+
+        def _is_static_eff(eff: EffectOverride) -> bool:
+            return (
+                eff.mode in ("off", "solid")
+                or (eff.mode == "warm_white_shimmer" and eff.warm_white.shimmer_amount <= 0.001)
+            )
+
+        # Native CLIP v2 full-brightness mode whenever EVERY active Hue bulb is in a static idle mode!
+        if hue_cfg.native_static_idle and (not is_fading) and all(
+            (not ch.power) or _is_static_eff(eff) for ch, eff in zip(channels, bulb_effs)
+        ):
+            lut = build_brightness_gamma_lut(global_brightness, gamma)
             targets: Dict[int, Dict[str, Any]] = {}
-            if idle_mode == "off" or global_brightness <= 0:
-                for ch in hue_cfg.channels:
+            for ch, eff in zip(channels, bulb_effs):
+                if (not ch.power) or ch.brightness <= 0 or global_brightness <= 0 or eff.mode == "off":
                     targets[ch.channel_id] = {"on": False}
-            elif idle_mode == "warm_white_shimmer":
-                mirek = warmth_to_mirek(warm_white.warmth)
-                base_bri = (warm_white.brightness / 255.0) * (global_brightness / 255.0)
-                for ch in hue_cfg.channels:
-                    eff = base_bri * (ch.brightness / 255.0)
-                    if not ch.power or eff <= 0.002:
+                elif eff.mode == "warm_white_shimmer":
+                    mirek = warmth_to_mirek(eff.warm_white.warmth)
+                    eff_bri = (eff.warm_white.brightness / 255.0) * (global_brightness / 255.0) * (ch.brightness / 255.0)
+                    if eff_bri <= 0.002:
                         targets[ch.channel_id] = {"on": False}
                     else:
                         targets[ch.channel_id] = {
                             "on": True,
-                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
                             "mirek": mirek,
                         }
-            else:  # idle_mode == "solid"
-                lut = build_brightness_gamma_lut(global_brightness, gamma)
-                r0 = max(0, min(255, solid_color[0] if len(solid_color) > 0 else 255))
-                g0 = max(0, min(255, solid_color[1] if len(solid_color) > 1 else 190))
-                b0 = max(0, min(255, solid_color[2] if len(solid_color) > 2 else 100))
-                x, y, bri = rgbcct_to_hue_xy_bri(lut[r0], lut[g0], lut[b0], 0.0, 0.0)
-                pure_white = (r0 == g0 == b0 and r0 > 0)
-                for ch in hue_cfg.channels:
-                    eff = bri * (ch.brightness / 255.0)
-                    if not ch.power or eff <= 0.002:
+                else:  # eff.mode == "solid"
+                    sc = eff.solid_color or [255, 190, 100]
+                    r0 = max(0, min(255, sc[0] if len(sc) > 0 else 255))
+                    g0 = max(0, min(255, sc[1] if len(sc) > 1 else 190))
+                    b0 = max(0, min(255, sc[2] if len(sc) > 2 else 100))
+                    x, y, bri = rgbcct_to_hue_xy_bri(lut[r0], lut[g0], lut[b0], 0.0, 0.0)
+                    pure_white = (r0 == g0 == b0 and r0 > 0)
+                    eff_bri = bri * (ch.brightness / 255.0)
+                    if eff_bri <= 0.002:
                         targets[ch.channel_id] = {"on": False}
                     elif pure_white:
                         targets[ch.channel_id] = {
                             "on": True,
-                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
                             "mirek": 153,
                         }
                     else:
                         targets[ch.channel_id] = {
                             "on": True,
-                            "brightness": max(1.0, min(100.0, eff * 100.0)),
+                            "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
                             "xy": (x, y),
                         }
             self.hue.submit_native_idle(targets)
             return
 
-        if idle_mode == "shimmer":
-            # Full floating-point RGBCCT -> 16-bit Hue CIE xy + Brightness (zero 8-bit stepping!)
-            out = self.rich_shimmer_effect.render_hue_channels(
-                hue_cfg.channels,
-                hue_cfg.fseq_start_channel,
-                t_sec,
-                shimmer_cfg,
-                global_brightness=global_brightness,
-            )
-            self.hue.submit_frame(target_us, out)
+        # Render each unique active Hue effect once, then composite per bulb!
+        unique_effs: Dict[int, EffectOverride] = {}
+        for ch, eff in zip(channels, bulb_effs):
+            if ch.power and ch.brightness > 0:
+                unique_effs[id(eff)] = eff
+
+        if not unique_effs:
+            self.hue.submit_frame(target_us, [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels])
             return
 
-        n = len(hue_cfg.channels)
-        # Render Hue bulbs as a virtual 5-channel FW1906 RGBCCT strip so Warm White,
-        # Solid, and Chase effects use the exact same WW/CW interpolation as FW1906 strips!
+        # Fast path: every active bulb shares the same Shimmer effect -> pure 16-bit float output
+        if len(unique_effs) == 1:
+            sole_eff = next(iter(unique_effs.values()))
+            if sole_eff.mode == "shimmer":
+                out_f = self.rich_shimmer_effect.render_hue_channels(
+                    channels,
+                    hue_cfg.fseq_start_channel,
+                    t_sec,
+                    sole_eff.shimmer,
+                    global_brightness=global_brightness,
+                )
+                self.hue.submit_frame(target_us, out_f)
+                return
+
         vctrl = ControllerConfig(
             id="hue-virtual",
             name="Hue",
@@ -1219,37 +1897,60 @@ class ShowEngine:
             fseq_start_channel=hue_cfg.fseq_start_channel,
             strips=[StripConfig(pin=16, count=n, strip_type="fw1906", color_order="RGB", start_channel=0)],
         )
-        if idle_mode == "warm_white_shimmer":
-            raw = self.shimmer_effect.render_controller(vctrl, t_sec, warm_white, gamma)
-        elif idle_mode == "shimmer":
-            raw = self.rich_shimmer_effect.render_controller(vctrl, t_sec, shimmer_cfg, gamma)
-        elif idle_mode == "fast_chase":
-            raw = render_fast_chase_controller(vctrl, t_sec, test_speed, gamma)
-        elif idle_mode == "sync_strobe":
-            raw = render_sync_strobe_controller(vctrl, t_sec, test_speed)
-        elif idle_mode == "chase_strobe":
-            raw = render_chase_strobe_controller(vctrl, t_sec, test_speed, gamma)
-        elif idle_mode == "solid":
-            raw = render_solid_controller(vctrl, solid_color)
-        elif idle_mode == "rainbow":
-            raw = render_rainbow_controller(vctrl, t_sec)
-        else:
-            raw = bytes(n * 5)
-
         lut = build_brightness_gamma_lut(global_brightness, gamma)
-        scaled = raw.translate(lut)
-        out: List[Tuple[int, int, int, int, int, int]] = []
-        for idx, ch in enumerate(hue_cfg.channels):
-            if not ch.power or ch.brightness <= 0:
-                out.append((ch.channel_id, 0, 0, 0, 0, 0))
+        rendered_tables: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
+
+        for eid, eff in unique_effs.items():
+            if eff.mode == "shimmer":
+                rendered_tables[eid] = self.rich_shimmer_effect.render_hue_channels(
+                    channels,
+                    hue_cfg.fseq_start_channel,
+                    t_sec,
+                    eff.shimmer,
+                    global_brightness=global_brightness,
+                )
+                continue
+
+            if eff.mode == "warm_white_shimmer":
+                raw = self.shimmer_effect.render_controller(vctrl, t_sec, eff.warm_white, gamma)
+            elif eff.mode == "fast_chase":
+                raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma)
+            elif eff.mode == "sync_strobe":
+                raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
+            elif eff.mode == "chase_strobe":
+                raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma)
+            elif eff.mode == "solid":
+                raw = render_solid_controller(vctrl, eff.solid_color)
+            elif eff.mode == "rainbow":
+                raw = render_rainbow_controller(vctrl, t_sec)
             else:
-                off = idx * 5
-                r  = (scaled[off]     * ch.brightness) // 255
-                g  = (scaled[off + 1] * ch.brightness) // 255
-                b  = (scaled[off + 2] * ch.brightness) // 255
-                ww = (scaled[off + 3] * ch.brightness) // 255
-                cw = (scaled[off + 4] * ch.brightness) // 255
-                out.append((ch.channel_id, r, g, b, ww, cw))
+                raw = bytes(n * 5)
+
+            scaled = raw.translate(lut)
+            rows: List[Tuple[int, float, float, float, float, float]] = []
+            for idx, ch in enumerate(channels):
+                if not ch.power or ch.brightness <= 0:
+                    rows.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                else:
+                    off = idx * 5
+                    cb = ch.brightness / 255.0
+                    rows.append((
+                        ch.channel_id,
+                        scaled[off] * cb,
+                        scaled[off + 1] * cb,
+                        scaled[off + 2] * cb,
+                        scaled[off + 3] * cb,
+                        scaled[off + 4] * cb,
+                    ))
+            rendered_tables[eid] = rows
+
+        out: List[Tuple[int, float, float, float, float, float]] = []
+        for idx, (ch, eff) in enumerate(zip(channels, bulb_effs)):
+            if not ch.power or ch.brightness <= 0:
+                out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+            else:
+                table = rendered_tables.get(id(eff))
+                out.append(table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
         self.hue.submit_frame(target_us, out)
 
     def _submit_hue_fseq_frame(

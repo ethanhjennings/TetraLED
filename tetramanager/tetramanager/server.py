@@ -23,7 +23,14 @@ from .hue_streamer import (
     pair_hue_bridge,
 )
 from .media_player import detect_media_type
-from .models import ControllerConfig, HueChannelConfig, ShowItem, StripConfig
+from .models import (
+    ControllerConfig,
+    EffectOverride,
+    HueChannelConfig,
+    LightGroup,
+    ShowItem,
+    StripConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +93,28 @@ class StripStatePatch(BaseModel):
     power: Optional[bool] = None
     brightness: Optional[int] = None
     name: Optional[str] = None
+    effect: Optional[EffectOverride] = None
+    clear_effect: bool = False
+
+
+class GroupStatePatch(BaseModel):
+    power: Optional[bool] = None
+    brightness: Optional[int] = None
+    effect: Optional[EffectOverride] = None
+    clear_effect: bool = False
+    apply_to_members: bool = False
+
+
+class SceneCaptureRequest(BaseModel):
+    id: str = ""
+    name: str
+    accent_color: str = "#f5b95b"
+    include_global_brightness: bool = True
+
+
+class SceneMetaPatch(BaseModel):
+    name: Optional[str] = None
+    accent_color: Optional[str] = None
 
 
 class StripPreviewRequest(BaseModel):
@@ -316,6 +345,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 power=req.power,
                 brightness=req.brightness,
                 name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
             )
             return {"ok": True, "controller": ctrl.model_dump()}
         except KeyError as exc:
@@ -332,6 +363,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 power=req.power,
                 brightness=req.brightness,
                 name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
             )
             return {"ok": True, "controller": ctrl.model_dump()}
         except KeyError as exc:
@@ -459,10 +492,98 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 power=req.power,
                 brightness=req.brightness,
                 name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
             )
             return {"ok": True, "channels": [c.model_dump() for c in saved.channels]}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # Per-light Effect Overrides, Light Groups, and Scenes
+    # ------------------------------------------------------------------
+    @app.post("/api/effects/reset-overrides")
+    async def api_reset_effect_overrides():
+        saved = engine.reset_all_effect_overrides()
+        return {"ok": True, "config": saved.model_dump()}
+
+    @app.get("/api/groups")
+    async def api_list_groups():
+        cfg = engine.get_config()
+        return {"groups": [g.model_dump() for g in cfg.groups]}
+
+    @app.post("/api/groups")
+    async def api_save_group(group: LightGroup):
+        if not group.id:
+            group.id = uuid.uuid4().hex[:10]
+        saved = engine.upsert_group(group)
+        return {"ok": True, "group": saved.model_dump()}
+
+    @app.patch("/api/groups/{group_id}/state")
+    async def api_patch_group_state(group_id: str, req: GroupStatePatch):
+        try:
+            saved = engine.update_group_state(
+                group_id=group_id,
+                power=req.power,
+                brightness=req.brightness,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                apply_to_members=req.apply_to_members,
+            )
+            return {"ok": True, "group": saved.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/groups/{group_id}")
+    async def api_delete_group(group_id: str):
+        if not engine.delete_group(group_id):
+            raise HTTPException(status_code=404, detail="Group not found")
+        return {"ok": True}
+
+    @app.get("/api/scenes")
+    async def api_list_scenes():
+        cfg = engine.get_config()
+        st = engine.get_status()
+        return {
+            "scenes": [s.model_dump() for s in cfg.scenes],
+            "active_scene_id": st.get("active_scene_id", ""),
+        }
+
+    @app.post("/api/scenes/capture")
+    async def api_capture_scene(req: SceneCaptureRequest):
+        saved = engine.capture_scene(
+            name=req.name,
+            accent_color=req.accent_color,
+            scene_id=req.id,
+            include_global_brightness=req.include_global_brightness,
+        )
+        return {"ok": True, "scene": saved.model_dump()}
+
+    @app.patch("/api/scenes/{scene_id}")
+    async def api_patch_scene_meta(scene_id: str, req: SceneMetaPatch):
+        try:
+            saved = engine.update_scene_meta(
+                scene_id=scene_id,
+                name=req.name,
+                accent_color=req.accent_color,
+            )
+            return {"ok": True, "scene": saved.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/scenes/{scene_id}/activate")
+    async def api_activate_scene(scene_id: str):
+        try:
+            cfg = engine.activate_scene(scene_id)
+            return {"ok": True, "config": cfg.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/scenes/{scene_id}")
+    async def api_delete_scene(scene_id: str):
+        if not engine.delete_scene(scene_id):
+            raise HTTPException(status_code=404, detail="Scene not found")
+        return {"ok": True}
 
     # ------------------------------------------------------------------
     # Files (.fseq & audio/video media)

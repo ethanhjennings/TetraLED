@@ -82,20 +82,37 @@
       </div>
     </div>
 
-    <!-- ==================== TAB 1: HOME (CLEAN STRIP CONTROLS) ==================== -->
+    <!-- ==================== TAB 1: HOME (SCENES · MODE · GROUPS · LIGHTS) ==================== -->
     <section id="tab-home" class="tab-panel active">
 
-      <!-- Compact Mode Bar -->
+      <!-- Scenes Bar (Top of Home Tab) -->
+      <div class="scenes-section">
+        <div class="section-head" style="margin-bottom:9px;">
+          <h2>Scenes</h2>
+          <div class="btn-row">
+            <button id="btnSaveScene" type="button" class="btn btn-primary btn-sm">+ Save Scene</button>
+          </div>
+        </div>
+        <div id="homeScenesList" class="scenes-grid"></div>
+      </div>
+
+      <!-- Compact Global Mode Bar -->
       <div class="card mode-bar-card">
-        <div class="mode-pills" id="idleModePills">
-          <button class="pill active" data-mode="warm_white_shimmer">Warm White</button>
-          <button class="pill" data-mode="shimmer">Shimmer</button>
-          <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
-          <button class="pill" data-mode="fast_chase">Fast Chase</button>
-          <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
-          <button class="pill" data-mode="solid">Solid</button>
-          <button class="pill" data-mode="rainbow">Rainbow</button>
-          <button class="pill" data-mode="off">Off</button>
+        <div class="mode-bar-top">
+          <div class="mode-pills" id="idleModePills">
+            <button class="pill active" data-mode="warm_white_shimmer">Warm White</button>
+            <button class="pill" data-mode="shimmer">Shimmer</button>
+            <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
+            <button class="pill" data-mode="fast_chase">Fast Chase</button>
+            <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
+            <button class="pill" data-mode="solid">Solid</button>
+            <button class="pill" data-mode="rainbow">Rainbow</button>
+            <button class="pill" data-mode="off">Off</button>
+          </div>
+          <div id="customOverridesBar" class="overrides-bar hidden">
+            <span id="customOverridesText" class="badge badge-warn">0 custom</span>
+            <button id="btnResetOverrides" type="button" class="btn btn-sm btn-subtle">Reset All to Global</button>
+          </div>
         </div>
 
         <div id="warmWhiteControls" class="inline-sliders">
@@ -186,9 +203,18 @@
         </div>
       </div>
 
-      <!-- Clean Strips Grid (Minimal Info, Direct Controls) -->
+      <!-- Light Groups (Created & Edited via Popup Group Editor) -->
+      <div class="section-head" style="margin-top:4px;">
+        <h2>Groups</h2>
+        <div class="btn-row">
+          <button id="btnNewGroup" type="button" class="btn btn-sm">+ New Group</button>
+        </div>
+      </div>
+      <div id="homeGroupsGrid" class="strips-home-grid" style="margin-bottom:20px;"></div>
+
+      <!-- Clean Lights Grid (Every Strip, Zone, and Hue Bulb with Per-Light Effect) -->
       <div class="section-head">
-        <h2>Strips</h2>
+        <h2>Lights</h2>
         <div class="btn-row">
           <button id="btnAllStripsOn" class="btn btn-sm">All On</button>
           <button id="btnAllStripsOff" class="btn btn-sm">All Off</button>
@@ -537,6 +563,212 @@
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: SAVE / EDIT SCENE ==================== -->
+  <div id="sceneModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="sceneModalTitle">Save Scene</h2>
+        <button class="btn-icon" onclick="closeModal('sceneModal')">&times;</button>
+      </div>
+      <form id="sceneForm">
+        <input type="hidden" id="sceneId" />
+        <div class="form-grid">
+          <label>
+            <span>Scene Name</span>
+            <input id="sceneName" required placeholder="Cozy Movie Night" />
+          </label>
+          <label>
+            <span>Accent Color</span>
+            <div class="swatch-picker-row">
+              <div id="sceneSwatches" class="swatch-row"></div>
+              <input id="sceneColorPicker" type="color" value="#f5b95b" style="width:44px; height:30px; padding:2px;" />
+            </div>
+          </label>
+          <label id="sceneIncludeBriRow" class="checkbox-row">
+            <input id="sceneIncludeBri" type="checkbox" checked />
+            <span>Save current Master Brightness with this scene</span>
+          </label>
+          <div id="sceneRecaptureWrap" class="fseq-replace-row hidden">
+            <div class="fseq-file-info">
+              <strong style="font-size:0.86rem;">Update Scene Snapshot</strong>
+              <div class="muted" style="margin-top:2px;">Overwrite this scene with the room's current lights, groups &amp; effects.</div>
+            </div>
+            <button type="button" id="btnRecaptureScene" class="btn btn-sm">Capture Current</button>
+          </div>
+          <div id="sceneHint" class="muted">Captures global mode plus every light's &amp; group's power, brightness, and custom effect.</div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btnDeleteScene" class="btn btn-danger hidden" style="margin-right:auto;">Delete</button>
+          <button type="button" class="btn" onclick="closeModal('sceneModal')">Cancel</button>
+          <button type="submit" id="btnSubmitScene" class="btn btn-primary">Save Scene</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: GROUP EDITOR ==================== -->
+  <div id="groupModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="card-head">
+        <h2 id="groupModalTitle">New Light Group</h2>
+        <button class="btn-icon" onclick="closeModal('groupModal')">&times;</button>
+      </div>
+      <form id="groupForm">
+        <input type="hidden" id="groupId" />
+        <div class="form-grid">
+          <label>
+            <span>Group Name</span>
+            <input id="groupName" required placeholder="Walls, Accent Lights, Living Room..." />
+          </label>
+          <div>
+            <div class="section-head" style="margin-bottom:8px;">
+              <span style="font-size:0.82rem; color:var(--muted);">Lights in Group (<strong id="groupSelCount">0</strong> selected)</span>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" onclick="groupSelectHelper('all')">All</button>
+                <button type="button" class="btn btn-sm" onclick="groupSelectHelper('strips')">All Strips</button>
+                <button type="button" class="btn btn-sm" onclick="groupSelectHelper('hue')">All Hue</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="groupSelectHelper('none')">Clear</button>
+              </div>
+            </div>
+            <div id="groupMembersPicker" class="member-picker-list"></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btnDeleteGroup" class="btn btn-danger hidden" style="margin-right:auto;">Delete Group</button>
+          <button type="button" class="btn" onclick="closeModal('groupModal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Group</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: PER-LIGHT / GROUP EFFECT EDITOR ==================== -->
+  <div id="effectModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="card-head">
+        <div>
+          <h2 id="effModalTitle">Light Effect</h2>
+          <div id="effModalSub" class="muted" style="margin-top:2px;"></div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('effectModal')">&times;</button>
+      </div>
+
+      <div class="mode-pills" id="effModePills">
+        <button type="button" class="pill active" data-mode="global" id="effInheritPill">Follow Global</button>
+        <button type="button" class="pill" data-mode="warm_white_shimmer">Warm White</button>
+        <button type="button" class="pill" data-mode="shimmer">Shimmer</button>
+        <button type="button" class="pill" data-mode="chase_strobe">Chase + Strobe</button>
+        <button type="button" class="pill" data-mode="fast_chase">Fast Chase</button>
+        <button type="button" class="pill" data-mode="sync_strobe">Sync Strobe</button>
+        <button type="button" class="pill" data-mode="solid">Solid</button>
+        <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
+        <button type="button" class="pill" data-mode="off">Off</button>
+      </div>
+
+      <label id="effGroupApplyRow" class="checkbox-row hidden" style="margin-top:10px;">
+        <input id="effGroupApplyMembers" type="checkbox" checked />
+        <span>Apply to all lights in group (clears individual light overrides)</span>
+      </label>
+
+      <!-- Per-target Effect Parameter Panels -->
+      <div id="effGlobalNote" class="muted" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+        Inherits its effect automatically from the room mode bar (or parent group).
+      </div>
+
+      <div id="effWarmWhiteControls" class="inline-sliders hidden">
+        <label>
+          <span>Warmth <strong id="effWwWarmthVal">55%</strong></span>
+          <input id="effWwWarmthSlider" type="range" min="0" max="100" value="55" />
+        </label>
+        <label>
+          <span>Shimmer <strong id="effWwShimmerVal">22%</strong></span>
+          <input id="effWwShimmerSlider" type="range" min="0" max="75" value="22" />
+        </label>
+        <label>
+          <span>Speed <strong id="effWwSpeedVal">0.85x</strong></span>
+          <input id="effWwSpeedSlider" type="range" min="10" max="250" value="85" />
+        </label>
+        <label>
+          <span>Base Level <strong id="effWwBriVal">255</strong></span>
+          <input id="effWwBriSlider" type="range" min="0" max="255" value="255" />
+        </label>
+      </div>
+
+      <div id="effShimmerControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+        <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center;">
+          <span class="muted" style="font-size:0.82rem; margin-right:4px;">Presets:</span>
+          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('subtle')">Subtle</button>
+          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('fairy')">Fairy Lights</button>
+          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('prism')">Prism Wave</button>
+          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('extreme')">Extreme</button>
+          <label style="display:inline-flex; flex-direction:row; align-items:center; gap:6px; margin-left:auto;">
+            <span class="muted" style="font-size:0.82rem;">Palette</span>
+            <select id="effSmPaletteSelect" style="width:auto; padding:4px 8px;">
+              <option value="warm_gold">Warm Gold</option>
+              <option value="cool_ice">Cool Ice</option>
+              <option value="prism_rainbow">Prism Rainbow</option>
+              <option value="aurora">Aurora</option>
+              <option value="sunset_fire">Sunset Fire</option>
+              <option value="custom">Custom Color</option>
+            </select>
+          </label>
+          <label id="effSmCustomColorWrap" class="color-inline hidden" style="margin-left:4px;">
+            <input id="effSmColorPicker" type="color" value="#ffb96e" />
+          </label>
+        </div>
+        <div class="inline-sliders" style="margin-top:6px; padding-top:8px;">
+          <label>
+            <span>Depth <strong id="effSmIntVal">45%</strong></span>
+            <input id="effSmIntSlider" type="range" min="5" max="100" step="1" value="45" />
+          </label>
+          <label>
+            <span>Speed <strong id="effSmSpdVal">1.20x</strong></span>
+            <input id="effSmSpdSlider" type="range" min="10" max="1200" step="10" value="120" />
+          </label>
+          <label>
+            <span>Sparkles <strong id="effSmSpkVal">30%</strong></span>
+            <input id="effSmSpkSlider" type="range" min="0" max="100" step="1" value="30" />
+          </label>
+          <label>
+            <span>Sharpness <strong id="effSmShpVal">2.0</strong></span>
+            <input id="effSmShpSlider" type="range" min="5" max="100" step="1" value="20" />
+          </label>
+          <label>
+            <span>Color Spread <strong id="effSmSprVal">35%</strong></span>
+            <input id="effSmSprSlider" type="range" min="0" max="100" step="1" value="35" />
+          </label>
+          <label>
+            <span>Wave Flow <strong id="effSmFlwVal">30%</strong></span>
+            <input id="effSmFlwSlider" type="range" min="0" max="100" step="1" value="30" />
+          </label>
+          <label>
+            <span>Chaos Burst <strong id="effSmBstVal">0%</strong></span>
+            <input id="effSmBstSlider" type="range" min="0" max="100" step="1" value="0" />
+          </label>
+        </div>
+      </div>
+
+      <div id="effTestControls" class="inline-sliders hidden">
+        <label>
+          <span>Speed <strong id="effTestSpeedVal">1.00x</strong></span>
+          <input id="effTestSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
+        </label>
+      </div>
+
+      <div id="effSolidControls" class="inline-sliders hidden">
+        <label class="color-inline">
+          <span>Color</span>
+          <input id="effSolidColorPicker" type="color" value="#ffbe64" />
+        </label>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Follow Global</button>
+        <button type="button" class="btn btn-primary" onclick="closeModal('effectModal')">Done</button>
+      </div>
     </div>
   </div>
 

@@ -34,7 +34,17 @@ from tetramanager.hue_streamer import (
     rgbcct_to_hue_xy_bri,
     warmth_to_mirek,
 )
-from tetramanager.models import ControllerConfig, HueConfig, ShowItem, StripConfig, StripZone, WarmWhiteConfig
+from tetramanager.models import (
+    ControllerConfig,
+    EffectOverride,
+    HueChannelConfig,
+    HueConfig,
+    LightGroup,
+    ShowItem,
+    StripConfig,
+    StripZone,
+    WarmWhiteConfig,
+)
 from tetramanager.time_sync import REQ_FMT, RESP_FMT, SYNC_MAGIC_REQ, SYNC_MAGIC_RESP
 
 
@@ -346,6 +356,134 @@ def test_show_av_offset_persistence() -> None:
         eng2.streamer.close()
 
 
+def test_per_light_effects_groups_and_scenes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        ctrl = ControllerConfig(
+            id="c1",
+            name="Wall",
+            ip="192.168.0.99",
+            enabled=True,
+            strips=[
+                StripConfig(
+                    pin=16,
+                    count=10,
+                    strip_type="ws281x",
+                    zones=[
+                        StripZone(name="Left", start_led=0, stop_led=5, power=True, brightness=255),
+                        StripZone(name="Right", start_led=5, stop_led=10, power=True, brightness=255),
+                    ],
+                )
+            ],
+        )
+        eng.upsert_controller(ctrl)
+        eng.update_hue_config(
+            {
+                "enabled": True,
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="Lamp 1", power=True, brightness=255),
+                    HueChannelConfig(channel_id=1, name="Lamp 2", power=True, brightness=255),
+                ],
+            }
+        )
+
+        # Create group containing zone 0 + hue 0, assign Solid Red to group
+        grp = eng.upsert_group(
+            LightGroup(
+                id="g1",
+                name="Left Side",
+                members=["zone:c1:0:0", "hue:0"],
+                effect=EffectOverride(mode="solid", solid_color=[255, 0, 0]),
+            )
+        )
+        assert grp.id == "g1"
+
+        # Assign Solid Blue individually to zone 1 (same controller -> mixed-zone composite!)
+        eng.update_zone_state("c1", 0, 1, effect=EffectOverride(mode="solid", solid_color=[0, 0, 255]))
+
+        cfg = eng.get_config()
+        gmap = eng._build_group_effect_map(cfg.groups)
+        geff = eng._global_effect_from_cfg(cfg)
+        frame = eng._render_controller_idle_frame(
+            ctrl=cfg.controllers[0],
+            t_sec=1.0,
+            global_brightness=255,
+            gamma=1.0,
+            wire_lut=None,
+            shimmer_frame=0,
+            current_tick=0,
+            fps=140,
+            group_map=gmap,
+            global_eff=geff,
+        )
+        assert len(frame) == 30
+        # Pixels 0..4 (zone 0 via group) = pure Red; pixels 5..9 (zone 1 individual) = pure Blue
+        assert tuple(frame[0:3]) == (255, 0, 0)
+        assert tuple(frame[12:15]) == (255, 0, 0)
+        assert tuple(frame[15:18]) == (0, 0, 255)
+        assert tuple(frame[27:30]) == (0, 0, 255)
+
+        # Individual override wins over group override on zone 0
+        eng.update_zone_state("c1", 0, 0, effect=EffectOverride(mode="solid", solid_color=[0, 255, 0]))
+        cfg2 = eng.get_config()
+        frame2 = eng._render_controller_idle_frame(
+            ctrl=cfg2.controllers[0],
+            t_sec=1.0,
+            global_brightness=255,
+            gamma=1.0,
+            wire_lut=None,
+            shimmer_frame=0,
+            current_tick=0,
+            fps=140,
+            group_map=eng._build_group_effect_map(cfg2.groups),
+            global_eff=eng._global_effect_from_cfg(cfg2),
+        )
+        assert tuple(frame2[0:3]) == (0, 255, 0)
+        assert tuple(frame2[15:18]) == (0, 0, 255)
+
+        # Capture Scene "Party"
+        sc = eng.capture_scene(name="Party", accent_color="#38e4ff")
+        assert sc.name == "Party"
+        assert sc.lights["zone:c1:0:0"].effect.mode == "solid"
+        assert sc.groups["g1"].effect.mode == "solid"
+
+        # Mutate room: reset overrides & change brightness + global mode
+        eng.reset_all_effect_overrides()
+        eng.update_settings({"idle_mode": "off", "global_brightness": 50})
+        eng.update_hue_channel(0, power=False, brightness=10)
+        assert eng._count_custom_effects(eng.get_config()) == 0
+
+        # Activate Scene "Party" -> restores everything faithfully!
+        restored = eng.activate_scene(sc.id)
+        assert restored.global_brightness == 200
+        assert restored.controllers[0].strips[0].zones[0].effect.solid_color == [0, 255, 0]
+        assert restored.controllers[0].strips[0].zones[1].effect.solid_color == [0, 0, 255]
+        assert restored.groups[0].effect.solid_color == [255, 0, 0]
+        assert restored.hue.channels[0].power is True
+        assert restored.hue.channels[0].brightness == 255
+
+        # Group state update with apply_to_members clears individual override on zone 0
+        eng.update_group_state(
+            "g1",
+            power=True,
+            brightness=128,
+            effect=EffectOverride(mode="shimmer"),
+            apply_to_members=True,
+        )
+        after_g = eng.get_config()
+        assert after_g.controllers[0].strips[0].zones[0].effect is None
+        assert after_g.controllers[0].strips[0].zones[0].brightness == 128
+        assert after_g.hue.channels[0].brightness == 128
+        assert eng._compute_idle_fps(after_g) >= 140
+
+        # Reload from disk to verify persistence
+        eng2 = ShowEngine(base_dir=tmp)
+        assert len(eng2.get_config().groups) == 1
+        assert len(eng2.get_config().scenes) == 1
+        eng.streamer.close()
+        eng2.streamer.close()
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -354,4 +492,5 @@ if __name__ == "__main__":
     test_ddp_bridge_assembler()
     test_xlights_networks_xml()
     test_show_av_offset_persistence()
+    test_per_light_effects_groups_and_scenes()
     print("ALL SMOKE TESTS PASSED")

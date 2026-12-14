@@ -185,7 +185,259 @@ body {
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
-.mode-bar-card { margin-bottom: 20px; }
+.mode-bar-card { margin-bottom: 18px; }
+.mode-bar-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.overrides-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* ---------------- Home: Scenes Bar ---------------- */
+.scenes-section { margin-bottom: 16px; }
+.scenes-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.scene-chip {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 10px 8px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+  max-width: 100%;
+}
+.scene-chip:hover {
+  border-color: #46577a;
+  background: var(--panel-alt);
+}
+.scene-chip.active {
+  background: rgba(245, 185, 91, 0.12);
+  border-color: var(--scene-accent, var(--accent));
+  box-shadow: 0 0 0 1px rgba(245, 185, 91, 0.16);
+}
+.scene-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--scene-accent, var(--accent));
+  box-shadow: 0 0 8px var(--scene-accent, var(--accent));
+}
+.scene-chip-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.scene-chip-name {
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+}
+.scene-chip-sub {
+  font-size: 0.7rem;
+  color: var(--muted);
+  line-height: 1.2;
+  margin-top: 1px;
+}
+.scene-edit-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 0.82rem;
+  flex-shrink: 0;
+}
+.scene-edit-btn:hover {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-deep);
+}
+.swatch-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.swatch-row {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.color-swatch-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.color-swatch-btn.active {
+  border-color: #ffffff;
+  transform: scale(1.1);
+}
+
+/* ---------------- Home: Group & Per-Light Effect Controls ---------------- */
+.strip-tile.group-tile {
+  border-color: rgba(56, 228, 255, 0.3);
+  background: linear-gradient(150deg, rgba(56, 228, 255, 0.05), var(--panel));
+}
+.strip-tile.group-tile.is-off { opacity: 0.58; }
+.group-badge {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--cyan);
+  background: rgba(56, 228, 255, 0.12);
+  border: 1px solid rgba(56, 228, 255, 0.32);
+  border-radius: 999px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+.tile-effect-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.effect-pill-btn {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel-deep);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 0.76rem;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.effect-pill-btn:hover { border-color: #46577a; color: var(--text); }
+.effect-pill-btn .eff-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.effect-pill-btn.is-custom {
+  color: var(--accent);
+  border-color: rgba(245, 185, 91, 0.48);
+  background: rgba(245, 185, 91, 0.10);
+  font-weight: 600;
+}
+.effect-pill-btn.is-group-inherited {
+  color: var(--cyan);
+  border-color: rgba(56, 228, 255, 0.38);
+  background: rgba(56, 228, 255, 0.08);
+}
+.effect-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.effect-clear-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 7px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 0.85rem;
+  flex-shrink: 0;
+}
+.effect-clear-btn:hover { color: var(--red); border-color: rgba(255, 92, 108, 0.45); }
+
+/* ---------------- Group Member Picker Modal ---------------- */
+.member-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.member-cat-title {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--cyan);
+  margin-bottom: 5px;
+}
+.member-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  gap: 7px;
+}
+.member-check-card {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  cursor: pointer;
+  color: var(--text);
+  font-size: 0.82rem;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.member-check-card:hover { border-color: #46577a; }
+.member-check-card.selected {
+  border-color: var(--cyan);
+  background: rgba(56, 228, 255, 0.10);
+}
+.member-check-card input[type=checkbox] { width: auto; flex-shrink: 0; }
+.member-check-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.member-check-name {
+  font-weight: 600;
+  font-size: 0.82rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.member-check-sub {
+  font-size: 0.7rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-md { max-width: 640px; }
 .mode-pills { display: flex; flex-wrap: wrap; gap: 7px; }
 .pill {
   background: var(--panel-alt);
