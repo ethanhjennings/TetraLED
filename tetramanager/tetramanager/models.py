@@ -68,6 +68,7 @@ class LightGroup(BaseModel):
     # - "strip:<ctrl_id>:<strip_idx>"
     # - "zone:<ctrl_id>:<strip_idx>:<zone_idx>"
     # - "hue:<channel_id>"
+    # - "kasa:<device_id>"
     members: List[str] = Field(default_factory=list)
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
@@ -404,6 +405,38 @@ class HueConfig(BaseModel):
         return [c for c in self.channels if not c.in_entertainment]
 
 
+class KasaDeviceConfig(BaseModel):
+    """One TP-Link Kasa / Tapo LAN light, dimmer, smart plug, or wall switch.
+
+    Controlled over LAN (XOR port 9999 or KLAP port 80) for Home, Groups, Scenes,
+    and gentle ambient effects — strictly excluded from shows & Sequencer since Kasa
+    devices use discrete request/response commands (~2-5 Hz max) rather than 50 Hz streaming.
+    """
+    id: str
+    name: str = Field(default="Kasa Light")
+    ip: str = Field(default="")
+    model: str = Field(default="")
+    device_type: str = Field(default="plug")  # "bulb" | "dimmer" | "plug" | "strip"
+    protocol: str = Field(default="xor")      # "xor" | "klap" | "tpap" | "aes"
+    child_index: int = Field(default=-1, ge=-1, le=32)
+    power: bool = False
+    brightness: int = Field(default=255, ge=0, le=255)
+    effect: Optional[EffectOverride] = None
+    private: bool = False
+    supports_dimming: bool = False
+    supports_color: bool = False
+    supports_ct: bool = False
+    min_kelvin: int = Field(default=2500, ge=1500, le=9000)
+    max_kelvin: int = Field(default=6500, ge=1500, le=9000)
+    requires_auth: bool = False
+    unsupported_reason: str = Field(default="")
+
+
+class KasaConfig(BaseModel):
+    enabled: bool = True
+    devices: List[KasaDeviceConfig] = Field(default_factory=list)
+
+
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -424,6 +457,7 @@ class AppConfig(BaseModel):
     groups: List[LightGroup] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
     hue: HueConfig = Field(default_factory=HueConfig)
+    kasa: KasaConfig = Field(default_factory=KasaConfig)
     shows: List[ShowItem] = Field(default_factory=list)
 
 

@@ -1482,6 +1482,142 @@ def test_hue_extra_lights_and_show_exclusion():
     print("test_hue_extra_lights_and_show_exclusion OK")
 
 
+def test_kasa_devices_privacy_and_show_exclusion():
+    """Verify TP-Link Kasa LAN plugs/dimmers/bulbs, 0600 credentials, privacy, and strict show exclusion."""
+    from fastapi.testclient import TestClient
+    from tetramanager.kasa_manager import (
+        build_kasa_light_action,
+        merge_kasa_devices,
+        rgb_to_kasa_hsv,
+        warmth_to_kelvin,
+    )
+    from tetramanager.models import EffectOverride, KasaDeviceConfig, LightGroup
+    from tetramanager.sequencer_engine import build_room_layout
+    from tetramanager.server import create_app
+
+    # 1. Pure capability-safe Kasa action builders
+    assert 2650 <= warmth_to_kelvin(0.733) <= 2750
+    h, s, v = rgb_to_kasa_hsv(255, 0, 0)
+    assert h == 0 and s == 100 and v == 100
+
+    plug = KasaDeviceConfig(id="plug1", name="Lamp Sign", ip="192.168.0.192", model="HS103", supports_dimming=False)
+    dimmer = KasaDeviceConfig(id="dim1", name="Green Lava Lamp", ip="192.168.0.52", model="KP405", supports_dimming=True)
+    bulb = KasaDeviceConfig(
+        id="bulb1", name="Desk Bulb", ip="192.168.0.99", model="KL130",
+        supports_dimming=True, supports_color=True, supports_ct=True, min_kelvin=2500, max_kelvin=6500,
+    )
+
+    assert build_kasa_light_action({"on": True, "brightness": 50, "hsv": (120, 90)}, plug) == {"kind": "on"}
+    assert build_kasa_light_action({"on": False}, plug) == {"kind": "off", "transition": None}
+    act_dim = build_kasa_light_action({"on": True, "brightness": 75, "hsv": (120, 90)}, dimmer, duration_ms=280)
+    assert act_dim == {"kind": "light_state", "light_on": True, "brightness": 75, "transition": 280}
+    act_ct = build_kasa_light_action({"on": True, "brightness": 80, "kelvin": 2700}, bulb, duration_ms=120)
+    assert act_ct["color_temp"] == 2700 and "hue" not in act_ct
+    act_col = build_kasa_light_action({"on": True, "brightness": 80, "hsv": (240, 100)}, bulb, duration_ms=120)
+    assert act_col["hue"] == 240 and act_col["saturation"] == 100
+
+    # 2. Merge preserves live state for new devices & upgrades placeholder names once authenticated
+    disc1 = [
+        {"id": "8c86dd1dff27", "name": "Green Lava Lamp", "ip": "192.168.0.52", "model": "KP405", "device_type": "dimmer", "protocol": "xor", "power": True, "brightness": 191, "supports_dimming": True},
+        {"id": "84d81be8bf34", "name": "Lamp Sign", "ip": "192.168.0.192", "model": "HS103", "device_type": "plug", "protocol": "xor", "power": False, "brightness": 255, "supports_dimming": False},
+        {"id": "8c902d809c53", "name": "Kasa HS220", "ip": "192.168.0.44", "model": "HS220", "device_type": "dimmer", "protocol": "klap", "power": False, "brightness": 255, "supports_dimming": True, "requires_auth": True, "unsupported_reason": "Enter TP-Link login"},
+    ]
+    m1 = merge_kasa_devices([], disc1)
+    assert len(m1) == 3
+    lava = next(d for d in m1 if d.id == "8c86dd1dff27")
+    sign = next(d for d in m1 if d.id == "84d81be8bf34")
+    assert lava.power is True and lava.brightness == 191
+    assert sign.power is False and sign.supports_dimming is False
+    lava.private = True
+
+    # Simulate auth succeeding on HS220 -> placeholder name upgrades to real alias while lava.private persists!
+    disc2 = [dict(x) for x in disc1]
+    disc2[2]["name"] = "Kitchen Overhead"
+    disc2[2]["unsupported_reason"] = ""
+    m2 = merge_kasa_devices(m1, disc2)
+    kitchen = next(d for d in m2 if d.id == "8c902d809c53")
+    lava2 = next(d for d in m2 if d.id == "8c86dd1dff27")
+    assert kitchen.name == "Kitchen Overhead" and kitchen.unsupported_reason == ""
+    assert lava2.private is True
+
+    # 3. End-to-end Engine, Sequencer exclusion, Relay safety, 0600 credentials, Scenes, Groups & Guest RBAC
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminKasa!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        eng.upsert_controller(
+            ControllerConfig(
+                id="c1", name="Tree", ip="192.168.0.201", fseq_start_channel=1,
+                strips=[StripConfig(pin=16, count=10, strip_type="ws281x")],
+            )
+        )
+        eng.update_kasa_config({"enabled": True, "devices": [d.model_dump() for d in m2]})
+        eng.upsert_group(LightGroup(id="g_kasa_only", name="Lava Only", members=["kasa:8c86dd1dff27", "kasa:84d81be8bf34"]))
+        eng.upsert_group(LightGroup(id="g_mix_kasa", name="Living Mix", members=["strip:c1:0", "kasa:84d81be8bf34"]))
+
+        # A. Sequencer MUST strictly exclude all Kasa devices & Kasa-only groups
+        cfg_now = eng.get_config()
+        layout = build_room_layout(cfg_now)
+        assert layout.total_leds == 10
+        assert "kasa:8c86dd1dff27" not in layout.targets
+        assert "kasa:84d81be8bf34" not in layout.targets
+        assert "group:g_kasa_only" not in layout.targets
+        assert "group:g_mix_kasa" in layout.targets and layout.targets["group:g_mix_kasa"].indices.size == 10
+        track_tids = {t.target_id for t in eng.sequencer.create_default_tracks(cfg_now)}
+        assert not any(tid.startswith("kasa:") for tid in track_tids)
+        assert "group:g_kasa_only" not in track_tids
+
+        # B. Idle animated mode MUST NEVER animate plain relay plugs (prevents mechanical relay chatter!)
+        eng.update_kasa_device("84d81be8bf34", power=True)
+        eng._submit_kasa_idle_frame(
+            kasa_cfg=eng.get_kasa_config_snapshot(),
+            t_sec=1.0,
+            global_eff=EffectOverride(mode="shimmer"),
+            group_map={},
+            global_brightness=220,
+            raw_global_brightness=220,
+            gamma=2.2,
+        )
+        assert "84d81be8bf34" not in eng.kasa._animated_ids
+        assert eng.kasa._targets["84d81be8bf34"]["on"] is True
+        assert build_kasa_light_action(eng.kasa._targets["84d81be8bf34"], sign) == {"kind": "on"}
+        assert "8c86dd1dff27" in eng.kasa._animated_ids  # Dimmer smoothly participates
+
+        # C. Admin API: 0600 credentials never leaked, Scene capture includes Kasa
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminKasa!1"}).status_code == 200
+        rc = admin.post("/api/kasa/config", json={"username": "me@example.com", "password": "SuperSecretKasaPassword!"})
+        assert rc.status_code == 200
+        assert "SuperSecretKasaPassword!" not in rc.text
+        assert rc.json()["credentials"]["has_credentials"] is True
+        assert "SuperSecretKasaPassword!" not in admin.get("/api/config").text
+
+        rsc = admin.post("/api/scenes/capture", json={"name": "Lava Night"})
+        assert rsc.status_code == 200 and "kasa:84d81be8bf34" in rsc.json()["scene"]["lights"]
+
+        # D. Guest Mode: redacts IPs, credentials, and private Kasa devices; enforces 403
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        gk = guest.get("/api/kasa/status").json()
+        gk_ids = {d["id"] for d in gk["config"]["devices"]}
+        assert "84d81be8bf34" in gk_ids and "8c86dd1dff27" not in gk_ids
+        assert all(d["ip"] == "" for d in gk["config"]["devices"])
+        assert gk["credentials"]["username"] == ""
+        assert guest.patch("/api/kasa/devices/84d81be8bf34", json={"power": False}).status_code == 200
+        assert guest.patch("/api/kasa/devices/8c86dd1dff27", json={"power": False}).status_code == 403
+        assert guest.post("/api/kasa/discover").status_code == 403
+        assert guest.post("/api/kasa/config", json={"enabled": False}).status_code == 403
+        assert guest.delete("/api/kasa/devices/84d81be8bf34").status_code == 403
+
+        # Admin delete works cleanly
+        assert admin.delete("/api/kasa/devices/8c902d809c53").status_code == 200
+
+        eng.streamer.close()
+    print("test_kasa_devices_privacy_and_show_exclusion OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1496,4 +1632,5 @@ if __name__ == "__main__":
     test_guest_privacy_filtering()
     test_sequencer_ai_shader_subms_and_3d_mapper()
     test_hue_extra_lights_and_show_exclusion()
+    test_kasa_devices_privacy_and_show_exclusion()
     print("ALL SMOKE TESTS PASSED")

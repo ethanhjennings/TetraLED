@@ -333,6 +333,54 @@
           <div id="hueChannelsList" class="strip-leaf-list" style="margin-top:12px;"></div>
         </div>
       </div>
+
+      <!-- TP-Link Kasa / Tapo LAN Lights, Dimmers & Plugs (Non-Show) -->
+      <div class="card" style="margin-top:18px;">
+        <div class="node-head">
+          <div>
+            <div class="node-title-row">
+              <span id="kasaStatusDot" class="status-dot off"></span>
+              <span>TP-Link Kasa Lights &amp; Plugs</span>
+              <span id="kasaStatusBadge" class="badge">NOT SCANNED</span>
+            </div>
+            <div id="kasaStatusSub" class="muted" style="margin-top:2px;">
+              Controls Kasa dimmers, smart plugs, switches &amp; bulbs over LAN (Home, Groups &amp; Scenes only — excluded from shows &amp; Sequencer since Kasa Wi-Fi polling is ~2–5 Hz vs Hue's 50 Hz stream).
+            </div>
+          </div>
+          <label class="power-switch" title="Enable TP-Link Kasa LAN control">
+            <input id="kasaEnabledToggle" type="checkbox" checked />
+            <span class="power-slider"></span>
+          </label>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:14px;">
+          <label>
+            <span>TP-Link Email <small class="muted">(optional · KLAP/newer switches)</small></span>
+            <input id="kasaUsername" type="email" placeholder="Only needed for KLAP/HS220+" autocomplete="off" />
+          </label>
+          <label>
+            <span>TP-Link Password <small id="kasaCredStatus" class="muted"></small></span>
+            <input id="kasaPassword" type="password" placeholder="Stored in 0600 secrets only" autocomplete="new-password" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnKasaSaveCreds" class="btn btn-sm">Save Login</button>
+            <button type="button" id="btnKasaClearCreds" class="btn btn-sm btn-danger">Clear</button>
+          </div>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:10px;">
+          <label>
+            <span>Add Kasa Device by IP <small class="muted">(optional)</small></span>
+            <input id="kasaAddIp" type="text" placeholder="192.168.0.x" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnKasaAddIp" class="btn btn-sm">+ Add IP</button>
+            <button type="button" id="btnKasaDiscover" class="btn btn-primary btn-sm">Discover &amp; Sync Kasa</button>
+          </div>
+        </div>
+
+        <div id="kasaDevicesList" class="strip-leaf-list" style="margin-top:12px;"></div>
+      </div>
     </section>
 
     <!-- ==================== TAB 3: SHOWS & MEDIA ==================== -->

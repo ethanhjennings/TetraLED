@@ -27,6 +27,7 @@ let controllersCache = [];
 let hueState = null;
 let hueAreasCache = [];
 let hueLightsCache = [];
+let kasaState = null;
 let editingStrips = [];
 let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
@@ -233,6 +234,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (tab === "nodes" || tab === "home") {
       loadControllers();
       loadHueStatus();
+      loadKasaStatus();
     }
     if (tab === "shows") loadFiles();
     if (tab === "settings") {
@@ -456,7 +458,7 @@ document.getElementById("btnAllOff").addEventListener("click", async () => {
     updateIdleModeUi("off");
     scheduleSettingsPatch({ idle_mode: "off" });
     activeSceneId = "";
-    await Promise.all([loadControllers(), loadHueStatus()]);
+    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
     renderHomeScenes();
     toast("All lights off");
   } catch (e) {
@@ -486,9 +488,21 @@ async function setAllNodesPower(enabled) {
       );
     }
   }
+  if (kasaState && kasaState.config && kasaState.config.enabled) {
+    for (const kd of kasaState.config.devices || []) {
+      if (kd.unsupported_reason) continue;
+      reqs.push(
+        api(`/api/kasa/devices/${encodeURIComponent(kd.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: enabled }),
+        }).catch(() => {})
+      );
+    }
+  }
   await Promise.all(reqs);
   toast(enabled ? "All lights turned ON" : "All lights turned OFF");
-  await Promise.all([loadControllers(), loadHueStatus()]);
+  await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
 }
 
 // ---------------- Live Status Polling (WebSocket Push + HTTP Fallback) ----------------
@@ -886,6 +900,37 @@ function getAllHomeLights() {
       });
     }
   }
+
+  if (kasaState && kasaState.config && kasaState.config.enabled && (kasaState.config.devices || []).length) {
+    const devStatusMap = (kasaState.status && kasaState.status.devices) || {};
+    for (const kd of kasaState.config.devices) {
+      if (kd.unsupported_reason) continue;
+      const ownPrivate = !!kd.private;
+      const st = devStatusMap[kd.id];
+      const online = st ? !!st.online : true;
+      const capLbl = kd.supports_color ? "Color Bulb" : kd.supports_dimming ? "Dimmer" : "Plug/Switch";
+      const parentLabel = `Kasa · ${kd.model || capLbl} · Non-Show`;
+      lights.push({
+        id: `kasa:${kd.id}`,
+        kind: "kasa",
+        name: kd.name,
+        parent: parentLabel,
+        parentHint: parentLabel,
+        online,
+        isSingle: false,
+        power: !!kd.power,
+        brightness: kd.brightness ?? 255,
+        effect: kd.effect || null,
+        ownPrivate,
+        parentPrivate: false,
+        isPrivate: ownPrivate,
+        kasaId: kd.id,
+        supportsDimming: !!kd.supports_dimming,
+        supportsColor: !!kd.supports_color,
+        supportsCt: !!kd.supports_ct,
+      });
+    }
+  }
   return lights;
 }
 
@@ -920,7 +965,7 @@ document.getElementById("btnResetOverrides")?.addEventListener("click", async ()
     const res = await api("/api/effects/reset-overrides", { method: "POST" });
     if (res.config) appConfig = res.config;
     activeSceneId = "";
-    await Promise.all([loadControllers(), loadHueStatus()]);
+    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
     renderHomeScenes();
     toast("All lights & groups reset to Global mode");
   } catch (e) {
@@ -1081,7 +1126,7 @@ window.activateScene = async function (sceneId) {
     activeSceneId = sceneId;
     syncControlsFromConfig();
     renderHomeScenes();
-    await Promise.all([loadControllers(), loadHueStatus()]);
+    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
     const sc = (appConfig.scenes || []).find((s) => s.id === sceneId);
     toast(`Scene "${sc ? sc.name : sceneId}" active`);
     pollStatus();
@@ -1162,8 +1207,9 @@ function renderGroupMembersPicker() {
   const countEl = document.getElementById("groupSelCount");
   if (!wrap) return;
   const lights = getAllHomeLights();
-  const strips = lights.filter((l) => l.kind !== "hue");
+  const strips = lights.filter((l) => l.kind !== "hue" && l.kind !== "kasa");
   const hues = lights.filter((l) => l.kind === "hue");
+  const kasas = lights.filter((l) => l.kind === "kasa");
   if (countEl) countEl.textContent = String(groupDraftMembers.size);
 
   const renderSection = (title, items) => {
@@ -1190,7 +1236,9 @@ function renderGroupMembersPicker() {
   };
 
   wrap.innerHTML =
-    renderSection("LED Strips & Zones", strips) + renderSection("Philips Hue Bulbs", hues) ||
+    renderSection("LED Strips & Zones", strips) +
+      renderSection("Philips Hue Bulbs", hues) +
+      renderSection("TP-Link Kasa Lights & Plugs", kasas) ||
     `<div class="muted">No lights configured yet.</div>`;
 }
 
@@ -1208,7 +1256,7 @@ window.groupSelectHelper = function (mode) {
     groupDraftMembers = new Set(lights.map((l) => l.id));
   } else if (mode === "strips") {
     for (const l of lights) {
-      if (l.kind !== "hue") groupDraftMembers.add(l.id);
+      if (l.kind !== "hue" && l.kind !== "kasa") groupDraftMembers.add(l.id);
     }
   } else if (mode === "hue") {
     for (const l of lights) {
@@ -1282,7 +1330,7 @@ window.homeToggleGroup = async function (groupId, power) {
       body: JSON.stringify({ power }),
     });
     activeSceneId = "";
-    await Promise.all([loadConfig(), loadControllers(), loadHueStatus()]);
+    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
   } catch (err) {
     toast("Group toggle failed: " + err.message);
   }
@@ -1301,7 +1349,7 @@ window.homeBriGroup = function (groupId, brightness) {
       });
       const g = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
       if (g) g.brightness = brightness;
-      await Promise.all([loadControllers(), loadHueStatus()]);
+      await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
     } catch (err) {
       toast("Group brightness failed: " + err.message);
     }
@@ -1328,6 +1376,8 @@ window.clearLightEffect = async function (kind, ctrlId, stripIdx, zoneIdx, chann
     let url = "";
     if (kind === "hue") {
       url = `/api/hue/channels/${channelId}`;
+    } else if (kind === "kasa") {
+      url = `/api/kasa/devices/${encodeURIComponent(ctrlId)}`;
     } else if (kind === "zone") {
       url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
     } else {
@@ -1340,6 +1390,7 @@ window.clearLightEffect = async function (kind, ctrlId, stripIdx, zoneIdx, chann
     });
     activeSceneId = "";
     if (kind === "hue") await loadHueStatus();
+    else if (kind === "kasa") await loadKasaStatus();
     else await loadControllers();
     renderHomeScenes();
     toast("Light reset to inherit effect");
@@ -1469,7 +1520,7 @@ function pushEffectModalLive(immediate = false) {
             apply_to_members: applyMembers,
           }),
         });
-        await Promise.all([loadConfig(), loadControllers(), loadHueStatus()]);
+        await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
       } else if (target.kind === "hue") {
         await api(`/api/hue/channels/${target.channelId}`, {
           method: "PATCH",
@@ -1477,6 +1528,13 @@ function pushEffectModalLive(immediate = false) {
           body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
         });
         await loadHueStatus();
+      } else if (target.kind === "kasa") {
+        await api(`/api/kasa/devices/${encodeURIComponent(target.kasaId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
+        });
+        await loadKasaStatus();
       } else if (target.kind === "zone") {
         await api(`/api/controllers/${target.ctrlId}/strips/${target.stripIdx}/zones/${target.zoneIdx}`, {
           method: "PATCH",
@@ -1512,6 +1570,7 @@ window.openLightEffectEditor = function (targetId) {
     stripIdx: light.stripIdx,
     zoneIdx: light.zoneIdx,
     channelId: light.channelId,
+    kasaId: light.kasaId,
     name: light.name,
   };
   effModalDraft = mergeEffectDraft(light.effect);
@@ -1628,6 +1687,8 @@ window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, cha
     let url = "";
     if (kind === "hue") {
       url = `/api/hue/channels/${channelId}`;
+    } else if (kind === "kasa") {
+      url = `/api/kasa/devices/${encodeURIComponent(ctrlId)}`;
     } else if (kind === "zone") {
       url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
     } else {
@@ -1639,6 +1700,7 @@ window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, cha
       body: JSON.stringify({ private: nextVal }),
     });
     if (kind === "hue") await loadHueStatus();
+    else if (kind === "kasa") await loadKasaStatus();
     else await loadControllers();
     if (parentPrivate && !nextVal) {
       toast("Light un-marked, but parent node/GPIO is still Private");
@@ -1651,6 +1713,25 @@ window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, cha
 };
 
 function renderLightEffectRow(light) {
+  const idArg = light.kind === "kasa" ? (light.kasaId || "") : (light.ctrlId || "");
+  const isPriv = !!light.isPrivate;
+  const isInherited = !!light.parentPrivate && !light.ownPrivate;
+  const privTitle = isInherited
+    ? "Private (inherited from parent node/GPIO — edit in Nodes & Strips)"
+    : isPriv
+    ? "Private — hidden from Guest Mode (click to make visible)"
+    : "Visible to Guests (click to mark Private)";
+  const privBtn = `<button type="button" class="tile-private-btn admin-only ${isPriv ? "is-private" : ""} ${isInherited ? "is-inherited" : ""}" title="${esc(privTitle)}" onclick="toggleLightPrivate('${light.kind}', '${esc(idArg)}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1}, ${light.ownPrivate ? "false" : "true"}, ${light.parentPrivate ? "true" : "false"})">${isPriv ? LOCK_SVG_CLOSED : LOCK_SVG_OPEN}</button>`;
+
+  // Plain on/off Kasa plugs/switches don't run lighting effects; show clean relay label + privacy lock
+  if (light.kind === "kasa" && !light.supportsDimming) {
+    return `
+      <div class="tile-effect-row">
+        <span class="muted" style="font-size:0.74rem; flex:1;">On/Off Switch · Non-Show</span>
+        ${privBtn}
+      </div>`;
+  }
+
   const ownCustom = hasCustomEffect(light.effect);
   const grpOv = !ownCustom ? findGroupOverrideForLight(light.id) : null;
   let pillClass = "";
@@ -1668,17 +1749,8 @@ function renderLightEffectRow(light) {
   }
 
   const clearBtn = ownCustom
-    ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(light.ctrlId || "")}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
+    ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(idArg)}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
     : "";
-
-  const isPriv = !!light.isPrivate;
-  const isInherited = !!light.parentPrivate && !light.ownPrivate;
-  const privTitle = isInherited
-    ? "Private (inherited from parent node/GPIO — edit in Nodes & Strips)"
-    : isPriv
-    ? "Private — hidden from Guest Mode (click to make visible)"
-    : "Visible to Guests (click to mark Private)";
-  const privBtn = `<button type="button" class="tile-private-btn admin-only ${isPriv ? "is-private" : ""} ${isInherited ? "is-inherited" : ""}" title="${esc(privTitle)}" onclick="toggleLightPrivate('${light.kind}', '${esc(light.ctrlId || "")}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1}, ${light.ownPrivate ? "false" : "true"}, ${light.parentPrivate ? "true" : "false"})">${isPriv ? LOCK_SVG_CLOSED : LOCK_SVG_OPEN}</button>`;
 
   return `
     <div class="tile-effect-row">
@@ -1722,6 +1794,33 @@ function renderHomeStrips() {
             <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriHue(${l.channelId}, +this.value)" />
             <strong id="huebri-${l.channelId}">${pct(l.brightness)}</strong>
           </div>
+          ${effRow}
+        </div>`;
+    }
+    if (l.kind === "kasa") {
+      const briRow = l.supportsDimming
+        ? `<div class="strip-tile-bri">
+            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriKasa('${esc(l.kasaId)}', +this.value)" />
+            <strong id="kasabri-${esc(l.kasaId)}">${pct(l.brightness)}</strong>
+          </div>`
+        : "";
+      return `
+        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
+          <div class="strip-tile-head">
+            <div style="min-width:0;">
+              <div class="strip-tile-name">
+                <span class="status-dot ${l.online ? "on" : "off"}"></span>
+                <span class="txt">${esc(l.name)}</span>
+                ${privBadge}
+              </div>
+              <div class="strip-tile-parent">${esc(l.parentHint)}</div>
+            </div>
+            <label class="power-switch">
+              <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleKasa('${esc(l.kasaId)}', this.checked)" />
+              <span class="power-slider"></span>
+            </label>
+          </div>
+          ${briRow}
           ${effRow}
         </div>`;
     }
@@ -1784,6 +1883,37 @@ window.homeBriHue = function (channelId, brightness) {
       toast("Hue brightness failed: " + e.message);
     }
   }, 70);
+};
+
+window.homeToggleKasa = async function (deviceId, power) {
+  try {
+    await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ power }),
+    });
+    await loadKasaStatus();
+  } catch (e) {
+    toast("Kasa toggle failed: " + e.message);
+  }
+};
+
+window.homeBriKasa = function (deviceId, brightness) {
+  const lblId = `kasabri-${deviceId}`;
+  const lbl = document.getElementById(lblId);
+  if (lbl) lbl.textContent = pct(brightness);
+  clearTimeout(briTimers[lblId]);
+  briTimers[lblId] = setTimeout(async () => {
+    try {
+      await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ brightness }),
+      });
+    } catch (e) {
+      toast("Kasa brightness failed: " + e.message);
+    }
+  }, 90);
 };
 
 // Smart strip power toggle: never gets stuck behind a disabled parent node
@@ -3439,6 +3569,194 @@ async function saveHueConfig() {
   }
 }
 
+// ---------------- TP-LINK KASA / TAPO LAN DEVICES (NON-SHOW) ----------------
+async function loadKasaStatus() {
+  try {
+    kasaState = await api("/api/kasa/status");
+    renderKasaCard();
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+  } catch {
+    // Ignore transient errors
+  }
+}
+
+function renderKasaCard() {
+  if (!kasaState) return;
+  const c = kasaState.config || {};
+  const st = kasaState.status || {};
+  const creds = kasaState.credentials || {};
+  const dot = document.getElementById("kasaStatusDot");
+  const badge = document.getElementById("kasaStatusBadge");
+  const sub = document.getElementById("kasaStatusSub");
+  const toggle = document.getElementById("kasaEnabledToggle");
+  const userEl = document.getElementById("kasaUsername");
+  const credStatus = document.getElementById("kasaCredStatus");
+  const listEl = document.getElementById("kasaDevicesList");
+  if (!dot || !badge || !listEl) return;
+
+  if (toggle) toggle.checked = c.enabled !== false;
+  if (userEl && !userEl.matches(":focus") && creds.username) userEl.value = creds.username;
+  if (credStatus) credStatus.textContent = creds.has_credentials ? "(saved)" : "(optional)";
+
+  const devs = c.devices || [];
+  const activeDevs = devs.filter((d) => !d.unsupported_reason);
+  const blockedDevs = devs.filter((d) => !!d.unsupported_reason);
+  const devSt = st.devices || {};
+
+  if (!st.available) {
+    dot.className = "status-dot off";
+    badge.className = "badge badge-warn";
+    badge.textContent = "LIBRARY MISSING";
+    sub.textContent = "Install python-kasa in the TetraManager Python venv to enable Kasa control.";
+  } else if (c.enabled !== false && activeDevs.length) {
+    const online = activeDevs.filter((d) => devSt[d.id]?.online !== false).length;
+    dot.className = "status-dot on";
+    badge.className = "badge badge-ok";
+    badge.textContent = `CONNECTED · ${online}/${activeDevs.length}`;
+    const blockedNote = blockedDevs.length ? ` · ${blockedDevs.length} need login/compatibility` : "";
+    sub.textContent = `${activeDevs.length} active Kasa LAN device(s)${blockedNote} · ${(st.updates_sent || 0).toLocaleString()} LAN syncs · Excluded from shows & Sequencer`;
+  } else if (devs.length) {
+    dot.className = "status-dot off";
+    badge.className = "badge badge-warn";
+    badge.textContent = c.enabled === false ? "DISABLED" : "NEEDS SETUP";
+    sub.textContent = `${devs.length} Kasa device(s) found (${blockedDevs.length} require TP-Link login or Third-Party Compatibility).`;
+  } else {
+    dot.className = "status-dot off";
+    badge.className = "badge";
+    badge.textContent = "NO DEVICES";
+    sub.textContent = "Click Discover & Sync Kasa to scan your LAN for Kasa plugs, dimmers, switches & bulbs.";
+  }
+
+  if (!devs.length) {
+    listEl.innerHTML = `<span class="muted">No Kasa devices loaded yet. Click <strong>Discover &amp; Sync Kasa</strong> above.</span>`;
+    return;
+  }
+
+  const parts = [];
+  if (activeDevs.length) {
+    parts.push(`<div class="hue-ch-group-label">Active Kasa LAN Devices · Home / Groups / Scenes Only (${activeDevs.length})</div>`);
+    for (const d of activeDevs) {
+      const cap = d.supports_color ? "Color" : d.supports_dimming ? "Dimmer" : "Switch";
+      const proto = (d.protocol || "xor").toUpperCase();
+      parts.push(
+        `<span class="strip-leaf ${!d.power ? "leaf-off" : ""}" title="${esc(d.ip || "")}"><span>${esc(d.name)}</span>${d.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${esc(d.model || cap)} · ${cap} · ${proto}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" onclick="deleteKasaDevice('${esc(d.id)}')">&times;</button></span>`
+      );
+    }
+  }
+  if (blockedDevs.length) {
+    parts.push(`<div class="hue-ch-group-label">Detected · Needs Login or App Setting (${blockedDevs.length})</div>`);
+    for (const d of blockedDevs) {
+      const proto = (d.protocol || "klap").toUpperCase();
+      parts.push(
+        `<span class="strip-leaf leaf-off" title="${esc(d.unsupported_reason)}"><span>${esc(d.name)}</span><span class="badge badge-warn">${proto}</span><span class="strip-leaf-range">${esc(d.ip)} · ${esc(d.unsupported_reason)}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" onclick="deleteKasaDevice('${esc(d.id)}')">&times;</button></span>`
+      );
+    }
+  }
+  listEl.innerHTML = parts.join("");
+}
+
+window.deleteKasaDevice = async function (deviceId) {
+  try {
+    const res = await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" });
+    kasaState = res;
+    renderKasaCard();
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+    toast("Removed Kasa device");
+  } catch (e) {
+    toast("Remove Kasa failed: " + e.message);
+  }
+};
+
+document.getElementById("kasaEnabledToggle")?.addEventListener("change", async () => {
+  try {
+    kasaState = await api("/api/kasa/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: document.getElementById("kasaEnabledToggle").checked }),
+    });
+    renderKasaCard();
+    renderHomeGroups();
+    renderHomeStrips();
+    toast(kasaState.config.enabled ? "Kasa LAN control enabled" : "Kasa LAN control disabled");
+  } catch (e) {
+    toast("Kasa update failed: " + e.message);
+  }
+});
+
+document.getElementById("btnKasaSaveCreds")?.addEventListener("click", async () => {
+  const username = document.getElementById("kasaUsername").value.trim();
+  const password = document.getElementById("kasaPassword").value;
+  try {
+    kasaState = await api("/api/kasa/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password: password || undefined }),
+    });
+    document.getElementById("kasaPassword").value = "";
+    renderKasaCard();
+    toast("Saved TP-Link credentials (0600 secrets) — re-scanning LAN...");
+    document.getElementById("btnKasaDiscover")?.click();
+  } catch (e) {
+    toast("Save Kasa login failed: " + e.message);
+  }
+});
+
+document.getElementById("btnKasaClearCreds")?.addEventListener("click", async () => {
+  try {
+    kasaState = await api("/api/kasa/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_credentials: true }),
+    });
+    document.getElementById("kasaUsername").value = "";
+    document.getElementById("kasaPassword").value = "";
+    renderKasaCard();
+    toast("Cleared TP-Link credentials");
+  } catch (e) {
+    toast("Clear failed: " + e.message);
+  }
+});
+
+document.getElementById("btnKasaDiscover")?.addEventListener("click", async () => {
+  toast("Scanning LAN for TP-Link Kasa devices...");
+  try {
+    const res = await api("/api/kasa/discover", { method: "POST" });
+    kasaState = res;
+    renderKasaCard();
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+    toast(`Found ${res.discovered_count || 0} Kasa device(s) on LAN`);
+  } catch (e) {
+    toast("Kasa discovery failed: " + e.message);
+  }
+});
+
+document.getElementById("btnKasaAddIp")?.addEventListener("click", async () => {
+  const ip = document.getElementById("kasaAddIp").value.trim();
+  if (!ip) return toast("Enter a Kasa device IP first");
+  try {
+    const res = await api("/api/kasa/add-ip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ip }),
+    });
+    kasaState = res;
+    document.getElementById("kasaAddIp").value = "";
+    renderKasaCard();
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+    toast(`Added Kasa device at ${ip}`);
+  } catch (e) {
+    toast("Add Kasa IP failed: " + e.message);
+  }
+});
+
 // ---------------- WEB UI LOGIN & SESSION LOCK ----------------
 function showLoginOverlay() {
   authRequiredLocked = true;
@@ -4282,6 +4600,7 @@ function initWebSocketBridge() {
       if (scope === "config" || scope === "all") loadConfig();
       if (scope === "controllers" || scope === "all") loadControllers();
       if (scope === "hue" || scope === "all") loadHueStatus();
+      if (scope === "kasa" || scope === "all") loadKasaStatus();
     }, 120);
   });
   window.TetraWS.on("auth_revoked", () => {
@@ -4309,6 +4628,7 @@ async function bootAuthenticatedData() {
   await loadConfig();
   await loadControllers();
   await loadHueStatus();
+  await loadKasaStatus();
   if (authRole !== "guest") {
     await loadFiles();
     await loadSecurityStatus();
@@ -4340,6 +4660,7 @@ async function bootAuthenticatedData() {
     if (authRole !== "guest" && document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
       loadHueStatus();
+      loadKasaStatus();
     }
     if (authRole !== "guest" && document.getElementById("tab-settings").classList.contains("active")) {
       loadSecurityStatus();

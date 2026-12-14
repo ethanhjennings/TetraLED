@@ -27,11 +27,17 @@ from .hue_streamer import (
     merge_hue_channels_with_bridge,
     pair_hue_bridge,
 )
+from .kasa_manager import (
+    discover_kasa_devices,
+    merge_kasa_devices,
+    probe_single_kasa_device,
+)
 from .media_player import detect_media_type
 from .models import (
     ControllerConfig,
     EffectOverride,
     HueChannelConfig,
+    KasaDeviceConfig,
     LightGroup,
     SequenceProject,
     ShowItem,
@@ -176,6 +182,18 @@ class HueConfigUpdate(BaseModel):
     native_static_idle: Optional[bool] = None
     include_extra_lights: Optional[bool] = None
     channels: Optional[List[HueChannelConfig]] = None
+
+
+class KasaConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    clear_credentials: bool = False
+    devices: Optional[List[KasaDeviceConfig]] = None
+
+
+class KasaAddIpRequest(BaseModel):
+    ip: str
 
 
 class UiLoginRequest(BaseModel):
@@ -443,6 +461,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/config",
         "/api/controllers",
         "/api/hue/status",
+        "/api/kasa/status",
         "/api/scenes",
         "/api/groups",
         "/api/shows",
@@ -468,6 +487,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         re.compile(r"^/api/controllers/[^/]+/strips/\d+$"),
         re.compile(r"^/api/controllers/[^/]+/strips/\d+/zones/\d+$"),
         re.compile(r"^/api/hue/channels/\d+$"),
+        re.compile(r"^/api/kasa/devices/[^/]+$"),
     )
     GUEST_ALLOWED_SETTINGS_KEYS = {
         "global_brightness",
@@ -1008,6 +1028,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             h["bridge_ip"] = ""
             h["channels"] = [ch.model_dump() for ch in cfg_obj.hue.channels if not ch.private]
             out["hue"] = h
+        if isinstance(out.get("kasa"), dict):
+            k = dict(out["kasa"])
+            k["devices"] = [
+                {**d.model_dump(), "ip": ""}
+                for d in cfg_obj.kasa.devices
+                if not d.private
+            ]
+            out["kasa"] = k
         out["controllers"] = [
             cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
         ]
@@ -1506,6 +1534,122 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "channels": ch_list}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    # ------------------------------------------------------------------
+    # TP-Link Kasa / Tapo LAN Lights, Dimmers & Plugs (Non-Show)
+    # ------------------------------------------------------------------
+    def _kasa_payload(is_guest: bool = False) -> Dict[str, Any]:
+        k = engine.get_kasa_config_snapshot()
+        st = engine.kasa.get_status()
+        creds = engine.security.get_kasa_public_status()
+        cfg_safe = k.model_dump()
+        if is_guest:
+            cfg_safe["devices"] = [
+                {**d.model_dump(), "ip": ""}
+                for d in k.devices
+                if not d.private
+            ]
+            creds = {"username": "", "has_password": False, "has_credentials": False}
+            priv_ids = {d.id for d in k.devices if d.private}
+            st = dict(st)
+            st["devices"] = {did: v for did, v in (st.get("devices") or {}).items() if did not in priv_ids}
+        return {"config": cfg_safe, "status": st, "credentials": creds}
+
+    @app.get("/api/kasa/status")
+    async def get_kasa_status(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        return _kasa_payload(is_guest=is_guest)
+
+    @app.post("/api/kasa/discover")
+    async def api_kasa_discover():
+        user, pwd = engine.security.get_kasa_credentials()
+        try:
+            found = await discover_kasa_devices(username=user, password=pwd, timeout=3.5)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Kasa discovery failed: {exc}")
+        cur = engine.get_kasa_config_snapshot()
+        merged = merge_kasa_devices(cur.devices, found)
+        engine.update_kasa_config({"devices": [d.model_dump() for d in merged]})
+        payload = _kasa_payload(is_guest=False)
+        payload["ok"] = True
+        payload["discovered_count"] = len(found)
+        return payload
+
+    @app.post("/api/kasa/add-ip")
+    async def api_kasa_add_ip(req: KasaAddIpRequest):
+        ip = req.ip.strip()
+        if not ip:
+            raise HTTPException(status_code=400, detail="Kasa device IP is required")
+        user, pwd = engine.security.get_kasa_credentials()
+        try:
+            entries = await probe_single_kasa_device(ip, username=user, password=pwd)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not connect to Kasa device at {ip}: {exc}")
+        cur = engine.get_kasa_config_snapshot()
+        merged = merge_kasa_devices(cur.devices, entries)
+        engine.update_kasa_config({"devices": [d.model_dump() for d in merged]})
+        payload = _kasa_payload(is_guest=False)
+        payload["ok"] = True
+        payload["added_count"] = len(entries)
+        return payload
+
+    @app.post("/api/kasa/config")
+    async def api_update_kasa_config(req: KasaConfigUpdate):
+        if req.clear_credentials or req.username is not None or req.password is not None:
+            engine.security.set_kasa_credentials(
+                username=req.username,
+                password=req.password,
+                clear=bool(req.clear_credentials),
+            )
+            engine.kasa.notify_config_changed()
+        updates: Dict[str, Any] = {}
+        if req.enabled is not None:
+            updates["enabled"] = bool(req.enabled)
+        if req.devices is not None:
+            updates["devices"] = [d.model_dump() for d in req.devices]
+        if updates:
+            engine.update_kasa_config(updates)
+        payload = _kasa_payload(is_guest=False)
+        payload["ok"] = True
+        return payload
+
+    @app.patch("/api/kasa/devices/{device_id}")
+    async def api_patch_kasa_device(device_id: str, req: StripStatePatch, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            if req.name is not None or req.private is not None:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Kasa devices or change privacy")
+            k_cur = engine.get_kasa_config_snapshot()
+            d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
+            if d_cur is not None and d_cur.private:
+                raise HTTPException(status_code=403, detail="This light is private")
+        try:
+            saved = engine.update_kasa_device(
+                device_id=device_id,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                private=req.private,
+            )
+            d_list = [
+                ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
+                for d in saved.devices
+                if (not is_guest) or (not d.private)
+            ]
+            return {"ok": True, "devices": d_list}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/kasa/devices/{device_id}")
+    async def api_delete_kasa_device(device_id: str):
+        removed = engine.delete_kasa_device(device_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Kasa device '{device_id}' not found")
+        payload = _kasa_payload(is_guest=False)
+        payload["ok"] = True
+        return payload
 
     # ------------------------------------------------------------------
     # Per-light Effect Overrides, Light Groups, and Scenes

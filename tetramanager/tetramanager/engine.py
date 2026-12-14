@@ -34,6 +34,7 @@ from .effects import (
 )
 from .fseq import FseqReader
 from .hue_streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth_to_mirek
+from .kasa_manager import KasaManager, rgb_to_kasa_hsv, warmth_to_kelvin
 from .media_player import MpvMediaPlayer, detect_media_type
 from .models import (
     AppConfig,
@@ -41,6 +42,8 @@ from .models import (
     EffectOverride,
     HueChannelConfig,
     HueConfig,
+    KasaConfig,
+    KasaDeviceConfig,
     LightGroup,
     SceneGroupState,
     SceneItem,
@@ -169,6 +172,10 @@ class ShowEngine:
             audio_delay_ms=self.config.media_audio_delay_ms,
         )
         self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
+        self.kasa = KasaManager(
+            get_kasa_config=self.get_kasa_config_snapshot,
+            get_credentials=self.security.get_kasa_credentials,
+        )
         self.ddp_bridge = DdpBridgeReceiver(
             on_frame=self._on_bridge_frame,
             idle_timeout_sec=float(self.config.bridge_idle_timeout_sec),
@@ -198,6 +205,7 @@ class ShowEngine:
         self._idle_last_fps: int = 0
         self._idle_tick: int = 0
         self._idle_last_hue_us: int = 0
+        self._idle_last_kasa_us: int = 0
         self._idle_shimmer_frame: int = 0
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
@@ -326,6 +334,7 @@ class ShowEngine:
         self.time_sync.start()
         self.controllers.start()
         self.hue.start()
+        self.kasa.start()
         self.ddp_bridge.start()
         self.media.start()
         self._stop.clear()
@@ -343,6 +352,7 @@ class ShowEngine:
             self._thread.join(timeout=3.0)
             self._thread = None
         self.hue.stop()
+        self.kasa.stop()
         self.controllers.stop()
         self.time_sync.stop()
         self.streamer.close()
@@ -495,6 +505,69 @@ class ShowEngine:
             self._sync_extra_hue_static_snapshot()
         return saved
 
+    def get_kasa_config_snapshot(self) -> KasaConfig:
+        with self._cfg_lock:
+            return self.config.kasa.model_copy(deep=True)
+
+    def update_kasa_config(self, updates: dict) -> KasaConfig:
+        with self._cfg_lock:
+            prev_by_id = {d.id: d for d in self.config.kasa.devices}
+            merged = self.config.kasa.model_dump()
+            for k, v in updates.items():
+                if k in merged and v is not None:
+                    merged[k] = v
+            new_kasa = KasaConfig(**merged)
+            for dev in new_kasa.devices:
+                prev = prev_by_id.get(dev.id)
+                if dev.effect is None and prev is not None and prev.effect is not None:
+                    dev.effect = prev.effect.model_copy(deep=True)
+            self.config.kasa = new_kasa
+            self._save_config_obj(self.config)
+            saved = self.config.kasa.model_copy(deep=True)
+        self.kasa.notify_config_changed()
+        self._sync_kasa_static_snapshot()
+        return saved
+
+    def update_kasa_device(
+        self,
+        device_id: str,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
+        private: Optional[bool] = None,
+    ) -> KasaConfig:
+        with self._cfg_lock:
+            dev = next((d for d in self.config.kasa.devices if d.id == device_id), None)
+            if dev is None:
+                raise KeyError(f"Kasa device '{device_id}' not found")
+            if power is not None:
+                dev.power = bool(power)
+            if brightness is not None:
+                dev.brightness = max(0, min(255, int(brightness)))
+            if name is not None:
+                dev.name = str(name).strip() or dev.name
+            if clear_effect or effect is not None:
+                dev.effect = self._normalize_effect(effect, clear_effect)
+            if private is not None:
+                dev.private = bool(private)
+            self._save_config_obj(self.config)
+            saved = self.config.kasa.model_copy(deep=True)
+        self._sync_kasa_static_snapshot()
+        return saved
+
+    def delete_kasa_device(self, device_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.kasa.devices)
+            self.config.kasa.devices = [d for d in self.config.kasa.devices if d.id != device_id]
+            changed = len(self.config.kasa.devices) != before
+            if changed:
+                self._save_config_obj(self.config)
+        if changed:
+            self.kasa.notify_config_changed()
+        return changed
+
     def update_settings(self, updates: dict) -> AppConfig:
         with self._cfg_lock:
             merged = self.config.model_dump()
@@ -519,7 +592,10 @@ class ShowEngine:
                 self._idle_fade_start_mono = 0.0
                 self._active_scene_id = ""
             self._save_config_obj(self.config)
-            return self.config.model_copy(deep=True)
+            saved = self.config.model_copy(deep=True)
+        self._sync_extra_hue_static_snapshot()
+        self._sync_kasa_static_snapshot()
+        return saved
 
     def upsert_controller(
         self, ctrl: ControllerConfig, allow_security_change: bool = False
@@ -583,6 +659,9 @@ class ShowEngine:
         for ch in cfg.hue.channels:
             if ch.private:
                 priv.add(f"hue:{ch.channel_id}")
+        for kd in cfg.kasa.devices:
+            if kd.private:
+                priv.add(f"kasa:{kd.id}")
         return priv
 
     @staticmethod
@@ -838,6 +917,16 @@ class ShowEngine:
                     ch.brightness = max(0, min(255, int(brightness)))
                 if clear_member_effect:
                     ch.effect = None
+        elif len(parts) == 2 and parts[0] == "kasa":
+            did = parts[1]
+            kd = next((d for d in self.config.kasa.devices if d.id == did), None)
+            if kd is not None:
+                if power is not None:
+                    kd.power = bool(power)
+                if brightness is not None and kd.supports_dimming:
+                    kd.brightness = max(0, min(255, int(brightness)))
+                if clear_member_effect:
+                    kd.effect = None
         elif len(parts) == 3 and parts[0] == "strip":
             cid = parts[1]
             try:
@@ -934,6 +1023,7 @@ class ShowEngine:
             self._save_config_obj(self.config)
             saved = grp.model_copy(deep=True)
         self._sync_extra_hue_static_snapshot()
+        self._sync_kasa_static_snapshot()
         return saved
 
     def reset_all_effect_overrides(self, guest_mode: bool = False) -> AppConfig:
@@ -958,12 +1048,19 @@ class ShowEngine:
                 if guest_mode and ch.private:
                     continue
                 ch.effect = None
+            for kd in self.config.kasa.devices:
+                if guest_mode and kd.private:
+                    continue
+                kd.effect = None
             for g in self.config.groups:
                 if guest_mode and g.private:
                     continue
                 g.effect = None
             self._save_config_obj(self.config)
-            return self.config.model_copy(deep=True)
+            saved = self.config.model_copy(deep=True)
+        self._sync_extra_hue_static_snapshot()
+        self._sync_kasa_static_snapshot()
+        return saved
 
     # ------------------------------------------------------------------
     # Scenes (capture, edit, activate, delete)
@@ -1007,6 +1104,12 @@ class ShowEngine:
                     power=bool(ch.power),
                     brightness=int(ch.brightness),
                     effect=ch.effect.model_copy(deep=True) if ch.effect else None,
+                )
+            for kd in cfg.kasa.devices:
+                lights[f"kasa:{kd.id}"] = SceneLightState(
+                    power=bool(kd.power),
+                    brightness=int(kd.brightness),
+                    effect=kd.effect.model_copy(deep=True) if kd.effect else None,
                 )
 
             groups: Dict[str, SceneGroupState] = {}
@@ -1201,6 +1304,19 @@ class ShowEngine:
                 else:
                     ch.effect = None
 
+            # Restore Kasa devices (preserve private devices when activated by Guest)
+            for kd in cfg.kasa.devices:
+                if guest_mode and kd.private:
+                    continue
+                ls = sc.lights.get(f"kasa:{kd.id}")
+                if ls is not None:
+                    kd.power = bool(ls.power)
+                    if kd.supports_dimming:
+                        kd.brightness = max(0, min(255, int(ls.brightness)))
+                    kd.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+                else:
+                    kd.effect = None
+
             self.ddp_bridge.clear_active()
             self._was_bridge_active = False
             self._idle_fade_start_mono = 0.0
@@ -1209,6 +1325,7 @@ class ShowEngine:
             saved = cfg.model_copy(deep=True)
 
         self._sync_extra_hue_static_snapshot()
+        self._sync_kasa_static_snapshot()
         return saved
 
     def blackout_controller(self, ctrl: ControllerConfig) -> None:
@@ -1589,6 +1706,11 @@ class ShowEngine:
             if exclude_private and ch.private:
                 continue
             if ch.effect is not None and ch.effect.mode and ch.effect.mode != "global":
+                n += 1
+        for kd in cfg.kasa.devices:
+            if exclude_private and kd.private:
+                continue
+            if kd.effect is not None and kd.effect.mode and kd.effect.mode != "global":
                 n += 1
         for g in cfg.groups:
             if exclude_private and g.private:
@@ -2153,6 +2275,7 @@ class ShowEngine:
             cfg_lookahead_ms = cfg.lookahead_ms
             gamma = cfg.gamma
             hue_cfg = cfg.hue
+            kasa_cfg = cfg.kasa
 
         now_mono = time.monotonic()
         dt_sec = (
@@ -2309,6 +2432,19 @@ class ShowEngine:
                 raw_global_brightness=raw_global_brightness,
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
+            )
+
+        # Gentle LAN control for TP-Link Kasa devices (throttled to <= 10 Hz here; worker enforces safe <= 1.25 Hz for animations)
+        if kasa_cfg.enabled and kasa_cfg.devices and (target_us - self._idle_last_kasa_us) >= 95_000:
+            self._idle_last_kasa_us = target_us
+            self._submit_kasa_idle_frame(
+                kasa_cfg=kasa_cfg,
+                t_sec=t_sec,
+                global_eff=global_eff,
+                group_map=group_map,
+                global_brightness=global_brightness,
+                raw_global_brightness=raw_global_brightness,
+                gamma=gamma,
             )
 
         # Sleep precisely until the next fixed-grid send time (sub-ms accuracy at up to 200 Hz)
@@ -2758,6 +2894,178 @@ class ShowEngine:
                     "mirek": warmth_to_mirek(eff.warm_white.warmth),
                 }
         self.hue.submit_extra_native(targets)
+
+    @staticmethod
+    def _compute_kasa_static_target(
+        dev: KasaDeviceConfig,
+        eff: EffectOverride,
+        native_gb: int,
+    ) -> Dict[str, Any]:
+        """Compute static LAN target for one Kasa plug, dimmer, or color/CT bulb."""
+        is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+        if not is_on:
+            return {"on": False}
+        if not dev.supports_dimming:
+            # Plain relay plug or wall switch (HS103, HS200): cleanly ON, never dimmed/chattered
+            return {"on": True}
+        if dev.brightness <= 0:
+            return {"on": False}
+
+        if eff.mode == "warm_white_shimmer":
+            eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
+            if eff_bri <= 0.005:
+                return {"on": False}
+            out: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
+            if dev.supports_ct:
+                out["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+            return out
+
+        # Solid color or static fallback
+        sc = eff.solid_color or [255, 190, 100]
+        r0 = max(0, min(255, sc[0] if len(sc) > 0 else 255))
+        g0 = max(0, min(255, sc[1] if len(sc) > 1 else 190))
+        b0 = max(0, min(255, sc[2] if len(sc) > 2 else 100))
+        h, s, v = rgb_to_kasa_hsv(r0, g0, b0)
+        eff_bri = (v / 100.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
+        if eff_bri <= 0.005:
+            return {"on": False}
+        out = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
+        if dev.supports_color and not (r0 == g0 == b0 and r0 > 0):
+            out["hsv"] = (h, s)
+        elif dev.supports_ct:
+            out["kelvin"] = dev.max_kelvin if (r0 == g0 == b0) else warmth_to_kelvin(0.55, dev.min_kelvin, dev.max_kelvin)
+        return out
+
+    def _sync_kasa_static_snapshot(self) -> None:
+        """Push an immediate LAN snapshot for Kasa devices (responsive even while a show plays)."""
+        with self._cfg_lock:
+            cfg = self.config
+            kasa_cfg = cfg.kasa
+            active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
+            if not kasa_cfg.enabled or not active_devs:
+                return
+            global_eff = self._global_effect_from_cfg(cfg)
+            group_map = self._build_group_effect_map(cfg.groups)
+            native_gb = cfg.global_brightness
+
+        targets: Dict[str, Dict[str, Any]] = {}
+        for dev in active_devs:
+            eff = self._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
+            if (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not dev.power or native_gb <= 0:
+                targets[dev.id] = self._compute_kasa_static_target(dev, eff, native_gb)
+            else:
+                eff_bri = (native_gb / 255.0) * (dev.brightness / 255.0)
+                if eff_bri <= 0.005:
+                    targets[dev.id] = {"on": False}
+                else:
+                    t: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
+                    if dev.supports_ct:
+                        t["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+                    targets[dev.id] = t
+        self.kasa.submit_targets(targets)
+
+    def _submit_kasa_idle_frame(
+        self,
+        kasa_cfg: KasaConfig,
+        t_sec: float,
+        global_eff: EffectOverride,
+        group_map: Dict[str, EffectOverride],
+        global_brightness: int,
+        raw_global_brightness: int,
+        gamma: float,
+    ) -> None:
+        """Drive Kasa LAN plugs, dimmers & bulbs (strictly non-show; relays never chatter)."""
+        active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
+        if not active_devs:
+            return
+        native_gb = raw_global_brightness
+        targets: Dict[str, Dict[str, Any]] = {}
+        animated_items: List[Tuple[int, KasaDeviceConfig, EffectOverride]] = []
+
+        for idx, dev in enumerate(active_devs):
+            eff = self._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
+            is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+            # Plain relay switches/plugs NEVER animate (prevents mechanical relay chatter!)
+            if (not is_on) or (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer"):
+                targets[dev.id] = self._compute_kasa_static_target(dev, eff, native_gb)
+            else:
+                animated_items.append((idx, dev, eff))
+
+        animated_ids: set[str] = set()
+        if animated_items:
+            n_anim = len(animated_items)
+            anim_devs = [item[1] for item in animated_items]
+            vctrl = ControllerConfig(
+                id="kasa-virtual",
+                name="Kasa",
+                ip="127.0.0.1",
+                fseq_start_channel=5001,
+                strips=[StripConfig(pin=16, count=n_anim, strip_type="fw1906", color_order="RGB", start_channel=0)],
+            )
+            anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
+            rendered: Dict[int, List[Tuple[float, float, float, float, float]]] = {}
+            unique_effs = {id(item[2]): item[2] for item in animated_items}
+
+            for eid, eff in unique_effs.items():
+                if eff.mode == "shimmer":
+                    fake_hue = [
+                        HueChannelConfig(channel_id=i, name=d.name, power=True, brightness=255)
+                        for i, d in enumerate(anim_devs)
+                    ]
+                    raw_f = self.rich_shimmer_effect.render_hue_channels(
+                        fake_hue, 5001, t_sec, eff.shimmer, global_brightness=global_brightness
+                    )
+                    rendered[eid] = [
+                        (row[1] * (d.brightness / 255.0), row[2] * (d.brightness / 255.0),
+                         row[3] * (d.brightness / 255.0), row[4] * (d.brightness / 255.0), row[5] * (d.brightness / 255.0))
+                        for row, d in zip(raw_f, anim_devs)
+                    ]
+                    continue
+
+                if eff.mode == "rainbow":
+                    raw = render_rainbow_controller(vctrl, t_sec)
+                elif eff.mode == "fast_chase":
+                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+                    raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
+                elif eff.mode == "sync_strobe":
+                    raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
+                elif eff.mode == "chase_strobe":
+                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+                    raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
+                else:
+                    raw = render_solid_controller(vctrl, eff.solid_color)
+
+                scaled = raw.translate(anim_lut)
+                rows: List[Tuple[float, float, float, float, float]] = []
+                for a_idx, d in enumerate(anim_devs):
+                    cb = d.brightness / 255.0
+                    off = a_idx * 5
+                    rows.append((
+                        scaled[off] * cb, scaled[off + 1] * cb, scaled[off + 2] * cb,
+                        scaled[off + 3] * cb, scaled[off + 4] * cb,
+                    ))
+                rendered[eid] = rows
+
+            for a_idx, (_, dev, eff) in enumerate(animated_items):
+                animated_ids.add(dev.id)
+                table = rendered.get(id(eff))
+                if table is None:
+                    targets[dev.id] = {"on": False}
+                    continue
+                r, g, b, ww, cw = table[a_idx]
+                r_tot = min(255.0, r + ww * 1.0 + cw * 0.85)
+                g_tot = min(255.0, g + ww * 0.78 + cw * 0.92)
+                b_tot = min(255.0, b + ww * 0.42 + cw * 1.0)
+                h, s, v = rgb_to_kasa_hsv(r_tot, g_tot, b_tot)
+                if v <= 1:
+                    targets[dev.id] = {"on": False}
+                else:
+                    t_item: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, v))}
+                    if dev.supports_color:
+                        t_item["hsv"] = (h, s)
+                    targets[dev.id] = t_item
+
+        self.kasa.submit_targets(targets, animated_ids=animated_ids)
 
     def _submit_extra_hue_idle(
         self,

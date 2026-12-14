@@ -664,6 +664,9 @@ class SecurityManager:
         self._ai_model: str = "gemini-2.5-flash"
         self._ai_base_url: str = ""
         self._ai_api_key: str = ""
+        # TP-Link Kasa/Tapo local auth credentials (KLAP/TPAP devices; stored 0600 ONLY here)
+        self._kasa_username: str = ""
+        self._kasa_password: str = ""
 
         # Cached per-node derived bundles for zero-allocation 256 FPS DDP/Sync
         self._bundle_cache: Dict[str, NodeKeyBundle] = {}
@@ -705,6 +708,8 @@ class SecurityManager:
             self._ai_model = str(raw.get("ai_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
             self._ai_base_url = str(raw.get("ai_base_url", "")).strip()
             self._ai_api_key = str(raw.get("ai_api_key", "")).strip()
+            self._kasa_username = str(raw.get("kasa_username", "")).strip()
+            self._kasa_password = str(raw.get("kasa_password", ""))
             if self._ui_auth_enabled and not self._ui_password_hash:
                 self._ui_auth_enabled = False
         except Exception as exc:
@@ -728,6 +733,8 @@ class SecurityManager:
             "ai_model": self._ai_model,
             "ai_base_url": self._ai_base_url,
             "ai_api_key": self._ai_api_key,
+            "kasa_username": self._kasa_username,
+            "kasa_password": self._kasa_password,
         }
         payload = json.dumps(data, indent=2)
         tmp = self.secrets_path + ".tmp"
@@ -910,6 +917,39 @@ class SecurityManager:
                 self._ai_api_key = str(api_key).strip()
             self._save()
         return self.get_ai_config(include_secret=False)
+
+    # ------------------------------------------------------------------
+    # TP-Link Kasa / Tapo Local Auth Credentials (0600 only, never exposed)
+    # ------------------------------------------------------------------
+    def get_kasa_credentials(self) -> Tuple[str, str]:
+        with self._lock:
+            return self._kasa_username, self._kasa_password
+
+    def get_kasa_public_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "username": self._kasa_username,
+                "has_password": bool(self._kasa_password),
+                "has_credentials": bool(self._kasa_username and self._kasa_password),
+            }
+
+    def set_kasa_credentials(
+        self,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        clear: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if clear:
+                self._kasa_username = ""
+                self._kasa_password = ""
+            else:
+                if username is not None:
+                    self._kasa_username = str(username).strip()
+                if password is not None and str(password) != "":
+                    self._kasa_password = str(password)
+            self._save()
+        return self.get_kasa_public_status()
 
     def clear_fleet_key(self) -> None:
         with self._lock:
