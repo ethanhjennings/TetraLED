@@ -172,11 +172,23 @@ def test_warm_white_shimmer_and_lut() -> None:
     c1 = render_fast_chase_controller(ctrl, 0.0, speed=1.0)
     c2 = render_fast_chase_controller(ctrl, 0.1, speed=1.0)
     assert len(c1) == 700 and c1 != c2
+    # Exact target_fps quantization holds identical frame inside one 1/fps bucket and steps cleanly on next bucket
+    q1 = render_fast_chase_controller(ctrl, 0.01, speed=1.0, target_fps=10.0)
+    q2 = render_fast_chase_controller(ctrl, 0.08, speed=1.0, target_fps=10.0)
+    q3 = render_fast_chase_controller(ctrl, 0.11, speed=1.0, target_fps=10.0)
+    assert q1 == q2 and q1 != q3
+    # Epoch-aligned 60 Hz grid must produce strictly distinct consecutive frames (zero boundary duplicate/skip)
+    frames_60 = [
+        render_fast_chase_controller(ctrl, ((k * 1_000_000 + 30) // 60) / 1_000_000.0, speed=1.0, target_fps=60.0)
+        for k in range(6000, 6010)
+    ]
+    assert all(frames_60[i] != frames_60[i + 1] for i in range(len(frames_60) - 1))
     s_on = render_sync_strobe_controller(ctrl, 0.01, speed=1.0)
     s_off = render_sync_strobe_controller(ctrl, 0.12, speed=1.0)
     assert any(s_on) and not any(s_off)
-    cs_flash = render_chase_strobe_controller(ctrl, 1.01, speed=1.0)
-    assert cs_flash[504] == 255  # FW1906 Cool White flashes on beat
+    cs_flash = render_chase_strobe_controller(ctrl, 1.01, speed=1.0, target_fps=20.0)
+    cs_after = render_chase_strobe_controller(ctrl, 1.06, speed=1.0, target_fps=20.0)
+    assert cs_flash[504] == 255 and cs_after[504] != 255  # Exactly 1-frame flash at 20 Hz
 
     # Verify per-node strip zones: default covers entire node; explicit zones blackout uncovered pixels
     node = ControllerConfig(

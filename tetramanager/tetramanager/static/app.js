@@ -1228,6 +1228,7 @@ function buildDefaultEffectFromGlobal(mode = "global") {
     mode,
     solid_color: [...(g.solid_color || [255, 190, 100])],
     test_speed: Number(g.test_speed ?? 1.0),
+    test_fps: Number(g.warm_white?.fps ?? 40),
     warm_white: {
       brightness: g.warm_white?.brightness ?? 255,
       warmth: g.warm_white?.warmth ?? 0.55,
@@ -1256,6 +1257,7 @@ function mergeEffectDraft(existing) {
     mode: existing.mode || "global",
     solid_color: [...(existing.solid_color || base.solid_color)],
     test_speed: Number(existing.test_speed ?? base.test_speed),
+    test_fps: Number(existing.test_fps >= 10 ? existing.test_fps : base.test_fps),
     warm_white: { ...base.warm_white, ...(existing.warm_white || {}) },
     shimmer: {
       ...base.shimmer,
@@ -1310,9 +1312,12 @@ function syncEffectModalUi() {
   document.getElementById("effSmBstSlider").value = Math.round(sm.strobe_burst * 100);
   document.getElementById("effSmBstVal").textContent = Math.round(sm.strobe_burst * 100) + "%";
 
-  // Test Speed & Solid Color
+  // Test Speed, Test Framerate & Solid Color
   document.getElementById("effTestSpeedSlider").value = Math.round(d.test_speed * 100);
   document.getElementById("effTestSpeedVal").textContent = Number(d.test_speed).toFixed(2) + "x";
+  const effFps = Math.max(10, Math.min(200, Math.round(Number(d.test_fps >= 10 ? d.test_fps : (appConfig?.warm_white?.fps || 40)))));
+  document.getElementById("effTestFpsSlider").value = effFps;
+  document.getElementById("effTestFpsVal").textContent = effFps + " Hz";
   document.getElementById("effSolidColorPicker").value = rgbToHex(d.solid_color, "#ffbe64");
 }
 
@@ -1468,6 +1473,7 @@ document.getElementById("effSmColorPicker")?.addEventListener("input", (e) => {
 });
 
 bindEffSlider("effTestSpeedSlider", (v, d) => { d.test_speed = +v / 100; });
+bindEffSlider("effTestFpsSlider", (v, d) => { d.test_fps = +v; });
 document.getElementById("effSolidColorPicker")?.addEventListener("input", (e) => {
   if (!effModalDraft) return;
   effModalDraft.solid_color = hexToRgb(e.target.value);

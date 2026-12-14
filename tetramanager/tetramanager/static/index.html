@@ -131,7 +131,7 @@
           </label>
           <label class="admin-only">
             <span>Framerate <strong id="ambientFpsVal">40</strong> Hz</span>
-            <input id="ambientFpsSlider" type="range" min="20" max="200" step="5" value="40" />
+            <input id="ambientFpsSlider" type="range" min="10" max="200" step="5" value="40" />
           </label>
         </div>
 
@@ -385,7 +385,7 @@
             </label>
             <label>
               <span>Default Ambient Framerate (<strong id="settingsFpsVal">40</strong> Hz)</span>
-              <input id="settingsFpsSlider" type="range" min="20" max="200" step="5" value="40" />
+              <input id="settingsFpsSlider" type="range" min="10" max="200" step="5" value="40" />
             </label>
             <label>
               <span>xLights Bridge Return Delay (<strong id="bridgeTimeoutVal">30</strong> s)</span>
@@ -886,6 +886,10 @@
         <label>
           <span>Speed <strong id="effTestSpeedVal">1.00x</strong></span>
           <input id="effTestSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
+        </label>
+        <label>
+          <span>Framerate <strong id="effTestFpsVal">40 Hz</strong></span>
+          <input id="effTestFpsSlider" type="range" min="10" max="200" step="5" value="40" />
         </label>
       </div>
 

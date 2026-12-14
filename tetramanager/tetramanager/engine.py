@@ -109,6 +109,7 @@ class ShowEngine:
         self._pending_seek: Optional[float] = None
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
+        self._idle_tick: int = 0
         self._idle_last_hue_us: int = 0
         self._idle_shimmer_frame: int = 0
         self._active_scene_id: str = ""
@@ -1083,6 +1084,7 @@ class ShowEngine:
             mode=cfg.idle_mode,
             solid_color=cfg.solid_color,
             test_speed=cfg.test_speed,
+            test_fps=cfg.warm_white.fps,
             warm_white=cfg.warm_white,
             shimmer=cfg.shimmer,
         )
@@ -1114,6 +1116,9 @@ class ShowEngine:
     def _effect_required_fps(cls, eff: EffectOverride, base_fps: int) -> int:
         if eff.mode == "shimmer":
             return max(140, min(200, base_fps))
+        if eff.mode in ("fast_chase", "chase_strobe", "sync_strobe"):
+            target = eff.test_fps if eff.test_fps >= 10 else base_fps
+            return max(10, min(200, int(target)))
         return max(10, min(200, base_fps))
 
     @classmethod
@@ -1202,11 +1207,17 @@ class ShowEngine:
         if mode == "warm_white_shimmer":
             raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
         elif mode == "fast_chase":
-            raw = render_fast_chase_controller(ctrl, t_sec, eff.test_speed, gamma)
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            raw = render_fast_chase_controller(
+                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+            )
         elif mode == "sync_strobe":
             raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
         elif mode == "chase_strobe":
-            raw = render_chase_strobe_controller(ctrl, t_sec, eff.test_speed, gamma)
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            raw = render_chase_strobe_controller(
+                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+            )
         elif mode == "solid":
             raw = render_solid_controller(ctrl, eff.solid_color)
         elif mode == "rainbow":
@@ -1434,7 +1445,9 @@ class ShowEngine:
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
             fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
-            lookahead_ms = cfg.lookahead_ms
+            # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-200 Hz
+            max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
+            lookahead_ms = min(cfg.lookahead_ms, max_safe_lookahead_ms)
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
             hue_cfg = cfg.hue
@@ -1451,17 +1464,22 @@ class ShowEngine:
         lookahead_us = lookahead_ms * 1000
         now_us = master_clock_us()
 
-        # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter)
+        # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter, exact rational grid)
+        resnap_threshold_us = max(80_000, frame_period_us * 2)
         if (
             self._idle_next_target_us == 0
             or self._idle_last_fps != fps
-            or abs((self._idle_next_target_us - now_us) - lookahead_us) > 80_000
+            or abs((self._idle_next_target_us - now_us) - lookahead_us) > resnap_threshold_us
         ):
-            self._idle_next_target_us = now_us + lookahead_us
+            # Epoch-aligned rational grid rounded to nearest us so t_sec * fps stays within +-0.0001 of an integer
+            base_us = now_us + lookahead_us
+            self._idle_tick = (base_us * fps + 500_000) // 1_000_000
+            self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
             self._idle_last_fps = fps
 
         target_us = self._idle_next_target_us
-        self._idle_next_target_us += frame_period_us
+        self._idle_tick += 1
+        self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
 
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
@@ -1983,11 +2001,17 @@ class ShowEngine:
             if eff.mode == "warm_white_shimmer":
                 raw = self.shimmer_effect.render_controller(vctrl, t_sec, eff.warm_white, gamma)
             elif eff.mode == "fast_chase":
-                raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma)
+                chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+                raw = render_fast_chase_controller(
+                    vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+                )
             elif eff.mode == "sync_strobe":
                 raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
             elif eff.mode == "chase_strobe":
-                raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma)
+                chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+                raw = render_chase_strobe_controller(
+                    vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+                )
             elif eff.mode == "solid":
                 raw = render_solid_controller(vctrl, eff.solid_color)
             elif eff.mode == "rainbow":

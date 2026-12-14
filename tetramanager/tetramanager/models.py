@@ -55,6 +55,7 @@ class EffectOverride(BaseModel):
     mode: str = Field(default="global")
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
+    test_fps: int = Field(default=0, ge=0, le=200)  # 0 = inherit global Framerate slider; 10..200 = exact Hz override
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
 

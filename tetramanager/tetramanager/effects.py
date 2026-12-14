@@ -628,16 +628,26 @@ def _encode_linear(val: float, lut: List[int]) -> int:
 
 
 def render_fast_chase_controller(
-    controller: ControllerConfig, t_sec: float, speed: float = 1.0, gamma: float = 2.2
+    controller: ControllerConfig,
+    t_sec: float,
+    speed: float = 1.0,
+    gamma: float = 2.2,
+    target_fps: float = 0.0,
 ) -> bytes:
     """Silky linear-light Gaussian sub-pixel comet chase synchronized across all controllers.
 
     Computes all sub-pixel blending in linear optical power and pre-encodes with
     1/gamma so brightness never pulses as the comet crosses individual LEDs.
+    When target_fps > 0, quantizes the chase clock strictly to target_fps Hz so
+    the effect always runs at the exact configured framerate (even alongside higher-FPS effects).
     """
     total_ch = controller.total_channels()
     if total_ch <= 0:
         return b""
+
+    if target_fps > 0.0:
+        # +1e-3 frame guard avoids +-0.5 us grid rounding from straddling a bucket edge
+        t_sec = math.floor(t_sec * target_fps + 1e-3) / target_fps
 
     buf = bytearray(total_ch)
     spd = max(0.25, min(3.0, float(speed)))
@@ -788,13 +798,24 @@ def render_sync_strobe_controller(
 
 
 def render_chase_strobe_controller(
-    controller: ControllerConfig, t_sec: float, speed: float = 1.0, gamma: float = 2.2
+    controller: ControllerConfig,
+    t_sec: float,
+    speed: float = 1.0,
+    gamma: float = 2.2,
+    target_fps: float = 0.0,
 ) -> bytes:
     """Combined latency test: silky comet chase + crisp 1-frame sync flash on every beat."""
     spd = max(0.25, min(3.0, float(speed)))
+    if target_fps > 0.0:
+        t_sec = math.floor(t_sec * target_fps + 1e-3) / target_fps
     beat_period = 1.0 / spd
-    beat_phase = t_sec % beat_period
-    if beat_phase < 0.028:
+    beat_phase = (t_sec + 1e-6) % beat_period
+    if target_fps > 0.0 and (1.0 / target_fps) >= 0.028:
+        # Low FPS (<= 35 Hz): fire for exactly 1 quantized frame on every beat
+        is_flash = math.floor(t_sec * spd + 1e-6) != math.floor((t_sec - 1.0 / target_fps) * spd + 1e-6)
+    else:
+        is_flash = beat_phase < 0.028
+    if is_flash:
         # Crisp 1-frame synchronized full-strip white flash on exact beat boundary
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -819,7 +840,9 @@ def render_chase_strobe_controller(
             cursor = start + strip.count * bpp
         return bytes(buf)
 
-    return render_fast_chase_controller(controller, t_sec, speed=spd, gamma=gamma)
+    return render_fast_chase_controller(
+        controller, t_sec, speed=spd, gamma=gamma, target_fps=target_fps
+    )
 
 
 # High-contrast zone palette matching the UI coverage bar colors
