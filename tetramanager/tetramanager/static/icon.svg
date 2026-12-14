@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#141d33"/>
+      <stop offset="60%" stop-color="#0b101d"/>
+      <stop offset="100%" stop-color="#06080f"/>
+    </radialGradient>
+    <radialGradient id="bloom" cx="50%" cy="54%" r="42%">
+      <stop offset="0%" stop-color="#38e4ff" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#f5b95b" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edgeLeft" x1="256" y1="88" x2="104" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff0c2"/>
+      <stop offset="45%" stop-color="#38e4ff"/>
+      <stop offset="100%" stop-color="#229dff"/>
+    </linearGradient>
+    <linearGradient id="edgeRight" x1="256" y1="88" x2="408" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fff4cc"/>
+      <stop offset="50%" stop-color="#f5b95b"/>
+      <stop offset="100%" stop-color="#ff6b9d"/>
+    </linearGradient>
+    <linearGradient id="edgeBase" x1="104" y1="378" x2="408" y2="378" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38e4ff"/>
+      <stop offset="50%" stop-color="#b983ff"/>
+      <stop offset="100%" stop-color="#ff6b9d"/>
+    </linearGradient>
+    <linearGradient id="faceL" x1="256" y1="92" x2="112" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38e4ff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#2ee6a6" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="faceR" x1="256" y1="92" x2="400" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f5b95b" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#ff5cc8" stop-opacity="0.07"/>
+    </linearGradient>
+    <linearGradient id="faceB" x1="112" y1="376" x2="400" y2="376" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38e4ff" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#b983ff" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ff5cc8" stop-opacity="0.14"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed rounded studio obsidian tile -->
+  <rect width="512" height="512" rx="108" fill="url(#bg)"/>
+  <circle cx="256" cy="272" r="210" fill="url(#bloom)"/>
+
+  <!-- Translucent glass tetrahedron faces -->
+  <polygon points="256,92 108,374 256,286" fill="url(#faceL)"/>
+  <polygon points="256,92 404,374 256,286" fill="url(#faceR)"/>
+  <polygon points="108,374 404,374 256,286" fill="url(#faceB)"/>
+
+  <!-- Inner 3D prism edges -->
+  <g stroke-linecap="round" stroke-linejoin="round" fill="none" opacity="0.88">
+    <line x1="256" y1="92" x2="256" y2="286" stroke="#f5d996" stroke-width="11"/>
+    <line x1="108" y1="374" x2="256" y2="286" stroke="#56e8ff" stroke-width="11"/>
+    <line x1="404" y1="374" x2="256" y2="286" stroke="#e48aff" stroke-width="11"/>
+  </g>
+
+  <!-- Outer neon tetrahedron edges with glow -->
+  <g stroke-linecap="round" stroke-linejoin="round" fill="none" filter="url(#glow)">
+    <line x1="256" y1="92" x2="108" y2="374" stroke="url(#edgeLeft)" stroke-width="16"/>
+    <line x1="256" y1="92" x2="404" y2="374" stroke="url(#edgeRight)" stroke-width="16"/>
+    <line x1="108" y1="374" x2="404" y2="374" stroke="url(#edgeBase)" stroke-width="16"/>
+  </g>
+
+  <!-- Radiant LED vertex nodes -->
+  <g filter="url(#glow)">
+    <circle cx="256" cy="92" r="18" fill="#fff7dc"/>
+    <circle cx="108" cy="374" r="16" fill="#7cf0ff"/>
+    <circle cx="404" cy="374" r="16" fill="#ff98cb"/>
+    <circle cx="256" cy="286" r="14" fill="#ffffff"/>
+  </g>
+</svg>

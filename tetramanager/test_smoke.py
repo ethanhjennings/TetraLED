@@ -678,6 +678,10 @@ def test_security_crypto_and_auth() -> None:
         for blocked_path in ("/static/app.js", "/static/style.css", "/docs", "/openapi.json", "/api/config", "/api/status", "/api/security/ca-cert"):
             rb = client.get(blocked_path)
             assert rb.status_code == 401, f"{blocked_path} should be 401 when locked, got {rb.status_code}"
+        # Public web app icons & PWA manifest remain accessible on the Login screen (zero data leakage)
+        for icon_path in ("/favicon.ico", "/apple-touch-icon.png", "/manifest.webmanifest", "/static/icon-192.png", "/static/icon.svg"):
+            ri = client.get(icon_path)
+            assert ri.status_code == 200 and len(ri.content) > 100, f"{icon_path} should be 200, got {ri.status_code}"
         # Public /api/auth/status returns minimal auth state
         r_st = client.get("/api/auth/status")
         assert r_st.status_code == 200 and r_st.json()["ui_auth_enabled"] is True and r_st.json()["authenticated"] is False

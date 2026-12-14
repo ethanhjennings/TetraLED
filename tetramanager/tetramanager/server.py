@@ -404,7 +404,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="TetraLED" />
   <title>Sign In · TetraManager</title>
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <style>
     :root {{ --bg:#0b0d14; --panel:#141824; --border:#252c40; --text:#eef2ff; --muted:#8c96b2; --accent:#f5b95b; --cyan:#38e4ff; }}
     * {{ box-sizing:border-box; }}
@@ -414,8 +422,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     .card {{ width:100%; max-width:380px; background:var(--panel); border:1px solid var(--border);
             border-radius:14px; padding:26px; box-shadow:0 24px 64px rgba(0,0,0,.6); }}
     .brand {{ display:flex; align-items:center; gap:11px; margin-bottom:18px; }}
-    .dot {{ width:14px; height:14px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--cyan));
-           box-shadow:0 0 14px rgba(245,185,91,.6); flex-shrink:0; }}
+    .brand-icon {{ width:32px; height:32px; border-radius:8px; flex-shrink:0; box-shadow:0 2px 12px rgba(56,228,255,.25); }}
     h1 {{ margin:0; font-size:1.22rem; font-weight:700; }}
     .sub {{ color:var(--muted); font-size:.82rem; margin-top:2px; }}
     label {{ display:flex; flex-direction:column; gap:6px; font-size:.82rem; color:var(--muted); margin-bottom:13px; }}
@@ -439,7 +446,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 <body>
   <div class="card">
     <div class="brand">
-      <span class="dot"></span>
+      <img src="/static/icon-192.png" alt="TetraLED" class="brand-icon" />
       <div>
         <h1>TetraManager</h1>
         <div class="sub">Sign in to unlock admin controls</div>
@@ -488,9 +495,24 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 </body>
 </html>"""
 
+    # Public icon & PWA manifest assets (zero app JS/CSS/API data; required on Login screen & Home Screen bookmarks)
+    PUBLIC_ICON_PATHS = {
+        "/favicon.ico",
+        "/apple-touch-icon.png",
+        "/apple-touch-icon-precomposed.png",
+        "/manifest.webmanifest",
+        "/static/icon.svg",
+        "/static/icon-180.png",
+        "/static/icon-192.png",
+        "/static/icon-512.png",
+        "/static/favicon.ico",
+        "/static/manifest.webmanifest",
+    }
+
     # Strict default-deny allowlist for Guest Mode: live lighting & playback controls ONLY!
     GUEST_GET_PATHS = {
         "/",
+        *PUBLIC_ICON_PATHS,
         "/api/auth/status",
         "/api/status",
         "/api/config",
@@ -578,6 +600,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     if is_https:
                         resp.headers["Strict-Transport-Security"] = "max-age=31536000"
                     return resp
+                if path in PUBLIC_ICON_PATHS and request.method == "GET":
+                    return await call_next(request)
                 if path not in ("/api/auth/status", "/api/auth/login", "/api/auth/guest", "/api/auth/logout"):
                     resp = JSONResponse(
                         status_code=401,
@@ -624,6 +648,22 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.get("/")
     async def index():
         return FileResponse(os.path.join(static_dir, "index.html"))
+
+    @app.get("/favicon.ico")
+    async def favicon_ico():
+        return FileResponse(os.path.join(static_dir, "favicon.ico"), media_type="image/x-icon")
+
+    @app.get("/apple-touch-icon.png")
+    @app.get("/apple-touch-icon-precomposed.png")
+    async def apple_touch_icon():
+        return FileResponse(os.path.join(static_dir, "icon-180.png"), media_type="image/png")
+
+    @app.get("/manifest.webmanifest")
+    async def web_manifest():
+        return FileResponse(
+            os.path.join(static_dir, "manifest.webmanifest"),
+            media_type="application/manifest+json",
+        )
 
     # ------------------------------------------------------------------
     # Web UI Authentication (Admin Session Cookie, Guest Session Cookie, Bearer Token)

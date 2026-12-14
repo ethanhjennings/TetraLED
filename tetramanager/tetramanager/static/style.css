@@ -71,6 +71,10 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   background: linear-gradient(135deg, #2be7ff 0%, #6e56ff 52%, #ff4f7b 100%);
   box-shadow: 0 0 18px rgba(56, 228, 255, 0.45);
 }
+.brand-icon {
+  width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0; display: block;
+  box-shadow: 0 2px 14px rgba(56, 228, 255, 0.25), 0 0 1px rgba(245, 185, 91, 0.45);
+}
 .status-row-top { display: flex; align-items: center; gap: 8px; margin-top: 2px; flex-wrap: wrap; }
 .status-pill { font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ws-pill {

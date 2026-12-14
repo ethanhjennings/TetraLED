@@ -3,13 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TetraLED" />
   <title>TetraManager · TetraLED</title>
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="dot-logo"></span>
+      <img src="/static/icon-192.png" alt="TetraLED" class="brand-icon" />
       <div>
         <h1>TetraManager <span class="brand-sub">TetraLED Studio</span></h1>
         <div class="status-row-top">
@@ -1702,7 +1711,7 @@
   <div id="loginOverlay" class="login-overlay hidden">
     <div class="login-card">
       <div class="brand" style="margin-bottom:14px;">
-        <span class="dot-logo"></span>
+        <img src="/static/icon-192.png" alt="TetraLED" class="brand-icon" />
         <div>
           <h1 style="font-size:1.25rem;">TetraManager <span class="brand-sub">TetraLED</span></h1>
           <div class="muted">Enter your Web UI password to unlock controls.</div>
