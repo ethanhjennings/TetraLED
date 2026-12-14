@@ -140,6 +140,7 @@ def test_warm_white_shimmer_and_lut() -> None:
     )
     assert ctrl.total_leds() == 190
     assert ctrl.total_channels() == 700  # 300 + 200 + 200 (5 DDP ch/LED for FW1906)
+    assert ctrl.frame_interp is True
 
     eff = WarmWhiteShimmerEffect()
     cfg = WarmWhiteConfig(brightness=200, warmth=0.6)

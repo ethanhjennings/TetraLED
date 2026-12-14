@@ -160,6 +160,7 @@ class ControllerConfig(BaseModel):
     # 1-based start channel in the xLights .fseq file (matches xLights convention)
     fseq_start_channel: int = Field(default=1, ge=1)
     max_brightness: int = Field(default=255, ge=0, le=255)
+    frame_interp: bool = True
     sync_interval_s: int = Field(default=60, ge=5, le=600)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     strips: List[StripConfig] = Field(
@@ -285,6 +286,10 @@ class ControllerTelemetry(BaseModel):
     lead_ms: int = 0
     rx_frames: int = 0
     tx_frames: int = 0
+    frame_interp: bool = True
+    interp_frames: int = 0
+    interp_fps: int = 0
+    max_interp_fps: int = 0
     dropped_late: int = 0
     dropped_full: int = 0
     frames_incomplete: int = 0
@@ -374,6 +379,7 @@ class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
+    node_frame_interp: bool = True
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
     media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)

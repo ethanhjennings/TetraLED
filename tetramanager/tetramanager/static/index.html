@@ -391,6 +391,10 @@
               <span>xLights Bridge Return Delay (<strong id="bridgeTimeoutVal">30</strong> s)</span>
               <input id="bridgeTimeoutSlider" type="range" min="5" max="300" step="5" value="30" />
             </label>
+            <label class="checkbox-row" style="margin-top:4px;">
+              <input id="nodeFrameInterpToggle" type="checkbox" checked />
+              <span>On-node sub-frame interpolation (smoothly upsample between streamed frames on faster nodes)</span>
+            </label>
           </div>
         </div>
 
@@ -592,6 +596,10 @@
             <label class="checkbox-label">
               <input id="ctrlEnabled" type="checkbox" checked />
               <span>Node Enabled</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="ctrlFrameInterp" type="checkbox" checked />
+              <span>Frame Interpolation</span>
             </label>
           </div>
         </div>

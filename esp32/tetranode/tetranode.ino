@@ -83,10 +83,14 @@ static void applyConfigLive() {
   if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
   g_ledDriver.begin(g_cfg);
   g_ddp.reconfigure(g_cfg.totalChannels());
+  g_ddp.setInterpEnabled(g_cfg.frameInterp);
+  g_ddp.setWireTimeUs(g_ledDriver.maxWireTimeUs());
   g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
   if (g_ledMutex) xSemaphoreGive(g_ledMutex);
-  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels\n",
-                g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels());
+  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels, interp=%s (max %u Hz)\n",
+                g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
+                g_cfg.frameInterp ? "ON" : "OFF",
+                (unsigned)g_ddp.getStats().maxInterpFps);
 }
 
 static void triggerIdentify() {
@@ -210,15 +214,16 @@ static void ledOutputTask(void* param) {
     uint32_t frameTargetMs = 0;
     bool frameHasTs = false;
     int32_t playoutErrUs = 0;
+    bool frameIsInterp = false;
 
     if (g_ddp.popDueFrame(nowPiUs, synced, wireTimeUs, frameBuf, MAX_TOTAL_CHANNELS,
-                          waitUs, frameTargetMs, frameHasTs, playoutErrUs)) {
+                          waitUs, frameTargetMs, frameHasTs, playoutErrUs, frameIsInterp)) {
       bool hwOk = false;
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         hwOk = g_ledDriver.showFrame(frameBuf, g_ddp.frameBytes());
         xSemaphoreGive(g_ledMutex);
       }
-      g_ddp.recordTxResult(hwOk, frameHasTs, frameTargetMs, playoutErrUs);
+      g_ddp.recordTxResult(hwOk, frameHasTs, frameTargetMs, playoutErrUs, frameIsInterp);
     } else {
       if (waitUs > 1500) {
         vTaskDelay(pdMS_TO_TICKS((waitUs - 1000) / 1000));
@@ -273,9 +278,12 @@ static void printStatus() {
                 cs.synced ? "LOCKED" : "WAITING",
                 (long long)cs.lastRttUs, (long long)cs.minRttUs,
                 cs.skewPpm, g_cfg.syncIntervalSec, cs.syncCount);
-  Serial.printf("DDP:       buf=%u/%u lead=%dms rx=%u tx=%u dropLate=%u dropFull=%u\n",
+  Serial.printf("DDP:       buf=%u/%u lead=%dms rx=%u tx=%u interp=%u (%u/%uHz %s) dropLate=%u dropFull=%u\n",
                 ds.bufDepth, ds.bufCapacity, (int)ds.lastLeadMs,
-                ds.rxFrames, ds.txFrames, ds.droppedLate, ds.droppedFull);
+                ds.rxFrames, ds.txFrames, ds.interpFrames,
+                (unsigned)ds.interpFps, (unsigned)ds.maxInterpFps,
+                g_cfg.frameInterp ? "ON" : "OFF",
+                ds.droppedLate, ds.droppedFull);
   Serial.printf("Strips:    %u configured, %u LEDs, %u ch, maxBri=%u, freeHeap=%u\n",
                 g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
                 g_cfg.maxBrightness, ESP.getFreeHeap());
@@ -310,6 +318,7 @@ static void printHelp() {
   Serial.println("  pi <ip|auto>                   - Set static Pi IP or 'auto' discovery");
   Serial.println("  sync <seconds>                 - Set steady-state clock sync interval (5..600)");
   Serial.println("  bri <0..255>                   - Set controller max brightness cap");
+  Serial.println("  interp <0|1>                   - Toggle on-node sub-frame interpolation (default 1)");
   Serial.println("  strip <idx> <pin> <count> [type:ws281x|fw1906|ws2805|sk6812_rgbw|tm1814|ws2811_400k|ws2812_wwa] [order] [swap:none|ww_cw|w_first] [rev:0|1]");
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
@@ -427,6 +436,12 @@ static void processSerialCommand(String line) {
       Serial.printf("[CLI] Static Pi IP set to '%s'\n", g_cfg.piHost);
     }
     ConfigStore::save(g_cfg);
+  } else if (cmd == "interp" && tokCount >= 2) {
+    bool en = (tokens[1] != "0" && !tokens[1].equalsIgnoreCase("false") && !tokens[1].equalsIgnoreCase("off"));
+    g_cfg.frameInterp = en;
+    g_ddp.setInterpEnabled(en);
+    ConfigStore::save(g_cfg);
+    Serial.printf("[CLI] Frame interpolation set to %s\n", en ? "ON" : "OFF");
   } else if (cmd == "sync" && tokCount >= 2) {
     g_cfg.syncIntervalSec = (uint16_t)constrain(tokens[1].toInt(), 5, 600);
     g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
@@ -527,6 +542,8 @@ void setup() {
   g_ledMutex = xSemaphoreCreateMutex();
   g_ledDriver.begin(g_cfg);
   g_ddpReady = g_ddp.begin(g_cfg.totalChannels(), &g_sec);
+  g_ddp.setInterpEnabled(g_cfg.frameInterp);
+  g_ddp.setWireTimeUs(g_ledDriver.maxWireTimeUs());
   g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec, &g_sec);
 
   startWifi();

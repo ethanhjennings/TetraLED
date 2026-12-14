@@ -285,6 +285,10 @@ class ControllerManager:
                 lead_ms=int(payload.get("lead_ms", 0)),
                 rx_frames=int(payload.get("rx_frames", 0)),
                 tx_frames=int(payload.get("tx_frames", 0)),
+                frame_interp=bool(payload.get("frame_interp", True)),
+                interp_frames=int(payload.get("interp_frames", 0)),
+                interp_fps=int(payload.get("interp_fps", 0)),
+                max_interp_fps=int(payload.get("max_interp_fps", 0)),
                 dropped_late=int(payload.get("dropped_late", 0)),
                 dropped_full=int(payload.get("dropped_full", 0)),
                 frames_incomplete=int(payload.get("frames_incomplete", 0)),
@@ -342,6 +346,7 @@ class ControllerManager:
                     enabled=True,
                     fseq_start_channel=next_start,
                     max_brightness=int(payload.get("max_brightness", 255)),
+                    frame_interp=bool(payload.get("frame_interp", True)),
                     sync_interval_s=int(payload.get("sync_interval_s", 60)),
                     security_mode=effective_sec_mode,
                     strips=strips,
@@ -510,9 +515,20 @@ class ControllerManager:
             "name": ctrl.name,
             "sync_interval_s": ctrl.sync_interval_s,
             "max_brightness": ctrl.max_brightness,
+            "frame_interp": bool(ctrl.frame_interp),
             "strips": ctrl.hardware_strips(),
         }
         return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
+
+    async def push_frame_interp(self, ctrl: ControllerConfig, enabled: bool) -> dict:
+        """Glitch-free toggle of on-node frame interpolation (omits strips so RMT does not reset)."""
+        return await self._signed_post(
+            ctrl.ip,
+            "/api/config",
+            {"frame_interp": bool(enabled)},
+            node_id=ctrl.id,
+            timeout=3.5,
+        )
 
     async def send_action(self, ip: str, action: str, node_id: str = "") -> dict:
         """Send /api/identify, /api/resync, /api/reboot, /api/rollback, or /api/reset-stats."""

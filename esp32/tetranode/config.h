@@ -4,7 +4,7 @@
 #include <Preferences.h>
 #include <soc/soc_caps.h>
 
-#define TETRANODE_FW_VERSION "1.5.1"
+#define TETRANODE_FW_VERSION "1.6.0"
 
 // Maximum strips supported by this chip's hardware RMT TX channels (capped at 8)
 #if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && (SOC_RMT_TX_CANDIDATES_PER_GROUP < 8)
@@ -163,6 +163,7 @@ struct NodeConfig {
   char piHost[64];          // Empty = auto-discover via UDP 4050 pi_hello
   uint16_t syncIntervalSec; // Steady-state clock sync interval (default 60s)
   uint8_t maxBrightness;    // Controller-side max brightness cap (0..255)
+  bool frameInterp;         // Sub-frame linear interpolation when node HW FPS > global stream FPS
   uint8_t stripCount;
   StripConfig strips[MAX_STRIPS];
 
@@ -172,6 +173,7 @@ struct NodeConfig {
     piHost[0] = '\0';
     syncIntervalSec = 60;
     maxBrightness = 255;
+    frameInterp = true;
     stripCount = 1;
     for (int i = 0; i < MAX_STRIPS; i++) {
       strips[i].enabled = false;
@@ -271,6 +273,7 @@ class ConfigStore {
     prefs.putString("pi_host", cfg.piHost);
     prefs.putUShort("sync_s", cfg.syncIntervalSec);
     prefs.putUChar("max_bri", cfg.maxBrightness);
+    prefs.putBool("interp", cfg.frameInterp);
     prefs.putUChar("scount", cfg.stripCount);
     prefs.putBytes("strips2", cfg.strips, sizeof(cfg.strips));
     prefs.end();
@@ -339,6 +342,7 @@ class ConfigStore {
     strlcpy(cfg.piHost, pi.c_str(), sizeof(cfg.piHost));
     cfg.syncIntervalSec = prefs.getUShort("sync_s", 60);
     cfg.maxBrightness = prefs.getUChar("max_bri", 255);
+    cfg.frameInterp = prefs.getBool("interp", true);
     cfg.stripCount = prefs.getUChar("scount", 1);
     if (cfg.stripCount > MAX_STRIPS) cfg.stripCount = MAX_STRIPS;
   }

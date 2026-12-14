@@ -578,7 +578,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if online:
                 counts["online"] += 1
             fw = t.fw if t else ""
-            is_legacy = bool(fw) and not (fw.startswith("1.5") or fw.startswith("2."))
+            is_legacy = False
+            if fw:
+                try:
+                    parts = [int(p) for p in fw.split(".")[:2]]
+                    is_legacy = tuple(parts) < (1, 5)
+                except ValueError:
+                    is_legacy = True
             sec_mode = t.sec_mode if t else c.security_mode
             sec_paired = bool(t.sec_paired) if t else (c.security_mode != "open")
             key_match = t.key_match if t else None
@@ -912,6 +918,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 payload["warm_white"] = ww_clean
         logger.info("Settings updated via API: %s", payload)
         updated = engine.update_settings(payload)
+        if "node_frame_interp" in payload:
+            targets = [c for c in updated.controllers if c.ip]
+            if targets:
+                await asyncio.gather(
+                    *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
+                    return_exceptions=True,
+                )
         d = updated.model_dump()
         return _redact_config_for_guest(d) if is_guest else d
 

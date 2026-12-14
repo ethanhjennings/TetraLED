@@ -270,6 +270,7 @@ class NodeControlApi {
     j += ",\"total_channels\":" + String(_cfg.totalChannels());
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
+    j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"synced\":" + String(cs.synced ? "true" : "false");
     j += ",\"rtt_us\":" + String((long)cs.lastRttUs);
@@ -284,6 +285,9 @@ class NodeControlApi {
     j += ",\"rx_packets\":" + String(ds.rxPackets);
     j += ",\"rx_frames\":" + String(ds.rxFrames);
     j += ",\"tx_frames\":" + String(ds.txFrames);
+    j += ",\"interp_frames\":" + String(ds.interpFrames);
+    j += ",\"interp_fps\":" + String(ds.interpFps);
+    j += ",\"max_interp_fps\":" + String(ds.maxInterpFps);
     j += ",\"dropped_late\":" + String(ds.droppedLate);
     j += ",\"dropped_full\":" + String(ds.droppedFull);
     j += ",\"frames_incomplete\":" + String(ds.framesIncomplete);
@@ -309,6 +313,7 @@ class NodeControlApi {
     j += ",\"pi_host\":\"" + MiniJson::escape(_cfg.piHost) + "\"";
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
+    j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"sec_mode\":\"" + String(secModeName(_sec.mode())) + "\"";
     j += ",\"sec_paired\":" + String(_sec.isPaired() ? "true" : "false");
@@ -618,6 +623,11 @@ class NodeControlApi {
       if (MiniJson::getInt(body, "max_brightness", iVal)) {
         _cfg.maxBrightness = (uint8_t)constrain(iVal, 0, 255);
       }
+      bool bInterp = false;
+      if (MiniJson::getBool(body, "frame_interp", bInterp)) {
+        _cfg.frameInterp = bInterp;
+        _ddp.setInterpEnabled(bInterp);
+      }
 
       // Parse strips array if present
       int stripsKey = MiniJson::findKey(body, "strips");
@@ -673,7 +683,13 @@ class NodeControlApi {
 
       _cfg.normalizeChannels();
       ConfigStore::save(_cfg);
-      if (_onApplyConfig) _onApplyConfig();
+      if (stripsKey >= 0) {
+        if (_onApplyConfig) _onApplyConfig();
+      } else {
+        _led.setMaxBrightness(_cfg.maxBrightness);
+        _ddp.setInterpEnabled(_cfg.frameInterp);
+        _sync.setSyncInterval(_cfg.syncIntervalSec);
+      }
 
       sendProtectedJson(200, "POST", "/api/config", nonce, buildConfigJson());
     });

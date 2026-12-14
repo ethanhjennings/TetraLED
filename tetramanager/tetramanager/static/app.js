@@ -211,6 +211,8 @@ function syncControlsFromConfig() {
   document.getElementById("gammaVal").textContent = Number(appConfig.gamma).toFixed(1);
   document.getElementById("hdmiVoSelect").value = appConfig.hdmi_video_output || "auto";
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
+  const interpEl = document.getElementById("nodeFrameInterpToggle");
+  if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
 
   const ww = appConfig.warm_white;
   document.getElementById("wwBriSlider").value = ww.brightness;
@@ -360,6 +362,10 @@ document.getElementById("hdmiVoSelect").addEventListener("change", (e) => {
 
 document.getElementById("hdmiBlackScreenToggle").addEventListener("change", (e) => {
   scheduleSettingsPatch({ hdmi_black_screen: e.target.checked });
+});
+
+document.getElementById("nodeFrameInterpToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ node_frame_interp: e.target.checked });
 });
 
 document.getElementById("solidColorPicker").addEventListener("input", (e) => {
@@ -1698,6 +1704,15 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness) {
 };
 
 // ---------------- NODES & GPIOs TAB: Hierarchy View ----------------
+function isLegacyNodeFw(fwStr) {
+  if (!fwStr) return false;
+  const parts = String(fwStr).split(".");
+  const maj = parseInt(parts[0], 10);
+  const min = parseInt(parts[1] || "0", 10);
+  if (Number.isNaN(maj) || Number.isNaN(min)) return true;
+  return maj < 1 || (maj === 1 && min < 5);
+}
+
 function renderNodesTree() {
   const wrap = document.getElementById("nodesTree");
   if (!wrap) return;
@@ -1726,7 +1741,7 @@ function renderNodesTree() {
           : `<span class="badge">OFFLINE</span>`;
 
       const fwStr = t && t.fw ? String(t.fw) : "";
-      const isLegacyFw = !!fwStr && !(fwStr.startsWith("1.5") || fwStr.startsWith("2."));
+      const isLegacyFw = isLegacyNodeFw(fwStr);
       const secMode = (t && t.sec_mode) || c.security_mode || "open";
       const secPaired = t ? !!t.sec_paired : c.security_mode !== "open";
       const keyMatch = t ? t.key_match : null;
@@ -1821,6 +1836,15 @@ function renderNodesTree() {
       const fseqChTotal = item.total_fseq_channels ?? item.total_channels;
       const ddpChTotal = item.total_channels ?? 0;
       const xRangeEnd = c.fseq_start_channel + Math.max(0, fseqChTotal - 1);
+      const interpLabel = !t
+        ? "—"
+        : t.frame_interp === false
+        ? "OFF"
+        : t.interp_fps > 0
+        ? `${t.interp_fps} Hz`
+        : t.max_interp_fps > 0
+        ? `ON (max ${t.max_interp_fps} Hz)`
+        : "ON";
 
       return `
         <div class="node-card ${!c.enabled ? "node-off" : ""}">
@@ -1860,6 +1884,7 @@ function renderNodesTree() {
             <span>Buffer <strong>${buf}</strong></span>
             <span>RSSI <strong>${rssi}</strong></span>
             <span>Drops <strong>${drops}</strong></span>
+            ${t ? `<span>Interp <strong>${interpLabel}</strong></span>` : ""}
             ${hwChip ? `<span>HW <strong>${esc(hwChip)} ${hwSec.hw_aes ? "AES+SHA" : ""}</strong></span>` : ""}
             ${!isLegacyFw && t ? `<span>Sec Err <strong>${secErrTotal}</strong></span>` : ""}
           </div>
@@ -1928,6 +1953,8 @@ window.openControllerEditor = function (id) {
   document.getElementById("ctrlMaxBri").value = c.max_brightness;
   document.getElementById("ctrlSyncInt").value = c.sync_interval_s;
   document.getElementById("ctrlEnabled").checked = c.enabled;
+  const ctrlInterpEl = document.getElementById("ctrlFrameInterp");
+  if (ctrlInterpEl) ctrlInterpEl.checked = c.frame_interp !== false;
 
   editingStrips = (c.strips || []).map((s) => ({
     name: s.name || "",
@@ -2397,6 +2424,7 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     brightness: existing ? (existing.config.brightness ?? 255) : 255,
     fseq_start_channel: +document.getElementById("ctrlStartCh").value || 1,
     max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
+    frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
     strips: editingStrips,
   };
@@ -3407,7 +3435,7 @@ window.openNodeSecurityModal = async function (ctrlId) {
   const c = item.config;
   const t = item.telemetry || {};
   const fw = t.fw || "";
-  const isLegacy = !!fw && !(fw.startsWith("1.5") || fw.startsWith("2."));
+  const isLegacy = isLegacyNodeFw(fw);
   const hw = t.hw_sec || {};
 
   document.getElementById("nodeSecId").value = c.id;

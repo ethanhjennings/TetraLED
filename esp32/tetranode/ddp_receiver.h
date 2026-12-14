@@ -19,6 +19,9 @@ struct DdpStats {
   uint32_t rxPackets;
   uint32_t rxFrames;
   uint32_t txFrames;
+  uint32_t interpFrames;
+  uint16_t interpFps;
+  uint16_t maxInterpFps;
   uint32_t droppedLate;
   uint32_t droppedFull;
   uint32_t framesIncomplete;
@@ -48,6 +51,16 @@ class DdpReceiver {
         _immStaging(nullptr),
         _immFrame(nullptr),
         _immPending(false),
+        _lastFrame(nullptr),
+        _lastFrameTargetMs(0),
+        _lastFrameValid(false),
+        _interpEnabled(true),
+        _interpTargetBMs(0),
+        _interpSubIdx(0),
+        _interpFrames(0),
+        _interpFps(0),
+        _maxInterpFps(0),
+        _lastInterpLocalUs(0),
         _rxPackets(0),
         _rxFrames(0),
         _txFrames(0),
@@ -81,6 +94,26 @@ class DdpReceiver {
 
   void setSecurity(TetraSecurity* sec) { _sec = sec; }
 
+  void setInterpEnabled(bool enabled) {
+    _interpEnabled = enabled;
+    if (!enabled) {
+      _interpFps = 0;
+    }
+  }
+
+  bool interpEnabled() const { return _interpEnabled; }
+
+  static inline uint32_t calcMinSubPeriodUs(uint32_t wireTimeUs) {
+    // Wire transmission time + 850 us headroom (~17x measured 50 us RMT overhead), capped at 300 Hz
+    uint32_t p = wireTimeUs + 850U;
+    return (p < 3333U) ? 3333U : p;
+  }
+
+  void setWireTimeUs(uint32_t wireTimeUs) {
+    uint32_t minP = calcMinSubPeriodUs(wireTimeUs);
+    _maxInterpFps = (minP > 0) ? (uint16_t)(1000000U / minP) : 0;
+  }
+
   bool reconfigure(size_t frameChannels) {
     if (frameChannels < 64) frameChannels = 64;
     if (frameChannels > MAX_TOTAL_CHANNELS) frameChannels = MAX_TOTAL_CHANNELS;
@@ -99,8 +132,9 @@ class DdpReceiver {
     _stagingBuf = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _immStaging = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _immFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
+    _lastFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
 
-    bool ok = (_slotPool && _slots && _stagingBuf && _immStaging && _immFrame);
+    bool ok = (_slotPool && _slots && _stagingBuf && _immStaging && _immFrame && _lastFrame);
     if (ok) {
       for (size_t i = 0; i < _slotCount; i++) {
         _slots[i].occupied = false;
@@ -109,6 +143,9 @@ class DdpReceiver {
       }
       _stagingValid = false;
       _immPending = false;
+      _lastFrameValid = false;
+      _interpSubIdx = 0;
+      _interpFps = 0;
       _droppedLate = 0;
       _droppedFull = 0;
       _framesIncomplete = 0;
@@ -223,17 +260,21 @@ class DdpReceiver {
     }
   }
 
-  // Called by Core 1 scheduler to fetch the next frame due at nowPiUs.
+  // Called by Core 1 scheduler to fetch the next frame due at nowPiUs (or a hardware-paced
+  // interpolated sub-frame between the previous real frame and the next queued lookahead frame
+  // whenever this node can refresh faster than the incoming global stream framerate).
   // Pre-fires RMT by wireTimeUs so strips of different lengths physically latch simultaneously.
   // Caller MUST invoke recordTxResult() after hardware RMT completes.
   bool popDueFrame(int64_t nowPiUs, bool isSynced, uint32_t wireTimeUs,
                    uint8_t* outBuf, size_t outBufSize,
                    int32_t& waitUsOut, uint32_t& outTargetMs,
-                   bool& outHasTs, int32_t& outPlayoutErrUs) {
+                   bool& outHasTs, int32_t& outPlayoutErrUs,
+                   bool& outIsInterp) {
     waitUsOut = 10000;
     outTargetMs = 0;
     outHasTs = false;
     outPlayoutErrUs = 0;
+    outIsInterp = false;
     if (!_mutex || !_slots) return false;
 
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) {
@@ -246,6 +287,8 @@ class DdpReceiver {
     if (_immPending) {
       memcpy(outBuf, _immFrame, copyLen);
       _immPending = false;
+      _lastFrameValid = false;
+      _interpFps = 0;
       xSemaphoreGive(_mutex);
       return true;
     }
@@ -266,6 +309,8 @@ class DdpReceiver {
       if (bestIdx >= 0 && occupiedCount >= 3) {
         memcpy(outBuf, _slots[bestIdx].data, copyLen);
         _slots[bestIdx].occupied = false;
+        _lastFrameValid = false;
+        _interpFps = 0;
         outTargetMs = bestTs;
         xSemaphoreGive(_mutex);
         return true;
@@ -318,8 +363,15 @@ class DdpReceiver {
       }
     }
 
+    // Real streamed frames ALWAYS take strict priority over interpolated sub-frames
     if (latestDueIdx >= 0) {
       memcpy(outBuf, _slots[latestDueIdx].data, copyLen);
+      if (_lastFrame) {
+        memcpy(_lastFrame, _slots[latestDueIdx].data, _frameBytes);
+        _lastFrameTargetMs = latestDueTs;
+        _lastFrameValid = true;
+        _interpSubIdx = 0;
+      }
       _slots[latestDueIdx].occupied = false;
       outTargetMs = latestDueTs;
       outHasTs = true;
@@ -329,15 +381,88 @@ class DdpReceiver {
       return true;
     }
 
+    // 4. Adaptive On-Node Sub-Frame Interpolation:
+    //    Between last displayed real frame A (_lastFrame @ tA) and earliest queued future frame B
+    //    (_slots[earliestFutureIdx] @ tB), subdivide [tA, tB] evenly into N = dt / minPeriodUs
+    //    steps whenever N >= 2 (node HW refresh capability > global streamed framerate).
     if (earliestFutureIdx >= 0) {
-      waitUsOut = (earliestFutureDeltaUs > 20000LL) ? 20000 : (int32_t)earliestFutureDeltaUs;
+      int64_t nextWakeUs = earliestFutureDeltaUs;
+      uint32_t minPeriodUs = calcMinSubPeriodUs(wireTimeUs);
+      _maxInterpFps = (minPeriodUs > 0) ? (uint16_t)(1000000U / minPeriodUs) : 0;
+
+      if (_interpEnabled && _lastFrameValid && _lastFrame) {
+        uint32_t nextTargetMs = _slots[earliestFutureIdx].targetMs;
+        int32_t dtMs = (int32_t)(nextTargetMs - _lastFrameTargetMs);
+        if (dtMs >= 4 && dtMs <= 500) {
+          int64_t dtUs = (int64_t)dtMs * 1000LL;
+          int32_t subdiv = (int32_t)(dtUs / (int64_t)minPeriodUs);
+          if (subdiv >= 2) {
+            if (nextTargetMs != _interpTargetBMs) {
+              _interpTargetBMs = nextTargetMs;
+              _interpSubIdx = 0;
+            }
+            const uint8_t* nextData = _slots[earliestFutureIdx].data;
+            // Skip redundant sub-frame bus traffic when consecutive frames are identical (static/off)
+            if (memcmp(_lastFrame, nextData, copyLen) != 0) {
+              int64_t stepUs = dtUs / (int64_t)subdiv;
+              int64_t elapsedUs = dtUs - earliestFutureDeltaUs;
+              int32_t nextK = _interpSubIdx + 1;
+              if (nextK < subdiv) {
+                int64_t subWaitUs = (int64_t)nextK * stepUs - elapsedUs;
+                if (subWaitUs <= 0) {
+                  // Golden Non-Intrusion Guard: only transmit if RMT completes >= 600 us BEFORE Frame B starts
+                  if (elapsedUs > 0 && elapsedUs < dtUs &&
+                      earliestFutureDeltaUs > (int64_t)wireTimeUs + 600LL) {
+                    int32_t dueK = (int32_t)(elapsedUs / stepUs);
+                    if (dueK < nextK) dueK = nextK;
+                    if (dueK >= subdiv) dueK = subdiv - 1;
+
+                    // Exact physical latch-time blend factor (0..256) in linear LED wire PWM space
+                    uint32_t alpha256 = (uint32_t)((elapsedUs * 256LL + (dtUs >> 1)) / dtUs);
+                    if (alpha256 < 1U) alpha256 = 1U;
+                    if (alpha256 > 255U) alpha256 = 255U;
+                    uint32_t invAlpha = 256U - alpha256;
+
+                    const uint8_t* a = _lastFrame;
+                    const uint8_t* b = nextData;
+                    for (size_t i = 0; i < copyLen; i++) {
+                      outBuf[i] = (uint8_t)(((uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256 + 128U) >> 8);
+                    }
+
+                    _interpSubIdx = dueK;
+                    int64_t effFps = (1000000LL * (int64_t)subdiv + (dtUs >> 1)) / dtUs;
+                    if (effFps > 1000LL) effFps = 1000LL;
+                    _interpFps = (uint16_t)effFps;
+                    _lastInterpLocalUs = esp_timer_get_time();
+                    outIsInterp = true;
+                    xSemaphoreGive(_mutex);
+                    return true;
+                  }
+                } else if (subWaitUs < nextWakeUs) {
+                  nextWakeUs = subWaitUs;
+                }
+              }
+            }
+          } else {
+            _interpFps = 0;
+          }
+        }
+      }
+
+      waitUsOut = (nextWakeUs > 20000LL) ? 20000 : (int32_t)nextWakeUs;
     }
     xSemaphoreGive(_mutex);
     return false;
   }
 
-  // Called by Core 1 AFTER g_ledDriver.showFrame() finishes so txFrames reflects real HW output.
-  void recordTxResult(bool hwOk, bool hasTs, uint32_t targetMs, int32_t playoutErrUs) {
+  // Called by Core 1 AFTER g_ledDriver.showFrame() finishes so txFrames/interpFrames reflect real HW output.
+  void recordTxResult(bool hwOk, bool hasTs, uint32_t targetMs, int32_t playoutErrUs, bool isInterp = false) {
+    if (isInterp) {
+      if (hwOk) {
+        _interpFrames++;
+      }
+      return;
+    }
     if (hwOk) {
       _txFrames++;
     }
@@ -363,6 +488,12 @@ class DdpReceiver {
     st.rxPackets = _rxPackets;
     st.rxFrames = _rxFrames;
     st.txFrames = _txFrames;
+    st.interpFrames = _interpFrames;
+    int64_t nowUs = esp_timer_get_time();
+    st.interpFps = (_interpEnabled && _lastInterpLocalUs > 0 && (nowUs - _lastInterpLocalUs) <= 600000LL)
+                       ? _interpFps
+                       : 0;
+    st.maxInterpFps = _maxInterpFps;
     st.droppedLate = _droppedLate;
     st.droppedFull = _droppedFull;
     st.framesIncomplete = _framesIncomplete;
@@ -386,6 +517,7 @@ class DdpReceiver {
     _droppedFull = 0;
     _framesIncomplete = 0;
     _framesSuperseded = 0;
+    _interpFrames = 0;
     _errRingHead = 0;
     _errRingCount = 0;
   }
@@ -396,6 +528,9 @@ class DdpReceiver {
         _slots[i].occupied = false;
       }
       _immPending = false;
+      _lastFrameValid = false;
+      _interpSubIdx = 0;
+      _interpFps = 0;
       xSemaphoreGive(_mutex);
     }
   }
@@ -420,6 +555,16 @@ class DdpReceiver {
   uint8_t* _immStaging;
   uint8_t* _immFrame;
   bool _immPending;
+  uint8_t* _lastFrame;
+  uint32_t _lastFrameTargetMs;
+  bool _lastFrameValid;
+  volatile bool _interpEnabled;
+  uint32_t _interpTargetBMs;
+  int32_t _interpSubIdx;
+  volatile uint32_t _interpFrames;
+  volatile uint16_t _interpFps;
+  volatile uint16_t _maxInterpFps;
+  volatile int64_t  _lastInterpLocalUs;
 
   volatile uint32_t _rxPackets;
   volatile uint32_t _rxFrames;
@@ -465,6 +610,8 @@ class DdpReceiver {
     free(_stagingBuf); _stagingBuf = nullptr;
     free(_immStaging); _immStaging = nullptr;
     free(_immFrame);   _immFrame = nullptr;
+    free(_lastFrame);  _lastFrame = nullptr;
+    _lastFrameValid = false;
     _slotCount = 0;
   }
 

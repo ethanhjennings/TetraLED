@@ -295,6 +295,9 @@ class ShowEngine:
                     else:
                         merged[key] = val
             self.config = AppConfig(**merged)
+            if "node_frame_interp" in updates:
+                for c in self.config.controllers:
+                    c.frame_interp = bool(self.config.node_frame_interp)
             self.media.video_output = self.config.hdmi_video_output
             self.media.set_black_screen(self.config.hdmi_black_screen)
             self.media.set_volume(self.config.volume)
