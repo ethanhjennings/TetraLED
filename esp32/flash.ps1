@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("build", "flash", "all", "ota", "ota-fleet", "monitor", "chip", "save-wifi", "provision")]
+    [ValidateSet("build", "flash", "all", "ota", "ota-fleet", "monitor", "chip", "save-wifi", "save-security", "provision")]
     [string]$Action = "all",
     [string]$Port = "COM4",
     [string]$Fqbn = "esp32:esp32:esp32",
@@ -8,7 +8,11 @@ param(
     [string]$PiUrl = "http://homepi.local:8080",
     [switch]$Provision,
     [string]$NodeName = "",
-    [string]$WifiCredFile = (Join-Path $env:USERPROFILE ".tetraled-wifi.xml")
+    [ValidateSet("open", "auth", "encrypted")]
+    [string]$SecMode = "encrypted",
+    [string]$ApiToken = "",
+    [string]$WifiCredFile = (Join-Path $env:USERPROFILE ".tetraled-wifi.xml"),
+    [string]$SecCredFile = (Join-Path $env:USERPROFILE ".tetraled-security.xml")
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,11 +37,28 @@ if ($Action -eq "save-wifi") {
     exit 0
 }
 
+if ($Action -eq "save-security") {
+    Write-Host "==> Saving DPAPI-encrypted Fleet Security Password to $SecCredFile" -ForegroundColor Cyan
+    Write-Host "    (Stored outside this git repo and encrypted to your Windows user account)" -ForegroundColor DarkGray
+    $secPass = Read-Host "Fleet Security Password" -AsSecureString
+    $modeChoice = Read-Host "Default Node Security Mode [encrypted/auth/open] (default: $SecMode)"
+    if ([string]::IsNullOrWhiteSpace($modeChoice)) { $modeChoice = $SecMode }
+    $modeChoice = $modeChoice.Trim().ToLower()
+    if ($modeChoice -notin @("open", "auth", "encrypted")) {
+        throw "Mode must be open, auth, or encrypted."
+    }
+    $cred = New-Object System.Management.Automation.PSCredential($modeChoice, $secPass)
+    $cred | Export-Clixml -Path $SecCredFile
+    Write-Host "==> Saved securely (default mode: $modeChoice)." -ForegroundColor Green
+    exit 0
+}
+
 function Invoke-ProvisionWifi {
     param(
         [string]$SerialPortName,
         [int]$BaudRate,
         [string]$CredPath,
+        [string]$SecurityPath,
         [string]$OptionalName
     )
     if (-not (Test-Path $CredPath)) {
@@ -47,7 +68,17 @@ function Invoke-ProvisionWifi {
     $ssid = $cred.UserName
     $plainPass = $cred.GetNetworkCredential().Password
 
-    Write-Host "==> Provisioning Wi-Fi (SSID '$ssid') to TetraNode on $SerialPortName..." -ForegroundColor Cyan
+    $hasSec = (Test-Path $SecurityPath)
+    $secModeVal = ""
+    $plainSecPass = $null
+    if ($hasSec) {
+        $secCred = Import-Clixml -Path $SecurityPath
+        $secModeVal = $secCred.UserName
+        if ($secModeVal -notin @("open", "auth", "encrypted")) { $secModeVal = "encrypted" }
+        $plainSecPass = $secCred.GetNetworkCredential().Password
+    }
+
+    Write-Host "==> Provisioning Wi-Fi (SSID '$ssid')$(if ($hasSec) { " + Security ($secModeVal)" }) to TetraNode on $SerialPortName..." -ForegroundColor Cyan
     $sp = New-Object System.IO.Ports.SerialPort $SerialPortName, $BaudRate, None, 8, one
     $sp.ReadTimeout = 1000
     $sp.DtrEnable = $false
@@ -61,6 +92,13 @@ function Invoke-ProvisionWifi {
         if (-not [string]::IsNullOrWhiteSpace($OptionalName)) {
             $sp.WriteLine("name `"$OptionalName`"")
             Start-Sleep -Milliseconds 250
+        }
+
+        if ($hasSec -and -not [string]::IsNullOrEmpty($plainSecPass)) {
+            # Pair using hardware PBKDF2-SHA256 silently (never echo password to console/logs)
+            $sp.WriteLine("pair `"$plainSecPass`" $secModeVal")
+            $plainSecPass = $null
+            Start-Sleep -Milliseconds 700
         }
 
         # Send Wi-Fi command silently (never echo password to console/logs)
@@ -85,12 +123,13 @@ function Invoke-ProvisionWifi {
         Write-Host $output
     } finally {
         $plainPass = $null
+        $plainSecPass = $null
         if ($sp.IsOpen) { $sp.Close() }
     }
 }
 
 if ($Action -eq "provision") {
-    Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -OptionalName $NodeName
+    Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -SecurityPath $SecCredFile -OptionalName $NodeName
     exit 0
 }
 
@@ -118,7 +157,7 @@ if ($Action -in @("flash", "all")) {
 
     if ($Provision) {
         Start-Sleep -Milliseconds 1500
-        Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -OptionalName $NodeName
+        Invoke-ProvisionWifi -SerialPortName $Port -BaudRate $Baud -CredPath $WifiCredFile -SecurityPath $SecCredFile -OptionalName $NodeName
     }
 }
 
@@ -145,7 +184,12 @@ if ($Action -eq "ota-fleet") {
     }
     $url = "$($PiUrl.TrimEnd('/'))/api/controllers/ota-all"
     Write-Host "==> Pushing TetraNode firmware to ALL online nodes via TetraManager ($url)..." -ForegroundColor Green
-    & curl.exe -sS -f --max-time 180 -F "file=@$FirmwareBin" $url
+    $curlArgs = @("-sS", "-f", "--max-time", "180")
+    if (-not [string]::IsNullOrWhiteSpace($ApiToken)) {
+        $curlArgs += @("-H", "Authorization: Bearer $ApiToken")
+    }
+    $curlArgs += @("-F", "file=@$FirmwareBin", $url)
+    & curl.exe @curlArgs
     Write-Host ""
 }
 

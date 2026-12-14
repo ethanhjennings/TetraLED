@@ -1,0 +1,779 @@
+"""TetraLED Security Manager, Hardware-Matched Crypto, Web UI Auth & USB Provisioning.
+
+Implements byte-for-byte compatible cryptography with ESP32 TetraNode v1.5.0
+(esp32/tetranode/security.h):
+  - PBKDF2-HMAC-SHA256 (20,000 iterations) Fleet Password -> 256-bit Fleet Key
+  - Per-node HKDF-style key isolation: node_key = HMAC-SHA256(fleet_key, "TetraNode-v1|" + mac)
+  - Domain-separated subkeys for HTTP, HTTP AES-GCM, OTA AES-CTR, DDP, Clock Sync, Discovery
+  - TetraSecure DDP (TSDP) framing: HMAC-SHA256-128 or AES-256-GCM + 64-pkt replay protection
+  - Clock Sync v2 HMAC-SHA256 packet authentication
+  - Per-node signed Discovery beacons (node_hello / unicast pi_hello)
+  - Challenge-Response HMAC-SHA256 + AES-256-GCM HTTP control plane & AES-256-CTR encrypted OTA
+  - Optional TetraManager Web UI password auth (HttpOnly signed cookies + Bearer API token)
+  - Server-side Raspberry Pi USB serial provisioning for ESP32 TetraNodes
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import struct
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+logger = logging.getLogger(__name__)
+
+TETRA_PBKDF2_ITERS = 20000
+TETRA_FLEET_SALT = b"TetraLED-Fleet-v1"
+
+# TetraSecure DDP (TSDP) wire format constants (matches esp32/tetranode/security.h)
+TSDP_MAGIC = b"\xD4\x53"
+TSDP_VER_AUTH = 0x10
+TSDP_VER_ENCRYPTED = 0x11
+TSDP_HDR_STRUCT = struct.Struct("!2sBBIQ")  # 16 bytes
+TSDP_TAG_LEN = 16
+
+VALID_SEC_MODES = ("open", "auth", "encrypted")
+
+
+def normalize_mac(mac_hex: str) -> str:
+    return (mac_hex or "").strip().lower().replace(":", "").replace("-", "")
+
+
+def derive_fleet_key(password: str) -> bytes:
+    if not password:
+        raise ValueError("Fleet password cannot be empty")
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        TETRA_FLEET_SALT,
+        TETRA_PBKDF2_ITERS,
+        dklen=32,
+    )
+
+
+def derive_node_key(fleet_key: bytes, mac_hex: str) -> bytes:
+    mac = normalize_mac(mac_hex)
+    if not mac:
+        raise ValueError("Node MAC/ID is required")
+    return hmac.new(
+        fleet_key,
+        f"TetraNode-v1|{mac}".encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+
+
+def _subkey(node_key: bytes, label: bytes) -> bytes:
+    return hmac.new(node_key, label, hashlib.sha256).digest()
+
+
+@dataclass(frozen=True)
+class NodeKeyBundle:
+    mac: str
+    node_key: bytes
+    k_http: bytes
+    k_http_enc: bytes
+    k_ota_enc: bytes
+    k_ddp: bytes
+    k_sync: bytes
+    k_disc: bytes
+    key_fp: str
+    ddp_aesgcm: AESGCM
+
+    @classmethod
+    def from_node_key(cls, mac_hex: str, node_key: bytes) -> "NodeKeyBundle":
+        mac = normalize_mac(mac_hex)
+        if len(node_key) != 32:
+            raise ValueError("node_key must be 32 bytes")
+        k_http = _subkey(node_key, b"tetra-http-v1")
+        k_http_enc = _subkey(node_key, b"tetra-http-enc-v1")
+        k_ota_enc = _subkey(node_key, b"tetra-ota-enc-v1")
+        k_ddp = _subkey(node_key, b"tetra-ddp-v1")
+        k_sync = _subkey(node_key, b"tetra-sync-v1")
+        k_disc = _subkey(node_key, b"tetra-disc-v1")
+        key_fp = hashlib.sha256(node_key + b"tetra-fp-v1").digest()[:4].hex()
+        return cls(
+            mac=mac,
+            node_key=node_key,
+            k_http=k_http,
+            k_http_enc=k_http_enc,
+            k_ota_enc=k_ota_enc,
+            k_ddp=k_ddp,
+            k_sync=k_sync,
+            k_disc=k_disc,
+            key_fp=key_fp,
+            ddp_aesgcm=AESGCM(k_ddp),
+        )
+
+
+# ----------------------------------------------------------------------
+# Wire Protocol Helpers (Exact Parity with ESP32 security.h / web_api.h)
+# ----------------------------------------------------------------------
+def wrap_secure_ddp(
+    bundle: NodeKeyBundle,
+    ddp_payload: bytes,
+    epoch_id: int,
+    counter: int,
+    encrypted: bool = True,
+) -> bytes:
+    ver_flags = TSDP_VER_ENCRYPTED if encrypted else TSDP_VER_AUTH
+    hdr = TSDP_HDR_STRUCT.pack(
+        TSDP_MAGIC, ver_flags, 0, epoch_id & 0xFFFFFFFF, counter & 0xFFFFFFFFFFFFFFFF
+    )
+    if encrypted:
+        # 12-byte IV = epoch_lo(4) || counter(8) == hdr[4:16]; AAD = hdr(16)
+        ct_and_tag = bundle.ddp_aesgcm.encrypt(hdr[4:16], ddp_payload, hdr)
+        return hdr + ct_and_tag
+    tag = hmac.new(bundle.k_ddp, hdr + ddp_payload, hashlib.sha256).digest()[:TSDP_TAG_LEN]
+    return hdr + ddp_payload + tag
+
+
+def unwrap_secure_ddp(
+    bundle: NodeKeyBundle, packet: bytes
+) -> Tuple[bytes, int, int, bool]:
+    """Verify & unwrap a TSDP packet (primarily for unit tests & verification)."""
+    if len(packet) < TSDP_HDR_STRUCT.size + TSDP_TAG_LEN + 10:
+        raise ValueError("TSDP packet too short")
+    magic, ver_flags, _rsv, epoch_lo, counter = TSDP_HDR_STRUCT.unpack_from(packet, 0)
+    if magic != TSDP_MAGIC:
+        raise ValueError("Invalid TSDP magic")
+    hdr = packet[: TSDP_HDR_STRUCT.size]
+    if ver_flags == TSDP_VER_ENCRYPTED:
+        inner = bundle.ddp_aesgcm.decrypt(hdr[4:16], packet[TSDP_HDR_STRUCT.size :], hdr)
+        return inner, epoch_lo, counter, True
+    if ver_flags == TSDP_VER_AUTH:
+        body = packet[TSDP_HDR_STRUCT.size : -TSDP_TAG_LEN]
+        tag = packet[-TSDP_TAG_LEN:]
+        expected = hmac.new(bundle.k_ddp, hdr + body, hashlib.sha256).digest()[:TSDP_TAG_LEN]
+        if not hmac.compare_digest(expected, tag):
+            raise ValueError("TSDP HMAC verification failed")
+        return body, epoch_lo, counter, False
+    raise ValueError(f"Unsupported TSDP version/flags: 0x{ver_flags:02x}")
+
+
+def compute_sync_tag(bundle: NodeKeyBundle, base_packet: bytes) -> bytes:
+    return hmac.new(bundle.k_sync, base_packet, hashlib.sha256).digest()[:16]
+
+
+def verify_sync_tag(bundle: NodeKeyBundle, base_packet: bytes, tag: bytes) -> bool:
+    if len(tag) != 16:
+        return False
+    expected = compute_sync_tag(bundle, base_packet)
+    return hmac.compare_digest(expected, tag)
+
+
+def sign_pi_hello(
+    bundle: NodeKeyBundle,
+    mac_hex: str,
+    sync_port: int,
+    epoch_id_str: str,
+    ts: int,
+) -> str:
+    msg = f"pi_hello|{normalize_mac(mac_hex)}|{sync_port}|{epoch_id_str}|{ts}".encode("ascii")
+    return hmac.new(bundle.k_disc, msg, hashlib.sha256).digest()[:16].hex()
+
+
+def verify_node_hello(
+    bundle: NodeKeyBundle,
+    mac_hex: str,
+    ip_str: str,
+    uptime_ms: int,
+    sec_mode: str,
+    key_fp: str,
+    auth_hex: str,
+) -> bool:
+    if not auth_hex or len(auth_hex) != 32:
+        return False
+    msg = (
+        f"node_hello|{normalize_mac(mac_hex)}|{ip_str}|{uptime_ms}|{sec_mode}|{key_fp}"
+    ).encode("ascii")
+    expected = hmac.new(bundle.k_disc, msg, hashlib.sha256).digest()[:16].hex()
+    return hmac.compare_digest(expected, auth_hex.lower())
+
+
+def encrypt_http_json_envelope(
+    bundle: NodeKeyBundle,
+    method: str,
+    path: str,
+    nonce_hex: str,
+    plain_json_str: str,
+) -> str:
+    iv = secrets.token_bytes(12)
+    aad = f"{method}\n{path}\n{nonce_hex}".encode("ascii")
+    ct_and_tag = AESGCM(bundle.k_http_enc).encrypt(iv, plain_json_str.encode("utf-8"), aad)
+    ct, tag = ct_and_tag[:-16], ct_and_tag[-16:]
+    return json.dumps(
+        {
+            "enc": 1,
+            "iv": iv.hex(),
+            "ct": base64.b64encode(ct).decode("ascii"),
+            "tag": tag.hex(),
+        },
+        separators=(",", ":"),
+    )
+
+
+def decrypt_http_json_envelope(
+    bundle: NodeKeyBundle,
+    method: str,
+    path: str,
+    nonce_hex: str,
+    envelope_json: str,
+) -> str:
+    obj = json.loads(envelope_json)
+    if obj.get("enc") != 1:
+        raise ValueError("Not an encrypted envelope")
+    iv = bytes.fromhex(str(obj["iv"]))
+    ct = base64.b64decode(str(obj["ct"]))
+    tag = bytes.fromhex(str(obj["tag"]))
+    aad = f"{method}\n{path}\n{nonce_hex}".encode("ascii")
+    pt = AESGCM(bundle.k_http_enc).decrypt(iv, ct + tag, aad)
+    return pt.decode("utf-8")
+
+
+def build_http_auth_headers(
+    bundle: NodeKeyBundle,
+    method: str,
+    path: str,
+    nonce_hex: str,
+    raw_body: bytes,
+) -> Dict[str, str]:
+    body_sha = hashlib.sha256(raw_body).hexdigest()
+    canonical = f"{method}\n{path}\n{nonce_hex}\n{body_sha}".encode("ascii")
+    auth_hex = hmac.new(bundle.k_http, canonical, hashlib.sha256).hexdigest()
+    return {
+        "X-Tetra-Nonce": nonce_hex,
+        "X-Tetra-Body-SHA256": body_sha,
+        "X-Tetra-Auth": auth_hex,
+    }
+
+
+def build_ota_upload(
+    bundle: NodeKeyBundle,
+    nonce_hex: str,
+    fw_bytes: bytes,
+    encrypt: bool = True,
+) -> Tuple[Dict[str, str], bytes]:
+    pt_sha = hashlib.sha256(fw_bytes).hexdigest()
+    if encrypt:
+        iv = secrets.token_bytes(16)
+        encryptor = Cipher(algorithms.AES(bundle.k_ota_enc), modes.CTR(iv)).encryptor()
+        upload_bytes = encryptor.update(fw_bytes) + encryptor.finalize()
+        ct_sha = hashlib.sha256(upload_bytes).hexdigest()
+        iv_hex = iv.hex()
+    else:
+        upload_bytes = fw_bytes
+        ct_sha = ""
+        iv_hex = ""
+
+    canonical = f"POST\n/api/ota\n{nonce_hex}\n{pt_sha}\n{ct_sha}\n{iv_hex}".encode("ascii")
+    auth_hex = hmac.new(bundle.k_http, canonical, hashlib.sha256).hexdigest()
+    headers = {
+        "X-Tetra-Nonce": nonce_hex,
+        "X-Tetra-OTA-SHA256": pt_sha,
+        "X-Tetra-Auth": auth_hex,
+    }
+    if encrypt:
+        headers["X-Tetra-OTA-Enc"] = "aes256-ctr"
+        headers["X-Tetra-OTA-IV"] = iv_hex
+        headers["X-Tetra-OTA-CT-SHA256"] = ct_sha
+    return headers, upload_bytes
+
+
+# ----------------------------------------------------------------------
+# Web UI Password Hashing & Signed Session Cookies
+# ----------------------------------------------------------------------
+UI_PBKDF2_ITERS = 100000
+SESSION_COOKIE_NAME = "tetraled_session"
+SESSION_TTL_SEC = 30 * 24 * 3600
+
+
+def hash_ui_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, UI_PBKDF2_ITERS, dklen=32)
+    return f"pbkdf2_sha256${UI_PBKDF2_ITERS}${salt.hex()}${dk.hex()}"
+
+
+def verify_ui_password(password: str, stored_hash: str) -> bool:
+    try:
+        parts = stored_hash.split("$")
+        if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+            return False
+        iters = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters, dklen=len(expected))
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+# ----------------------------------------------------------------------
+# Persistent Security Manager (Stored in 0600 config/security_secrets.json)
+# ----------------------------------------------------------------------
+class SecurityManager:
+    """Manages fleet/node keys, per-node cached key bundles, and Web UI auth."""
+
+    def __init__(self, base_dir: str) -> None:
+        self.secrets_path = os.path.join(base_dir, "config", "security_secrets.json")
+        os.makedirs(os.path.dirname(self.secrets_path), exist_ok=True)
+        self._lock = threading.RLock()
+
+        self._fleet_key: Optional[bytes] = None
+        self._prev_fleet_key: Optional[bytes] = None
+        self._fleet_default_mode: str = "encrypted"
+        self._strict_discovery: bool = False
+        self._ui_auth_enabled: bool = False
+        self._ui_password_hash: str = ""
+        self._session_secret: bytes = secrets.token_bytes(32)
+        self._api_token: str = secrets.token_urlsafe(32)
+
+        # Cached per-node derived bundles for zero-allocation 256 FPS DDP/Sync
+        self._bundle_cache: Dict[str, NodeKeyBundle] = {}
+        self._prev_bundle_cache: Dict[str, NodeKeyBundle] = {}
+
+        # Per-IP login rate limiter: ip -> list of failure monotonic timestamps
+        self._login_failures: Dict[str, List[float]] = {}
+
+        self._load()
+
+    def _load(self) -> None:
+        if not os.path.isfile(self.secrets_path):
+            self._save()
+            return
+        try:
+            with open(self.secrets_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            fk = str(raw.get("fleet_key_hex", "")).strip()
+            self._fleet_key = bytes.fromhex(fk) if len(fk) == 64 else None
+            pfk = str(raw.get("prev_fleet_key_hex", "")).strip()
+            self._prev_fleet_key = bytes.fromhex(pfk) if len(pfk) == 64 else None
+            mode = str(raw.get("fleet_default_mode", "encrypted")).lower()
+            self._fleet_default_mode = mode if mode in VALID_SEC_MODES else "encrypted"
+            self._strict_discovery = bool(raw.get("strict_discovery", False))
+            self._ui_auth_enabled = bool(raw.get("ui_auth_enabled", False))
+            self._ui_password_hash = str(raw.get("ui_password_hash", ""))
+            ss = str(raw.get("session_secret_hex", "")).strip()
+            if len(ss) == 64:
+                self._session_secret = bytes.fromhex(ss)
+            tok = str(raw.get("api_token", "")).strip()
+            if tok:
+                self._api_token = tok
+            if self._ui_auth_enabled and not self._ui_password_hash:
+                self._ui_auth_enabled = False
+        except Exception as exc:
+            logger.warning("Failed loading security_secrets.json (%s); initializing fresh secrets", exc)
+            self._save()
+
+    def _save(self) -> None:
+        data = {
+            "fleet_key_hex": self._fleet_key.hex() if self._fleet_key else "",
+            "prev_fleet_key_hex": self._prev_fleet_key.hex() if self._prev_fleet_key else "",
+            "fleet_default_mode": self._fleet_default_mode,
+            "strict_discovery": self._strict_discovery,
+            "ui_auth_enabled": self._ui_auth_enabled,
+            "ui_password_hash": self._ui_password_hash,
+            "session_secret_hex": self._session_secret.hex(),
+            "api_token": self._api_token,
+        }
+        payload = json.dumps(data, indent=2)
+        tmp = self.secrets_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.secrets_path)
+        try:
+            os.chmod(self.secrets_path, 0o600)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Fleet & Per-Node Key Management
+    # ------------------------------------------------------------------
+    def has_fleet_key(self) -> bool:
+        with self._lock:
+            return self._fleet_key is not None
+
+    def fleet_default_mode(self) -> str:
+        with self._lock:
+            return self._fleet_default_mode
+
+    def strict_discovery(self) -> bool:
+        with self._lock:
+            return self._strict_discovery
+
+    def fleet_key_fingerprint(self) -> str:
+        with self._lock:
+            if not self._fleet_key:
+                return ""
+            return hashlib.sha256(self._fleet_key + b"tetra-fleet-fp-v1").digest()[:4].hex()
+
+    def get_node_bundle(self, mac_hex: str) -> Optional[NodeKeyBundle]:
+        mac = normalize_mac(mac_hex)
+        if not mac:
+            return None
+        with self._lock:
+            if self._fleet_key is None:
+                return None
+            cached = self._bundle_cache.get(mac)
+            if cached is not None:
+                return cached
+            nk = derive_node_key(self._fleet_key, mac)
+            bundle = NodeKeyBundle.from_node_key(mac, nk)
+            self._bundle_cache[mac] = bundle
+            return bundle
+
+    def get_prev_node_bundle(self, mac_hex: str) -> Optional[NodeKeyBundle]:
+        mac = normalize_mac(mac_hex)
+        if not mac:
+            return None
+        with self._lock:
+            if self._prev_fleet_key is None:
+                return None
+            cached = self._prev_bundle_cache.get(mac)
+            if cached is not None:
+                return cached
+            nk = derive_node_key(self._prev_fleet_key, mac)
+            bundle = NodeKeyBundle.from_node_key(mac, nk)
+            self._prev_bundle_cache[mac] = bundle
+            return bundle
+
+    def get_bundle_for_fingerprint(self, mac_hex: str, key_fp: str) -> Optional[NodeKeyBundle]:
+        """Return whichever key bundle (current or previous) matches a node's reported key_fp."""
+        fp = (key_fp or "").strip().lower()
+        cur = self.get_node_bundle(mac_hex)
+        if cur and (not fp or cur.key_fp == fp):
+            return cur
+        prev = self.get_prev_node_bundle(mac_hex)
+        if prev and fp and prev.key_fp == fp:
+            return prev
+        return cur
+
+    def set_fleet_password(
+        self,
+        password: str,
+        default_mode: Optional[str] = None,
+        keep_prev: bool = True,
+    ) -> str:
+        new_fk = derive_fleet_key(password)
+        with self._lock:
+            if keep_prev and self._fleet_key is not None and self._fleet_key != new_fk:
+                self._prev_fleet_key = self._fleet_key
+                self._prev_bundle_cache.clear()
+            self._fleet_key = new_fk
+            self._bundle_cache.clear()
+            if default_mode and default_mode in VALID_SEC_MODES:
+                self._fleet_default_mode = default_mode
+            self._save()
+            return self.fleet_key_fingerprint()
+
+    def update_fleet_options(
+        self,
+        default_mode: Optional[str] = None,
+        strict_discovery: Optional[bool] = None,
+        clear_prev_key: bool = False,
+    ) -> None:
+        with self._lock:
+            if default_mode and default_mode in VALID_SEC_MODES:
+                self._fleet_default_mode = default_mode
+            if strict_discovery is not None:
+                self._strict_discovery = bool(strict_discovery)
+            if clear_prev_key:
+                self._prev_fleet_key = None
+                self._prev_bundle_cache.clear()
+            self._save()
+
+    def clear_fleet_key(self) -> None:
+        with self._lock:
+            self._prev_fleet_key = self._fleet_key
+            self._prev_bundle_cache.clear()
+            self._fleet_key = None
+            self._bundle_cache.clear()
+            self._save()
+
+    # ------------------------------------------------------------------
+    # Web UI Authentication & Session Cookies
+    # ------------------------------------------------------------------
+    def is_ui_auth_enabled(self) -> bool:
+        with self._lock:
+            return self._ui_auth_enabled and bool(self._ui_password_hash)
+
+    def set_ui_password(self, password: str, enable: bool = True) -> None:
+        if len(password) < 4:
+            raise ValueError("Web UI password must be at least 4 characters")
+        pw_hash = hash_ui_password(password)
+        with self._lock:
+            self._ui_password_hash = pw_hash
+            self._ui_auth_enabled = bool(enable)
+            # Rotate session secret on password change to invalidate old sessions
+            self._session_secret = secrets.token_bytes(32)
+            self._save()
+
+    def set_ui_auth_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            if enabled and not self._ui_password_hash:
+                raise ValueError("Set a Web UI password before enabling Web UI lock")
+            self._ui_auth_enabled = bool(enabled)
+            self._save()
+
+    def get_api_token(self) -> str:
+        with self._lock:
+            return self._api_token
+
+    def rotate_api_token(self) -> str:
+        with self._lock:
+            self._api_token = secrets.token_urlsafe(32)
+            self._save()
+            return self._api_token
+
+    def verify_bearer_token(self, token: str) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            return hmac.compare_digest(self._api_token, token.strip())
+
+    def check_login_rate_limit(self, client_ip: str) -> bool:
+        """Returns True if allowed, False if rate-limited (>5 failures in 60s)."""
+        now = time.monotonic()
+        with self._lock:
+            hist = [t for t in self._login_failures.get(client_ip, []) if now - t < 60.0]
+            self._login_failures[client_ip] = hist
+            return len(hist) < 5
+
+    def verify_ui_login(self, password: str, client_ip: str) -> Tuple[bool, bool]:
+        """Returns (ok, rate_limited)."""
+        if not self.check_login_rate_limit(client_ip):
+            return False, True
+        with self._lock:
+            stored = self._ui_password_hash
+        ok = bool(stored) and verify_ui_password(password, stored)
+        now = time.monotonic()
+        with self._lock:
+            if ok:
+                self._login_failures.pop(client_ip, None)
+            else:
+                self._login_failures.setdefault(client_ip, []).append(now)
+        return ok, False
+
+    def create_session_cookie(self, ttl_sec: int = SESSION_TTL_SEC) -> str:
+        exp = int(time.time()) + max(300, int(ttl_sec))
+        nonce = secrets.token_hex(12)
+        payload = f"{exp}.{nonce}"
+        with self._lock:
+            sig = hmac.new(self._session_secret, payload.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{payload}.{sig}"
+
+    def verify_session_cookie(self, cookie_val: str) -> bool:
+        if not cookie_val:
+            return False
+        parts = cookie_val.split(".")
+        if len(parts) != 3:
+            return False
+        try:
+            exp = int(parts[0])
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        payload = f"{parts[0]}.{parts[1]}"
+        with self._lock:
+            expected = hmac.new(self._session_secret, payload.encode("ascii"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, parts[2])
+
+    def get_public_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "fleet_configured": self._fleet_key is not None,
+                "fleet_key_fp": self.fleet_key_fingerprint(),
+                "has_prev_fleet_key": self._prev_fleet_key is not None,
+                "fleet_default_mode": self._fleet_default_mode,
+                "strict_discovery": self._strict_discovery,
+                "ui_auth_enabled": self._ui_auth_enabled and bool(self._ui_password_hash),
+                "ui_password_set": bool(self._ui_password_hash),
+            }
+
+
+# ----------------------------------------------------------------------
+# Raspberry Pi Server-Side USB Serial Provisioning (pyserial)
+# ----------------------------------------------------------------------
+def list_usb_serial_ports() -> List[Dict[str, str]]:
+    try:
+        from serial.tools import list_ports  # type: ignore
+    except ImportError:
+        return []
+    out: List[Dict[str, str]] = []
+    for p in list_ports.comports():
+        dev = str(p.device or "")
+        desc = str(p.description or "")
+        # On Linux/Pi skip internal board UARTs (/dev/ttyS*, /dev/ttyAMA*) so only USB bridges appear
+        if dev.startswith("/dev/ttyS") or dev.startswith("/dev/ttyAMA"):
+            continue
+        out.append(
+            {
+                "port": dev,
+                "description": desc,
+                "hwid": str(p.hwid or ""),
+                "manufacturer": str(getattr(p, "manufacturer", "") or ""),
+            }
+        )
+    return out
+
+
+def _open_esp32_serial(port: str, baud: int = 115200):
+    import serial  # type: ignore
+
+    sp = serial.Serial()
+    sp.port = port
+    sp.baudrate = baud
+    sp.timeout = 0.25
+    sp.write_timeout = 2.0
+    # Prevent auto-resetting ESP32 when opening USB serial
+    sp.dtr = False
+    sp.rts = False
+    sp.open()
+    return sp
+
+
+def _read_serial_until(sp, duration_sec: float, stop_marker: Optional[str] = None) -> str:
+    deadline = time.monotonic() + duration_sec
+    chunks: List[str] = []
+    while time.monotonic() < deadline:
+        waiting = sp.in_waiting
+        data = sp.read(waiting or 1)
+        if data:
+            txt = data.decode("utf-8", errors="ignore")
+            chunks.append(txt)
+            if stop_marker and stop_marker in "".join(chunks):
+                break
+    return "".join(chunks)
+
+
+def _extract_tetra_info(raw_text: str) -> Optional[Dict[str, Any]]:
+    for line in reversed(raw_text.splitlines()):
+        s = line.strip()
+        if "TETRA_INFO " in s:
+            idx = s.index("TETRA_INFO ") + len("TETRA_INFO ")
+            try:
+                return json.loads(s[idx:])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def probe_usb_node(port: str, baud: int = 115200) -> Dict[str, Any]:
+    """Query a USB-attached TetraNode over serial using `infojson`."""
+    sp = _open_esp32_serial(port, baud=baud)
+    try:
+        time.sleep(0.25)
+        sp.reset_input_buffer()
+        sp.write(b"\ninfojson\n")
+        sp.flush()
+        raw = _read_serial_until(sp, 1.5, stop_marker="TETRA_INFO ")
+        info = _extract_tetra_info(raw)
+        if info is None:
+            # Older v1.4.1 node fallback: query `status`
+            sp.write(b"\nstatus\n")
+            sp.flush()
+            raw += _read_serial_until(sp, 1.2)
+            return {"ok": True, "legacy": True, "info": None, "log": raw.strip()}
+        return {"ok": True, "legacy": False, "info": info, "log": raw.strip()}
+    finally:
+        sp.close()
+
+
+def _cli_quote(s: str) -> str:
+    cleaned = (s or "").replace('"', "").replace("\r", "").replace("\n", "")
+    return f'"{cleaned}"'
+
+
+def provision_usb_node(
+    port: str,
+    security_mgr: SecurityManager,
+    node_name: str = "",
+    wifi_ssid: str = "",
+    wifi_pass: str = "",
+    pi_host: str = "",
+    apply_fleet_security: bool = True,
+    sec_mode: str = "encrypted",
+    reset_security: bool = False,
+    identify: bool = False,
+    baud: int = 115200,
+) -> Dict[str, Any]:
+    """Provision a USB-connected TetraNode directly from the Raspberry Pi's USB port."""
+    sp = _open_esp32_serial(port, baud=baud)
+    logs: List[str] = []
+    try:
+        time.sleep(0.25)
+        sp.reset_input_buffer()
+
+        # 1. Probe MAC/info first so we can derive the exact per-node 256-bit key!
+        sp.write(b"\ninfojson\n")
+        sp.flush()
+        raw_probe = _read_serial_until(sp, 1.5, stop_marker="TETRA_INFO ")
+        info = _extract_tetra_info(raw_probe)
+
+        if node_name.strip():
+            sp.write(f"name {_cli_quote(node_name.strip())}\n".encode("utf-8"))
+            sp.flush()
+            logs.append(_read_serial_until(sp, 0.35).strip())
+
+        if pi_host.strip():
+            sp.write(f"pi {_cli_quote(pi_host.strip())}\n".encode("utf-8"))
+            sp.flush()
+            logs.append(_read_serial_until(sp, 0.35).strip())
+
+        if reset_security:
+            sp.write(b"security reset\n")
+            sp.flush()
+            logs.append(_read_serial_until(sp, 0.5).strip())
+        elif apply_fleet_security and security_mgr.has_fleet_key():
+            if info and info.get("id"):
+                bundle = security_mgr.get_node_bundle(str(info["id"]))
+                if bundle is not None:
+                    mode = sec_mode if sec_mode in VALID_SEC_MODES else security_mgr.fleet_default_mode()
+                    # Send derived 256-bit per-node key silently (never append key to logs!)
+                    sp.write(f"key {bundle.node_key.hex()} {mode}\n".encode("ascii"))
+                    sp.flush()
+                    logs.append(_read_serial_until(sp, 0.6).strip())
+            else:
+                logs.append("[WARN] Could not read node MAC via infojson (is it running v1.5.0+?)")
+
+        if wifi_ssid.strip():
+            sp.write(f"wifi {_cli_quote(wifi_ssid.strip())} {_cli_quote(wifi_pass)}\n".encode("utf-8"))
+            sp.flush()
+            logs.append(_read_serial_until(sp, 7.0, stop_marker="[WIFI] Connected!").strip())
+
+        if identify:
+            sp.write(b"identify\n")
+            sp.flush()
+            logs.append(_read_serial_until(sp, 0.3).strip())
+
+        # Re-query final state
+        sp.reset_input_buffer()
+        sp.write(b"\ninfojson\n")
+        sp.flush()
+        final_raw = _read_serial_until(sp, 1.5, stop_marker="TETRA_INFO ")
+        final_info = _extract_tetra_info(final_raw)
+
+        return {
+            "ok": True,
+            "info": final_info or info,
+            "log": "\n".join(line for line in logs if line),
+        }
+    finally:
+        sp.close()

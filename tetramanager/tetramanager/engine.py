@@ -46,6 +46,7 @@ from .models import (
     ShowItem,
     StripConfig,
 )
+from .security import SecurityManager, VALID_SEC_MODES
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
 logger = logging.getLogger(__name__)
@@ -64,9 +65,13 @@ class ShowEngine:
 
         self._cfg_lock = threading.RLock()
         self.config: AppConfig = self._load_config()
+        self.security = SecurityManager(base_dir=base_dir)
 
-        self.time_sync = TimeSyncServer()
-        self.streamer = DdpStreamer()
+        self.time_sync = TimeSyncServer(security=self.security)
+        self.streamer = DdpStreamer(
+            security=self.security,
+            epoch_id=self.time_sync.epoch_id,
+        )
         self._tx_lock = threading.Lock()
         self.shimmer_effect = WarmWhiteShimmerEffect()
         self.rich_shimmer_effect = ShimmerEffect()
@@ -82,9 +87,10 @@ class ShowEngine:
         )
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,
-            on_discovered=self.upsert_controller,
+            on_discovered=lambda c: self.upsert_controller(c, allow_security_change=True),
             epoch_id=self.time_sync.epoch_id,
             http_port=http_port,
+            security=self.security,
         )
 
         # Playback state
@@ -283,7 +289,9 @@ class ShowEngine:
             self._save_config_obj(self.config)
             return self.config.model_copy(deep=True)
 
-    def upsert_controller(self, ctrl: ControllerConfig) -> ControllerConfig:
+    def upsert_controller(
+        self, ctrl: ControllerConfig, allow_security_change: bool = False
+    ) -> ControllerConfig:
         send_off = False
         with self._cfg_lock:
             found = False
@@ -291,6 +299,8 @@ class ShowEngine:
                 if existing.id == ctrl.id:
                     if existing.enabled and not ctrl.enabled:
                         send_off = True
+                    if not allow_security_change:
+                        ctrl.security_mode = existing.security_mode
                     # Preserve per-strip and per-zone effect overrides when hardware config is saved
                     for si, s_new in enumerate(ctrl.strips):
                         if si < len(existing.strips):
@@ -314,6 +324,16 @@ class ShowEngine:
         if send_off:
             self.blackout_controller(saved)
         return saved
+
+    def set_controller_security_mode(self, controller_id: str, mode: str) -> ControllerConfig:
+        sec_mode = mode if mode in VALID_SEC_MODES else "open"
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            target.security_mode = sec_mode
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
 
     def set_controller_enabled(self, controller_id: str, enabled: bool) -> ControllerConfig:
         with self._cfg_lock:
@@ -775,8 +795,24 @@ class ShowEngine:
         lookahead_ms = self.get_config().lookahead_ms
         # Send two blackout frames (at lookahead + slightly after) so queued frames are cleanly followed by OFF
         base_ms = (master_clock_us() // 1000) + lookahead_ms
-        self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 25, brightness=255, gamma=1.0)
-        self.streamer.send_controller_frame(ctrl.ip, zeros, target_ms=base_ms + 75, brightness=255, gamma=1.0)
+        self.streamer.send_controller_frame(
+            ctrl.ip,
+            zeros,
+            target_ms=base_ms + 25,
+            brightness=255,
+            gamma=1.0,
+            controller_id=ctrl.id,
+            security_mode=ctrl.security_mode,
+        )
+        self.streamer.send_controller_frame(
+            ctrl.ip,
+            zeros,
+            target_ms=base_ms + 75,
+            brightness=255,
+            gamma=1.0,
+            controller_id=ctrl.id,
+            security_mode=ctrl.security_mode,
+        )
 
     def set_strip_preview(
         self,
@@ -1324,6 +1360,9 @@ class ShowEngine:
             "packets_sent": self.streamer.packets_sent,
             "frames_sent": self.streamer.frames_sent,
             "sync_requests": self.time_sync.requests_handled,
+            "sync_auth_requests": self.time_sync.auth_requests_handled,
+            "sync_auth_errors": self.time_sync.auth_errors,
+            "security": self.security.get_public_status(),
             "master_clock_ms": master_clock_ms(),
         }
 

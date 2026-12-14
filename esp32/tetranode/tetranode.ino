@@ -12,6 +12,7 @@
 #include "clock_sync.h"
 #include "ddp_receiver.h"
 #include "ota_rollback.h"
+#include "security.h"
 #include "web_api.h"
 
 // Global subsystems
@@ -20,7 +21,8 @@ static MultiStripLedDriver g_ledDriver;
 static ClockSyncClient g_clockSync;
 static DdpReceiver g_ddp;
 static OtaRollbackGuard g_otaGuard;
-static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp, g_otaGuard);
+static TetraSecurity g_sec;
+static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp, g_otaGuard, g_sec);
 static bool g_ddpReady = false;
 
 static SemaphoreHandle_t g_ledMutex = nullptr;
@@ -32,7 +34,8 @@ static volatile int64_t g_identifyUntilUs = 0;
 static volatile bool g_localTestMode = false;
 static volatile bool g_otaInProgress = false;
 static uint32_t g_lastWifiAttemptMs = 0;
-static bool g_otaStarted = false;
+static bool g_wifiInitDone = false;
+static bool g_arduinoOtaActive = false;
 static bool g_wifiWasConnected = false;
 static volatile uint32_t g_wifiReconnects = 0;
 static uint32_t g_lastLockGen = 0;
@@ -59,6 +62,7 @@ static String g_serialLine;
 static void applyConfigLive();
 static void triggerIdentify();
 static void onOtaStateChanged(bool active);
+static void onSecurityChanged();
 static void startWifi();
 static void handleSerialCli();
 
@@ -93,6 +97,14 @@ static void onOtaStateChanged(bool active) {
   g_otaInProgress = active;
   if (active) {
     g_ddp.clearQueue();
+  }
+}
+
+static void onSecurityChanged() {
+  if (g_sec.requiresAuth() && g_arduinoOtaActive) {
+    ArduinoOTA.end();
+    g_arduinoOtaActive = false;
+    Serial.println("[SEC] ArduinoOTA disabled (authenticated HTTP /api/ota enforced)");
   }
 }
 
@@ -266,6 +278,20 @@ static void printStatus() {
   Serial.printf("Strips:    %u configured, %u LEDs, %u ch, maxBri=%u, freeHeap=%u\n",
                 g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
                 g_cfg.maxBrightness, ESP.getFreeHeap());
+  SecCounters sc = g_sec.getCounters();
+  const HwSecInfo& hw = g_sec.hwInfo();
+  Serial.printf("Security:  mode=%s paired=%s fp=%s arduinoOTA=%s | err(http=%u ddp=%u replay=%u sync=%u disc=%u)\n",
+                secModeName(g_sec.mode()), g_sec.isPaired() ? "yes" : "no",
+                g_sec.isPaired() ? g_sec.keyFingerprint().c_str() : "none",
+                g_sec.requiresAuth() ? "disabled" : "open",
+                (unsigned)sc.httpAuthErrors, (unsigned)sc.ddpAuthErrors,
+                (unsigned)sc.ddpReplayDrops, (unsigned)sc.syncAuthErrors,
+                (unsigned)sc.discAuthErrors);
+  Serial.printf("HW Crypto: %s rev %u.%u | AES=%s SHA=%s TRNG=%s | FlashEnc=%s SecBoot=%s SBv2Capable=%s\n",
+                hw.chipModel, (unsigned)hw.chipRevMajor, (unsigned)hw.chipRevMinor,
+                hw.hwAes ? "HW" : "SW", hw.hwSha ? "HW" : "SW", hw.hwTrng ? "HW" : "SW",
+                hw.flashEncMode, hw.secureBootEnabled ? "ON" : "off",
+                hw.secureBootV2Supported ? "yes" : "no");
   for (int i = 0; i < g_cfg.stripCount && i < MAX_STRIPS; i++) {
     const StripConfig& s = g_cfg.strips[i];
     Serial.printf("  [%d] %s GPIO=%u count=%u type=%s order=%s swap=%s rev=%u startCh=%u\n",
@@ -287,6 +313,11 @@ static void printHelp() {
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
   Serial.println("  status                         - Show full status & sync telemetry");
+  Serial.println("  security [status|reset]        - Show security/HW crypto status or factory-reset key");
+  Serial.println("  pair <fleet_pass> [open|auth|encrypted] - Pair node using Fleet Password (HW PBKDF2)");
+  Serial.println("  key <64_hex> [open|auth|encrypted]      - Install derived 256-bit per-node key");
+  Serial.println("  secmode <open|auth|encrypted>  - Change security enforcement level");
+  Serial.println("  infojson                       - Print single-line JSON info (for USB setup wizard)");
   Serial.println("  rollback                       - Roll back to previous OTA firmware slot");
   Serial.println("  reboot                         - Restart ESP32");
 }
@@ -321,6 +352,57 @@ static void processSerialCommand(String line) {
     printHelp();
   } else if (cmd == "status") {
     printStatus();
+  } else if (cmd == "infojson") {
+    String j = "{\"id\":\"" + g_macHex + "\""
+               ",\"name\":\"" + MiniJson::escape(g_cfg.nodeName) + "\""
+               ",\"fw\":\"" TETRANODE_FW_VERSION "\""
+               ",\"ip\":\"" + WiFi.localIP().toString() + "\""
+               ",\"wifi_connected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") +
+               ",\"ssid\":\"" + MiniJson::escape(g_cfg.wifiSsid) + "\""
+               ",\"pi_host\":\"" + MiniJson::escape(g_cfg.piHost) + "\""
+               ",\"sec_mode\":\"" + String(secModeName(g_sec.mode())) + "\""
+               ",\"sec_paired\":" + String(g_sec.isPaired() ? "true" : "false") +
+               ",\"key_fp\":\"" + g_sec.keyFingerprint() + "\""
+               ",\"hw_sec\":" + g_sec.buildHwSecJson() + "}";
+    Serial.println("TETRA_INFO " + j);
+  } else if (cmd == "security") {
+    if (tokCount >= 2 && tokens[1].equalsIgnoreCase("reset")) {
+      g_sec.resetSecurity();
+      onSecurityChanged();
+      g_clockSync.forceResync();
+      Serial.println("[SEC] Security reset to OPEN (node key cleared).");
+    } else {
+      Serial.println("TETRA_SEC " + g_api.buildSecurityJson());
+    }
+  } else if (cmd == "pair" && tokCount >= 2) {
+    SecMode target = (tokCount >= 3) ? (SecMode)parseSecMode(tokens[2]) : SEC_ENCRYPTED;
+    if (g_sec.pairWithFleetPassword(tokens[1], target)) {
+      onSecurityChanged();
+      g_clockSync.forceResync();
+      Serial.printf("[SEC] Paired OK! mode=%s fp=%s\n",
+                    secModeName(g_sec.mode()), g_sec.keyFingerprint().c_str());
+    } else {
+      Serial.println("[SEC] Pairing failed.");
+    }
+  } else if (cmd == "key" && tokCount >= 2) {
+    SecMode target = (tokCount >= 3) ? (SecMode)parseSecMode(tokens[2]) : SEC_ENCRYPTED;
+    if (g_sec.setNodeKeyHex(tokens[1], target)) {
+      onSecurityChanged();
+      g_clockSync.forceResync();
+      Serial.printf("[SEC] Node key installed! mode=%s fp=%s\n",
+                    secModeName(g_sec.mode()), g_sec.keyFingerprint().c_str());
+    } else {
+      Serial.println("[SEC] Invalid key (expected 64 hex chars).");
+    }
+  } else if (cmd == "secmode" && tokCount >= 2) {
+    SecMode target = (SecMode)parseSecMode(tokens[1]);
+    if (g_sec.setMode(target)) {
+      onSecurityChanged();
+      g_clockSync.forceResync();
+      Serial.printf("[SEC] Security mode set to %s\n", secModeName(g_sec.mode()));
+    } else {
+      Serial.println("[SEC] Cannot enable auth/encrypted before pairing a key (run 'pair' or 'key' first).");
+    }
   } else if (cmd == "wifi" && tokCount >= 2) {
     strlcpy(g_cfg.wifiSsid, tokens[1].c_str(), sizeof(g_cfg.wifiSsid));
     strlcpy(g_cfg.wifiPass, (tokCount >= 3) ? tokens[2].c_str() : "", sizeof(g_cfg.wifiPass));
@@ -411,7 +493,7 @@ static void handleSerialCli() {
         processSerialCommand(g_serialLine);
         g_serialLine = "";
       }
-    } else if (g_serialLine.length() < 180) {
+    } else if (g_serialLine.length() < 320) {
       g_serialLine += c;
     }
   }
@@ -439,14 +521,16 @@ void setup() {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
 
+  g_sec.begin(g_macHex);
+
   g_ledMutex = xSemaphoreCreateMutex();
   g_ledDriver.begin(g_cfg);
-  g_ddpReady = g_ddp.begin(g_cfg.totalChannels());
-  g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec);
+  g_ddpReady = g_ddp.begin(g_cfg.totalChannels(), &g_sec);
+  g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec, &g_sec);
 
   startWifi();
   g_api.setSystemTelemetry(&g_wifiReconnects, resetReasonStr(esp_reset_reason()));
-  g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged);
+  g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged, onSecurityChanged);
 
 #if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
   xTaskCreate(netPollTask, "net_poll", 4096, nullptr, 4, nullptr);
@@ -465,9 +549,9 @@ void setup() {
 void loop() {
   handleSerialCli();
 
-  // Wi-Fi connection monitoring + OTA / mDNS init
+  // Wi-Fi connection monitoring + mDNS / legacy ArduinoOTA (disabled when security is enabled)
   if (WiFi.status() == WL_CONNECTED) {
-    if (!g_otaStarted) {
+    if (!g_wifiInitDone) {
       if (g_wifiWasConnected) {
         g_wifiReconnects++;
       }
@@ -475,18 +559,27 @@ void loop() {
       esp_wifi_set_ps(WIFI_PS_NONE);
       String host = sanitizeHostname(g_cfg.nodeName);
       MDNS.begin(host.c_str());
-      ArduinoOTA.setHostname(host.c_str());
-      ArduinoOTA.onStart([]() { onOtaStateChanged(true); });
-      ArduinoOTA.onEnd([]() { onOtaStateChanged(false); });
-      ArduinoOTA.onError([](ota_error_t) { onOtaStateChanged(false); });
-      ArduinoOTA.begin();
-      g_otaStarted = true;
-      Serial.printf("[WIFI] Connected! Host=%s.local IP=%s RSSI=%d dBm\n",
-                    host.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      if (!g_sec.requiresAuth()) {
+        ArduinoOTA.setHostname(host.c_str());
+        ArduinoOTA.onStart([]() { onOtaStateChanged(true); });
+        ArduinoOTA.onEnd([]() { onOtaStateChanged(false); });
+        ArduinoOTA.onError([](ota_error_t) { onOtaStateChanged(false); });
+        ArduinoOTA.begin();
+        g_arduinoOtaActive = true;
+      } else {
+        g_arduinoOtaActive = false;
+      }
+      g_wifiInitDone = true;
+      Serial.printf("[WIFI] Connected! Host=%s.local IP=%s RSSI=%d dBm Sec=%s\n",
+                    host.c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                    secModeName(g_sec.mode()));
     }
-    ArduinoOTA.handle();
+    if (g_arduinoOtaActive && !g_sec.requiresAuth()) {
+      ArduinoOTA.handle();
+    }
   } else {
-    g_otaStarted = false;
+    g_wifiInitDone = false;
+    g_arduinoOtaActive = false;
     if (g_cfg.wifiSsid[0] != '\0' && (millis() - g_lastWifiAttemptMs > 15000)) {
       startWifi();
     }

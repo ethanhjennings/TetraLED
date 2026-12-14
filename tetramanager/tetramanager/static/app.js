@@ -43,6 +43,15 @@ const groupBriTimers = {};
 let effModalTarget = null;
 let effModalDraft = null;
 let effModalTimer = null;
+let securityState = null;
+let authRequiredLocked = false;
+let revealedApiToken = "";
+let usbActiveTab = "pi";
+let usbDetectedInfo = null;
+let wsPort = null;
+let wsReader = null;
+let wsReadBuffer = "";
+let wsReading = false;
 
 const EFFECT_MODE_LABELS = {
   global: "Global",
@@ -112,6 +121,10 @@ function toast(msg) {
 async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.auth_required) {
+    showLoginOverlay();
+    throw new Error("Authentication required");
+  }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
   return data;
 }
@@ -162,6 +175,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
       loadHueStatus();
     }
     if (btn.dataset.tab === "shows") loadFiles();
+    if (btn.dataset.tab === "settings") loadSecurityStatus();
   });
 });
 
@@ -1711,6 +1725,29 @@ function renderNodesTree() {
           ? `<span class="badge badge-warn">SYNCING</span>`
           : `<span class="badge">OFFLINE</span>`;
 
+      const fwStr = t && t.fw ? String(t.fw) : "";
+      const isLegacyFw = !!fwStr && !(fwStr.startsWith("1.5") || fwStr.startsWith("2."));
+      const secMode = (t && t.sec_mode) || c.security_mode || "open";
+      const secPaired = t ? !!t.sec_paired : c.security_mode !== "open";
+      const keyMatch = t ? t.key_match : null;
+      let secBadge = `<span class="badge">OPEN</span>`;
+      if (isLegacyFw) {
+        secBadge = `<span class="badge badge-warn" title="Upgrade to v1.5.0+ via OTA to enable hardware encryption">LEGACY</span>`;
+      } else if (secPaired && keyMatch === false) {
+        secBadge = `<span class="badge badge-sec-warn" title="Node key fingerprint does not match current Fleet Password">KEY MISMATCH</span>`;
+      } else if (secPaired && secMode === "encrypted") {
+        secBadge = `<span class="badge badge-sec-enc" title="Hardware AES-256-GCM encrypted DDP, HTTP, and OTA">ENCRYPTED</span>`;
+      } else if (secPaired && secMode === "auth") {
+        secBadge = `<span class="badge badge-sec-auth" title="HMAC-SHA256 authenticated HTTP, OTA, DDP, Sync &amp; Discovery">AUTH</span>`;
+      } else if (online && !isLegacyFw) {
+        secBadge = `<span class="badge" title="v1.5.0 security ready — click Security to pair">OPEN</span>`;
+      }
+      const hwSec = (t && t.hw_sec) || {};
+      const hwChip = hwSec.chip_model ? `${hwSec.chip_model} r${hwSec.chip_rev || ""}` : "";
+      const secErrTotal = t
+        ? (t.sec_http_err || 0) + (t.sec_ddp_err || 0) + (t.sec_replay_drop || 0) + (t.sec_sync_err || 0) + (t.sec_disc_err || 0)
+        : 0;
+
       let xlightsCursor = c.fseq_start_channel || 1;
       const gpiosHtml = (c.strips || [])
         .map((s, si) => ({ s, si }))
@@ -1793,6 +1830,7 @@ function renderNodesTree() {
                 <span class="status-dot ${online ? "on" : "off"}"></span>
                 <span>${esc(c.name)}</span>
                 ${syncBadge}
+                ${secBadge}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
                 ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
@@ -1803,6 +1841,7 @@ function renderNodesTree() {
 
             <div class="btn-row">
               <button class="btn btn-primary btn-sm" onclick="openControllerEditor('${c.id}')">Configure</button>
+              <button class="btn btn-sm" onclick="openNodeSecurityModal('${c.id}')">Security</button>
               <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'identify')">Identify</button>
               <button class="btn btn-sm" onclick="startSingleOta('${c.id}', '${esc(c.name)}')">OTA</button>
               <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'resync')">Resync</button>
@@ -1821,6 +1860,8 @@ function renderNodesTree() {
             <span>Buffer <strong>${buf}</strong></span>
             <span>RSSI <strong>${rssi}</strong></span>
             <span>Drops <strong>${drops}</strong></span>
+            ${hwChip ? `<span>HW <strong>${esc(hwChip)} ${hwSec.hw_aes ? "AES+SHA" : ""}</strong></span>` : ""}
+            ${!isLegacyFw && t ? `<span>Sec Err <strong>${secErrTotal}</strong></span>` : ""}
           </div>
 
           <div class="gpio-tree-list">
@@ -2943,18 +2984,747 @@ async function saveHueConfig() {
   }
 }
 
+// ---------------- WEB UI LOGIN & SESSION LOCK ----------------
+function showLoginOverlay() {
+  authRequiredLocked = true;
+  const ov = document.getElementById("loginOverlay");
+  if (ov) {
+    ov.classList.remove("hidden");
+    setTimeout(() => document.getElementById("loginPassword")?.focus(), 40);
+  }
+}
+
+function hideLoginOverlay() {
+  authRequiredLocked = false;
+  document.getElementById("loginOverlay")?.classList.add("hidden");
+  const err = document.getElementById("loginError");
+  if (err) {
+    err.textContent = "";
+    err.classList.add("hidden");
+  }
+}
+
+document.getElementById("loginForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const pw = document.getElementById("loginPassword").value;
+  const remember = document.getElementById("loginRemember").checked;
+  const errEl = document.getElementById("loginError");
+  errEl.classList.add("hidden");
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: pw, remember }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      errEl.textContent = data.detail || "Login failed";
+      errEl.classList.remove("hidden");
+      return;
+    }
+    document.getElementById("loginPassword").value = "";
+    hideLoginOverlay();
+    document.getElementById("btnLogout")?.classList.remove("hidden");
+    await bootAuthenticatedData();
+    toast("Unlocked TetraManager");
+  } catch (err) {
+    errEl.textContent = err.message || "Connection error";
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.getElementById("btnLogout")?.addEventListener("click", async () => {
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch (_) {}
+  showLoginOverlay();
+  toast("TetraManager locked");
+});
+
+// ---------------- SECURITY & HARDWARE ENCRYPTION PANEL ----------------
+async function loadSecurityStatus() {
+  try {
+    securityState = await api("/api/security/status");
+    renderSecuritySettings();
+  } catch (_) {}
+}
+
+function renderSecuritySettings() {
+  if (!securityState) return;
+  const s = securityState;
+  const badge = document.getElementById("secFleetBadge");
+  if (badge) {
+    badge.textContent = s.fleet_configured ? `ACTIVE (${s.fleet_default_mode.toUpperCase()})` : "NOT CONFIGURED";
+    badge.className = "badge " + (s.fleet_configured ? (s.fleet_default_mode === "encrypted" ? "badge-sec-enc" : "badge-sec-auth") : "");
+  }
+  const fpEl = document.getElementById("secFleetFp");
+  if (fpEl) {
+    fpEl.textContent = s.fleet_configured ? `· Fleet ID ${s.fleet_key_fp}` : "";
+  }
+  const c = s.counts || {};
+  const cntEl = document.getElementById("secFleetCounts");
+  if (cntEl) {
+    const parts = [];
+    if (c.encrypted) parts.push(`${c.encrypted} Encrypted`);
+    if (c.auth) parts.push(`${c.auth} Authenticated`);
+    if (c.open) parts.push(`${c.open} Open`);
+    if (c.mismatch) parts.push(`${c.mismatch} Mismatch`);
+    if (c.legacy) parts.push(`${c.legacy} Legacy v1.4.1`);
+    cntEl.textContent = parts.length ? parts.join(" · ") : "No nodes discovered yet";
+  }
+  const modeSel = document.getElementById("secDefaultMode");
+  if (modeSel && s.fleet_default_mode) modeSel.value = s.fleet_default_mode;
+  const strictEl = document.getElementById("secStrictDisc");
+  if (strictEl) strictEl.checked = !!s.strict_discovery;
+
+  const uiBadge = document.getElementById("secUiBadge");
+  if (uiBadge) {
+    uiBadge.textContent = s.ui_auth_enabled ? "LOCKED" : "UNLOCKED";
+    uiBadge.className = "badge " + (s.ui_auth_enabled ? "badge-sec-auth" : "");
+  }
+  const uiChk = document.getElementById("secUiAuthEnabled");
+  if (uiChk) uiChk.checked = !!s.ui_auth_enabled;
+  document.getElementById("btnLogout")?.classList.toggle("hidden", !s.ui_auth_enabled);
+}
+
+function generateStrongPassword(len = 20) {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%-_";
+  const arr = new Uint32Array(len);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (x) => chars[x % chars.length]).join("");
+}
+
+document.getElementById("btnGenFleetPass")?.addEventListener("click", () => {
+  const inp = document.getElementById("secFleetPass");
+  inp.value = generateStrongPassword(20);
+  inp.type = "text";
+  document.getElementById("btnToggleFleetPass").textContent = "Hide";
+  toast("Generated strong Fleet Password — click Save Fleet Security to apply");
+});
+
+document.getElementById("btnToggleFleetPass")?.addEventListener("click", () => {
+  const inp = document.getElementById("secFleetPass");
+  const show = inp.type === "password";
+  inp.type = show ? "text" : "password";
+  document.getElementById("btnToggleFleetPass").textContent = show ? "Hide" : "Show";
+});
+
+document.getElementById("btnSaveFleetSec")?.addEventListener("click", async () => {
+  const pw = document.getElementById("secFleetPass").value;
+  const default_mode = document.getElementById("secDefaultMode").value;
+  const strict_discovery = document.getElementById("secStrictDisc").checked;
+  const rotate_online_nodes = document.getElementById("secRotateOnline").checked;
+  try {
+    const res = await api("/api/security/fleet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        password: pw || null,
+        default_mode,
+        strict_discovery,
+        rotate_online_nodes,
+      }),
+    });
+    securityState = res.security;
+    document.getElementById("secFleetPass").value = "";
+    renderSecuritySettings();
+    await loadControllers();
+    const rotOk = (res.rotated || []).filter((r) => r.ok).length;
+    const rotTot = (res.rotated || []).length;
+    if (rotTot > 0) {
+      toast(`Fleet Security saved & rotated ${rotOk}/${rotTot} paired node(s)`);
+    } else {
+      toast("Fleet Security saved");
+    }
+  } catch (e) {
+    toast("Save failed: " + e.message);
+  }
+});
+
+async function runPairAllNodes(onlyUnpaired) {
+  if (!securityState || !securityState.fleet_configured) {
+    toast("Set and save a Fleet Security Password in Settings first");
+    document.querySelector('.tab[data-tab="settings"]')?.click();
+    return;
+  }
+  const sec_mode = document.getElementById("secDefaultMode")?.value || securityState.fleet_default_mode || "encrypted";
+  toast(onlyUnpaired ? "Pairing unpaired online nodes..." : `Applying ${sec_mode} security to all online nodes...`);
+  try {
+    const res = await api("/api/security/pair-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sec_mode, only_unpaired: onlyUnpaired }),
+    });
+    securityState = res.security;
+    renderSecuritySettings();
+    await loadControllers();
+    if (res.total === 0) {
+      toast("No eligible online nodes needed pairing");
+    } else {
+      const fails = (res.results || []).filter((r) => !r.ok);
+      if (fails.length) {
+        toast(`Secured ${res.succeeded}/${res.total} nodes (${fails[0].name}: ${fails[0].error})`);
+      } else {
+        toast(`Secured ${res.succeeded}/${res.total} nodes (${sec_mode})`);
+      }
+    }
+  } catch (e) {
+    toast("Fleet pairing failed: " + e.message);
+  }
+}
+
+document.getElementById("btnPairUnpaired")?.addEventListener("click", () => runPairAllNodes(true));
+document.getElementById("btnLockAllNodes")?.addEventListener("click", () => runPairAllNodes(false));
+document.getElementById("btnQuickPairFleet")?.addEventListener("click", () => runPairAllNodes(false));
+
+document.getElementById("btnCopyFleetToUiPass")?.addEventListener("click", () => {
+  const fp = document.getElementById("secFleetPass").value;
+  if (!fp) return toast("Enter a Fleet Password first (or type any Web UI password directly)");
+  document.getElementById("secUiPassword").value = fp;
+  document.getElementById("secUiAuthEnabled").checked = true;
+  toast("Copied Fleet Password to Web UI password field — click Save Web UI Lock");
+});
+
+document.getElementById("btnSaveUiAuth")?.addEventListener("click", async () => {
+  const enabled = document.getElementById("secUiAuthEnabled").checked;
+  const password = document.getElementById("secUiPassword").value;
+  try {
+    const res = await api("/api/security/ui-auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled, password: password || null }),
+    });
+    securityState = res.security;
+    document.getElementById("secUiPassword").value = "";
+    renderSecuritySettings();
+    toast(enabled ? "TetraManager Web UI password lock enabled" : "TetraManager Web UI lock disabled");
+  } catch (e) {
+    toast("Web UI lock failed: " + e.message);
+  }
+});
+
+document.getElementById("btnRevealApiToken")?.addEventListener("click", async () => {
+  const el = document.getElementById("secApiTokenVal");
+  if (revealedApiToken) {
+    revealedApiToken = "";
+    el.textContent = "••••••••••••••••••••••••••••••••";
+    document.getElementById("btnRevealApiToken").textContent = "Reveal";
+    return;
+  }
+  try {
+    const res = await api("/api/security/api-token");
+    revealedApiToken = res.api_token || "";
+    el.textContent = revealedApiToken;
+    document.getElementById("btnRevealApiToken").textContent = "Hide";
+  } catch (e) {
+    toast("Failed to load API token: " + e.message);
+  }
+});
+
+document.getElementById("btnCopyApiToken")?.addEventListener("click", async () => {
+  try {
+    const tok = revealedApiToken || (await api("/api/security/api-token")).api_token;
+    await navigator.clipboard.writeText(tok);
+    toast("Copied Bearer API token");
+  } catch (e) {
+    toast("Copy failed: " + e.message);
+  }
+});
+
+document.getElementById("btnRotateApiToken")?.addEventListener("click", async () => {
+  if (!confirm("Rotate the Bearer API token? Existing scripts using the old token will need updating.")) return;
+  try {
+    const res = await api("/api/security/api-token/rotate", { method: "POST" });
+    revealedApiToken = res.api_token || "";
+    document.getElementById("secApiTokenVal").textContent = revealedApiToken;
+    document.getElementById("btnRevealApiToken").textContent = "Hide";
+    toast("API token rotated");
+  } catch (e) {
+    toast("Rotate failed: " + e.message);
+  }
+});
+
+// ---------------- PER-NODE SECURITY & HARDWARE INSPECTOR MODAL ----------------
+window.openNodeSecurityModal = async function (ctrlId) {
+  await loadSecurityStatus();
+  const item = controllersCache.find((x) => x.config.id === ctrlId);
+  if (!item) return;
+  const c = item.config;
+  const t = item.telemetry || {};
+  const fw = t.fw || "";
+  const isLegacy = !!fw && !(fw.startsWith("1.5") || fw.startsWith("2."));
+  const hw = t.hw_sec || {};
+
+  document.getElementById("nodeSecId").value = c.id;
+  document.getElementById("nodeSecTitle").textContent = `Security · ${c.name}`;
+  document.getElementById("nodeSecSub").textContent = `${c.ip} · MAC ${c.id} · FW ${fw || "unknown"}`;
+
+  const modeLbl = isLegacy
+    ? "Legacy v1.4.1 (Upgrade via OTA)"
+    : t.sec_paired
+    ? `${(t.sec_mode || "open").toUpperCase()}${t.key_match === false ? " (KEY MISMATCH)" : ""}`
+    : "OPEN (Unpaired)";
+
+  const kvHtml = [
+    ["Status", modeLbl],
+    ["Key Fingerprint", t.key_fp || "—"],
+    ["Discovery Auth", t.disc_verified ? "Verified (HMAC)" : t.sec_paired ? "Unverified" : "Open"],
+    ["Blocked Packets", `HTTP:${t.sec_http_err || 0} DDP:${t.sec_ddp_err || 0} Replay:${t.sec_replay_drop || 0}`],
+  ]
+    .map(
+      ([k, v]) =>
+        `<div class="sec-kv"><span class="sec-kv-lbl">${esc(k)}</span><span class="sec-kv-val">${esc(v)}</span></div>`
+    )
+    .join("");
+  document.getElementById("nodeSecStatusGrid").innerHTML = kvHtml;
+
+  const hwGrid = document.getElementById("nodeSecHwGrid");
+  if (isLegacy || !hw.chip_model) {
+    hwGrid.innerHTML = `<div class="muted">${
+      isLegacy
+        ? "This node is running firmware v" + esc(fw) + ". Push TetraNode v1.5.0+ via <strong>OTA</strong> to unlock Hardware AES-256-GCM encryption, authenticated OTA, and silicon diagnostics."
+        : "Waiting for node hardware security telemetry..."
+    }</div>`;
+  } else {
+    const pill = (ok, txt) =>
+      `<span class="badge ${ok ? "badge-sec-enc" : ""}">${ok ? "✓" : "○"} ${esc(txt)}</span>`;
+    hwGrid.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+        <strong>Silicon Hardware Security (${esc(hw.chip_model)} rev ${esc(hw.chip_rev || "?")})</strong>
+        <span class="muted">Active Crypto Peripherals &amp; eFuse State</span>
+      </div>
+      <div class="sec-hw-pills">
+        ${pill(!!hw.hw_aes, "HW AES-256")}
+        ${pill(!!hw.hw_sha, "HW SHA-256")}
+        ${pill(!!hw.hw_trng, "HW TRNG")}
+        ${pill(!!hw.flash_enc, `eFuse Flash Enc: ${hw.flash_enc_mode || "off"}`)}
+        ${pill(!!hw.secure_boot, `eFuse Secure Boot: ${hw.secure_boot ? "ON" : "off"}`)}
+        ${pill(!!hw.nvs_enc, `NVS Encryption: ${hw.nvs_enc ? "ON" : "off"}`)}
+      </div>
+      <div class="muted" style="font-size:0.75rem;">
+        ${
+          hw.secure_boot_v2_supported
+            ? "This silicon revision supports Secure Boot v2 (RSA-3072) &amp; AES-256-XTS Flash Encryption via an advanced ESP-IDF custom bootloader (irreversible eFuses — never burned automatically)."
+            : "This ESP32 silicon revision (< v3.0) supports AES-256-XTS Flash Encryption via ESP-IDF eFuses; Hardware AES-256-GCM, SHA-256, TRNG &amp; Authenticated Encrypted OTA are active right now in firmware."
+        }
+      </div>`;
+  }
+
+  const targetSel = document.getElementById("nodeSecModeSelect");
+  targetSel.value =
+    t.sec_paired && t.sec_mode && t.sec_mode !== "open"
+      ? t.sec_mode
+      : securityState?.fleet_default_mode || "encrypted";
+  document.getElementById("nodeSecOldPassWrap").classList.toggle("hidden", !(t.sec_paired && t.key_match === false));
+  document.getElementById("nodeSecOldPass").value = "";
+  document.getElementById("btnNodeSecApply").disabled = isLegacy;
+  document.getElementById("btnNodeSecReset").disabled = isLegacy || !t.sec_paired;
+  document.getElementById("nodeSecModal").classList.remove("hidden");
+};
+
+document.getElementById("nodeSecForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const id = document.getElementById("nodeSecId").value;
+  const sec_mode = document.getElementById("nodeSecModeSelect").value;
+  const old_password = document.getElementById("nodeSecOldPass").value || null;
+  if (!securityState?.fleet_configured) {
+    toast("Set and save a Fleet Security Password in Settings first");
+    return;
+  }
+  try {
+    const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sec_mode, reset: false, old_password }),
+    });
+    securityState = res.security;
+    renderSecuritySettings();
+    await loadControllers();
+    closeModal("nodeSecModal");
+    toast(`Node paired & switched to ${sec_mode.toUpperCase()} (fp ${res.node_security?.key_fp || ""})`);
+  } catch (err) {
+    toast("Security update failed: " + err.message);
+  }
+});
+
+document.getElementById("btnNodeSecReset")?.addEventListener("click", async () => {
+  const id = document.getElementById("nodeSecId").value;
+  const old_password = document.getElementById("nodeSecOldPass").value || null;
+  if (!confirm("Unpair this node and return it to OPEN unauthenticated mode?")) return;
+  try {
+    const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sec_mode: "open", reset: true, old_password }),
+    });
+    securityState = res.security;
+    renderSecuritySettings();
+    await loadControllers();
+    closeModal("nodeSecModal");
+    toast("Node unpaired and reset to OPEN");
+  } catch (err) {
+    toast("Reset failed: " + err.message);
+  }
+});
+
+// ---------------- USB NODE SETUP WIZARD (Pi USB Serial + Web Serial) ----------------
+function setUsbTab(tab) {
+  usbActiveTab = tab;
+  document.querySelectorAll("#usbModeTabs .pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.usbTab === tab);
+  });
+  document.getElementById("usbPanePi").classList.toggle("hidden", tab !== "pi");
+  document.getElementById("usbPaneWebSerial").classList.toggle("hidden", tab !== "webserial");
+  document.getElementById("usbPaneCli").classList.toggle("hidden", tab !== "cli");
+  document.getElementById("usbProvisionFormWrap").classList.toggle("hidden", tab === "cli");
+}
+
+document.querySelectorAll("#usbModeTabs .pill").forEach((btn) => {
+  btn.addEventListener("click", () => setUsbTab(btn.dataset.usbTab));
+});
+
+async function openUsbSetupWizard() {
+  await loadSecurityStatus();
+  const hasWebSerial = typeof navigator !== "undefined" && "serial" in navigator;
+  const banner = document.getElementById("usbWebSerialBanner");
+  if (hasWebSerial) {
+    banner.innerHTML = `<strong>Web Serial Ready:</strong> Plug your ESP32 into this computer's USB port and click <strong>Connect USB ESP32</strong> to configure Wi-Fi &amp; Encryption right from your browser.`;
+    document.getElementById("btnWebSerialConnect").disabled = false;
+  } else {
+    banner.innerHTML = `<strong>Browser Web Serial requires HTTPS or localhost</strong> (Chrome/Edge). You're currently on <code>${esc(location.origin)}</code> — use the <strong>Raspberry Pi USB Port</strong> tab (plug ESP32 into the Pi) or the <strong>Windows flash.ps1 CLI</strong> tab instead!`;
+    document.getElementById("btnWebSerialConnect").disabled = true;
+  }
+
+  document.getElementById("usbSecMode").value = securityState?.fleet_default_mode || "encrypted";
+  document.getElementById("usbApplySec").checked = !!(securityState && securityState.fleet_configured);
+  document.getElementById("usbDetectedBox").classList.add("hidden");
+  document.getElementById("usbLogOut").classList.add("hidden");
+  usbDetectedInfo = null;
+
+  setUsbTab(hasWebSerial ? "webserial" : "pi");
+  document.getElementById("usbSetupModal").classList.remove("hidden");
+  await scanPiUsbPorts();
+}
+
+document.getElementById("btnOpenUsbWizard")?.addEventListener("click", openUsbSetupWizard);
+document.getElementById("btnOpenUsbWizardSettings")?.addEventListener("click", openUsbSetupWizard);
+
+function renderUsbDetectedNode(info, logText) {
+  usbDetectedInfo = info || null;
+  const box = document.getElementById("usbDetectedBox");
+  const logEl = document.getElementById("usbLogOut");
+  if (logText) {
+    logEl.textContent = logText;
+    logEl.classList.remove("hidden");
+  }
+  if (!info) {
+    box.classList.add("hidden");
+    return;
+  }
+  const hw = info.hw_sec || {};
+  box.innerHTML = [
+    ["Detected Node", `${info.name || "?"} (${info.fw || "?"})`],
+    ["MAC ID", info.id || "?"],
+    ["Wi-Fi", info.wifi_connected ? `${info.ip} (${info.ssid})` : info.ssid ? `Saved: ${info.ssid}` : "Not set"],
+    ["Security", info.sec_paired ? `${(info.sec_mode || "open").toUpperCase()} (fp ${info.key_fp || ""})` : "OPEN (Unpaired)"],
+    ["Hardware", hw.chip_model ? `${hw.chip_model} r${hw.chip_rev || "?"} AES+SHA` : "ESP32"],
+  ]
+    .map(
+      ([k, v]) =>
+        `<div class="sec-kv"><span class="sec-kv-lbl">${esc(k)}</span><span class="sec-kv-val">${esc(v)}</span></div>`
+    )
+    .join("");
+  box.classList.remove("hidden");
+  if (info.name && !document.getElementById("usbNodeName").value) {
+    document.getElementById("usbNodeName").placeholder = info.name;
+  }
+}
+
+async function scanPiUsbPorts() {
+  const sel = document.getElementById("usbPiPortSelect");
+  if (!sel) return;
+  try {
+    const res = await api("/api/usb/ports");
+    const ports = res.ports || [];
+    if (!ports.length) {
+      sel.innerHTML = `<option value="">No USB serial devices detected on Raspberry Pi</option>`;
+    } else {
+      sel.innerHTML = ports
+        .map((p) => `<option value="${esc(p.port)}">${esc(p.port)} — ${esc(p.description || "USB Serial")}</option>`)
+        .join("");
+    }
+  } catch (e) {
+    sel.innerHTML = `<option value="">Scan failed: ${esc(e.message)}</option>`;
+  }
+}
+
+document.getElementById("btnUsbScanPi")?.addEventListener("click", scanPiUsbPorts);
+
+document.getElementById("btnUsbProbePi")?.addEventListener("click", async () => {
+  const port = document.getElementById("usbPiPortSelect").value;
+  if (!port) return toast("Plug an ESP32 into a Pi USB port and click Scan Pi USB");
+  toast(`Reading TetraNode on ${port}...`);
+  try {
+    const res = await api("/api/usb/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ port }),
+    });
+    renderUsbDetectedNode(res.info, res.log);
+    toast(res.info ? `Detected ${res.info.name} (${res.info.id})` : "Serial responded (legacy firmware)");
+  } catch (e) {
+    toast(e.message);
+  }
+});
+
+// ---- Browser Web Serial Transport ----
+async function wsSendLine(line) {
+  if (!wsPort || !wsPort.writable) throw new Error("USB serial port not connected");
+  const enc = new TextEncoder();
+  const writer = wsPort.writable.getWriter();
+  try {
+    await writer.write(enc.encode(line + "\n"));
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function wsWaitOutput(ms, marker = null) {
+  const startLen = wsReadBuffer.length;
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 60));
+    const slice = wsReadBuffer.slice(startLen);
+    if (marker && slice.includes(marker)) return slice;
+  }
+  return wsReadBuffer.slice(startLen);
+}
+
+function parseTetraInfoFromText(txt) {
+  const lines = String(txt || "").split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const idx = line.indexOf("TETRA_INFO ");
+    if (idx >= 0) {
+      try {
+        return JSON.parse(line.slice(idx + 11).trim());
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
+async function wsStartReadLoop() {
+  if (!wsPort || !wsPort.readable) return;
+  wsReading = true;
+  const dec = new TextDecoder();
+  while (wsReading && wsPort && wsPort.readable) {
+    wsReader = wsPort.readable.getReader();
+    try {
+      while (true) {
+        const { value, done } = await wsReader.read();
+        if (done) break;
+        if (value) {
+          wsReadBuffer += dec.decode(value, { stream: true });
+          if (wsReadBuffer.length > 16000) wsReadBuffer = wsReadBuffer.slice(-8000);
+        }
+      }
+    } catch (_) {
+      break;
+    } finally {
+      try { wsReader.releaseLock(); } catch (_) {}
+      wsReader = null;
+    }
+  }
+}
+
+async function wsProbeNode() {
+  await wsSendLine("infojson");
+  const out = await wsWaitOutput(1500, "TETRA_INFO ");
+  const info = parseTetraInfoFromText(out);
+  renderUsbDetectedNode(info, out.trim());
+  return info;
+}
+
+document.getElementById("btnWebSerialConnect")?.addEventListener("click", async () => {
+  try {
+    wsPort = await navigator.serial.requestPort();
+    await wsPort.open({ baudRate: 115200 });
+    wsReadBuffer = "";
+    wsStartReadLoop();
+    document.getElementById("btnWebSerialConnect").classList.add("hidden");
+    document.getElementById("btnWebSerialDisconnect").classList.remove("hidden");
+    document.getElementById("btnWebSerialProbe").classList.remove("hidden");
+    document.getElementById("usbWebSerialState").textContent = "Connected @ 115200 baud";
+    await new Promise((r) => setTimeout(r, 300));
+    const info = await wsProbeNode();
+    toast(info ? `Connected to ${info.name} (${info.id})` : "USB Serial connected");
+  } catch (e) {
+    toast("Web Serial connect failed: " + e.message);
+  }
+});
+
+document.getElementById("btnWebSerialDisconnect")?.addEventListener("click", async () => {
+  wsReading = false;
+  try { if (wsReader) await wsReader.cancel(); } catch (_) {}
+  try { if (wsPort) await wsPort.close(); } catch (_) {}
+  wsPort = null;
+  document.getElementById("btnWebSerialConnect").classList.remove("hidden");
+  document.getElementById("btnWebSerialDisconnect").classList.add("hidden");
+  document.getElementById("btnWebSerialProbe").classList.add("hidden");
+  document.getElementById("usbWebSerialState").textContent = "Not connected";
+});
+
+document.getElementById("btnWebSerialProbe")?.addEventListener("click", async () => {
+  try {
+    const info = await wsProbeNode();
+    toast(info ? `Read ${info.name}` : "No TETRA_INFO response (check firmware version)");
+  } catch (e) {
+    toast(e.message);
+  }
+});
+
+async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}) {
+  const node_name = document.getElementById("usbNodeName").value.trim();
+  const pi_host = document.getElementById("usbPiHost").value.trim();
+  const wifi_ssid = document.getElementById("usbWifiSsid").value.trim();
+  const wifi_pass = document.getElementById("usbWifiPass").value;
+  const apply_fleet_security = document.getElementById("usbApplySec").checked;
+  const sec_mode = document.getElementById("usbSecMode").value;
+
+  if (usbActiveTab === "pi") {
+    const port = document.getElementById("usbPiPortSelect").value;
+    if (!port) return toast("Select a Pi USB serial port first");
+    toast(identifyOnly ? "Blinking USB node..." : resetSecurity ? "Resetting node security over USB..." : "Provisioning node over Pi USB...");
+    try {
+      const res = await api("/api/usb/provision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          port,
+          node_name: identifyOnly || resetSecurity ? "" : node_name,
+          wifi_ssid: identifyOnly || resetSecurity ? "" : wifi_ssid,
+          wifi_pass: identifyOnly || resetSecurity ? "" : wifi_pass,
+          pi_host: identifyOnly || resetSecurity ? "" : pi_host,
+          apply_fleet_security: !identifyOnly && !resetSecurity && apply_fleet_security,
+          sec_mode,
+          reset_security: resetSecurity,
+          identify: identifyOnly,
+        }),
+      });
+      renderUsbDetectedNode(res.info, res.log);
+      document.getElementById("usbWifiPass").value = "";
+      await loadControllers();
+      toast(identifyOnly ? "Identify triggered!" : resetSecurity ? "Node security reset to OPEN" : "USB node provisioned!");
+    } catch (e) {
+      toast("USB provisioning failed: " + e.message);
+    }
+    return;
+  }
+
+  if (usbActiveTab === "webserial") {
+    if (!wsPort) return toast("Click Connect USB ESP32 first");
+    const cleanQ = (s) => `"${String(s || "").replace(/["\r\n]/g, "")}"`;
+    const logs = [];
+    try {
+      if (identifyOnly) {
+        await wsSendLine("identify");
+        logs.push((await wsWaitOutput(350)).trim());
+        renderUsbDetectedNode(usbDetectedInfo, logs.join("\n"));
+        toast("Identify blink sent!");
+        return;
+      }
+      if (resetSecurity) {
+        await wsSendLine("security reset");
+        logs.push((await wsWaitOutput(500)).trim());
+        const info = await wsProbeNode();
+        renderUsbDetectedNode(info, logs.join("\n"));
+        toast("Node security reset to OPEN over USB");
+        return;
+      }
+      let info = usbDetectedInfo || (await wsProbeNode());
+      if (node_name) {
+        await wsSendLine(`name ${cleanQ(node_name)}`);
+        logs.push((await wsWaitOutput(350)).trim());
+      }
+      if (pi_host) {
+        await wsSendLine(`pi ${cleanQ(pi_host)}`);
+        logs.push((await wsWaitOutput(350)).trim());
+      }
+      if (apply_fleet_security) {
+        if (!securityState?.fleet_configured) {
+          toast("Set a Fleet Security Password in Settings first");
+          return;
+        }
+        if (!info || !info.id) {
+          throw new Error("Could not read node MAC (ensure node runs v1.5.0+)");
+        }
+        const derived = await api("/api/security/derive-node-key", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mac: info.id }),
+        });
+        await wsSendLine(`key ${derived.node_key} ${sec_mode}`);
+        logs.push((await wsWaitOutput(600)).trim());
+      }
+      if (wifi_ssid) {
+        await wsSendLine(`wifi ${cleanQ(wifi_ssid)} ${cleanQ(wifi_pass)}`);
+        logs.push((await wsWaitOutput(6500, "[WIFI] Connected!")).trim());
+      }
+      document.getElementById("usbWifiPass").value = "";
+      info = await wsProbeNode();
+      renderUsbDetectedNode(info, logs.filter(Boolean).join("\n"));
+      await loadControllers();
+      toast("Provisioned over Browser Web Serial!");
+    } catch (e) {
+      toast("Web Serial provisioning failed: " + e.message);
+    }
+  }
+}
+
+document.getElementById("usbProvisionForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await runUsbAction({});
+});
+document.getElementById("btnUsbIdentify")?.addEventListener("click", () => runUsbAction({ identifyOnly: true }));
+document.getElementById("btnUsbResetSec")?.addEventListener("click", () => {
+  if (confirm("Reset security key on the USB-connected ESP32 back to OPEN?")) {
+    runUsbAction({ resetSecurity: true });
+  }
+});
+
 // ---------------- Boot ----------------
-(async function init() {
+async function bootAuthenticatedData() {
   await loadConfig();
   await loadControllers();
   await loadHueStatus();
   await loadFiles();
+  await loadSecurityStatus();
   await pollStatus();
-  setInterval(pollStatus, 1000);
+}
+
+(async function init() {
+  try {
+    const authRes = await fetch("/api/auth/status").then((r) => r.json());
+    document.getElementById("btnLogout")?.classList.toggle("hidden", !authRes.ui_auth_enabled);
+    if (authRes.ui_auth_enabled && !authRes.authenticated) {
+      showLoginOverlay();
+    } else {
+      await bootAuthenticatedData();
+    }
+  } catch (_) {
+    await bootAuthenticatedData();
+  }
   setInterval(() => {
+    if (!authRequiredLocked) pollStatus();
+  }, 1000);
+  setInterval(() => {
+    if (authRequiredLocked) return;
     if (document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
       loadHueStatus();
+    }
+    if (document.getElementById("tab-settings").classList.contains("active")) {
+      loadSecurityStatus();
     }
   }, 3000);
 })();

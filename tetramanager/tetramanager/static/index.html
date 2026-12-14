@@ -22,6 +22,7 @@
         <input id="globalBriSlider" type="range" min="0" max="255" value="255" />
       </label>
       <button id="btnAllOff" class="btn btn-subtle">All Off</button>
+      <button id="btnLogout" class="btn btn-subtle btn-sm hidden" title="Lock &amp; sign out of TetraManager">Lock UI</button>
     </div>
   </header>
 
@@ -239,6 +240,8 @@
           <p class="muted">Configure each ESP32 TetraNode, its physical GPIO outputs, and optional logical strips within each GPIO.</p>
         </div>
         <div class="btn-row">
+          <button id="btnOpenUsbWizard" type="button" class="btn btn-sm">USB Node Setup</button>
+          <button id="btnQuickPairFleet" type="button" class="btn btn-sm">Pair &amp; Lock Fleet</button>
           <label class="btn btn-sm">
             Fleet OTA (.bin)
             <input id="otaAllInput" type="file" accept=".bin" hidden />
@@ -425,6 +428,104 @@
               <input id="hdmiBlackScreenToggle" type="checkbox" checked />
               <span>Keep HDMI screen pure black when no video is playing</span>
             </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== SECURITY & HARDWARE ENCRYPTION ==================== -->
+      <div class="grid-2" style="margin-top:16px;">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Node Security &amp; Encryption</h2>
+              <div id="secFleetCounts" class="muted" style="margin-top:2px;">Checking fleet security...</div>
+            </div>
+            <span id="secFleetBadge" class="badge">NOT CONFIGURED</span>
+          </div>
+
+          <div class="form-grid">
+            <label>
+              <span>Fleet Security Password <small id="secFleetFp" class="muted"></small></span>
+              <div class="btn-row" style="flex-wrap:nowrap;">
+                <input id="secFleetPass" type="password" placeholder="Enter new or rotated Fleet Password (min 6 chars)" autocomplete="new-password" />
+                <button type="button" id="btnGenFleetPass" class="btn btn-sm" style="white-space:nowrap;">Generate</button>
+                <button type="button" id="btnToggleFleetPass" class="btn btn-sm btn-subtle" style="white-space:nowrap;">Show</button>
+              </div>
+              <div class="muted">Derives a unique 256-bit key per ESP32 MAC via PBKDF2-SHA256 + HKDF (compromising one node cannot spoof another).</div>
+            </label>
+
+            <label>
+              <span>Default Node Security Level</span>
+              <select id="secDefaultMode">
+                <option value="encrypted">Encrypted — Hardware AES-256-GCM DDP/HTTP + Encrypted OTA (Recommended)</option>
+                <option value="auth">Authenticated — HMAC-SHA256 HTTP/OTA/DDP/Sync/Discovery + Replay Guard</option>
+                <option value="open">Open — Legacy Unauthenticated (allows direct vanilla xLights DDP)</option>
+              </select>
+            </label>
+
+            <label class="checkbox-row">
+              <input id="secRotateOnline" type="checkbox" checked />
+              <span>Automatically rotate keys on all online paired nodes when changing password</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input id="secStrictDisc" type="checkbox" />
+              <span>Strict Discovery (block unverified new nodes from auto-registering over Wi-Fi)</span>
+            </label>
+
+            <div class="btn-row" style="margin-top:4px;">
+              <button type="button" id="btnSaveFleetSec" class="btn btn-primary btn-sm">Save Fleet Security</button>
+              <button type="button" id="btnPairUnpaired" class="btn btn-sm">Pair Unpaired Nodes</button>
+              <button type="button" id="btnLockAllNodes" class="btn btn-sm">Lock / Update All Nodes</button>
+              <button type="button" id="btnOpenUsbWizardSettings" class="btn btn-sm btn-subtle">USB Node Setup</button>
+            </div>
+
+            <div class="sec-hw-note">
+              <strong>ESP32 Hardware Security:</strong>
+              TetraNode v1.5.0 actively uses your ESP32's built-in <strong>Hardware AES-256</strong>, <strong>Hardware SHA-256</strong>, and <strong>Hardware TRNG</strong> peripherals for zero-jitter encrypted streaming, challenge-response auth, and verified/encrypted OTA (disabling wildcard CORS &amp; legacy ArduinoOTA). Click <strong>Security</strong> on any node card to inspect silicon revision, Flash Encryption, and Secure Boot v2 capability.
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>TetraManager Web UI &amp; API Lock</h2>
+              <div class="muted" style="margin-top:2px;">Protect this dashboard, OTA push, and settings from unauthorized LAN devices.</div>
+            </div>
+            <span id="secUiBadge" class="badge">UNLOCKED</span>
+          </div>
+
+          <div class="form-grid">
+            <label class="checkbox-row">
+              <input id="secUiAuthEnabled" type="checkbox" />
+              <span>Require password to access TetraManager Web UI &amp; API</span>
+            </label>
+
+            <label>
+              <span>Web UI Login Password</span>
+              <div class="btn-row" style="flex-wrap:nowrap;">
+                <input id="secUiPassword" type="password" placeholder="Leave blank to keep existing password" autocomplete="new-password" />
+                <button type="button" id="btnCopyFleetToUiPass" class="btn btn-sm btn-subtle" style="white-space:nowrap;">Same as Fleet</button>
+              </div>
+              <div class="muted">Stored salted with PBKDF2-SHA256 (100k rounds) in 0600-protected secrets; uses HttpOnly SameSite=Strict signed sessions with brute-force lockout.</div>
+            </label>
+
+            <div class="btn-row">
+              <button type="button" id="btnSaveUiAuth" class="btn btn-primary btn-sm">Save Web UI Lock</button>
+            </div>
+
+            <div class="sec-token-box">
+              <div class="fseq-file-info" style="min-width:0;">
+                <strong style="font-size:0.84rem;">Bearer API Token (for CLI / <code>flash.ps1</code>)</strong>
+                <div id="secApiTokenVal" class="mono-code muted" style="margin-top:3px;">••••••••••••••••••••••••••••••••</div>
+              </div>
+              <div class="btn-row" style="flex-shrink:0;">
+                <button type="button" id="btnRevealApiToken" class="btn btn-sm">Reveal</button>
+                <button type="button" id="btnCopyApiToken" class="btn btn-sm">Copy</button>
+                <button type="button" id="btnRotateApiToken" class="btn btn-sm btn-danger">Rotate</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -769,6 +870,174 @@
         <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Follow Global</button>
         <button type="button" class="btn btn-primary" onclick="closeModal('effectModal')">Done</button>
       </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: PER-NODE SECURITY & HW INSPECTOR ==================== -->
+  <div id="nodeSecModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="card-head">
+        <div>
+          <h2 id="nodeSecTitle">Node Security</h2>
+          <div id="nodeSecSub" class="muted" style="margin-top:2px;"></div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('nodeSecModal')">&times;</button>
+      </div>
+      <input type="hidden" id="nodeSecId" />
+      <div id="nodeSecStatusGrid" class="sec-kv-grid"></div>
+      <div id="nodeSecHwGrid" class="sec-hw-grid" style="margin-top:12px;"></div>
+
+      <form id="nodeSecForm" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+        <div class="form-grid">
+          <label>
+            <span>Target Security Mode</span>
+            <select id="nodeSecModeSelect">
+              <option value="encrypted">Encrypted — Hardware AES-256-GCM DDP + HTTP + Encrypted OTA</option>
+              <option value="auth">Authenticated — HMAC-SHA256 HTTP/OTA/DDP/Sync/Discovery</option>
+              <option value="open">Open — Unauthenticated Legacy Mode (direct xLights DDP)</option>
+            </select>
+          </label>
+          <label id="nodeSecOldPassWrap" class="hidden">
+            <span>Previous Node Password (only needed to recover a Key Mismatch over Wi-Fi)</span>
+            <input id="nodeSecOldPass" type="password" placeholder="Enter old password or reset via USB 'security reset'" />
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btnNodeSecReset" class="btn btn-danger" style="margin-right:auto;">Unpair &amp; Reset to Open</button>
+          <button type="button" class="btn" onclick="closeModal('nodeSecModal')">Cancel</button>
+          <button type="submit" id="btnNodeSecApply" class="btn btn-primary">Pair &amp; Apply Security</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: USB NODE SETUP WIZARD ==================== -->
+  <div id="usbSetupModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="card-head">
+        <div>
+          <h2>USB Node Setup &amp; Security Provisioning</h2>
+          <div class="muted" style="margin-top:2px;">Configure Wi-Fi, Node Name, and Per-Node Encryption Key over USB during or after flashing.</div>
+        </div>
+        <button class="btn-icon" onclick="closeModal('usbSetupModal')">&times;</button>
+      </div>
+
+      <div class="mode-pills" id="usbModeTabs" style="margin-bottom:12px;">
+        <button type="button" class="pill active" data-usb-tab="pi">Raspberry Pi USB Port</button>
+        <button type="button" class="pill" data-usb-tab="webserial">Browser Direct USB (Web Serial)</button>
+        <button type="button" class="pill" data-usb-tab="cli">Windows flash.ps1 CLI</button>
+      </div>
+
+      <!-- Pane 1: Pi Server-Side USB Serial -->
+      <div id="usbPanePi" class="usb-pane">
+        <div class="btn-row" style="margin-bottom:10px;">
+          <select id="usbPiPortSelect" style="flex:1;"></select>
+          <button type="button" id="btnUsbScanPi" class="btn btn-sm">Scan Pi USB</button>
+          <button type="button" id="btnUsbProbePi" class="btn btn-sm">Read Node</button>
+        </div>
+      </div>
+
+      <!-- Pane 2: Browser Web Serial -->
+      <div id="usbPaneWebSerial" class="usb-pane hidden">
+        <div id="usbWebSerialBanner" class="sec-hw-note" style="margin-bottom:10px;"></div>
+        <div class="btn-row" style="margin-bottom:10px;">
+          <button type="button" id="btnWebSerialConnect" class="btn btn-primary btn-sm">Connect USB ESP32</button>
+          <button type="button" id="btnWebSerialDisconnect" class="btn btn-sm hidden">Disconnect</button>
+          <button type="button" id="btnWebSerialProbe" class="btn btn-sm hidden">Read Node</button>
+          <span id="usbWebSerialState" class="muted">Not connected</span>
+        </div>
+      </div>
+
+      <!-- Pane 3: Windows flash.ps1 CLI -->
+      <div id="usbPaneCli" class="usb-pane hidden">
+        <div class="sec-hw-note">
+          If your ESP32 is plugged into Windows (e.g. <code>COM4</code>) and you're accessing TetraManager over LAN HTTP, run these commands in PowerShell (passwords are encrypted with Windows DPAPI and never saved in git):
+        </div>
+        <pre class="usb-log" style="margin-top:10px; min-height:auto;">.\esp32\flash.ps1 -Action save-wifi
+.\esp32\flash.ps1 -Action save-security
+.\esp32\flash.ps1 -Action all -Port COM4 -Provision -NodeName "MyNode"</pre>
+        <div class="muted" style="margin-top:8px;">
+          Or to provision an already-flashed ESP32 without reflashing: <code>.\esp32\flash.ps1 -Action provision -Port COM4 -NodeName "MyNode"</code>
+        </div>
+      </div>
+
+      <!-- Shared Detected Node Card + Provisioning Form (shown for Pi USB & Web Serial) -->
+      <div id="usbProvisionFormWrap">
+        <div id="usbDetectedBox" class="sec-kv-grid hidden" style="margin-bottom:12px;"></div>
+
+        <form id="usbProvisionForm" class="form-grid">
+          <div class="form-grid-2">
+            <label>
+              <span>Node Name (optional)</span>
+              <input id="usbNodeName" type="text" placeholder="e.g. LivingRoom-Tree" />
+            </label>
+            <label>
+              <span>Pi IP Override (optional, blank = Auto)</span>
+              <input id="usbPiHost" type="text" placeholder="auto" />
+            </label>
+            <label>
+              <span>2.4 GHz Wi-Fi SSID (optional)</span>
+              <input id="usbWifiSsid" type="text" placeholder="Leave blank to keep existing Wi-Fi" />
+            </label>
+            <label>
+              <span>Wi-Fi Password</span>
+              <input id="usbWifiPass" type="password" placeholder="Wi-Fi password" autocomplete="off" />
+            </label>
+          </div>
+
+          <div class="form-grid-2" style="align-items:end;">
+            <label class="checkbox-row">
+              <input id="usbApplySec" type="checkbox" checked />
+              <span>Provision per-node Fleet Security Key over USB</span>
+            </label>
+            <label>
+              <span>Security Mode</span>
+              <select id="usbSecMode">
+                <option value="encrypted">Encrypted (HW AES-256-GCM)</option>
+                <option value="auth">Authenticated (HMAC-SHA256)</option>
+                <option value="open">Open (Unauthenticated)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="btn-row" style="margin-top:4px;">
+            <button type="submit" id="btnUsbProvision" class="btn btn-primary btn-sm">Provision Node Over USB</button>
+            <button type="button" id="btnUsbIdentify" class="btn btn-sm">Identify Blink</button>
+            <button type="button" id="btnUsbResetSec" class="btn btn-danger btn-sm" style="margin-left:auto;">USB Reset Security</button>
+          </div>
+        </form>
+
+        <pre id="usbLogOut" class="usb-log hidden" style="margin-top:10px;"></pre>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn" onclick="closeModal('usbSetupModal')">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FULL-SCREEN WEB UI LOGIN OVERLAY ==================== -->
+  <div id="loginOverlay" class="login-overlay hidden">
+    <div class="login-card">
+      <div class="brand" style="margin-bottom:14px;">
+        <span class="dot-logo"></span>
+        <div>
+          <h1 style="font-size:1.25rem;">TetraManager <span class="brand-sub">TetraLED</span></h1>
+          <div class="muted">Enter your Web UI password to unlock controls.</div>
+        </div>
+      </div>
+      <form id="loginForm" class="form-grid">
+        <label>
+          <span>Password</span>
+          <input id="loginPassword" type="password" required placeholder="TetraManager password" autocomplete="current-password" />
+        </label>
+        <label class="checkbox-row">
+          <input id="loginRemember" type="checkbox" checked />
+          <span>Keep me signed in on this browser for 30 days</span>
+        </label>
+        <div id="loginError" class="login-error hidden"></div>
+        <button type="submit" id="btnLoginSubmit" class="btn btn-primary" style="width:100%;">Unlock TetraManager</button>
+      </form>
     </div>
   </div>
 

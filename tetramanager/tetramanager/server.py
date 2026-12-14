@@ -10,8 +10,8 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -30,6 +30,18 @@ from .models import (
     LightGroup,
     ShowItem,
     StripConfig,
+)
+from .security import (
+    NodeKeyBundle,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SEC,
+    VALID_SEC_MODES,
+    derive_fleet_key,
+    derive_node_key,
+    list_usb_serial_ports,
+    normalize_mac,
+    probe_usb_node,
+    provision_usb_node,
 )
 
 logger = logging.getLogger(__name__)
@@ -143,6 +155,57 @@ class HueConfigUpdate(BaseModel):
     channels: Optional[List[HueChannelConfig]] = None
 
 
+class UiLoginRequest(BaseModel):
+    password: str
+    remember: bool = True
+
+
+class UiAuthConfigRequest(BaseModel):
+    enabled: bool
+    password: Optional[str] = None
+
+
+class FleetSecurityRequest(BaseModel):
+    password: Optional[str] = None
+    default_mode: Optional[str] = None
+    strict_discovery: Optional[bool] = None
+    rotate_online_nodes: bool = True
+    clear_prev_key: bool = False
+
+
+class NodeSecurityRequest(BaseModel):
+    sec_mode: str = "encrypted"
+    reset: bool = False
+    old_password: Optional[str] = None
+
+
+class PairAllNodesRequest(BaseModel):
+    sec_mode: Optional[str] = None
+    only_unpaired: bool = False
+
+
+class DeriveNodeKeyRequest(BaseModel):
+    mac: str
+
+
+class UsbProbeRequest(BaseModel):
+    port: str
+    baud: int = 115200
+
+
+class UsbProvisionRequest(BaseModel):
+    port: str
+    node_name: str = ""
+    wifi_ssid: str = ""
+    wifi_pass: str = ""
+    pi_host: str = ""
+    apply_fleet_security: bool = True
+    sec_mode: str = "encrypted"
+    reset_security: bool = False
+    identify: bool = False
+    baud: int = 115200
+
+
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     engine = ShowEngine(base_dir=base_dir, http_port=http_port)
 
@@ -157,12 +220,364 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     app = FastAPI(title="TetraManager — TetraLED", lifespan=lifespan)
     app.state.engine = engine
 
+    def _is_request_authenticated(request: Request) -> bool:
+        if not engine.security.is_ui_auth_enabled():
+            return True
+        cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if cookie and engine.security.verify_session_cookie(cookie):
+            return True
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            if engine.security.verify_bearer_token(auth_hdr[7:].strip()):
+                return True
+        return False
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        path = request.url.path
+        if engine.security.is_ui_auth_enabled() and path.startswith("/api/"):
+            public_api = path in ("/api/auth/status", "/api/auth/login", "/api/auth/logout")
+            if not public_api and not _is_request_authenticated(request):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Authentication required", "auth_required": True},
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
     static_dir = os.path.join(os.path.dirname(__file__), "static")
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
     @app.get("/")
     async def index():
         return FileResponse(os.path.join(static_dir, "index.html"))
+
+    # ------------------------------------------------------------------
+    # Web UI Authentication (Session Cookie + Bearer API Token)
+    # ------------------------------------------------------------------
+    @app.get("/api/auth/status")
+    async def auth_status(request: Request):
+        pub = engine.security.get_public_status()
+        return {
+            "ui_auth_enabled": pub["ui_auth_enabled"],
+            "ui_password_set": pub["ui_password_set"],
+            "authenticated": _is_request_authenticated(request),
+        }
+
+    @app.post("/api/auth/login")
+    async def auth_login(req: UiLoginRequest, request: Request, response: Response):
+        if not engine.security.is_ui_auth_enabled():
+            return {"ok": True, "authenticated": True}
+        client_ip = request.client.host if request.client else "unknown"
+        ok, rate_limited = engine.security.verify_ui_login(req.password, client_ip)
+        if rate_limited:
+            raise HTTPException(status_code=429, detail="Too many failed login attempts. Wait 60 seconds.")
+        if not ok:
+            raise HTTPException(status_code=401, detail="Incorrect password")
+        ttl = SESSION_TTL_SEC if req.remember else 12 * 3600
+        cookie_val = engine.security.create_session_cookie(ttl_sec=ttl)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=cookie_val,
+            max_age=ttl,
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+        return {"ok": True, "authenticated": True}
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(response: Response):
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return {"ok": True, "authenticated": False}
+
+    # ------------------------------------------------------------------
+    # Fleet & Node Security + Hardware Diagnostics + Pi USB Provisioning
+    # ------------------------------------------------------------------
+    def _build_security_summary() -> Dict[str, Any]:
+        pub = engine.security.get_public_status()
+        cfg = engine.get_config()
+        telem_map = engine.controllers.get_telemetry_map()
+        counts = {
+            "total": len(cfg.controllers),
+            "online": 0,
+            "encrypted": 0,
+            "auth": 0,
+            "open": 0,
+            "legacy": 0,
+            "mismatch": 0,
+        }
+        nodes_sec = []
+        for c in cfg.controllers:
+            t = telem_map.get(c.id)
+            online = bool(t and t.online)
+            if online:
+                counts["online"] += 1
+            fw = t.fw if t else ""
+            is_legacy = bool(fw) and not (fw.startswith("1.5") or fw.startswith("2."))
+            sec_mode = t.sec_mode if t else c.security_mode
+            sec_paired = bool(t.sec_paired) if t else (c.security_mode != "open")
+            key_match = t.key_match if t else None
+            if is_legacy:
+                counts["legacy"] += 1
+            elif sec_paired and key_match is False:
+                counts["mismatch"] += 1
+            elif sec_mode == "encrypted" and sec_paired:
+                counts["encrypted"] += 1
+            elif sec_mode == "auth" and sec_paired:
+                counts["auth"] += 1
+            else:
+                counts["open"] += 1
+            nodes_sec.append(
+                {
+                    "id": c.id,
+                    "name": c.name,
+                    "ip": c.ip,
+                    "online": online,
+                    "fw": fw,
+                    "legacy": is_legacy,
+                    "config_mode": c.security_mode,
+                    "sec_mode": sec_mode,
+                    "sec_paired": sec_paired,
+                    "key_fp": t.key_fp if t else "",
+                    "key_match": key_match,
+                    "disc_verified": bool(t.disc_verified) if t else False,
+                    "sec_http_err": t.sec_http_err if t else 0,
+                    "sec_ddp_err": t.sec_ddp_err if t else 0,
+                    "sec_replay_drop": t.sec_replay_drop if t else 0,
+                    "sec_sync_err": t.sec_sync_err if t else 0,
+                    "sec_disc_err": t.sec_disc_err if t else 0,
+                    "hw_sec": t.hw_sec if t else {},
+                }
+            )
+        return {
+            **pub,
+            "counts": counts,
+            "nodes": nodes_sec,
+            "sync_auth_requests": engine.time_sync.auth_requests_handled,
+            "sync_auth_errors": engine.time_sync.auth_errors,
+        }
+
+    @app.get("/api/security/status")
+    async def get_security_status():
+        return _build_security_summary()
+
+    @app.get("/api/security/api-token")
+    async def get_security_api_token():
+        return {"api_token": engine.security.get_api_token()}
+
+    @app.post("/api/security/api-token/rotate")
+    async def rotate_security_api_token():
+        tok = engine.security.rotate_api_token()
+        return {"ok": True, "api_token": tok}
+
+    @app.post("/api/security/ui-auth")
+    async def update_ui_auth(req: UiAuthConfigRequest, response: Response):
+        try:
+            if req.password is not None and req.password != "":
+                engine.security.set_ui_password(req.password, enable=req.enabled)
+            else:
+                engine.security.set_ui_auth_enabled(req.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if engine.security.is_ui_auth_enabled():
+            cookie_val = engine.security.create_session_cookie()
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=cookie_val,
+                max_age=SESSION_TTL_SEC,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+        return {"ok": True, "security": _build_security_summary()}
+
+    @app.post("/api/security/fleet")
+    async def update_fleet_security(req: FleetSecurityRequest):
+        if req.default_mode and req.default_mode not in VALID_SEC_MODES:
+            raise HTTPException(status_code=400, detail="Invalid security mode")
+
+        had_key = engine.security.has_fleet_key()
+        rotated_results: List[dict] = []
+
+        if req.password is not None and req.password != "":
+            if len(req.password) < 6:
+                raise HTTPException(status_code=400, detail="Fleet Security Password must be at least 6 characters")
+            engine.security.set_fleet_password(
+                req.password,
+                default_mode=req.default_mode,
+                keep_prev=True,
+            )
+            # If rotating an existing fleet password, push new per-node keys to online paired nodes
+            if had_key and req.rotate_online_nodes:
+                cfg = engine.get_config()
+                telem_map = engine.controllers.get_telemetry_map()
+                for c in cfg.controllers:
+                    t = telem_map.get(c.id)
+                    if not (c.ip and t and t.online and t.sec_paired):
+                        continue
+                    target_mode = req.default_mode or t.sec_mode or engine.security.fleet_default_mode()
+                    if target_mode == "open":
+                        target_mode = engine.security.fleet_default_mode()
+                    try:
+                        res = await engine.controllers.configure_node_security(c, target_mode=target_mode)
+                        engine.set_controller_security_mode(c.id, str(res.get("sec_mode", target_mode)))
+                        rotated_results.append({"id": c.id, "name": c.name, "ok": True, "key_fp": res.get("key_fp", "")})
+                    except Exception as exc:
+                        rotated_results.append({"id": c.id, "name": c.name, "ok": False, "error": str(exc)})
+
+        engine.security.update_fleet_options(
+            default_mode=req.default_mode,
+            strict_discovery=req.strict_discovery,
+            clear_prev_key=req.clear_prev_key,
+        )
+        return {"ok": True, "rotated": rotated_results, "security": _build_security_summary()}
+
+    @app.post("/api/security/nodes/{controller_id}")
+    async def configure_single_node_security(controller_id: str, req: NodeSecurityRequest):
+        cfg = engine.get_config()
+        ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)
+        if not ctrl or not ctrl.ip:
+            raise HTTPException(status_code=404, detail="Controller not found or missing IP")
+        if not req.reset and req.sec_mode not in VALID_SEC_MODES:
+            raise HTTPException(status_code=400, detail="Invalid security mode")
+
+        old_bundle = None
+        if req.old_password:
+            old_fk = derive_fleet_key(req.old_password)
+            old_nk = derive_node_key(old_fk, ctrl.id)
+            old_bundle = NodeKeyBundle.from_node_key(ctrl.id, old_nk)
+
+        try:
+            res = await engine.controllers.configure_node_security(
+                ctrl,
+                target_mode="open" if req.reset else req.sec_mode,
+                reset=req.reset,
+                override_old_bundle=old_bundle,
+            )
+            new_mode = str(res.get("sec_mode", "open" if req.reset else req.sec_mode))
+            engine.set_controller_security_mode(ctrl.id, new_mode)
+            return {"ok": True, "node_security": res, "security": _build_security_summary()}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.post("/api/security/pair-all")
+    async def pair_all_nodes(req: PairAllNodesRequest):
+        if not engine.security.has_fleet_key():
+            raise HTTPException(status_code=400, detail="Set a Fleet Security Password first")
+        target_mode = req.sec_mode or engine.security.fleet_default_mode()
+        if target_mode not in VALID_SEC_MODES:
+            raise HTTPException(status_code=400, detail="Invalid security mode")
+
+        cfg = engine.get_config()
+        telem_map = engine.controllers.get_telemetry_map()
+        targets = []
+        for c in cfg.controllers:
+            t = telem_map.get(c.id)
+            if not (c.ip and t and t.online):
+                continue
+            if req.only_unpaired and t.sec_paired and t.key_match:
+                continue
+            targets.append(c)
+
+        if not targets:
+            return {"ok": True, "total": 0, "succeeded": 0, "results": [], "security": _build_security_summary()}
+
+        sem = asyncio.Semaphore(3)
+
+        async def _pair_one(ctrl: ControllerConfig) -> dict:
+            async with sem:
+                try:
+                    res = await engine.controllers.configure_node_security(ctrl, target_mode=target_mode)
+                    new_mode = str(res.get("sec_mode", target_mode))
+                    engine.set_controller_security_mode(ctrl.id, new_mode)
+                    return {
+                        "id": ctrl.id,
+                        "name": ctrl.name,
+                        "ip": ctrl.ip,
+                        "ok": True,
+                        "sec_mode": new_mode,
+                        "key_fp": res.get("key_fp", ""),
+                    }
+                except Exception as exc:
+                    return {
+                        "id": ctrl.id,
+                        "name": ctrl.name,
+                        "ip": ctrl.ip,
+                        "ok": False,
+                        "error": str(exc),
+                    }
+
+        results = await asyncio.gather(*(_pair_one(c) for c in targets))
+        ok_count = sum(1 for r in results if r["ok"])
+        return {
+            "ok": ok_count == len(results),
+            "total": len(results),
+            "succeeded": ok_count,
+            "results": results,
+            "security": _build_security_summary(),
+        }
+
+    @app.post("/api/security/derive-node-key")
+    async def api_derive_node_key(req: DeriveNodeKeyRequest):
+        """Derive a single per-node 256-bit key for USB Web Serial provisioning (never exposes fleet key)."""
+        if not engine.security.has_fleet_key():
+            raise HTTPException(status_code=400, detail="Fleet Security Password is not configured yet")
+        mac = normalize_mac(req.mac)
+        if len(mac) != 12:
+            raise HTTPException(status_code=400, detail="Valid 12-hex MAC address is required")
+        bundle = engine.security.get_node_bundle(mac)
+        if bundle is None:
+            raise HTTPException(status_code=500, detail="Key derivation failed")
+        return {
+            "mac": mac,
+            "node_key": bundle.node_key.hex(),
+            "key_fp": bundle.key_fp,
+            "default_mode": engine.security.fleet_default_mode(),
+        }
+
+    # ------------------------------------------------------------------
+    # Raspberry Pi USB Serial Provisioning API
+    # ------------------------------------------------------------------
+    @app.get("/api/usb/ports")
+    async def api_usb_ports():
+        ports = await asyncio.to_thread(list_usb_serial_ports)
+        return {"ports": ports}
+
+    @app.post("/api/usb/probe")
+    async def api_usb_probe(req: UsbProbeRequest):
+        if not req.port.strip():
+            raise HTTPException(status_code=400, detail="Serial port is required")
+        try:
+            return await asyncio.to_thread(probe_usb_node, req.port.strip(), req.baud)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"USB serial probe failed: {exc}")
+
+    @app.post("/api/usb/provision")
+    async def api_usb_provision(req: UsbProvisionRequest):
+        if not req.port.strip():
+            raise HTTPException(status_code=400, detail="Serial port is required")
+        try:
+            return await asyncio.to_thread(
+                provision_usb_node,
+                req.port.strip(),
+                engine.security,
+                req.node_name,
+                req.wifi_ssid,
+                req.wifi_pass,
+                req.pi_host,
+                req.apply_fleet_security,
+                req.sec_mode,
+                req.reset_security,
+                req.identify,
+                req.baud,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"USB provisioning failed: {exc}")
 
     # ------------------------------------------------------------------
     # Status & global settings
@@ -287,7 +702,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 last_exc: Optional[Exception] = None
                 for attempt in range(2):
                     try:
-                        resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
+                        resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename, node_id=ctrl.id)
                         return {"id": ctrl.id, "name": ctrl.name, "ip": ctrl.ip, "ok": True, "response": resp}
                     except Exception as exc:
                         last_exc = exc
@@ -312,7 +727,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if len(fw_bytes) < 4096:
             raise HTTPException(status_code=400, detail="Firmware file looks too small to be valid")
         try:
-            resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename)
+            resp = await engine.controllers.push_ota(ctrl.ip, fw_bytes, filename, node_id=ctrl.id)
             return {"ok": True, "id": ctrl.id, "name": ctrl.name, "response": resp}
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"OTA failed for {ctrl.name}: {exc}")
@@ -381,7 +796,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if not ctrl or not ctrl.ip:
             raise HTTPException(status_code=404, detail="Controller not found or missing IP")
         try:
-            resp = await engine.controllers.send_action(ctrl.ip, action)
+            resp = await engine.controllers.send_action(ctrl.ip, action, node_id=ctrl.id)
             if action == "identify":
                 # Safety net: after 3s identify ends, ensure disabled nodes return to blackout
                 async def _restore_after_identify(cid: str) -> None:

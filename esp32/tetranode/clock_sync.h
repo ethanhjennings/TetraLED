@@ -7,6 +7,7 @@
 #include <lwip/netdb.h>
 #include <fcntl.h>
 #include <errno.h>
+#include "security.h"
 
 #define SYNC_PORT_DEFAULT   4049
 #define SYNC_MAGIC_REQ      0x53594E43UL  // "SYNC"
@@ -32,6 +33,16 @@ struct SyncResponsePacket {
   int64_t  t3_us;
   uint64_t epoch_id;
 };
+
+struct SyncRequestPacketV2 {
+  SyncRequestPacket base;
+  uint8_t tag[16];
+};
+
+struct SyncResponsePacketV2 {
+  SyncResponsePacket base;
+  uint8_t tag[16];
+};
 #pragma pack(pop)
 
 struct ClockSyncStats {
@@ -49,6 +60,7 @@ class ClockSyncClient {
  public:
   ClockSyncClient()
       : _sock(-1),
+        _sec(nullptr),
         _hasServer(false),
         _serverPort(SYNC_PORT_DEFAULT),
         _nodeId(0),
@@ -75,15 +87,20 @@ class ClockSyncClient {
         _burstBestRttUs(INT64_MAX),
         _burstBestOffsetUs(0),
         _burstBestLocalUs(0),
-        _burstBestEpoch(0) {
+        _burstBestEpoch(0),
+        _inflightHead(0) {
     _mux = portMUX_INITIALIZER_UNLOCKED;
+    memset(_inflight, 0, sizeof(_inflight));
   }
 
-  void begin(uint64_t nodeId, uint16_t syncIntervalSec) {
+  void begin(uint64_t nodeId, uint16_t syncIntervalSec, TetraSecurity* sec = nullptr) {
     _nodeId = nodeId;
     _syncIntervalSec = syncIntervalSec;
+    _sec = sec;
     openSocket();
   }
+
+  void setSecurity(TetraSecurity* sec) { _sec = sec; }
 
   void setSyncInterval(uint16_t sec) {
     if (sec < 5) sec = 5;
@@ -211,6 +228,7 @@ class ClockSyncClient {
  private:
   mutable portMUX_TYPE _mux;
   int _sock;
+  TetraSecurity* _sec;
   bool _hasServer;
   IPAddress _serverIp;
   uint16_t _serverPort;
@@ -244,6 +262,32 @@ class ClockSyncClient {
   int64_t _burstBestLocalUs;
   uint64_t _burstBestEpoch;
 
+  struct InflightPing {
+    uint16_t seq;
+    int64_t  t1_us;
+    bool     valid;
+  };
+  static const size_t INFLIGHT_SLOTS = 4;
+  InflightPing _inflight[INFLIGHT_SLOTS];
+  size_t _inflightHead;
+
+  void recordInflight(uint16_t seq, int64_t t1_us) {
+    _inflight[_inflightHead].seq = seq;
+    _inflight[_inflightHead].t1_us = t1_us;
+    _inflight[_inflightHead].valid = true;
+    _inflightHead = (_inflightHead + 1) % INFLIGHT_SLOTS;
+  }
+
+  bool consumeInflight(uint16_t seq, int64_t t1_us) {
+    for (size_t i = 0; i < INFLIGHT_SLOTS; i++) {
+      if (_inflight[i].valid && _inflight[i].seq == seq && _inflight[i].t1_us == t1_us) {
+        _inflight[i].valid = false;
+        return true;
+      }
+    }
+    return false;
+  }
+
   void openSocket() {
     if (_sock >= 0) close(_sock);
     _sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -260,33 +304,68 @@ class ClockSyncClient {
   }
 
   void sendPing() {
-    SyncRequestPacket req = {};
-    req.magic = SYNC_MAGIC_REQ;
-    req.version = 1;
-    req.flags = 0;
-    req.seq = ++_seq;
-    req.node_id = _nodeId;
-    req.t1_us = esp_timer_get_time();
+    bool useAuth = (_sec != nullptr && _sec->requiresAuth());
+    SyncRequestPacketV2 req2 = {};
+    req2.base.magic = SYNC_MAGIC_REQ;
+    req2.base.version = useAuth ? 2 : 1;
+    req2.base.flags = 0;
+    req2.base.seq = ++_seq;
+    req2.base.node_id = _nodeId;
+    req2.base.t1_us = esp_timer_get_time();
+
+    recordInflight(req2.base.seq, req2.base.t1_us);
 
     struct sockaddr_in dest = {};
     dest.sin_family = AF_INET;
     dest.sin_port = htons(_serverPort);
     dest.sin_addr.s_addr = (uint32_t)_serverIp;
 
-    sendto(_sock, &req, sizeof(req), 0, (struct sockaddr*)&dest, sizeof(dest));
+    if (useAuth) {
+      if (!_sec->computeSyncTag(reinterpret_cast<const uint8_t*>(&req2.base),
+                                sizeof(SyncRequestPacket), req2.tag)) {
+        return;
+      }
+      sendto(_sock, &req2, sizeof(req2), 0, (struct sockaddr*)&dest, sizeof(dest));
+    } else {
+      sendto(_sock, &req2.base, sizeof(req2.base), 0, (struct sockaddr*)&dest, sizeof(dest));
+    }
   }
 
   void receiveResponses() {
-    SyncResponsePacket resp;
+    SyncResponsePacketV2 resp2;
     struct sockaddr_in from;
     socklen_t fromLen = sizeof(from);
 
     while (true) {
-      int n = recvfrom(_sock, &resp, sizeof(resp), 0, (struct sockaddr*)&from, &fromLen);
-      if (n < (int)sizeof(resp)) break;
+      int n = recvfrom(_sock, &resp2, sizeof(resp2), 0, (struct sockaddr*)&from, &fromLen);
+      if (n < (int)sizeof(SyncResponsePacket)) break;
       int64_t t4_us = esp_timer_get_time();
 
-      if (resp.magic != SYNC_MAGIC_RESP || resp.version != 1) continue;
+      const SyncResponsePacket& resp = resp2.base;
+      if (resp.magic != SYNC_MAGIC_RESP) continue;
+
+      bool requireAuth = (_sec != nullptr && _sec->requiresAuth());
+      if (requireAuth) {
+        if (resp.version != 2 || n < (int)sizeof(SyncResponsePacketV2)) {
+          _sec->recordSyncAuthError();
+          continue;
+        }
+        if (!_sec->verifySyncTag(reinterpret_cast<const uint8_t*>(&resp2.base),
+                                 sizeof(SyncResponsePacket), resp2.tag)) {
+          continue;
+        }
+      } else {
+        if (resp.version != 1 && resp.version != 2) continue;
+        if (resp.version == 2 && _sec != nullptr && _sec->isPaired()) {
+          if (n < (int)sizeof(SyncResponsePacketV2) ||
+              !_sec->verifySyncTag(reinterpret_cast<const uint8_t*>(&resp2.base),
+                                   sizeof(SyncResponsePacket), resp2.tag)) {
+            continue;
+          }
+        }
+      }
+
+      if (!consumeInflight(resp.seq, resp.t1_us)) continue;
 
       int64_t rtt = (t4_us - resp.t1_us) - (resp.t3_us - resp.t2_us);
       if (rtt < 0 || rtt > 250000LL) continue;  // Reject impossible / >250ms outliers

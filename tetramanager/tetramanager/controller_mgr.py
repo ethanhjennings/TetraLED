@@ -1,17 +1,29 @@
-"""TetraNode ESP32 discovery, telemetry aggregation, and remote HTTP config/OTA push."""
+"""TetraNode ESP32 discovery, telemetry aggregation, and authenticated HTTP config/OTA push."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import socket
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
 from .models import ControllerConfig, ControllerTelemetry, StripConfig
+from .security import (
+    NodeKeyBundle,
+    SecurityManager,
+    VALID_SEC_MODES,
+    build_http_auth_headers,
+    build_ota_upload,
+    encrypt_http_json_envelope,
+    normalize_mac,
+    sign_pi_hello,
+    verify_node_hello,
+)
 from .time_sync import SYNC_PORT
 
 logger = logging.getLogger(__name__)
@@ -27,14 +39,17 @@ class ControllerManager:
         on_discovered: Callable[[ControllerConfig], None],
         epoch_id: int,
         http_port: int = 8080,
+        security: Optional[SecurityManager] = None,
     ) -> None:
         self._get_controllers = get_controllers
         self._on_discovered = on_discovered
         self._epoch_id = epoch_id
         self._http_port = http_port
+        self._security = security
 
         self._lock = threading.Lock()
         self._telemetry: Dict[str, ControllerTelemetry] = {}
+        self._pi_hello_ts: int = int(time.time() * 1000)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._sock: Optional[socket.socket] = None
@@ -80,10 +95,40 @@ class ControllerManager:
                 out[cid] = copy
             return out
 
+    def _next_hello_ts(self) -> int:
+        with self._lock:
+            now_ms = int(time.time() * 1000)
+            self._pi_hello_ts = max(self._pi_hello_ts + 1, now_ms)
+            return self._pi_hello_ts
+
+    def _send_unicast_pi_hello(self, ip: str, node_id: str, key_fp: str = "") -> None:
+        if not self._sock or not ip:
+            return
+        ts = self._next_hello_ts()
+        msg_obj: Dict[str, Any] = {
+            "type": "pi_hello",
+            "sync_port": SYNC_PORT,
+            "http_port": self._http_port,
+            "epoch_id": str(self._epoch_id),
+            "target_id": normalize_mac(node_id),
+            "ts": ts,
+        }
+        if self._security is not None and node_id:
+            bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
+            if bundle is not None:
+                msg_obj["disc_auth"] = sign_pi_hello(
+                    bundle, node_id, SYNC_PORT, str(self._epoch_id), ts
+                )
+        try:
+            self._sock.sendto(json.dumps(msg_obj).encode("utf-8"), (ip, DISCOVERY_PORT))
+        except OSError:
+            pass
+
     def _send_pi_beacon(self) -> None:
         if not self._sock:
             return
-        msg = json.dumps(
+        # Broadcast unsigned discovery beacon for legacy / unpaired nodes
+        bcast_msg = json.dumps(
             {
                 "type": "pi_hello",
                 "sync_port": SYNC_PORT,
@@ -92,16 +137,17 @@ class ControllerManager:
             }
         ).encode("utf-8")
         try:
-            self._sock.sendto(msg, ("255.255.255.255", DISCOVERY_PORT))
+            self._sock.sendto(bcast_msg, ("255.255.255.255", DISCOVERY_PORT))
         except OSError:
             pass
-        # Also send directly to any configured controller IPs (in case broadcast is filtered)
+
+        # Send per-node HMAC-signed unicast pi_hello to every configured controller
+        telem_map = self.get_telemetry_map()
         for ctrl in self._get_controllers():
             if ctrl.ip:
-                try:
-                    self._sock.sendto(msg, (ctrl.ip, DISCOVERY_PORT))
-                except OSError:
-                    pass
+                t = telem_map.get(ctrl.id)
+                fp = t.key_fp if t else ""
+                self._send_unicast_pi_hello(ctrl.ip, ctrl.id, key_fp=fp)
 
     def _run_loop(self) -> None:
         assert self._sock is not None
@@ -128,11 +174,51 @@ class ControllerManager:
             if not isinstance(payload, dict) or payload.get("type") != "node_hello":
                 continue
 
-            node_id = str(payload.get("id", "")).strip().lower()
+            node_id = normalize_mac(str(payload.get("id", "")))
             if not node_id:
                 continue
 
             node_ip = str(payload.get("ip") or addr[0])
+            sec_mode = str(payload.get("sec_mode", "open")).lower()
+            if sec_mode not in VALID_SEC_MODES:
+                sec_mode = "open"
+            sec_paired = bool(payload.get("sec_paired", False))
+            key_fp = str(payload.get("key_fp", "")).strip().lower()
+            disc_auth = str(payload.get("disc_auth", "")).strip().lower()
+            disc_ts = int(payload.get("disc_ts", 0))
+            hw_sec = payload.get("hw_sec") if isinstance(payload.get("hw_sec"), dict) else {}
+
+            key_match: Optional[bool] = None
+            disc_verified = False
+            if self._security is not None and self._security.has_fleet_key():
+                cur_bundle = self._security.get_node_bundle(node_id)
+                if sec_paired and key_fp:
+                    key_match = bool(cur_bundle and cur_bundle.key_fp == key_fp)
+                    match_bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
+                    if match_bundle is not None and disc_auth:
+                        disc_verified = verify_node_hello(
+                            match_bundle,
+                            node_id,
+                            node_ip,
+                            disc_ts,
+                            sec_mode,
+                            key_fp,
+                            disc_auth,
+                        )
+                elif not sec_paired:
+                    key_match = None
+
+            existing = {c.id: c for c in self._get_controllers()}
+            if (
+                self._security is not None
+                and self._security.strict_discovery()
+                and self._security.has_fleet_key()
+                and node_id not in existing
+                and not disc_verified
+            ):
+                # Strict discovery blocks unknown unauthenticated devices from auto-registering
+                continue
+
             telem = ControllerTelemetry(
                 id=node_id,
                 online=True,
@@ -174,13 +260,28 @@ class ControllerManager:
                 rmt_duration_us=int(payload.get("rmt_duration_us", 0)),
                 rmt_errors=int(payload.get("rmt_errors", 0)),
                 last_frame_ts=int(payload.get("last_frame_ts", 0)),
+                sec_mode=sec_mode,
+                sec_paired=sec_paired,
+                key_fp=key_fp,
+                key_match=key_match,
+                disc_verified=disc_verified,
+                sec_http_err=int(payload.get("sec_http_err", 0)),
+                sec_ddp_err=int(payload.get("sec_ddp_err", 0)),
+                sec_replay_drop=int(payload.get("sec_replay_drop", 0)),
+                sec_sync_err=int(payload.get("sec_sync_err", 0)),
+                sec_disc_err=int(payload.get("sec_disc_err", 0)),
+                hw_sec=hw_sec,
             )
 
             with self._lock:
                 self._telemetry[node_id] = telem
 
+            # If a USB-paired secured node is unsynced / just appeared, immediately reply with
+            # a signed unicast pi_hello so it discovers Pi IP & locks Clock Sync v2 in <100ms!
+            if sec_paired and disc_verified and not telem.synced:
+                self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp)
+
             # Auto-register newly discovered controllers
-            existing = {c.id: c for c in self._get_controllers()}
             if node_id not in existing:
                 strips_raw = payload.get("strips") or []
                 strips: List[StripConfig] = []
@@ -192,13 +293,13 @@ class ControllerManager:
                 if not strips:
                     strips = [StripConfig(pin=16, count=300, color_order="GRB")]
 
-                # Calculate next contiguous 1-based FSEQ start channel
                 next_start = 1
                 for c in existing.values():
                     end = c.fseq_start_channel + c.total_channels()
                     if end > next_start:
                         next_start = end
 
+                effective_sec_mode = sec_mode if (sec_paired and key_match) else "open"
                 new_ctrl = ControllerConfig(
                     id=node_id,
                     name=telem.name,
@@ -207,54 +308,247 @@ class ControllerManager:
                     fseq_start_channel=next_start,
                     max_brightness=int(payload.get("max_brightness", 255)),
                     sync_interval_s=int(payload.get("sync_interval_s", 60)),
+                    security_mode=effective_sec_mode,
                     strips=strips,
                 )
                 logger.info(
-                    "Auto-discovered TetraNode '%s' (%s) at %s, start_ch=%d",
+                    "Auto-discovered TetraNode '%s' (%s) at %s, start_ch=%d, sec=%s",
                     new_ctrl.name,
                     new_ctrl.id,
                     new_ctrl.ip,
                     new_ctrl.fseq_start_channel,
+                    effective_sec_mode,
                 )
                 self._on_discovered(new_ctrl)
+                if sec_paired and disc_verified:
+                    self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp)
             else:
                 changed = False
-                if existing[node_id].ip != node_ip:
-                    existing[node_id].ip = node_ip
+                ctrl = existing[node_id]
+                if ctrl.ip != node_ip:
+                    ctrl.ip = node_ip
                     changed = True
-                # Automatically adopt TetraNode name if node migrated from legacy LIGHTNODE-*
-                if existing[node_id].name.startswith("LIGHTNODE-") and telem.name.startswith("TetraNode-"):
-                    existing[node_id].name = telem.name
+                if ctrl.name.startswith("LIGHTNODE-") and telem.name.startswith("TetraNode-"):
+                    ctrl.name = telem.name
+                    changed = True
+                # Keep persisted security_mode synced whenever verified node reports mode change
+                # (e.g., node paired/reset over USB!)
+                if sec_paired and key_match and disc_verified and ctrl.security_mode != sec_mode:
+                    ctrl.security_mode = sec_mode
+                    changed = True
+                elif not sec_paired and sec_mode == "open" and ctrl.security_mode != "open":
+                    # Node was physically reset to open via USB
+                    ctrl.security_mode = "open"
                     changed = True
                 if changed:
-                    self._on_discovered(existing[node_id])
+                    self._on_discovered(ctrl)
+
+    # ------------------------------------------------------------------
+    # Authenticated & Hardware-Encrypted HTTP Control / OTA Client
+    # ------------------------------------------------------------------
+    async def _fetch_challenge(self, client: httpx.AsyncClient, ip: str) -> Optional[dict]:
+        """Fetch a single-use 128-bit HW TRNG challenge from a v1.5.0+ node (None on legacy v1.4.1)."""
+        resp = await client.get(f"http://{ip}/api/auth/challenge")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    def _resolve_bundle(
+        self,
+        node_mac: str,
+        key_fp: str = "",
+        override_bundle: Optional[NodeKeyBundle] = None,
+    ) -> Optional[NodeKeyBundle]:
+        if override_bundle is not None:
+            return override_bundle
+        if self._security is None:
+            return None
+        return self._security.get_bundle_for_fingerprint(node_mac, key_fp)
+
+    async def _signed_post(
+        self,
+        ip: str,
+        path: str,
+        json_body: Optional[dict] = None,
+        node_id: str = "",
+        override_bundle: Optional[NodeKeyBundle] = None,
+        timeout: float = 4.0,
+    ) -> dict:
+        url = f"http://{ip}{path}"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            ch = await self._fetch_challenge(client, ip)
+            if ch is None:
+                # Legacy v1.4.1 node (no challenge endpoint)
+                resp = await client.post(url, json=json_body) if json_body is not None else await client.post(url)
+                resp.raise_for_status()
+                return resp.json()
+
+            sec_paired = bool(ch.get("sec_paired", False))
+            sec_mode = str(ch.get("sec_mode", "open")).lower()
+            key_fp = str(ch.get("key_fp", "")).lower()
+            nonce = str(ch.get("nonce", ""))
+            node_mac = normalize_mac(str(ch.get("id") or node_id))
+
+            plain_str = json.dumps(json_body, separators=(",", ":")) if json_body is not None else ""
+            raw_bytes = plain_str.encode("utf-8")
+            headers: Dict[str, str] = {}
+            if json_body is not None:
+                headers["Content-Type"] = "application/json"
+
+            if sec_paired:
+                bundle = self._resolve_bundle(node_mac, key_fp, override_bundle)
+                if bundle is None:
+                    raise RuntimeError(
+                        f"Node {node_mac} is paired (fp={key_fp}) but no matching Fleet Password is configured"
+                    )
+                if json_body is not None and sec_mode == "encrypted":
+                    raw_bytes = encrypt_http_json_envelope(
+                        bundle, "POST", path, nonce, plain_str
+                    ).encode("utf-8")
+                headers.update(build_http_auth_headers(bundle, "POST", path, nonce, raw_bytes))
+
+            resp = await client.post(url, content=raw_bytes, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
 
     async def push_config(self, ctrl: ControllerConfig) -> dict:
-        url = f"http://{ctrl.ip}/api/config"
         body = {
             "name": ctrl.name,
             "sync_interval_s": ctrl.sync_interval_s,
             "max_brightness": ctrl.max_brightness,
             "strips": ctrl.hardware_strips(),
         }
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.post(url, json=body)
-            resp.raise_for_status()
-            return resp.json()
+        return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
 
-    async def send_action(self, ip: str, action: str) -> dict:
-        """Send /api/identify, /api/resync, or /api/reboot to an ESP32."""
-        url = f"http://{ip}/api/{action}"
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.post(url)
-            resp.raise_for_status()
-            return resp.json()
+    async def send_action(self, ip: str, action: str, node_id: str = "") -> dict:
+        """Send /api/identify, /api/resync, /api/reboot, /api/rollback, or /api/reset-stats."""
+        return await self._signed_post(ip, f"/api/{action}", None, node_id=node_id, timeout=3.5)
 
-    async def push_ota(self, ip: str, firmware_bytes: bytes, filename: str = "tetranode.ino.bin") -> dict:
-        """Stream a compiled .bin firmware image to an ESP32 via HTTP /api/ota."""
+    async def push_ota(
+        self,
+        ip: str,
+        firmware_bytes: bytes,
+        filename: str = "tetranode.ino.bin",
+        node_id: str = "",
+    ) -> dict:
+        """Stream a compiled .bin firmware image to an ESP32 via HTTP /api/ota.
+
+        Automatically authenticates with Challenge-Response HMAC-SHA256, verifies
+        hardware SHA-256 on the ESP32 before committing flash, and encrypts the
+        firmware stream with hardware AES-256-CTR when the node is in 'encrypted' mode.
+        """
         url = f"http://{ip}/api/ota"
-        files = {"firmware": (filename, firmware_bytes, "application/octet-stream")}
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, files=files)
+            ch = await self._fetch_challenge(client, ip)
+            if ch is None:
+                # Legacy v1.4.1 node
+                files = {"firmware": (filename, firmware_bytes, "application/octet-stream")}
+                resp = await client.post(url, files=files)
+                resp.raise_for_status()
+                return resp.json()
+
+            sec_paired = bool(ch.get("sec_paired", False))
+            sec_mode = str(ch.get("sec_mode", "open")).lower()
+            key_fp = str(ch.get("key_fp", "")).lower()
+            nonce = str(ch.get("nonce", ""))
+            node_mac = normalize_mac(str(ch.get("id") or node_id))
+
+            headers: Dict[str, str] = {}
+            upload_bytes = firmware_bytes
+
+            if sec_paired:
+                bundle = self._resolve_bundle(node_mac, key_fp)
+                if bundle is None:
+                    raise RuntimeError(
+                        f"Node {node_mac} is paired (fp={key_fp}) but no matching Fleet Password is configured"
+                    )
+                headers, upload_bytes = build_ota_upload(
+                    bundle, nonce, firmware_bytes, encrypt=(sec_mode == "encrypted")
+                )
+            else:
+                # Even on unpaired v1.5.0 nodes, send SHA-256 so the ESP32 verifies download integrity
+                headers["X-Tetra-OTA-SHA256"] = hashlib.sha256(firmware_bytes).hexdigest()
+
+            files = {"firmware": (filename, upload_bytes, "application/octet-stream")}
+            resp = await client.post(url, files=files, headers=headers)
             resp.raise_for_status()
             return resp.json()
+
+    async def get_node_security_info(self, ip: str) -> dict:
+        async with httpx.AsyncClient(timeout=3.5) as client:
+            resp = await client.get(f"http://{ip}/api/security")
+            if resp.status_code == 404:
+                return {"legacy": True, "sec_mode": "open", "sec_paired": False}
+            resp.raise_for_status()
+            return resp.json()
+
+    async def configure_node_security(
+        self,
+        ctrl: ControllerConfig,
+        target_mode: str,
+        reset: bool = False,
+        override_old_bundle: Optional[NodeKeyBundle] = None,
+    ) -> dict:
+        """Pair, update mode, rotate key, or reset security on a TetraNode over the LAN."""
+        if not ctrl.ip:
+            raise RuntimeError("Controller has no IP address")
+        if not reset and (self._security is None or not self._security.has_fleet_key()):
+            raise RuntimeError("Configure a Fleet Security Password first")
+        if target_mode not in VALID_SEC_MODES:
+            raise ValueError(f"Invalid security mode: {target_mode}")
+
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            ch = await self._fetch_challenge(client, ctrl.ip)
+            if ch is None:
+                raise RuntimeError(
+                    f"Node '{ctrl.name}' is running legacy firmware without security support — upgrade to v1.5.0+ via OTA first"
+                )
+            node_mac = normalize_mac(str(ch.get("id") or ctrl.id))
+
+        if reset:
+            res = await self._signed_post(
+                ctrl.ip,
+                "/api/security",
+                {"reset": True},
+                node_id=node_mac,
+                override_bundle=override_old_bundle,
+                timeout=5.0,
+            )
+            return res
+
+        assert self._security is not None
+        new_bundle = self._security.get_node_bundle(node_mac)
+        if new_bundle is None:
+            raise RuntimeError("Failed to derive node key")
+
+        payload = {
+            "node_key": new_bundle.node_key.hex(),
+            "sec_mode": target_mode,
+        }
+        res = await self._signed_post(
+            ctrl.ip,
+            "/api/security",
+            payload,
+            node_id=node_mac,
+            override_bundle=override_old_bundle,
+            timeout=5.0,
+        )
+        if str(res.get("key_fp", "")).lower() != new_bundle.key_fp:
+            raise RuntimeError("Node reported unexpected key fingerprint after pairing")
+
+        # Immediately send a signed unicast pi_hello + authenticated resync to verify end-to-end auth
+        self._send_unicast_pi_hello(ctrl.ip, node_mac, key_fp=new_bundle.key_fp)
+        try:
+            await self._signed_post(
+                ctrl.ip,
+                "/api/resync",
+                None,
+                node_id=node_mac,
+                override_bundle=new_bundle,
+                timeout=3.5,
+            )
+        except Exception as exc:
+            logger.warning("Post-pair resync verify warning on %s: %s", ctrl.name, exc)
+
+        return res

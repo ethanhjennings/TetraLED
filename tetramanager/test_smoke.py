@@ -484,6 +484,158 @@ def test_per_light_effects_groups_and_scenes() -> None:
         eng2.streamer.close()
 
 
+def test_security_crypto_and_auth() -> None:
+    import hashlib
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from fastapi.testclient import TestClient
+
+    from tetramanager.security import (
+        NodeKeyBundle,
+        SecurityManager,
+        build_http_auth_headers,
+        build_ota_upload,
+        compute_sync_tag,
+        decrypt_http_json_envelope,
+        derive_fleet_key,
+        derive_node_key,
+        encrypt_http_json_envelope,
+        sign_pi_hello,
+        unwrap_secure_ddp,
+        verify_node_hello,
+        verify_sync_tag,
+        wrap_secure_ddp,
+    )
+    from tetramanager.server import create_app
+
+    # 1. Per-node key isolation & deterministic fingerprint
+    fk = derive_fleet_key("MySuperSecretFleetPass!")
+    nk_a = derive_node_key(fk, "aa:bb:cc:dd:ee:01")
+    nk_b = derive_node_key(fk, "aabbccddee02")
+    assert nk_a != nk_b
+    ba = NodeKeyBundle.from_node_key("aabbccddee01", nk_a)
+    bb = NodeKeyBundle.from_node_key("aabbccddee02", nk_b)
+    assert len(ba.key_fp) == 8 and ba.key_fp != bb.key_fp
+
+    # 2. TSDP Authenticated & Hardware AES-256-GCM Encrypted DDP + Tamper Detection
+    fake_ddp = bytes([0x51, 1, 1, 1, 0, 0, 0, 0, 0, 12, 0, 0, 1, 200]) + bytes(range(12))
+    pkt_enc = wrap_secure_ddp(ba, fake_ddp, epoch_id=0x12345678, counter=42, encrypted=True)
+    assert pkt_enc[:2] == b"\xD4\x53" and pkt_enc[2] == 0x11
+    assert fake_ddp not in pkt_enc  # Ciphertext hides pixel payload
+    pt, ep, ctr, is_enc = unwrap_secure_ddp(ba, pkt_enc)
+    assert pt == fake_ddp and ep == 0x12345678 and ctr == 42 and is_enc is True
+
+    # Cross-node key MUST fail decryption
+    try:
+        unwrap_secure_ddp(bb, pkt_enc)
+        assert False, "Cross-node TSDP decrypt should fail"
+    except Exception:
+        pass
+
+    # 1-bit tamper in header/AAD or ciphertext MUST fail authentication
+    tampered = bytearray(pkt_enc)
+    tampered[20] ^= 0x01
+    try:
+        unwrap_secure_ddp(ba, bytes(tampered))
+        assert False, "Tampered TSDP should fail"
+    except Exception:
+        pass
+
+    pkt_auth = wrap_secure_ddp(ba, fake_ddp, epoch_id=0x12345678, counter=43, encrypted=False)
+    pt2, ep2, ctr2, is_enc2 = unwrap_secure_ddp(ba, pkt_auth)
+    assert pt2 == fake_ddp and ep2 == 0x12345678 and ctr2 == 43 and is_enc2 is False
+
+    # 3. Clock Sync v2 HMAC tag verification
+    sync_req = struct.pack(REQ_FMT, SYNC_MAGIC_REQ, 2, 0, 9, 987654, 0xAABBCCDDEE01)
+    tag = compute_sync_tag(ba, sync_req)
+    assert len(tag) == 16
+    assert verify_sync_tag(ba, sync_req, tag)
+    assert not verify_sync_tag(bb, sync_req, tag)
+
+    # 4. Discovery pi_hello & node_hello signatures
+    pi_sig = sign_pi_hello(ba, "aabbccddee01", 4049, "777", 1700000001)
+    assert len(pi_sig) == 32
+    nh_msg = f"node_hello|aabbccddee01|192.168.0.50|12345|encrypted|{ba.key_fp}".encode("ascii")
+    import hmac as _hmac
+    nh_sig = _hmac.new(ba.k_disc, nh_msg, hashlib.sha256).digest()[:16].hex()
+    assert verify_node_hello(ba, "aabbccddee01", "192.168.0.50", 12345, "encrypted", ba.key_fp, nh_sig)
+    assert not verify_node_hello(ba, "aabbccddee01", "192.168.0.99", 12345, "encrypted", ba.key_fp, nh_sig)
+
+    # 5. HTTP Challenge-Response Auth + AES-256-GCM JSON Envelope (with AAD path/nonce binding)
+    nonce = "00112233445566778899aabbccddeeff"
+    plain_cfg = '{"name":"Tree","max_brightness":255}'
+    env = encrypt_http_json_envelope(ba, "POST", "/api/config", nonce, plain_cfg)
+    assert "Tree" not in env
+    assert decrypt_http_json_envelope(ba, "POST", "/api/config", nonce, env) == plain_cfg
+    try:
+        decrypt_http_json_envelope(ba, "POST", "/api/security", nonce, env)
+        assert False, "Wrong AAD path must fail GCM auth"
+    except Exception:
+        pass
+    hdrs = build_http_auth_headers(ba, "POST", "/api/config", nonce, env.encode("utf-8"))
+    assert len(hdrs["X-Tetra-Auth"]) == 64 and len(hdrs["X-Tetra-Body-SHA256"]) == 64
+
+    # 6. Encrypted AES-256-CTR OTA upload round-trip & SHA-256 verification
+    fake_fw = os.urandom(5000)
+    ota_hdrs, enc_fw = build_ota_upload(ba, nonce, fake_fw, encrypt=True)
+    assert enc_fw != fake_fw
+    assert ota_hdrs["X-Tetra-OTA-Enc"] == "aes256-ctr"
+    iv = bytes.fromhex(ota_hdrs["X-Tetra-OTA-IV"])
+    dec = Cipher(algorithms.AES(ba.k_ota_enc), modes.CTR(iv)).decryptor()
+    recovered_fw = dec.update(enc_fw) + dec.finalize()
+    assert recovered_fw == fake_fw
+    assert hashlib.sha256(recovered_fw).hexdigest() == ota_hdrs["X-Tetra-OTA-SHA256"]
+    assert hashlib.sha256(enc_fw).hexdigest() == ota_hdrs["X-Tetra-OTA-CT-SHA256"]
+
+    # 7. SecurityManager persistence, rotation fallback, Web UI lock, rate-limit, and FastAPI middleware
+    with tempfile.TemporaryDirectory() as tmp:
+        sm = SecurityManager(tmp)
+        assert not sm.has_fleet_key()
+        fp1 = sm.set_fleet_password("FirstPassword123", default_mode="encrypted")
+        b1 = sm.get_node_bundle("aabbccddee01")
+        assert b1 is not None and fp1
+        # Rotate password -> prev bundle still resolves by old key_fp!
+        sm.set_fleet_password("SecondPassword456", default_mode="encrypted", keep_prev=True)
+        b2 = sm.get_node_bundle("aabbccddee01")
+        assert b2 is not None and b2.key_fp != b1.key_fp
+        assert sm.get_bundle_for_fingerprint("aabbccddee01", b1.key_fp).key_fp == b1.key_fp
+        assert sm.get_bundle_for_fingerprint("aabbccddee01", b2.key_fp).key_fp == b2.key_fp
+
+        # Web UI login rate limit (5 fails -> 6th blocked)
+        sm.set_ui_password("AdminPass!99", enable=True)
+        for _ in range(5):
+            ok, rl = sm.verify_ui_login("wrong", "10.0.0.5")
+            assert not ok and not rl
+        ok, rl = sm.verify_ui_login("AdminPass!99", "10.0.0.5")
+        assert not ok and rl
+        ok2, rl2 = sm.verify_ui_login("AdminPass!99", "10.0.0.6")
+        assert ok2 and not rl2
+
+        # End-to-end FastAPI middleware check (without starting UDP threads)
+        app = create_app(base_dir=tmp, http_port=8080)
+        client = TestClient(app)
+        # Unauthenticated request blocked with 401
+        r_unauth = client.get("/api/config")
+        assert r_unauth.status_code == 401 and r_unauth.json().get("auth_required") is True
+        # Public /api/auth/status works
+        r_st = client.get("/api/auth/status")
+        assert r_st.status_code == 200 and r_st.json()["ui_auth_enabled"] is True and r_st.json()["authenticated"] is False
+        # Bearer API token works
+        tok = app.state.engine.security.get_api_token()
+        r_tok = client.get("/api/security/status", headers={"Authorization": f"Bearer {tok}"})
+        assert r_tok.status_code == 200 and r_tok.json()["fleet_configured"] is True
+        # Cookie login works & /api/config NEVER leaks fleet_key or password hash
+        r_login = client.post("/api/auth/login", json={"password": "AdminPass!99", "remember": True})
+        assert r_login.status_code == 200
+        r_cfg = client.get("/api/config")
+        assert r_cfg.status_code == 200
+        cfg_txt = r_cfg.text
+        assert "FirstPassword" not in cfg_txt and "SecondPassword" not in cfg_txt and "fleet_key" not in cfg_txt
+        # Derive per-node key endpoint returns 64-hex key matching expected fingerprint
+        r_dk = client.post("/api/security/derive-node-key", json={"mac": "aa:bb:cc:dd:ee:01"})
+        assert r_dk.status_code == 200 and r_dk.json()["key_fp"] == b2.key_fp
+        app.state.engine.streamer.close()
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -493,4 +645,5 @@ if __name__ == "__main__":
     test_xlights_networks_xml()
     test_show_av_offset_persistence()
     test_per_light_effects_groups_and_scenes()
+    test_security_crypto_and_auth()
     print("ALL SMOKE TESTS PASSED")

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "config.h"
+#include "security.h"
 
 #define DDP_PORT            4048
 #define DDP_FLAG1_VER_MASK  0xC0
@@ -35,6 +36,7 @@ class DdpReceiver {
  public:
   DdpReceiver()
       : _sock(-1),
+        _sec(nullptr),
         _mutex(nullptr),
         _frameBytes(900),
         _slotCount(0),
@@ -66,7 +68,8 @@ class DdpReceiver {
     if (_mutex) vSemaphoreDelete(_mutex);
   }
 
-  bool begin(size_t frameChannels) {
+  bool begin(size_t frameChannels, TetraSecurity* sec = nullptr) {
+    _sec = sec;
     if (!_mutex) {
       _mutex = xSemaphoreCreateMutex();
     }
@@ -75,6 +78,8 @@ class DdpReceiver {
     }
     return openSocket();
   }
+
+  void setSecurity(TetraSecurity* sec) { _sec = sec; }
 
   bool reconfigure(size_t frameChannels) {
     if (frameChannels < 64) frameChannels = 64;
@@ -138,29 +143,43 @@ class DdpReceiver {
       int n = recvfrom(_sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&from, &fromLen);
       if (n < 10) break;
       processed++;
+
+      const uint8_t* ddpPtr = pkt;
+      size_t ddpLen = (size_t)n;
+
+      if (pkt[0] == TSDP_MAGIC_0 && pkt[1] == TSDP_MAGIC_1) {
+        if (!_sec || !_sec->unwrapSecureDdp(pkt, (size_t)n, ddpPtr, ddpLen)) {
+          continue;
+        }
+      } else if (_sec && _sec->requiresAuth()) {
+        _sec->recordPlaintextDdpRejected();
+        continue;
+      }
+
+      if (ddpLen < 10) continue;
       _rxPackets++;
       _lastPacketLocalUs = esp_timer_get_time();
 
-      uint8_t flags1 = pkt[0];
+      uint8_t flags1 = ddpPtr[0];
       if ((flags1 & DDP_FLAG1_VER_MASK) != DDP_FLAG1_VER1) continue;
 
       bool hasTimecode = (flags1 & DDP_FLAG1_TIMECODE) != 0;
       bool isPush = (flags1 & DDP_FLAG1_PUSH) != 0;
       size_t hdrLen = hasTimecode ? 14 : 10;
-      if ((size_t)n < hdrLen) continue;
+      if (ddpLen < hdrLen) continue;
 
-      uint32_t offset = ((uint32_t)pkt[4] << 24) | ((uint32_t)pkt[5] << 16) |
-                        ((uint32_t)pkt[6] << 8)  | (uint32_t)pkt[7];
-      uint16_t dataLen = ((uint16_t)pkt[8] << 8) | (uint16_t)pkt[9];
-      if (hdrLen + dataLen > (size_t)n) {
-        dataLen = (uint16_t)(n - hdrLen);
+      uint32_t offset = ((uint32_t)ddpPtr[4] << 24) | ((uint32_t)ddpPtr[5] << 16) |
+                        ((uint32_t)ddpPtr[6] << 8)  | (uint32_t)ddpPtr[7];
+      uint16_t dataLen = ((uint16_t)ddpPtr[8] << 8) | (uint16_t)ddpPtr[9];
+      if (hdrLen + dataLen > ddpLen) {
+        dataLen = (uint16_t)(ddpLen - hdrLen);
       }
 
-      const uint8_t* payload = pkt + hdrLen;
+      const uint8_t* payload = ddpPtr + hdrLen;
 
       if (hasTimecode) {
-        uint32_t targetMs = ((uint32_t)pkt[10] << 24) | ((uint32_t)pkt[11] << 16) |
-                            ((uint32_t)pkt[12] << 8)  | (uint32_t)pkt[13];
+        uint32_t targetMs = ((uint32_t)ddpPtr[10] << 24) | ((uint32_t)ddpPtr[11] << 16) |
+                            ((uint32_t)ddpPtr[12] << 8)  | (uint32_t)ddpPtr[13];
 
         if (_stagingValid && targetMs != _stagingTs) {
           // Previous timestamped frame started arriving but never got PUSH before a newer frame arrived
@@ -389,6 +408,7 @@ class DdpReceiver {
   };
 
   int _sock;
+  TetraSecurity* _sec;
   SemaphoreHandle_t _mutex;
   size_t _frameBytes;
   size_t _slotCount;

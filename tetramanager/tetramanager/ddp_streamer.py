@@ -13,14 +13,16 @@ import logging
 import socket
 import struct
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .models import ControllerConfig
+from .security import SecurityManager, wrap_secure_ddp
 
 logger = logging.getLogger(__name__)
 
 DDP_PORT = 4048
-DDP_MAX_PAYLOAD = 1440  # 480 RGB LEDs per packet (safely below 1500 MTU)
+DDP_MAX_PAYLOAD = 1440         # 480 RGB LEDs per plaintext packet (safely below 1500 MTU)
+DDP_MAX_PAYLOAD_SECURE = 1400  # Leaves room for 16B TSDP hdr + 14B DDP hdr + 16B tag = 1446B <= MTU
 DDP_FLAGS_TIMECODE = 0x40 | 0x10          # Ver 1 + Timecode
 DDP_FLAGS_TIMECODE_PUSH = 0x40 | 0x10 | 0x01  # Ver 1 + Timecode + Push
 DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
@@ -38,17 +40,34 @@ def build_brightness_gamma_lut(brightness: int, gamma: float) -> bytes:
 
 
 class DdpStreamer:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        security: Optional[SecurityManager] = None,
+        epoch_id: int = 1,
+    ) -> None:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
         except OSError:
             pass
+        self._security = security
+        self._epoch_id = int(epoch_id) & 0xFFFFFFFF
+        self._ctrl_counters: Dict[str, int] = {}
         self._seq: int = 1
         self._lut_key: Tuple[int, float] = (-1, -1.0)
         self._lut: bytes = bytes(range(256))
         self.packets_sent: int = 0
         self.frames_sent: int = 0
+
+    def set_security(self, security: Optional[SecurityManager], epoch_id: Optional[int] = None) -> None:
+        self._security = security
+        if epoch_id is not None:
+            self._epoch_id = int(epoch_id) & 0xFFFFFFFF
+
+    def _next_ctrl_counter(self, controller_id: str) -> int:
+        c = self._ctrl_counters.get(controller_id, 0) + 1
+        self._ctrl_counters[controller_id] = c
+        return c
 
     def close(self) -> None:
         try:
@@ -75,8 +94,10 @@ class DdpStreamer:
         target_ms: int,
         brightness: int = 255,
         gamma: float = 1.0,
+        controller_id: str = "",
+        security_mode: str = "open",
     ) -> int:
-        """Fragment and send a single timestamped DDP frame to one ESP32."""
+        """Fragment and send a single timestamped DDP (or TetraSecure DDP) frame to one ESP32."""
         if not ip or not channel_data:
             return 0
 
@@ -86,6 +107,17 @@ class DdpStreamer:
         else:
             data = channel_data
 
+        bundle = None
+        use_encrypt = False
+        if (
+            self._security is not None
+            and controller_id
+            and security_mode in ("auth", "encrypted")
+        ):
+            bundle = self._security.get_node_bundle(controller_id)
+            use_encrypt = security_mode == "encrypted"
+
+        max_payload = DDP_MAX_PAYLOAD_SECURE if bundle is not None else DDP_MAX_PAYLOAD
         total_len = len(data)
         target_u32 = target_ms & 0xFFFFFFFF
         pack_hdr = DDP_HEADER_TC_STRUCT.pack
@@ -95,7 +127,7 @@ class DdpStreamer:
         sent = 0
         offset = 0
         while offset < total_len:
-            end = min(offset + DDP_MAX_PAYLOAD, total_len)
+            end = min(offset + max_payload, total_len)
             chunk = data[offset:end]
             is_last = end >= total_len
             flags = DDP_FLAGS_TIMECODE_PUSH if is_last else DDP_FLAGS_TIMECODE
@@ -108,8 +140,17 @@ class DdpStreamer:
                 len(chunk),
                 target_u32,
             )
+            pkt = header + chunk
+            if bundle is not None:
+                pkt = wrap_secure_ddp(
+                    bundle,
+                    pkt,
+                    epoch_id=self._epoch_id,
+                    counter=self._next_ctrl_counter(controller_id),
+                    encrypted=use_encrypt,
+                )
             try:
-                sock.sendto(header + chunk, dest)
+                sock.sendto(pkt, dest)
                 sent += 1
             except OSError:
                 break
@@ -143,6 +184,8 @@ class DdpStreamer:
                 target_ms=target_ms,
                 brightness=brightness,
                 gamma=gamma,
+                controller_id=ctrl.id,
+                security_mode=ctrl.security_mode,
             )
             if gap_sec >= 0.001 and idx < count - 1:
                 next_send += gap_sec

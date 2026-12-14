@@ -160,6 +160,7 @@ class ControllerConfig(BaseModel):
     fseq_start_channel: int = Field(default=1, ge=1)
     max_brightness: int = Field(default=255, ge=0, le=255)
     sync_interval_s: int = Field(default=60, ge=5, le=600)
+    security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     strips: List[StripConfig] = Field(
         default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
@@ -293,6 +294,18 @@ class ControllerTelemetry(BaseModel):
     rmt_duration_us: int = 0
     rmt_errors: int = 0
     last_frame_ts: int = 0
+    # Security & hardware crypto telemetry (TetraNode v1.5.0+)
+    sec_mode: str = "open"
+    sec_paired: bool = False
+    key_fp: str = ""
+    key_match: Optional[bool] = None
+    disc_verified: bool = False
+    sec_http_err: int = 0
+    sec_ddp_err: int = 0
+    sec_replay_drop: int = 0
+    sec_sync_err: int = 0
+    sec_disc_err: int = 0
+    hw_sec: Dict[str, object] = Field(default_factory=dict)
 
 
 class ShowItem(BaseModel):
