@@ -56,7 +56,7 @@ let wsReading = false;
 
 const EFFECT_MODE_LABELS = {
   global: "Global",
-  warm_white_shimmer: "Warm White",
+  warm_white_shimmer: "White",
   shimmer: "Shimmer",
   chase_strobe: "Chase + Strobe",
   fast_chase: "Fast Chase",
@@ -481,7 +481,7 @@ async function pollStatus() {
         renderHomeScenes();
       }
       const modeNames = {
-        warm_white_shimmer: "Warm White",
+        warm_white_shimmer: "White",
         shimmer: "Shimmer",
         chase_strobe: "Chase + Strobe",
         fast_chase: "Fast Chase",
