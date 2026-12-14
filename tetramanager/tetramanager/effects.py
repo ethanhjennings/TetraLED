@@ -172,20 +172,21 @@ def _sample_shimmer_palette(stops: List[tuple[float, float, float]], u: float) -
     )
 
 
-# 8-phase bit-reversed ordered temporal dither thresholds (0..1) for 11-bit effective
-# smoothness at 120-200 FPS: fundamental sits at fps/2 (70 Hz @ 140 FPS), eliminating
-# 8-bit stair-stepping on subtle/slow shimmers without visible flicker.
-_DITHER_8 = (0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375)
-
-
-def _quantize_dithered(val: float, scale255: float, thresh: float) -> int:
+# Strictly 2-phase (fps/2 = 70 Hz @ 140 FPS) temporal phase inversion combined with
+# 1D spatial error diffusion along each strip: gives sub-LSB smoothness at 140 FPS
+# with ZERO sub-70 Hz (17.5/35 Hz) temporal flicker artifacts on slow shimmers!
+def _quantize_errdiff(val: float, scale255: float, err: float) -> tuple[int, float]:
     if val <= 0.0:
-        return 0
-    f = val * scale255
+        return 0, 0.0
+    f = val * scale255 + err
+    if f <= 0.0:
+        return 0, 0.0
     if f >= 255.0:
-        return 255
-    v = int(f + thresh)
-    return 255 if v > 255 else v
+        return 255, 0.0
+    q = int(f + 0.5)
+    if q > 255:
+        q = 255
+    return q, f - q
 
 
 class ShimmerEffect:
@@ -286,8 +287,9 @@ class ShimmerEffect:
 
         sin = math.sin
         tau = math.tau
-        dither_tbl = _DITHER_8
-        qd = _quantize_dithered
+        qe = _quantize_errdiff
+        # Flip initial spatial error polarity (+0.25 / -0.25) every single frame -> 70 Hz @ 140 FPS!
+        init_err = 0.25 if ((f_idx & 1) == 0) else -0.25
         global_pixel_offset = (controller.fseq_start_channel - 1) // 3
         t_drift = t_sec * (0.08 + 0.22 * speed * (0.25 + 0.75 * spread))
         t_tw = t_sec * (2.2 + 3.2 * speed)
@@ -301,7 +303,10 @@ class ShimmerEffect:
             n = strip.count
             inv_n = 1.0 / max(1, n - 1)
             hashes = self._get_pixel_hashes(n + global_pixel_offset)
-            strip_dither_base = f_idx + strip_idx * 3
+            # Spatial error accumulators (reset per strip, alternating 70 Hz phase per frame)
+            er = eg = eb = eww = ecw = init_err if ((strip_idx & 1) == 0) else -init_err
+            # Use spatial error diffusion on dense strips (n >= 16); pure 70 Hz 2-phase on tiny accent strips
+            diff_gain = 0.85 if n >= 16 else 0.0
 
             for p in range(n):
                 off = start + p * bpp
@@ -344,13 +349,15 @@ class ShimmerEffect:
 
                 lvl = min(1.0, base_lvl + spark_val * 0.95)
                 if lvl <= 0.001:
+                    er = eg = eb = eww = ecw = 0.0
                     continue
 
                 pal_u = t_drift + spread * (col_off * 0.65 + u * 0.85 + room_off + (0.25 * spark_val if spread > 0.5 else 0.0))
                 rf, gf, bf = _sample_shimmer_palette(stops, pal_u)
 
                 white_kiss = min(1.0, spark_val * (0.45 + 0.35 * (1.0 - spread * 0.5)) + burst_white)
-                d_thresh = dither_tbl[(strip_dither_base + p * 5) & 7]
+                if diff_gain == 0.0:
+                    er = eg = eb = eww = ecw = init_err if ((p & 1) == 0) else -init_err
 
                 if bpp >= 5:
                     if is_white_family:
@@ -373,34 +380,28 @@ class ShimmerEffect:
                         b_v = bf * lvl * sat_scale
                         ww_v = lvl * white_kiss * 0.85
                         cw_v = lvl * white_kiss * 1.00
-                    _set_pixel(
-                        buf, off, bpp,
-                        qd(r_v, scale255_f, d_thresh),
-                        qd(g_v, scale255_f, d_thresh),
-                        qd(b_v, scale255_f, d_thresh),
-                        qd(ww_v, scale255_f, d_thresh),
-                        qd(cw_v, scale255_f, d_thresh),
-                    )
+                    qr, er = qe(r_v, scale255_f, er * diff_gain if diff_gain else er)
+                    qg, eg = qe(g_v, scale255_f, eg * diff_gain if diff_gain else eg)
+                    qb, eb = qe(b_v, scale255_f, eb * diff_gain if diff_gain else eb)
+                    qww, eww = qe(ww_v, scale255_f, eww * diff_gain if diff_gain else eww)
+                    qcw, ecw = qe(cw_v, scale255_f, ecw * diff_gain if diff_gain else ecw)
+                    _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                 elif bpp == 4:
                     sat_scale = 1.0 - 0.55 * white_kiss
                     w_out = lvl * (0.90 if is_white_family else white_kiss)
-                    _set_pixel(
-                        buf, off, bpp,
-                        qd(rf * lvl * (0.35 if is_white_family else sat_scale), scale255_f, d_thresh),
-                        qd(gf * lvl * (0.25 if is_white_family else sat_scale), scale255_f, d_thresh),
-                        qd(bf * lvl * (0.20 if is_white_family else sat_scale), scale255_f, d_thresh),
-                        qd(w_out, scale255_f, d_thresh),
-                    )
+                    qr, er = qe(rf * lvl * (0.35 if is_white_family else sat_scale), scale255_f, er * diff_gain if diff_gain else er)
+                    qg, eg = qe(gf * lvl * (0.25 if is_white_family else sat_scale), scale255_f, eg * diff_gain if diff_gain else eg)
+                    qb, eb = qe(bf * lvl * (0.20 if is_white_family else sat_scale), scale255_f, eb * diff_gain if diff_gain else eb)
+                    qw, eww = qe(w_out, scale255_f, eww * diff_gain if diff_gain else eww)
+                    _set_pixel(buf, off, bpp, qr, qg, qb, qw)
                 else:
                     r_v = (rf * (1.0 - white_kiss) + white_kiss) * lvl
                     g_v = (gf * (1.0 - white_kiss) + white_kiss) * lvl
                     b_v = (bf * (1.0 - white_kiss) + white_kiss) * lvl
-                    _set_pixel(
-                        buf, off, bpp,
-                        qd(r_v, scale255_f, d_thresh),
-                        qd(g_v, scale255_f, d_thresh),
-                        qd(b_v, scale255_f, d_thresh),
-                    )
+                    qr, er = qe(r_v, scale255_f, er * diff_gain if diff_gain else er)
+                    qg, eg = qe(g_v, scale255_f, eg * diff_gain if diff_gain else eg)
+                    qb, eb = qe(b_v, scale255_f, eb * diff_gain if diff_gain else eb)
+                    _set_pixel(buf, off, bpp, qr, qg, qb)
 
             cursor = start + n * bpp
 

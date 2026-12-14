@@ -501,9 +501,9 @@ def _xyb_changed(
     for (id1, x1, y1, b1), (id2, x2, y2, b2) in zip(a, b):
         if (
             id1 != id2
-            or abs(x1 - x2) > 0.0004
-            or abs(y1 - y2) > 0.0004
-            or abs(b1 - b2) > 0.0008
+            or abs(x1 - x2) > 0.00008
+            or abs(y1 - y2) > 0.00008
+            or abs(b1 - b2) > 0.00010
         ):
             return True
     return False
