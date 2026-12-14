@@ -119,7 +119,60 @@ function toast(msg) {
   el._t = setTimeout(() => el.classList.add("hidden"), 2800);
 }
 
+function _matchWsRoute(url, method, bodyObj) {
+  const m = (method || "GET").toUpperCase();
+  if (m === "PATCH" && url === "/api/settings") return ["settings.patch", bodyObj || {}];
+  if (m === "POST" && url === "/api/effects/reset-overrides") return ["effects.reset", {}];
+  if (m === "POST" && url === "/api/playback/start") return ["playback.start", bodyObj || {}];
+  if (m === "POST" && url === "/api/playback/stop") return ["playback.stop", {}];
+  if (m === "POST" && url === "/api/playback/pause") return ["playback.pause", bodyObj || {}];
+  if (m === "POST" && url === "/api/playback/seek") return ["playback.seek", bodyObj || {}];
+  let r;
+  if (m === "POST" && (r = url.match(/^\/api\/controllers\/([^/]+)\/power$/))) {
+    return ["controller.power", { controller_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/controllers\/([^/]+)\/brightness$/))) {
+    return ["controller.brightness", { controller_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/controllers\/([^/]+)\/strips\/(\d+)\/zones\/(\d+)$/))) {
+    return ["zone.patch", { controller_id: decodeURIComponent(r[1]), strip_index: +r[2], zone_index: +r[3], ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/controllers\/([^/]+)\/strips\/(\d+)$/))) {
+    return ["strip.patch", { controller_id: decodeURIComponent(r[1]), strip_index: +r[2], ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/hue\/channels\/(\d+)$/))) {
+    return ["hue.patch", { channel_id: +r[1], ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/groups\/([^/]+)\/state$/))) {
+    return ["group.state", { group_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
+  }
+  if (m === "POST" && (r = url.match(/^\/api\/scenes\/([^/]+)\/activate$/))) {
+    return ["scene.activate", { scene_id: decodeURIComponent(r[1]) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/shows\/([^/]+)\/av-offset$/))) {
+    return ["show.av_offset", { show_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
+  }
+  return null;
+}
+
 async function api(url, opts = {}) {
+  // Prefer instant WebSocket RPC for all live control routes when connected!
+  if (window.TetraWS && window.TetraWS.connected && !(opts.body instanceof FormData)) {
+    let parsedBody = null;
+    if (typeof opts.body === "string") {
+      try { parsedBody = JSON.parse(opts.body); } catch {}
+    }
+    const mapped = _matchWsRoute(url, opts.method || "GET", parsedBody);
+    if (mapped) {
+      try {
+        return await window.TetraWS.call(mapped[0], mapped[1]);
+      } catch (err) {
+        if (err && err.message !== "WS_OFFLINE" && err.message !== "WebSocket disconnected") {
+          throw err;
+        }
+      }
+    }
+  }
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data.auth_required) {
@@ -152,6 +205,7 @@ window.closeModal = function (id) {
 
 function scheduleSettingsPatch(patch) {
   clearTimeout(settingsTimer);
+  const delay = window.TetraWS && window.TetraWS.connected ? 32 : 85;
   settingsTimer = setTimeout(async () => {
     try {
       appConfig = await api("/api/settings", {
@@ -162,22 +216,30 @@ function scheduleSettingsPatch(patch) {
     } catch (e) {
       toast("Save failed: " + e.message);
     }
-  }, 100);
+  }, delay);
 }
 
 // ---------------- Navigation Tabs ----------------
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab;
     document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
-    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
-    if (btn.dataset.tab === "nodes" || btn.dataset.tab === "home") {
+    document.getElementById("tab-" + tab)?.classList.add("active");
+    document.body.classList.toggle("studio-wide-mode", tab === "sequencer" || tab === "mapper");
+
+    if (tab === "nodes" || tab === "home") {
       loadControllers();
       loadHueStatus();
     }
-    if (btn.dataset.tab === "shows") loadFiles();
-    if (btn.dataset.tab === "settings") loadSecurityStatus();
+    if (tab === "shows") loadFiles();
+    if (tab === "settings") {
+      loadSecurityStatus();
+      loadAiConfig();
+    }
+    if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
+    if (typeof window.onMapperTabChange === "function") window.onMapperTabChange(tab === "mapper");
   });
 });
 
@@ -428,84 +490,100 @@ async function setAllNodesPower(enabled) {
   await Promise.all([loadControllers(), loadHueStatus()]);
 }
 
-// ---------------- Live Status Polling ----------------
-async function pollStatus() {
-  try {
-    const st = await api("/api/status");
-    const badge = document.getElementById("statusBadge");
-    const mpvBadge = document.getElementById("mpvBadge");
-    const backendLabel = st.media_backend === "vlc" ? "VLC" : (st.media_backend || "mpv");
+// ---------------- Live Status Polling (WebSocket Push + HTTP Fallback) ----------------
+function applyStatusPayload(st) {
+  if (!st) return;
+  const badge = document.getElementById("statusBadge");
+  const mpvBadge = document.getElementById("mpvBadge");
+  const backendLabel = st.media_backend === "vlc" ? "VLC" : (st.media_backend || "mpv");
+  if (mpvBadge) {
     mpvBadge.textContent = st.mpv_available
       ? `Media: ready (${backendLabel} · Audio + HDMI)`
       : "Media: not installed";
     mpvBadge.className = "badge " + (st.mpv_available ? "badge-ok" : "badge-warn");
+  }
 
-    const npCard = document.getElementById("nowPlayingCard");
-    const seek = document.getElementById("seekBar");
-    const btnPause = document.getElementById("btnPause");
+  const npCard = document.getElementById("nowPlayingCard");
+  const seek = document.getElementById("seekBar");
+  const btnPause = document.getElementById("btnPause");
 
-    if (st.mode === "show" && st.active_show) {
-      badge.textContent = `Playing · ${st.active_show.name}`;
-      npCard.classList.remove("hidden");
-      activeShowId = st.active_show.id || "";
-      const srvAv = Math.round(Number(st.active_show.av_offset_ms) || 0);
-      document.getElementById("npTitle").textContent = st.active_show.name;
-      const mediaTag = st.active_show.media_file
-        ? `${st.active_show.media_type.toUpperCase()}: ${st.active_show.media_file}`
-        : "Lights only";
-      document.getElementById("npSub").textContent = `${st.active_show.fseq_file} · ${st.fps} Hz · ${mediaTag}`;
-      seek.max = Math.max(1, st.duration_sec);
-      if (!seek.matches(":active")) seek.value = st.position_sec;
-      document.getElementById("timeCur").textContent = fmtTime(st.position_sec);
-      document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
-      btnPause.textContent = st.paused ? "Resume" : "Pause";
-      btnPause.dataset.paused = st.paused ? "1" : "0";
-      const npAvSlider = document.getElementById("npAvSlider");
-      if (npAvSlider && !npAvDragging && !npAvSlider.matches(":active") && !showAvTimers[activeShowId]) {
-        activeShowAvMs = srvAv;
-        npAvSlider.value = Math.max(-1000, Math.min(1000, srvAv));
-        document.getElementById("npAvVal").textContent = fmtSignedMs(srvAv);
-      }
-      const isVideoShow = !!(st.active_show.media_file && st.active_show.media_type === "video");
-      const npTvWrap = document.getElementById("npTvAvWrap");
-      if (npTvWrap) npTvWrap.classList.toggle("hidden", !isVideoShow);
-      const npTvSlider = document.getElementById("npTvAvSlider");
-      if (isVideoShow && npTvSlider && !npTvAvDragging && !npTvSlider.matches(":active") && !settingsTimer) {
-        syncTvAudioDelayUi(st.media_audio_delay_ms ?? 0);
-      }
-    } else if (st.mode === "bridge" && st.bridge) {
-      activeShowId = "";
-      npCard.classList.add("hidden");
-      const src = st.bridge.source_ip || "xLights";
-      if (st.bridge.streaming) {
-        badge.textContent = `Live xLights Bridge · ${src} · ${st.fps} Hz`;
-      } else {
-        const rem = Math.ceil(st.bridge.hold_remaining_sec || 0);
-        badge.textContent = `xLights Bridge · Holding (${rem}s)`;
-      }
-    } else {
-      activeShowId = "";
-      npCard.classList.add("hidden");
-      if (st.active_scene_id !== undefined && st.active_scene_id !== activeSceneId) {
-        activeSceneId = st.active_scene_id || "";
-        renderHomeScenes();
-      }
-      const modeNames = {
-        warm_white_shimmer: "White",
-        shimmer: "Shimmer",
-        chase_strobe: "Chase + Strobe",
-        fast_chase: "Fast Chase",
-        sync_strobe: "Sync Strobe",
-        solid: "Solid",
-        rainbow: "Rainbow",
-        off: "Off",
-      };
-      const ovSuffix = st.custom_effects_count > 0 ? ` · ${st.custom_effects_count} custom` : "";
-      badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix} · ${st.fps} Hz`;
+  if (st.mode === "sequencer") {
+    activeShowId = "";
+    npCard?.classList.add("hidden");
+    badge.textContent = `Sequencer Live · ${st.fps} Hz`;
+  } else if (st.mode === "show" && st.active_show) {
+    badge.textContent = `Playing · ${st.active_show.name}`;
+    npCard.classList.remove("hidden");
+    activeShowId = st.active_show.id || "";
+    const srvAv = Math.round(Number(st.active_show.av_offset_ms) || 0);
+    document.getElementById("npTitle").textContent = st.active_show.name;
+    const mediaTag = st.active_show.media_file
+      ? `${st.active_show.media_type.toUpperCase()}: ${st.active_show.media_file}`
+      : "Lights only";
+    document.getElementById("npSub").textContent = `${st.active_show.fseq_file} · ${st.fps} Hz · ${mediaTag}`;
+    seek.max = Math.max(1, st.duration_sec);
+    if (!seek.matches(":active")) seek.value = st.position_sec;
+    document.getElementById("timeCur").textContent = fmtTime(st.position_sec);
+    document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
+    btnPause.textContent = st.paused ? "Resume" : "Pause";
+    btnPause.dataset.paused = st.paused ? "1" : "0";
+    const npAvSlider = document.getElementById("npAvSlider");
+    if (npAvSlider && !npAvDragging && !npAvSlider.matches(":active") && !showAvTimers[activeShowId]) {
+      activeShowAvMs = srvAv;
+      npAvSlider.value = Math.max(-1000, Math.min(1000, srvAv));
+      document.getElementById("npAvVal").textContent = fmtSignedMs(srvAv);
     }
+    const isVideoShow = !!(st.active_show.media_file && st.active_show.media_type === "video");
+    const npTvWrap = document.getElementById("npTvAvWrap");
+    if (npTvWrap) npTvWrap.classList.toggle("hidden", !isVideoShow);
+    const npTvSlider = document.getElementById("npTvAvSlider");
+    if (isVideoShow && npTvSlider && !npTvAvDragging && !npTvSlider.matches(":active") && !settingsTimer) {
+      syncTvAudioDelayUi(st.media_audio_delay_ms ?? 0);
+    }
+  } else if (st.mode === "bridge" && st.bridge) {
+    activeShowId = "";
+    npCard.classList.add("hidden");
+    const src = st.bridge.source_ip || "xLights";
+    if (st.bridge.streaming) {
+      badge.textContent = `Live xLights Bridge · ${src} · ${st.fps} Hz`;
+    } else {
+      const rem = Math.ceil(st.bridge.hold_remaining_sec || 0);
+      badge.textContent = `xLights Bridge · Holding (${rem}s)`;
+    }
+  } else {
+    activeShowId = "";
+    npCard.classList.add("hidden");
+    if (st.active_scene_id !== undefined && st.active_scene_id !== activeSceneId) {
+      activeSceneId = st.active_scene_id || "";
+      renderHomeScenes();
+    }
+    const modeNames = {
+      warm_white_shimmer: "White",
+      shimmer: "Shimmer",
+      chase_strobe: "Chase + Strobe",
+      fast_chase: "Fast Chase",
+      sync_strobe: "Sync Strobe",
+      solid: "Solid",
+      rainbow: "Rainbow",
+      off: "Off",
+    };
+    const ovSuffix = st.custom_effects_count > 0 ? ` · ${st.custom_effects_count} custom` : "";
+    badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix} · ${st.fps} Hz`;
+  }
 
-    document.getElementById("statsInline").textContent =
-      `${st.frames_sent.toLocaleString()} frames · ${st.packets_sent.toLocaleString()} DDP pkts`;
+  const statsEl = document.getElementById("statsInline");
+  if (statsEl) {
+    statsEl.textContent = `${(st.frames_sent || 0).toLocaleString()} frames · ${(st.packets_sent || 0).toLocaleString()} DDP pkts`;
+  }
+  if (typeof window.onSequencerStatusTick === "function") {
+    window.onSequencerStatusTick(st);
+  }
+}
+
+async function pollStatus() {
+  try {
+    const st = await api("/api/status");
+    applyStatusPayload(st);
   } catch {
     document.getElementById("statusBadge").textContent = "Offline";
   }
@@ -3290,6 +3368,7 @@ document.getElementById("loginForm")?.addEventListener("submit", async (e) => {
 });
 
 document.getElementById("btnLogout")?.addEventListener("click", async () => {
+  window.TetraWS?.disconnect();
   try {
     await fetch("/api/auth/logout", { method: "POST" });
   } catch (_) {}
@@ -3988,6 +4067,108 @@ document.getElementById("btnUsbResetSec")?.addEventListener("click", () => {
   }
 });
 
+// ---------------- AI Shader LLM Provider Config (Settings) ----------------
+async function loadAiConfig() {
+  if (authRole === "guest") return;
+  try {
+    const res = await api("/api/ai/config");
+    const ai = res.ai || {};
+    const provSel = document.getElementById("aiProviderSelect");
+    const modEl = document.getElementById("aiModelInput");
+    const urlEl = document.getElementById("aiBaseUrlInput");
+    const badge = document.getElementById("aiConfigBadge");
+    const keySt = document.getElementById("aiKeyStatus");
+    if (provSel) provSel.value = ai.provider || "builtin";
+    if (modEl) modEl.value = ai.model || "gemini-2.5-flash";
+    if (urlEl) urlEl.value = ai.base_url || "";
+    syncAiProviderFields();
+    if (badge) {
+      const lbl = ai.provider === "gemini" ? (ai.has_api_key ? "GEMINI READY" : "GEMINI (NO KEY)")
+        : ai.provider === "openai_compat" ? "OPENAI / OLLAMA"
+        : "BUILTIN OFFLINE";
+      badge.textContent = lbl;
+      badge.className = "badge " + (ai.has_api_key || ai.provider === "builtin" ? "badge-ok" : "badge-warn");
+    }
+    if (keySt) {
+      keySt.textContent = ai.has_api_key
+        ? (ai.using_env_key ? "· using environment variable" : "· saved in 0600 secrets")
+        : "· none set";
+    }
+  } catch (_) {}
+}
+
+document.getElementById("btnSaveAiConfig")?.addEventListener("click", async () => {
+  try {
+    const provider = document.getElementById("aiProviderSelect")?.value || "builtin";
+    const model = document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash";
+    const base_url = document.getElementById("aiBaseUrlInput")?.value.trim() || "";
+    const api_key = document.getElementById("aiApiKeyInput")?.value.trim() || "";
+    await api("/api/ai/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider, model, base_url, api_key: api_key || undefined }),
+    });
+    const keyIn = document.getElementById("aiApiKeyInput");
+    if (keyIn) keyIn.value = "";
+    await loadAiConfig();
+    toast("AI Shader LLM provider saved");
+  } catch (e) {
+    toast("Save AI config failed: " + e.message);
+  }
+});
+
+document.getElementById("btnClearAiKey")?.addEventListener("click", async () => {
+  try {
+    await api("/api/ai/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_api_key: true }),
+    });
+    await loadAiConfig();
+    toast("Cleared stored AI API key");
+  } catch (e) {
+    toast("Clear failed: " + e.message);
+  }
+});
+
+function syncAiProviderFields() {
+  const prov = document.getElementById("aiProviderSelect")?.value || "builtin";
+  document.getElementById("aiBaseUrlWrap")?.classList.toggle("hidden", prov !== "openai_compat");
+  const modEl = document.getElementById("aiModelInput");
+  if (modEl) {
+    modEl.placeholder = prov === "gemini" ? "gemini-2.5-flash" : prov === "openai_compat" ? "gpt-4o-mini or qwen2.5-coder" : "builtin";
+  }
+}
+document.getElementById("aiProviderSelect")?.addEventListener("change", syncAiProviderFields);
+
+// ---------------- WebSocket Real-Time State Sync Wiring ----------------
+let _wsSyncTimer = null;
+function initWebSocketBridge() {
+  if (!window.TetraWS) return;
+  const pill = document.getElementById("wsStatusPill");
+  const txt = document.getElementById("wsStatusText");
+  window.TetraWS.on("connection", ({ connected, rttMs }) => {
+    if (pill) pill.classList.toggle("live", !!connected);
+    if (txt) txt.textContent = connected ? (rttMs ? `WS · ${rttMs}ms` : "WS LIVE") : "HTTP";
+  });
+  window.TetraWS.on("status", (st) => {
+    if (!authRequiredLocked) applyStatusPayload(st);
+  });
+  window.TetraWS.on("state_changed", ({ scope } = {}) => {
+    if (authRequiredLocked) return;
+    clearTimeout(_wsSyncTimer);
+    _wsSyncTimer = setTimeout(() => {
+      if (scope === "config" || scope === "all") loadConfig();
+      if (scope === "controllers" || scope === "all") loadControllers();
+      if (scope === "hue" || scope === "all") loadHueStatus();
+    }, 120);
+  });
+  window.TetraWS.on("auth_revoked", () => {
+    authRequiredLocked = true;
+    window.location.replace("/");
+  });
+}
+
 // ---------------- Boot ----------------
 function applyAuthRoleUi(role, uiAuthEnabled) {
   authRole = role || "admin";
@@ -4003,17 +4184,20 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
 }
 
 async function bootAuthenticatedData() {
+  window.TetraWS?.connect();
   await loadConfig();
   await loadControllers();
   await loadHueStatus();
   if (authRole !== "guest") {
     await loadFiles();
     await loadSecurityStatus();
+    await loadAiConfig();
   }
   await pollStatus();
 }
 
 (async function init() {
+  initWebSocketBridge();
   try {
     const authRes = await fetch("/api/auth/status").then((r) => r.json());
     applyAuthRoleUi(authRes.role || "admin", !!authRes.ui_auth_enabled);
@@ -4026,8 +4210,10 @@ async function bootAuthenticatedData() {
     await bootAuthenticatedData();
   }
   setInterval(() => {
-    if (!authRequiredLocked) pollStatus();
-  }, 1000);
+    if (!authRequiredLocked && !(window.TetraWS && window.TetraWS.connected)) {
+      pollStatus();
+    }
+  }, 1500);
   setInterval(() => {
     if (authRequiredLocked) return;
     if (authRole !== "guest" && document.getElementById("tab-nodes").classList.contains("active")) {

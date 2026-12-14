@@ -1,0 +1,163 @@
+"""Authenticated Real-Time WebSocket Hub for TetraManager (TetraLED).
+
+Provides ultra-low-latency bidirectional RPC for instant UI controls, live multi-client
+state sync, progress streaming (3D mapping & .fseq baking), and binary RGB frame
+streaming to the browser's 3D room visualizer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import struct
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Set
+
+from fastapi import WebSocket
+
+logger = logging.getLogger(__name__)
+
+# Binary preview packet header: magic(4)='TLP1', version(1)=1, flags(1), time_ms(4 uint32), led_count(4 uint32)
+PREVIEW_MAGIC = b"TLP1"
+PREVIEW_HDR_FMT = "<4sBBII"
+
+
+@dataclass(eq=False)
+class WsClient:
+    ws: WebSocket
+    role: str = "admin"  # "admin" | "guest"
+    subscribed_preview: bool = False
+    connected_at: float = field(default_factory=time.monotonic)
+    _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def send_json_safe(self, data: Dict[str, Any]) -> bool:
+        try:
+            txt = json.dumps(data, separators=(",", ":"))
+            async with self._send_lock:
+                await asyncio.wait_for(self.ws.send_text(txt), timeout=1.5)
+            return True
+        except Exception:
+            return False
+
+    async def send_bytes_safe(self, payload: bytes) -> bool:
+        try:
+            async with self._send_lock:
+                await asyncio.wait_for(self.ws.send_bytes(payload), timeout=0.6)
+            return True
+        except Exception:
+            return False
+
+
+class WebSocketHub:
+    """Manages active WebSocket sessions with Admin/Guest RBAC & thread-safe push."""
+
+    def __init__(self) -> None:
+        self._clients: Set[WsClient] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._last_preview_push: float = 0.0
+        self._preview_min_interval: float = 1.0 / 60.0  # Smooth 60 FPS 3D viewport streaming
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    def has_preview_subscribers(self) -> bool:
+        return any(c.subscribed_preview for c in self._clients)
+
+    async def register(self, ws: WebSocket, role: str) -> WsClient:
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+        client = WsClient(ws=ws, role=role)
+        self._clients.add(client)
+        return client
+
+    def unregister(self, client: WsClient) -> None:
+        self._clients.discard(client)
+
+    async def disconnect_guests(self, code: int = 4401, reason: str = "Guest Mode disabled") -> None:
+        guests = [c for c in list(self._clients) if c.role == "guest"]
+        for c in guests:
+            self._clients.discard(c)
+            try:
+                await c.ws.close(code=code, reason=reason)
+            except Exception:
+                pass
+
+    async def broadcast_event(
+        self,
+        event: str,
+        admin_data: Any,
+        guest_data: Any = None,
+        admin_only: bool = False,
+        exclude: Optional[WsClient] = None,
+    ) -> None:
+        if not self._clients:
+            return
+        dead: list[WsClient] = []
+        for c in list(self._clients):
+            if c is exclude:
+                continue
+            if c.role == "guest":
+                if admin_only:
+                    continue
+                payload = guest_data if guest_data is not None else admin_data
+            else:
+                payload = admin_data
+            ok = await c.send_json_safe({"event": event, "data": payload})
+            if not ok:
+                dead.append(c)
+        for c in dead:
+            self._clients.discard(c)
+
+    async def broadcast_preview_rgb(self, time_ms: int, rgb_bytes: bytes, flags: int = 0) -> None:
+        subs = [c for c in list(self._clients) if c.subscribed_preview and c.role == "admin"]
+        if not subs:
+            return
+        led_count = len(rgb_bytes) // 3
+        pkt = struct.pack(PREVIEW_HDR_FMT, PREVIEW_MAGIC, 1, flags, max(0, int(time_ms)) & 0xFFFFFFFF, led_count) + rgb_bytes
+        dead: list[WsClient] = []
+        for c in subs:
+            ok = await c.send_bytes_safe(pkt)
+            if not ok:
+                dead.append(c)
+        for c in dead:
+            self._clients.discard(c)
+
+    def push_preview_from_thread(self, time_ms: int, rgb_bytes: bytes, flags: int = 0, force: bool = False) -> None:
+        """Non-blocking bridge called by ShowEngine's high-frequency render thread."""
+        if not self._loop or not self._clients:
+            return
+        if not self.has_preview_subscribers():
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_preview_push) < self._preview_min_interval:
+            return
+        self._last_preview_push = now
+        try:
+            self._loop.call_soon_threadsafe(
+                asyncio.ensure_future,
+                self.broadcast_preview_rgb(time_ms, rgb_bytes, flags),
+            )
+        except Exception:
+            pass
+
+    def push_event_from_thread(
+        self,
+        event: str,
+        admin_data: Any,
+        guest_data: Any = None,
+        admin_only: bool = False,
+    ) -> None:
+        if not self._loop or not self._clients:
+            return
+        try:
+            self._loop.call_soon_threadsafe(
+                asyncio.ensure_future,
+                self.broadcast_event(event, admin_data, guest_data, admin_only=admin_only),
+            )
+        except Exception:
+            pass

@@ -17,7 +17,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .controller_mgr import ControllerManager
 from .ddp_bridge import DdpBridgeReceiver
@@ -49,6 +49,7 @@ from .models import (
     StripConfig,
 )
 from .security import SecurityManager, VALID_SEC_MODES
+from .sequencer_engine import SequencerManager
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
 logger = logging.getLogger(__name__)
@@ -210,8 +211,112 @@ class ShowEngine:
         self._preview_lock = threading.Lock()
         self._preview_overrides: Dict[str, Dict[str, Any]] = {}
 
+        # Browser xLights-replica Sequencer & 3D Spatial Mapper hooks
+        self.sequencer = SequencerManager(base_dir=base_dir)
+        self._preview_callback: Optional[Callable[[int, bytes, int, bool], None]] = None
+        self._seq_live_output: bool = True
+        self._seq_pos_ms: float = 0.0
+        self._seq_loop: bool = False
+        self._seq_loop_start_ms: int = 0
+        self._seq_loop_end_ms: int = 0
+        self._seq_seek_ms: Optional[float] = None
+        self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
+
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def set_preview_callback(self, cb: Optional[Callable[[int, bytes, int, bool], None]]) -> None:
+        self._preview_callback = cb
+
+    def set_calibration_driver(self, fn: Optional[Callable[[float, AppConfig], Optional[bytes]]]) -> None:
+        """Install/clear a live 3D mapping calibration frame generator on the real-time loop."""
+        with self._state_lock:
+            self._calib_driver = fn
+            if fn is not None and self._mode in ("show", "sequencer"):
+                self._mode = "idle"
+                self._active_show = None
+                self._command_seq += 1
+        if fn is not None:
+            self.media.stop()
+
+    def sequencer_play(
+        self,
+        project_id: Optional[str] = None,
+        start_ms: Optional[float] = None,
+        loop: bool = False,
+        loop_start_ms: int = 0,
+        loop_end_ms: int = 0,
+        live_output: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        proj = self.sequencer.get_active_project()
+        if project_id and (proj is None or proj.id != project_id):
+            proj = self.sequencer.load_project(project_id)
+            self.sequencer.set_active_project(proj)
+        if proj is None:
+            raise ValueError("No active sequence project loaded")
+        with self._state_lock:
+            self._calib_driver = None
+            self._active_show = None
+            self._mode = "sequencer"
+            self._paused = False
+            self._seq_loop = bool(loop)
+            self._seq_loop_start_ms = max(0, int(loop_start_ms or 0))
+            self._seq_loop_end_ms = max(0, int(loop_end_ms or 0))
+            if live_output is not None:
+                self._seq_live_output = bool(live_output)
+            if start_ms is not None:
+                self._seq_pos_ms = max(0.0, min(float(proj.duration_ms), float(start_ms)))
+            self._seq_seek_ms = None
+            self._show_pos_sec = self._seq_pos_ms / 1000.0
+            self._show_duration_sec = proj.duration_ms / 1000.0
+            self._show_fps = float(proj.fps)
+            self._command_seq += 1
+        return {"ok": True, "project_id": proj.id, "pos_ms": self._seq_pos_ms, "live_output": self._seq_live_output}
+
+    def sequencer_stop(self, keep_pos: bool = True) -> None:
+        with self._state_lock:
+            if self._mode == "sequencer":
+                self._mode = "idle"
+                self._paused = False
+                if not keep_pos:
+                    self._seq_pos_ms = 0.0
+                self._command_seq += 1
+        self.media.stop()
+
+    def sequencer_set_live_output(self, enabled: bool) -> bool:
+        with self._state_lock:
+            self._seq_live_output = bool(enabled)
+            return self._seq_live_output
+
+    def sequencer_scrub(
+        self,
+        t_ms: float,
+        live_output: Optional[bool] = None,
+        push_preview: bool = True,
+    ) -> Dict[str, Any]:
+        """Render an exact timestamp immediately for silky scrubbing & live parameter editing."""
+        proj = self.sequencer.get_active_project()
+        if proj is None:
+            return {"ok": False, "error": "No active sequence project"}
+        clamped_ms = max(0.0, min(float(proj.duration_ms), float(t_ms)))
+        with self._state_lock:
+            self._seq_pos_ms = clamped_ms
+            if self._mode == "sequencer":
+                self._seq_seek_ms = clamped_ms
+                self._show_pos_sec = clamped_ms / 1000.0
+            if live_output is not None:
+                self._seq_live_output = bool(live_output)
+            do_live = self._seq_live_output
+            is_playing = self._mode == "sequencer" and not self._paused
+
+        cfg = self.get_config()
+        rgb_u8, fseq_bytes, layout = self.sequencer.render_frame(proj, clamped_ms, cfg)
+        if push_preview and self._preview_callback is not None:
+            self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 1 if is_playing else 0, True)
+        if do_live and not is_playing:
+            target_us = master_clock_us() + min(cfg.lookahead_ms, 80) * 1000
+            self._send_fseq_frame(fseq_bytes, target_us)
+        return {"ok": True, "t_ms": clamped_ms, "total_leds": layout.total_leds}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1345,6 +1450,7 @@ class ShowEngine:
         with self._state_lock:
             self._mode = "idle"
             self._active_show = None
+            self._calib_driver = None
             self._paused = False
             self._show_pos_sec = 0.0
             self._show_duration_sec = 0.0
@@ -1813,6 +1919,14 @@ class ShowEngine:
             "active_scene_id": self._active_scene_id,
             "custom_effects_count": self._count_custom_effects(cfg),
             "active_show": active,
+            "sequencer": {
+                "active": mode == "sequencer",
+                "project_id": (self.sequencer.get_active_project().id if self.sequencer.get_active_project() else ""),
+                "pos_ms": round(self._seq_pos_ms, 1),
+                "live_output": self._seq_live_output,
+                "loop": self._seq_loop,
+            },
+            "calibration_active": self._calib_driver is not None,
             "position_sec": pos,
             "duration_sec": dur,
             "paused": paused,
@@ -1846,11 +1960,157 @@ class ShowEngine:
                 mode = self._mode
                 show = self._active_show.model_copy(deep=True) if self._active_show else None
                 cmd_seq = self._command_seq
+                calib_fn = self._calib_driver
 
-            if mode == "show" and show is not None:
+            if calib_fn is not None:
+                self._run_calibration_step(calib_fn)
+            elif mode == "sequencer":
+                self._run_sequencer_session(cmd_seq)
+            elif mode == "show" and show is not None:
                 self._run_show_session(show, cmd_seq)
             else:
                 self._run_idle_step()
+
+    def _run_calibration_step(self, calib_fn: Callable[[float, AppConfig], Optional[bytes]]) -> None:
+        cfg = self.get_config()
+        t_now = time.monotonic()
+        raw_frame = calib_fn(t_now, cfg)
+        if raw_frame is None:
+            with self._state_lock:
+                if self._calib_driver is calib_fn:
+                    self._calib_driver = None
+            self._stop.wait(timeout=0.02)
+            return
+        target_us = master_clock_us() + 70_000
+        self._send_fseq_frame(raw_frame, target_us)
+        self._stop.wait(timeout=0.025)
+
+    def _run_sequencer_session(self, cmd_seq: int) -> None:
+        """Direct real-time high-FPS playback of the active Sequencer project on the Pi."""
+        proj0 = self.sequencer.get_active_project()
+        if proj0 is None:
+            with self._state_lock:
+                if self._command_seq == cmd_seq:
+                    self._mode = "idle"
+            return
+
+        cfg0 = self.get_config()
+        with self._state_lock:
+            start_ms = float(self._seq_pos_ms)
+
+        media_path = (
+            os.path.join(self.media_dir, os.path.basename(proj0.media_file))
+            if proj0.media_file
+            else None
+        )
+        has_media = bool(media_path and os.path.isfile(media_path) and self.media.available)
+        if has_media and media_path:
+            try:
+                self.media.play(media_path, volume=cfg0.volume, loop=False)
+                if start_ms > 50.0:
+                    self.media.seek(start_ms / 1000.0)
+                with self._state_lock:
+                    self._media_synced = True
+            except Exception as exc:
+                logger.warning("Sequencer media start failed: %s", exc)
+                has_media = False
+
+        base_mono = time.monotonic() - (start_ms / 1000.0)
+        next_frame_mono = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                with self._state_lock:
+                    if self._command_seq != cmd_seq or self._mode != "sequencer" or self._calib_driver is not None:
+                        break
+                    paused = self._paused
+                    live_out = self._seq_live_output
+                    loop_flag = self._seq_loop
+                    loop_s = self._seq_loop_start_ms
+                    loop_e = self._seq_loop_end_ms
+                    pending_seek = self._seq_seek_ms
+                    if pending_seek is not None:
+                        self._seq_seek_ms = None
+
+                proj = self.sequencer.get_active_project()
+                if proj is None:
+                    break
+                fps = max(10, min(120, int(proj.fps)))
+                period_s = 1.0 / fps
+
+                if pending_seek is not None:
+                    base_mono = time.monotonic() - (pending_seek / 1000.0)
+                    if has_media:
+                        self.media.seek(pending_seek / 1000.0)
+                    next_frame_mono = time.monotonic()
+
+                if paused:
+                    self._stop.wait(timeout=0.03)
+                    base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                    next_frame_mono = time.monotonic()
+                    continue
+
+                now_mono = time.monotonic()
+                cur_ms = (now_mono - base_mono) * 1000.0
+
+                if has_media:
+                    m_pos = self.media.get_position()
+                    if m_pos is not None and m_pos >= 0.0:
+                        cfg_now = self.get_config()
+                        av_ms = cfg_now.av_offset_ms + proj.av_offset_ms
+                        target_ms_from_media = m_pos * 1000.0 - av_ms
+                        drift = target_ms_from_media - cur_ms
+                        if abs(drift) > 350.0:
+                            base_mono = now_mono - (max(0.0, target_ms_from_media) / 1000.0)
+                            cur_ms = max(0.0, target_ms_from_media)
+                        elif abs(drift) > 12.0:
+                            base_mono -= (drift * 0.06) / 1000.0
+                            cur_ms = (now_mono - base_mono) * 1000.0
+
+                end_bound = float(loop_e) if (loop_flag and loop_e > loop_s + 200) else float(proj.duration_ms)
+                start_bound = float(loop_s) if (loop_flag and loop_e > loop_s + 200) else 0.0
+
+                if cur_ms >= end_bound:
+                    if loop_flag:
+                        cur_ms = start_bound
+                        base_mono = time.monotonic() - (cur_ms / 1000.0)
+                        if has_media:
+                            self.media.seek(cur_ms / 1000.0)
+                    else:
+                        with self._state_lock:
+                            self._seq_pos_ms = float(proj.duration_ms)
+                            self._show_pos_sec = proj.duration_ms / 1000.0
+                            if self._command_seq == cmd_seq:
+                                self._mode = "idle"
+                        break
+
+                with self._state_lock:
+                    self._seq_pos_ms = cur_ms
+                    self._show_pos_sec = cur_ms / 1000.0
+                    self._show_duration_sec = proj.duration_ms / 1000.0
+                    self._show_fps = float(fps)
+
+                cfg = self.get_config()
+                max_safe_la = max(60, 46_000 // max(1, fps))
+                la_ms = min(cfg.lookahead_ms, max_safe_la)
+                render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
+
+                rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, render_ms, cfg)
+                if self._preview_callback is not None:
+                    self._preview_callback(int(round(cur_ms)), rgb_u8.tobytes(), 1, False)
+                if live_out:
+                    target_us = master_clock_us() + la_ms * 1000
+                    self._send_fseq_frame(fseq_bytes, target_us)
+
+                next_frame_mono += period_s
+                sleep_s = next_frame_mono - time.monotonic()
+                if sleep_s > 0.001:
+                    self._stop.wait(timeout=sleep_s)
+                elif sleep_s < -0.15:
+                    next_frame_mono = time.monotonic()
+        finally:
+            self.media.stop()
+            with self._state_lock:
+                self._media_synced = False
 
     def _run_idle_step(self) -> None:
         # Yield control immediately when live xLights DDP Bridge is active / holding

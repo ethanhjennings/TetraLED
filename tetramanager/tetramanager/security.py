@@ -659,6 +659,11 @@ class SecurityManager:
         self._session_secret: bytes = secrets.token_bytes(32)
         self._api_token: str = secrets.token_urlsafe(32)
         self._ssl_info: Dict[str, Any] = {}
+        # AI Shader LLM provider settings (API key stored ONLY here with 0600 permissions)
+        self._ai_provider: str = "builtin"  # "builtin" | "gemini" | "openai_compat"
+        self._ai_model: str = "gemini-2.5-flash"
+        self._ai_base_url: str = ""
+        self._ai_api_key: str = ""
 
         # Cached per-node derived bundles for zero-allocation 256 FPS DDP/Sync
         self._bundle_cache: Dict[str, NodeKeyBundle] = {}
@@ -696,6 +701,10 @@ class SecurityManager:
             tok = str(raw.get("api_token", "")).strip()
             if tok:
                 self._api_token = tok
+            self._ai_provider = str(raw.get("ai_provider", "builtin")).strip().lower() or "builtin"
+            self._ai_model = str(raw.get("ai_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
+            self._ai_base_url = str(raw.get("ai_base_url", "")).strip()
+            self._ai_api_key = str(raw.get("ai_api_key", "")).strip()
             if self._ui_auth_enabled and not self._ui_password_hash:
                 self._ui_auth_enabled = False
         except Exception as exc:
@@ -715,6 +724,10 @@ class SecurityManager:
             "ui_password_hash": self._ui_password_hash,
             "session_secret_hex": self._session_secret.hex(),
             "api_token": self._api_token,
+            "ai_provider": self._ai_provider,
+            "ai_model": self._ai_model,
+            "ai_base_url": self._ai_base_url,
+            "ai_api_key": self._ai_api_key,
         }
         payload = json.dumps(data, indent=2)
         tmp = self.secrets_path + ".tmp"
@@ -849,6 +862,54 @@ class SecurityManager:
     def get_ssl_info(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._ssl_info)
+
+    # ------------------------------------------------------------------
+    # AI Shader LLM Provider Config (API key stored 0600, never exposed)
+    # ------------------------------------------------------------------
+    def get_ai_config(self, include_secret: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+            env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
+            key = self._ai_api_key
+            if not key:
+                if self._ai_provider == "gemini" and env_gemini:
+                    key = env_gemini
+                elif self._ai_provider == "openai_compat" and env_openai:
+                    key = env_openai
+            out: Dict[str, Any] = {
+                "provider": self._ai_provider,
+                "model": self._ai_model,
+                "base_url": self._ai_base_url,
+                "has_api_key": bool(key),
+                "using_env_key": bool((not self._ai_api_key) and key),
+            }
+            if include_secret:
+                out["api_key"] = key
+            return out
+
+    def set_ai_config(
+        self,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        clear_api_key: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if provider is not None:
+                p = str(provider).strip().lower()
+                if p in ("builtin", "gemini", "openai_compat"):
+                    self._ai_provider = p
+            if model is not None:
+                self._ai_model = str(model).strip() or "gemini-2.5-flash"
+            if base_url is not None:
+                self._ai_base_url = str(base_url).strip()
+            if clear_api_key:
+                self._ai_api_key = ""
+            elif api_key is not None and str(api_key).strip():
+                self._ai_api_key = str(api_key).strip()
+            self._save()
+        return self.get_ai_config(include_secret=False)
 
     def clear_fleet_key(self) -> None:
         with self._lock:

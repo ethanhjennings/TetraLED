@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .ai_shader_gen import build_shader_llm_context, generate_ai_shader, _dry_run_validate_shader, _normalize_sliders
 from .engine import ShowEngine
 from .fseq import inspect_fseq, parse_xlights_networks_xml
 from .hue_streamer import (
@@ -28,8 +31,17 @@ from .models import (
     EffectOverride,
     HueChannelConfig,
     LightGroup,
+    SequenceProject,
     ShowItem,
     StripConfig,
+    TimelineClip,
+)
+from .sequencer_effects import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG
+from .spatial_mapper import (
+    SpatialCalibrationSession,
+    decode_graycode_video,
+    reconstruct_3d_from_views,
+    transform_spatial_map,
 )
 from .security import (
     NodeKeyBundle,
@@ -43,6 +55,7 @@ from .security import (
     probe_usb_node,
     provision_usb_node,
 )
+from .ws_hub import WebSocketHub
 
 logger = logging.getLogger(__name__)
 
@@ -216,15 +229,71 @@ class UsbProvisionRequest(BaseModel):
     baud: int = 115200
 
 
+class AiConfigRequest(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    clear_api_key: bool = False
+
+
+class AiShaderGenerateRequest(BaseModel):
+    project: SequenceProject
+    clip_id: str
+    prompt: str
+
+
+class AiShaderValidateRequest(BaseModel):
+    code: str
+    sliders: List[Dict[str, Any]] = []
+
+
+class BakeSequenceRequest(BaseModel):
+    filename: Optional[str] = None
+    create_show: bool = True
+    show_name: Optional[str] = None
+    progress: str = "in_progress"
+    target_fps: Optional[int] = None
+
+
+class CalibrationStartRequest(BaseModel):
+    mode: str = "graycode"  # "graycode" | "ping"
+    slot_ms: int = 240
+    repeat: bool = True
+    pause_between_ms: int = 2800
+    brightness: int = 235
+    ping_led_idx: int = -1
+    ping_duration_sec: float = 6.0
+
+
+class SpatialTransformRequest(BaseModel):
+    rot_x_deg: float = 0.0
+    rot_y_deg: float = 0.0
+    rot_z_deg: float = 0.0
+    flip_x: bool = False
+    flip_y: bool = False
+    flip_z: bool = False
+    recenter: bool = False
+
+
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     engine = ShowEngine(base_dir=base_dir, http_port=http_port)
+    ws_hub = WebSocketHub()
+    engine.set_preview_callback(ws_hub.push_preview_from_thread)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        ws_hub.bind_loop(asyncio.get_running_loop())
         engine.start()
+        status_task = asyncio.create_task(_ws_status_publisher())
         try:
             yield
         finally:
+            status_task.cancel()
+            try:
+                await status_task
+            except asyncio.CancelledError:
+                pass
             engine.stop()
 
     app = FastAPI(
@@ -235,6 +304,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         openapi_url=None,
     )
     app.state.engine = engine
+    app.state.ws_hub = ws_hub
 
     # Minimal, self-contained Login Page served at GET / when UI Lock is enabled & unauthenticated.
     # Contains ZERO dashboard markup, ZERO API schema, ZERO JS/CSS bundle access!
@@ -669,6 +739,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 engine.security.set_ui_auth_enabled(req.enabled)
             if req.guest_mode_enabled is not None:
                 engine.security.set_guest_mode_enabled(req.guest_mode_enabled)
+                if not req.guest_mode_enabled:
+                    await ws_hub.disconnect_guests()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if engine.security.is_ui_auth_enabled():
@@ -1790,5 +1862,690 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 raise HTTPException(status_code=403, detail="Cannot seek a private show in Guest Mode")
         engine.seek_show(req.seconds)
         return {"ok": True}
+
+    @app.get("/api/ai/config")
+    async def get_ai_config():
+        return {"ok": True, "ai": engine.security.get_ai_config(include_secret=False)}
+
+    @app.post("/api/ai/config")
+    async def save_ai_config(req: AiConfigRequest):
+        saved = engine.security.set_ai_config(
+            provider=req.provider,
+            model=req.model,
+            base_url=req.base_url,
+            api_key=req.api_key,
+            clear_api_key=req.clear_api_key,
+        )
+        return {"ok": True, "ai": saved}
+
+    # ------------------------------------------------------------------
+    # Browser xLights-Replica Sequencer & AI Shader API (Admin-Only)
+    # ------------------------------------------------------------------
+    def _serialize_room_layout() -> Dict[str, Any]:
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        return {
+            "total_leds": layout.total_leds,
+            "fseq_channel_count": layout.fseq_channel_count,
+            "has_calibrated_3d": layout.has_calibrated_3d,
+            "xyz": [round(float(v), 4) for v in layout.xyz.reshape(-1)] if layout.total_leds > 0 else [],
+            "led_meta": layout.led_meta,
+            "models": engine.sequencer.describe_room_models(cfg),
+        }
+
+    @app.get("/api/sequencer/catalog")
+    async def get_sequencer_catalog():
+        return {
+            "effects": EFFECT_CATALOG,
+            "palettes": DEFAULT_PALETTE_PRESETS,
+            "layout": _serialize_room_layout(),
+            "ai": engine.security.get_ai_config(include_secret=False),
+        }
+
+    @app.get("/api/sequencer/projects")
+    async def list_sequencer_projects():
+        return {"projects": engine.sequencer.list_projects()}
+
+    @app.get("/api/sequencer/projects/{project_id}")
+    async def get_sequencer_project(project_id: str):
+        try:
+            proj = engine.sequencer.load_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        analysis = await asyncio.to_thread(engine.sequencer.set_active_project, proj)
+        return {
+            "project": proj.model_dump(),
+            "analysis": _trim_analysis_for_ui(analysis),
+            "layout": _serialize_room_layout(),
+        }
+
+    def _trim_analysis_for_ui(ana: Dict[str, Any]) -> Dict[str, Any]:
+        if not ana:
+            return {"has_audio": False, "waveform": [], "beats_ms": [], "downbeats_ms": [], "onsets_ms": [], "bpm": 120.0}
+        return {
+            "has_audio": bool(ana.get("has_audio")),
+            "media_file": ana.get("media_file", ""),
+            "duration_ms": ana.get("duration_ms", 0),
+            "bpm": ana.get("bpm", 120.0),
+            "beat_offset_ms": ana.get("beat_offset_ms", 0),
+            "waveform": ana.get("waveform") or [],
+            "beats_ms": ana.get("beats_ms") or [],
+            "downbeats_ms": ana.get("downbeats_ms") or [],
+            "onsets_ms": (ana.get("onsets_ms") or [])[:800],
+        }
+
+    @app.post("/api/sequencer/projects")
+    async def save_sequencer_project(proj: SequenceProject):
+        cfg = engine.get_config()
+        saved = engine.sequencer.save_project(proj, cfg=cfg)
+        active = engine.sequencer.get_active_project()
+        if active is None or active.id == saved.id:
+            await asyncio.to_thread(engine.sequencer.set_active_project, saved)
+        return {"ok": True, "project": saved.model_dump()}
+
+    @app.delete("/api/sequencer/projects/{project_id}")
+    async def delete_sequencer_project(project_id: str):
+        if not engine.sequencer.delete_project(project_id):
+            raise HTTPException(status_code=404, detail="Project not found")
+        return {"ok": True}
+
+    @app.post("/api/sequencer/projects/{project_id}/analyze-media")
+    async def analyze_sequencer_media(project_id: str, payload: Dict[str, Any]):
+        media_file = str(payload.get("media_file") or "").strip()
+        if not media_file:
+            return {"ok": True, "analysis": _trim_analysis_for_ui({})}
+        _existing_filename(media_file, engine.media_dir)
+        ana = await asyncio.to_thread(engine.sequencer.analyze_project_media, media_file)
+        return {"ok": True, "analysis": _trim_analysis_for_ui(ana)}
+
+    @app.post("/api/sequencer/projects/{project_id}/stems")
+    async def upload_sequencer_stems(project_id: str, file: UploadFile = File(...)):
+        try:
+            proj = engine.sequencer.load_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        raw = await file.read()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON stem cues file: {exc}")
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail="Stem cues JSON must be an object mapping stem names to event lists")
+        proj.stem_cues = parsed
+        saved = engine.sequencer.save_project(proj)
+        return {"ok": True, "stems": list(parsed.keys()), "project": saved.model_dump()}
+
+    @app.post("/api/sequencer/ai-shader/generate")
+    async def api_generate_ai_shader(req: AiShaderGenerateRequest):
+        clip = next((c for c in req.project.clips if c.id == req.clip_id), None)
+        if clip is None:
+            raise HTTPException(status_code=404, detail=f"Clip '{req.clip_id}' not found in project")
+        cfg = engine.get_config()
+        models = engine.sequencer.describe_room_models(cfg)
+        layout = engine.sequencer.get_room_layout(cfg)
+        ana = (
+            await asyncio.to_thread(engine.sequencer.analyze_project_media, req.project.media_file)
+            if req.project.media_file
+            else engine.sequencer.get_active_analysis()
+        )
+        ctx = build_shader_llm_context(
+            project=req.project,
+            clip=clip,
+            room_models=models,
+            audio_analysis=ana,
+            has_3d_map=layout.has_calibrated_3d,
+        )
+        ai_cfg = engine.security.get_ai_config(include_secret=True)
+        res = await generate_ai_shader(req.prompt, ctx, ai_cfg)
+        return res
+
+    @app.post("/api/sequencer/ai-shader/validate")
+    async def api_validate_ai_shader(req: AiShaderValidateRequest):
+        try:
+            sliders = _normalize_sliders(req.sliders)
+            _dry_run_validate_shader(req.code, sliders)
+            return {"ok": True, "sliders": [s.model_dump() for s in sliders]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @app.post("/api/sequencer/projects/{project_id}/bake")
+    async def bake_sequencer_project(project_id: str, req: BakeSequenceRequest):
+        try:
+            proj = engine.sequencer.load_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        cfg = engine.get_config()
+
+        def _prog(done: int, total: int) -> None:
+            ws_hub.push_event_from_thread(
+                "bake_progress",
+                {"project_id": project_id, "done": done, "total": total, "pct": round(done * 100.0 / max(1, total), 1)},
+                admin_only=True,
+            )
+
+        info = await asyncio.to_thread(
+            engine.sequencer.bake_project_to_fseq, proj, cfg, req.filename, _prog, req.target_fps
+        )
+        show_out = None
+        if req.create_show:
+            show_id = proj.linked_show_id or f"show_{proj.id}"
+            existing_show = next((s for s in cfg.shows if s.id == show_id), None)
+            show_obj = ShowItem(
+                id=show_id,
+                name=(req.show_name or proj.name or "Baked Sequence").strip(),
+                fseq_file=str(info["filename"]),
+                media_file=proj.media_file,
+                media_type=proj.media_type,
+                av_offset_ms=proj.av_offset_ms,
+                progress=(existing_show.progress if existing_show else req.progress),  # type: ignore[arg-type]
+                notes=proj.notes,
+                private=(existing_show.private if existing_show else False),
+            )
+            saved_show = engine.upsert_show(show_obj)
+            proj.linked_show_id = saved_show.id
+            engine.sequencer.save_project(proj)
+            show_out = saved_show.model_dump()
+            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+        return {"ok": True, "file": info, "show": show_out}
+
+    # ------------------------------------------------------------------
+    # Phone-Video 3D LED Photogrammetry & Spatial Mapping (Admin-Only)
+    # ------------------------------------------------------------------
+    active_calib: Dict[str, Optional[SpatialCalibrationSession]] = {"session": None}
+
+    @app.get("/api/spatial/map")
+    async def get_spatial_map():
+        smap = engine.sequencer.get_spatial_map()
+        sess = active_calib["session"]
+        return {
+            "spatial_map": smap.model_dump(),
+            "layout": _serialize_room_layout(),
+            "calibration": sess.get_status() if sess and not sess.stopped else {"active": False},
+        }
+
+    @app.post("/api/spatial/calibration/start")
+    async def start_spatial_calibration(req: CalibrationStartRequest):
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        if layout.total_leds <= 0:
+            raise HTTPException(status_code=400, detail="No active LED strips or Hue bulbs configured to map")
+        sess = SpatialCalibrationSession(
+            layout=layout,
+            mode=req.mode,
+            slot_ms=req.slot_ms,
+            repeat=req.repeat,
+            pause_between_ms=req.pause_between_ms,
+            brightness=req.brightness,
+            ping_led_idx=req.ping_led_idx,
+            ping_duration_sec=req.ping_duration_sec,
+        )
+        active_calib["session"] = sess
+        engine.set_calibration_driver(sess.render)
+        return {"ok": True, "calibration": sess.get_status()}
+
+    @app.post("/api/spatial/calibration/stop")
+    async def stop_spatial_calibration():
+        sess = active_calib["session"]
+        if sess is not None:
+            sess.stop()
+        active_calib["session"] = None
+        engine.set_calibration_driver(None)
+        return {"ok": True}
+
+    @app.post("/api/spatial/reconstruct-videos")
+    async def reconstruct_spatial_from_videos(
+        files: List[UploadFile] = File(...),
+        slot_ms: int = Query(default=240, ge=100, le=800),
+        fov_deg: float = Query(default=68.0, ge=30.0, le=120.0),
+    ):
+        """Accept 1 continuous walk-around video OR 2-6 multi-angle phone videos -> 3D LED Map."""
+        if not files:
+            raise HTTPException(status_code=400, detail="Upload at least 1 calibration video from your phone")
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        if layout.total_leds <= 0:
+            raise HTTPException(status_code=400, detail="No active LEDs configured")
+
+        # Stop any active calibration strobe before heavy video decoding
+        if active_calib["session"] is not None:
+            active_calib["session"].stop()
+            active_calib["session"] = None
+        engine.set_calibration_driver(None)
+
+        tmp_dir = os.path.join(engine.base_dir, "data", "tmp_mapper")
+        os.makedirs(tmp_dir, exist_ok=True)
+        saved_paths: List[Tuple[str, str]] = []
+        try:
+            for idx, up in enumerate(files[:8]):
+                safe = _safe_filename(up.filename or f"angle_{idx + 1}.mp4")
+                dest = os.path.join(tmp_dir, f"{uuid.uuid4().hex[:8]}_{safe}")
+                with open(dest, "wb") as out:
+                    while chunk := await up.read(1024 * 1024):
+                        out.write(chunk)
+                saved_paths.append((dest, safe))
+
+            def _run_pipeline():
+                all_views = []
+                n_files = len(saved_paths)
+                for fi, (fpath, fname) in enumerate(saved_paths):
+                    def _prog(msg: str, frac: float) -> None:
+                        pct = round(((fi + frac) / max(1, n_files)) * 82.0, 1)
+                        ws_hub.push_event_from_thread(
+                            "mapper_progress", {"stage": msg, "pct": pct}, admin_only=True
+                        )
+                    views = decode_graycode_video(
+                        video_path=fpath,
+                        total_leds=layout.total_leds,
+                        slot_ms=slot_ms,
+                        fov_deg=fov_deg,
+                        base_name=f"Video {fi + 1} ({fname})",
+                        progress_cb=_prog,
+                    )
+                    all_views.extend(views)
+                if not all_views:
+                    raise ValueError(
+                        "No calibration sync beacons detected in the uploaded video(s). "
+                        "Make sure you record the full white double-flash + Gray-code pattern while holding the phone steady for ~8 seconds per angle."
+                    )
+                ws_hub.push_event_from_thread(
+                    "mapper_progress",
+                    {"stage": f"Triangulating 3D LED coordinates across {len(all_views)} camera view(s)...", "pct": 90.0},
+                    admin_only=True,
+                )
+                smap = reconstruct_3d_from_views(all_views, layout)
+                saved_map = engine.sequencer.save_spatial_map(smap)
+                ws_hub.push_event_from_thread(
+                    "mapper_progress",
+                    {"stage": f"Done! Mapped {saved_map.mapped_leds}/{saved_map.total_leds} LEDs ({saved_map.source})", "pct": 100.0},
+                    admin_only=True,
+                )
+                return saved_map, [
+                    {"name": v.name, "detected": len(v.points_2d), "res": f"{v.width}x{v.height}"}
+                    for v in all_views
+                ]
+
+            saved_map, view_stats = await asyncio.to_thread(_run_pipeline)
+            await ws_hub.broadcast_event("state_changed", {"scope": "spatial"}, admin_only=True)
+            return {
+                "ok": True,
+                "spatial_map": saved_map.model_dump(),
+                "views": view_stats,
+                "layout": _serialize_room_layout(),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            logger.exception("3D video reconstruction failed")
+            raise HTTPException(status_code=500, detail=f"3D reconstruction failed: {exc}")
+        finally:
+            for fpath, _ in saved_paths:
+                try:
+                    if os.path.exists(fpath):
+                        os.remove(fpath)
+                except OSError:
+                    pass
+
+    @app.post("/api/spatial/transform")
+    async def api_transform_spatial_map(req: SpatialTransformRequest):
+        cur = engine.sequencer.get_spatial_map()
+        if not cur.points:
+            raise HTTPException(status_code=400, detail="No spatial map saved yet")
+        updated = transform_spatial_map(
+            cur,
+            rot_x_deg=req.rot_x_deg,
+            rot_y_deg=req.rot_y_deg,
+            rot_z_deg=req.rot_z_deg,
+            flip_x=req.flip_x,
+            flip_y=req.flip_y,
+            flip_z=req.flip_z,
+            recenter=req.recenter,
+        )
+        saved = engine.sequencer.save_spatial_map(updated)
+        return {"ok": True, "spatial_map": saved.model_dump(), "layout": _serialize_room_layout()}
+
+    @app.delete("/api/spatial/map")
+    async def reset_spatial_map():
+        from .models import SpatialMapConfig
+        saved = engine.sequencer.save_spatial_map(SpatialMapConfig())
+        return {"ok": True, "spatial_map": saved.model_dump(), "layout": _serialize_room_layout()}
+
+    # ------------------------------------------------------------------
+    # Real-Time Authenticated WebSocket Control & Telemetry Hub (/ws)
+    # ------------------------------------------------------------------
+    def _build_guest_status(st: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(st)
+        cfg = engine.get_config()
+        out.pop("security", None)
+        out["custom_effects_count"] = engine._count_custom_effects(cfg, exclude_private=True)
+        active_sid = out.get("active_scene_id") or ""
+        if active_sid:
+            sc = next((s for s in cfg.scenes if s.id == active_sid), None)
+            if sc is None or sc.private:
+                out["active_scene_id"] = ""
+        active_show = out.get("active_show")
+        if isinstance(active_show, dict) and active_show.get("private"):
+            out["active_show"] = None
+            out["mode"] = "idle"
+            out["position_sec"] = 0.0
+            out["duration_sec"] = 0.0
+            out["paused"] = False
+        return out
+
+    async def _ws_status_publisher() -> None:
+        while True:
+            try:
+                await asyncio.sleep(1.0)
+                if ws_hub.client_count() > 0:
+                    st = engine.get_status()
+                    st["ws_clients"] = ws_hub.client_count()
+                    gst = _build_guest_status(st)
+                    await ws_hub.broadcast_event("status", st, guest_data=gst)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("WS status publisher tick error: %s", exc)
+
+    def _get_ws_role(ws: WebSocket) -> Optional[str]:
+        if not engine.security.is_ui_auth_enabled():
+            return "admin"
+        auth_hdr = ws.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            if engine.security.verify_bearer_token(auth_hdr[7:].strip()):
+                return "admin"
+        cookie = ws.cookies.get(SESSION_COOKIE_NAME, "")
+        if cookie:
+            return engine.security.verify_session_role(cookie)
+        return None
+
+    async def _handle_ws_rpc(role: str, msg_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        is_guest = role == "guest"
+
+        if msg_type == "ping":
+            return {"pong": True, "ts": time.time()}
+
+        if msg_type == "status.get":
+            st = engine.get_status()
+            return _build_guest_status(st) if is_guest else st
+
+        if msg_type == "settings.patch":
+            patch = dict(payload or {})
+            if is_guest:
+                forbidden = [k for k in patch.keys() if k not in GUEST_ALLOWED_SETTINGS_KEYS]
+                if forbidden:
+                    raise PermissionError(f"Guest Mode cannot change system settings ({', '.join(forbidden)})")
+                if isinstance(patch.get("warm_white"), dict) and "fps" in patch["warm_white"]:
+                    ww_clean = dict(patch["warm_white"])
+                    ww_clean.pop("fps", None)
+                    patch["warm_white"] = ww_clean
+            updated = engine.update_settings(patch)
+            if "node_frame_interp" in patch:
+                targets = [c for c in updated.controllers if c.ip]
+                if targets:
+                    await asyncio.gather(
+                        *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
+                        return_exceptions=True,
+                    )
+            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+            return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
+
+        if msg_type == "controller.power":
+            cid = str(payload.get("controller_id", ""))
+            enabled = bool(payload.get("enabled", True))
+            ctrl = engine.set_controller_enabled(cid, enabled, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
+
+        if msg_type == "controller.brightness":
+            cid = str(payload.get("controller_id", ""))
+            bri = int(payload.get("brightness", 255))
+            ctrl = engine.set_controller_brightness(cid, bri, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
+
+        if msg_type == "strip.patch":
+            cid = str(payload.get("controller_id", ""))
+            si = int(payload.get("strip_index", 0))
+            req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index")})
+            if is_guest and (req.name is not None or req.private is not None):
+                raise PermissionError("Guest Mode cannot rename lights or change privacy")
+            ctrl = engine.update_strip_state(
+                controller_id=cid,
+                strip_index=si,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                private=req.private,
+                guest_mode=is_guest,
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
+
+        if msg_type == "zone.patch":
+            cid = str(payload.get("controller_id", ""))
+            si = int(payload.get("strip_index", 0))
+            zi = int(payload.get("zone_index", 0))
+            req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index", "zone_index")})
+            if is_guest:
+                if req.name is not None or req.private is not None:
+                    raise PermissionError("Guest Mode cannot rename lights or change privacy")
+                cfg = engine.get_config()
+                c = next((x for x in cfg.controllers if x.id == cid), None)
+                if c is not None:
+                    if c.private:
+                        raise PermissionError("This light is private")
+                    if 0 <= si < len(c.strips):
+                        st_obj = c.strips[si]
+                        if st_obj.private or (0 <= zi < len(st_obj.zones) and st_obj.zones[zi].private):
+                            raise PermissionError("This light is private")
+            ctrl = engine.update_zone_state(
+                controller_id=cid,
+                strip_index=si,
+                zone_index=zi,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                private=req.private,
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
+
+        if msg_type == "hue.patch":
+            ch_id = int(payload.get("channel_id", 0))
+            req = StripStatePatch(**{k: v for k, v in payload.items() if k != "channel_id"})
+            if is_guest:
+                if req.name is not None or req.private is not None:
+                    raise PermissionError("Guest Mode cannot rename Hue lights or change privacy")
+                h_cur = engine.get_hue_config_snapshot()
+                ch_cur = next((c for c in h_cur.channels if c.channel_id == ch_id), None)
+                if ch_cur is not None and ch_cur.private:
+                    raise PermissionError("This light is private")
+            saved = engine.update_hue_channel(
+                channel_id=ch_id,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                private=req.private,
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
+            ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
+            return {"ok": True, "channels": ch_list}
+
+        if msg_type == "group.state":
+            gid = str(payload.get("group_id", ""))
+            req = GroupStatePatch(**{k: v for k, v in payload.items() if k != "group_id"})
+            saved = engine.update_group_state(
+                group_id=gid,
+                power=req.power,
+                brightness=req.brightness,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                apply_to_members=req.apply_to_members,
+                guest_mode=is_guest,
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            if is_guest:
+                priv_ids = engine.get_private_member_ids(engine.get_config())
+                return {"ok": True, "group": _filter_group_for_guest(saved, priv_ids)}
+            return {"ok": True, "group": saved.model_dump()}
+
+        if msg_type == "scene.activate":
+            sid = str(payload.get("scene_id", ""))
+            cfg = engine.activate_scene(sid, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            return {"ok": True, "config": _redact_config_for_guest(cfg) if is_guest else cfg.model_dump()}
+
+        if msg_type == "effects.reset":
+            saved = engine.reset_all_effect_overrides(guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            return {"ok": True, "config": _redact_config_for_guest(saved) if is_guest else saved.model_dump()}
+
+        if msg_type == "playback.start":
+            show_id = str(payload.get("show_id", ""))
+            loop_flag = bool(payload.get("loop", False))
+            if is_guest:
+                cfg = engine.get_config()
+                target = next((s for s in cfg.shows if s.id == show_id), None)
+                if target is not None and target.private:
+                    raise PermissionError("This show is private")
+                cur = engine.get_status().get("active_show")
+                if isinstance(cur, dict) and cur.get("private"):
+                    raise PermissionError("Cannot interrupt a private show in Guest Mode")
+            show = engine.start_show(show_id, loop=loop_flag)
+            await ws_hub.broadcast_event("state_changed", {"scope": "status"})
+            return {"ok": True, "show": show.model_dump()}
+
+        if msg_type == "playback.stop":
+            if is_guest:
+                cur = engine.get_status().get("active_show")
+                if isinstance(cur, dict) and cur.get("private"):
+                    raise PermissionError("Cannot stop a private show in Guest Mode")
+            engine.stop_show()
+            await ws_hub.broadcast_event("state_changed", {"scope": "status"})
+            return {"ok": True}
+
+        if msg_type == "playback.pause":
+            if is_guest:
+                cur = engine.get_status().get("active_show")
+                if isinstance(cur, dict) and cur.get("private"):
+                    raise PermissionError("Cannot pause a private show in Guest Mode")
+            engine.set_paused(bool(payload.get("paused", True)))
+            await ws_hub.broadcast_event("state_changed", {"scope": "status"})
+            return {"ok": True}
+
+        if msg_type == "playback.seek":
+            if is_guest:
+                cur = engine.get_status().get("active_show")
+                if isinstance(cur, dict) and cur.get("private"):
+                    raise PermissionError("Cannot seek a private show in Guest Mode")
+            engine.seek_show(float(payload.get("seconds", 0.0)))
+            return {"ok": True}
+
+        if msg_type == "show.av_offset":
+            if is_guest:
+                raise PermissionError("Guest Mode cannot modify show settings")
+            show_id = str(payload.get("show_id", ""))
+            ms = int(payload.get("av_offset_ms", 0))
+            saved = engine.set_show_av_offset(show_id, ms)
+            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+            return {"ok": True, "show": saved.model_dump()}
+
+        # --- Sequencer Real-Time WebSocket Commands (Admin-Only) ---
+        if msg_type.startswith("seq."):
+            if is_guest:
+                raise PermissionError("Sequencer requires Admin access")
+            if msg_type == "seq.scrub":
+                t_ms = float(payload.get("t_ms", 0.0))
+                live_out = payload.get("live_output")
+                return await asyncio.to_thread(engine.sequencer_scrub, t_ms, live_out, True)
+            if msg_type == "seq.play":
+                return engine.sequencer_play(
+                    project_id=payload.get("project_id"),
+                    start_ms=payload.get("start_ms"),
+                    loop=bool(payload.get("loop", False)),
+                    loop_start_ms=int(payload.get("loop_start_ms") or 0),
+                    loop_end_ms=int(payload.get("loop_end_ms") or 0),
+                    live_output=payload.get("live_output"),
+                )
+            if msg_type == "seq.stop":
+                engine.sequencer_stop(keep_pos=bool(payload.get("keep_pos", True)))
+                return {"ok": True}
+            if msg_type == "seq.live_output":
+                val = engine.sequencer_set_live_output(bool(payload.get("enabled", True)))
+                return {"ok": True, "live_output": val}
+            if msg_type == "seq.patch_project":
+                # Hot-update active project in memory (and optionally disk) + immediate frame render
+                raw_proj = payload.get("project")
+                if not isinstance(raw_proj, dict):
+                    raise ValueError("Missing project payload")
+                proj_obj = SequenceProject.model_validate(raw_proj)
+                if bool(payload.get("persist", False)):
+                    engine.sequencer.save_project(proj_obj, cfg=engine.get_config())
+                else:
+                    # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
+                    with engine.sequencer._lock:
+                        engine.sequencer._active_project = proj_obj
+                if "t_ms" in payload:
+                    await asyncio.to_thread(engine.sequencer_scrub, float(payload["t_ms"]), None, True)
+                return {"ok": True}
+
+        raise ValueError(f"Unknown WebSocket RPC method '{msg_type}'")
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        role = _get_ws_role(ws)
+        if role is None:
+            await ws.close(code=4401, reason="Authentication required")
+            return
+        await ws.accept()
+        client = await ws_hub.register(ws, role)
+        try:
+            # Push initial status snapshot immediately on connect
+            st = engine.get_status()
+            st["ws_clients"] = ws_hub.client_count()
+            await client.send_json_safe(
+                {"event": "status", "data": _build_guest_status(st) if role == "guest" else st}
+            )
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                msg_id = msg.get("id")
+                msg_type = str(msg.get("type", "")).strip()
+                payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+                if msg_type == "preview.subscribe":
+                    if role == "admin":
+                        client.subscribed_preview = bool(payload.get("enabled", True))
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_preview}})
+                    continue
+                try:
+                    res = await _handle_ws_rpc(role, msg_type, payload)
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": True, "data": res})
+                except PermissionError as exc:
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": False, "status": 403, "error": str(exc)})
+                except KeyError as exc:
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": False, "status": 404, "error": str(exc)})
+                except (ValueError, IndexError, FileNotFoundError) as exc:
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": False, "status": 400, "error": str(exc)})
+                except Exception as exc:
+                    logger.warning("WS RPC error (%s): %s", msg_type, exc)
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": False, "status": 500, "error": str(exc)})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            ws_hub.unregister(client)
 
     return app

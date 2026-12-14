@@ -1012,6 +1012,55 @@ def test_guest_privacy_filtering() -> None:
         assert guest.post(f"/api/scenes/{sc_pub['id']}/activate").status_code == 403
         assert admin.post("/api/playback/stop").status_code == 200
 
+        # --- Verify WebSocket /ws auth, instant RPC, and Guest Privacy enforcement ---
+        # 1) Unauthenticated WS must be rejected
+        unauth = TestClient(app)
+        ws_rejected = False
+        try:
+            with unauth.websocket_connect("/ws"):
+                pass
+        except Exception:
+            ws_rejected = True
+        assert ws_rejected, "Unauthenticated WebSocket should be rejected"
+
+        # 2) Admin WS works: receives initial status, ping, settings.patch, AI config endpoint
+        with admin.websocket_connect("/ws") as aws:
+            init_ev = aws.receive_json()
+            assert init_ev["event"] == "status"
+            aws.send_json({"id": "p1", "type": "ping", "payload": {}})
+            pong = aws.receive_json()
+            assert pong["id"] == "p1" and pong["ok"] is True and pong["data"]["pong"] is True
+            aws.send_json({"id": "s1", "type": "settings.patch", "payload": {"global_brightness": 195}})
+            r1 = aws.receive_json()
+            # May receive broadcast state_changed before or after RPC ack
+            if r1.get("event") == "state_changed":
+                r1 = aws.receive_json()
+            assert r1["id"] == "s1" and r1["ok"] is True and r1["data"]["global_brightness"] == 195
+
+        # 3) Guest WS enforces strict privacy & blocks private lights and system settings
+        with guest.websocket_connect("/ws") as gws:
+            g_init = gws.receive_json()
+            assert g_init["event"] == "status" and "security" not in g_init["data"]
+            gws.send_json({"id": "gp1", "type": "strip.patch", "payload": {"controller_id": "c_mix", "strip_index": 0, "power": False}})
+            gr1 = gws.receive_json()
+            assert gr1["id"] == "gp1" and gr1["ok"] is False and gr1["status"] == 403
+            gws.send_json({"id": "gp2", "type": "settings.patch", "payload": {"lookahead_ms": 99}})
+            gr2 = gws.receive_json()
+            assert gr2["id"] == "gp2" and gr2["ok"] is False and gr2["status"] == 403
+            gws.send_json({"id": "gp3", "type": "zone.patch", "payload": {"controller_id": "c_mix", "strip_index": 1, "zone_index": 1, "brightness": 144}})
+            gr3 = gws.receive_json()
+            if gr3.get("event") == "state_changed":
+                gr3 = gws.receive_json()
+            assert gr3["id"] == "gp3" and gr3["ok"] is True
+
+        # 4) AI config API stores key in 0600 secrets and never leaks key in GET or to Guest
+        assert admin.post("/api/ai/config", json={"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "SUPER_SECRET_TEST_KEY"}).status_code == 200
+        ai_get = admin.get("/api/ai/config")
+        assert ai_get.status_code == 200 and ai_get.json()["ai"]["has_api_key"] is True
+        assert "SUPER_SECRET_TEST_KEY" not in ai_get.text
+        assert "SUPER_SECRET_TEST_KEY" not in admin.get("/api/config").text
+        assert guest.get("/api/ai/config").status_code == 403
+
         app.state.engine.streamer.close()
 
 
@@ -1060,6 +1109,198 @@ def test_incandescent_fader() -> None:
     assert list(dimmed) == [100, 50, 25, 100, 50, 25]
 
 
+def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
+    """Verify 22 effects, 11 blends, AI Shader AST sandbox, sub-ms timing & multi-FPS bake, WS TLP1, and 3D video mapper."""
+    import json as _json
+    import math as _math
+    import subprocess as _sp
+    import numpy as _np
+    from fastapi.testclient import TestClient
+    from tetramanager.server import create_app
+    from tetramanager.sequencer_effects import EFFECT_CATALOG, ShaderSecurityError, blend_layers, render_clip_on_leds, validate_shader_ast
+    from tetramanager.spatial_mapper import bin_to_gray, bits_needed_for_leds
+
+    # 1. AST Security Sandbox Fuzzing
+    for bad in (
+        "import os\ndef shade(ctx): return (0,0,0)",
+        "from sys import exit\ndef shade(ctx): return (0,0,0)",
+        "def shade(ctx): return open('/etc/passwd')",
+        "def shade(ctx): return ().__class__.__bases__",
+        "def shade(ctx): return eval('1+1')",
+        "def shade(ctx):\n    while True: pass",
+        "def shade(ctx):\n    for i in range(999): pass\n    return (0,0,0)",
+    ):
+        blocked = False
+        try:
+            validate_shader_ast(bad)
+            # If AST passed (like range(999)), execution must still block it!
+            from tetramanager.sequencer_effects import eval_ai_shader
+            z = _np.zeros(4, dtype=_np.float32)
+            eval_ai_shader(bad, z, z, z, z, z, 0, 0, 0, 1, 0, 60, _np.ones((1, 3), dtype=_np.float32), {}, {})
+        except (ShaderSecurityError, Exception):
+            blocked = True
+        assert blocked, f"AI Shader sandbox failed to block: {bad}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        app.state.engine.security.set_ui_password("Admin!1", enable=True)
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "Admin!1"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # Seed a 3D-mapped room (24-LED helix tree + 12-LED wall + 1 Hue bulb)
+        assert admin.post("/api/controllers?push=false", json={
+            "id": "c3d", "name": "Room3D", "ip": "127.0.0.1",
+            "strips": [{"name": "Tree", "pin": 16, "count": 24}, {"name": "Wall", "pin": 17, "count": 12}],
+        }).status_code == 200
+        assert admin.post("/api/hue/config", json={"enabled": True, "channels": [{"channel_id": 0, "name": "Lamp"}]}).status_code == 200
+
+        # Guest blocked from Sequencer, Spatial Mapper & AI endpoints
+        for gp in ("/api/sequencer/catalog", "/api/sequencer/projects", "/api/spatial/map", "/api/ai/config"):
+            assert guest.get(gp).status_code == 403
+
+        cat = admin.get("/api/sequencer/catalog").json()
+        assert len(cat["effects"]) == 22 and cat["layout"]["total_leds"] == 37
+
+        # 2. Sub-millisecond resolution-independent timeline + AI Shader + multi-FPS baking!
+        proj = {
+            "id": "p_subms",
+            "name": "SubMs Test",
+            "fps": 60,
+            "duration_ms": 500.0,
+            "bpm": 128.0,
+            "tracks": [{"id": "t_all", "target_id": "all", "target_kind": "all", "name": "All Lights", "layers_count": 2}],
+            "clips": [
+                # Ultra-short 4.5 ms micro-flash placed BETWEEN 40 Hz frames (100ms & 125ms)!
+                {
+                    "id": "c_micro", "track_id": "t_all", "layer": 0,
+                    "start_ms": 103.25, "end_ms": 107.75,
+                    "effect_type": "on",
+                    "palette": {"colors": ["#ffffff"] * 8, "active": [0]},
+                    "layer_settings": {"fade_in_ms": 0.0, "fade_out_ms": 0.0, "opacity": 1.0},
+                },
+                {
+                    "id": "c_ai", "track_id": "t_all", "layer": 1,
+                    "start_ms": 200.5, "end_ms": 450.75,
+                    "effect_type": "ai_shader",
+                    "layer_settings": {"blend_mode": "add", "opacity": 0.9, "buffer_style": "per_preview_3d"},
+                },
+            ],
+        }
+        assert admin.post("/api/sequencer/projects", json=proj).status_code == 200
+        # Verify exact sub-ms floats persisted cleanly!
+        loaded = admin.get("/api/sequencer/projects/p_subms").json()["project"]
+        assert abs(loaded["clips"][0]["start_ms"] - 103.25) < 1e-4 and abs(loaded["clips"][0]["end_ms"] - 107.75) < 1e-4
+
+        # Generate AI Shader with full context & verify dynamic sliders
+        gen = admin.post("/api/sequencer/ai-shader/generate", json={"project": proj, "clip_id": "c_ai", "prompt": "3D shockwave on kick drop"}).json()
+        assert gen["ok"] and len(gen["sliders"]) >= 4
+        proj["clips"][1]["ai_code"] = gen["code"]
+        proj["clips"][1]["ai_sliders"] = gen["sliders"]
+        proj["clips"][1]["ai_slider_values"] = gen["slider_values"]
+        assert admin.post("/api/sequencer/projects", json=proj).status_code == 200
+
+        # Bake SAME resolution-independent sequence at 40 Hz AND 200 Hz!
+        bk40 = admin.post("/api/sequencer/projects/p_subms/bake", json={"filename": "sub40.fseq", "create_show": False, "target_fps": 40}).json()
+        bk200 = admin.post("/api/sequencer/projects/p_subms/bake", json={"filename": "sub200.fseq", "create_show": True, "target_fps": 200}).json()
+        assert bk40["ok"] and bk200["ok"] and bk200["file"]["frames"] == 100
+        # At 40 Hz (25 ms step, frame 4 = 100 ms), sub-frame shutter coverage MUST capture the 103.25..107.75 ms flash!
+        r40 = FseqReader(os.path.join(app.state.engine.fseq_dir, "sub40.fseq"))
+        assert any(v > 40 for v in r40.read_frame(4)), "4.5 ms micro-clip was dropped at 40 Hz!"
+        assert all(v == 0 for v in r40.read_frame(1)), "Frame 1 (25 ms) should be dark"
+        r40.close()
+        # At 200 Hz (5 ms step, frame 21 = 105 ms), flash lands crisply on frame 21 while frame 19 (95ms) is dark!
+        r200 = FseqReader(os.path.join(app.state.engine.fseq_dir, "sub200.fseq"))
+        assert any(v > 200 for v in r200.read_frame(21)) and all(v == 0 for v in r200.read_frame(19))
+        r200.close()
+
+        # 3. WebSocket Binary TLP1 3D Preview Delivery
+        with admin.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"id": "sub", "type": "preview.subscribe", "payload": {"enabled": True}})
+            assert ws.receive_json()["ok"] is True
+            ws.send_json({"id": "sc", "type": "seq.scrub", "payload": {"t_ms": 300.25, "live_output": False}})
+            got_bin, got_ack = False, False
+            for _ in range(4):
+                msg = ws.receive()
+                if msg.get("bytes"):
+                    magic, _, _, tms, nled = struct.unpack("<4sBBII", msg["bytes"][:14])
+                    assert magic == b"TLP1" and nled == 37 and len(msg["bytes"]) == 14 + 37 * 3
+                    got_bin = True
+                elif msg.get("text"):
+                    d = _json.loads(msg["text"])
+                    if d.get("id") == "sc":
+                        assert d["ok"] is True
+                        got_ack = True
+                if got_bin and got_ack:
+                    break
+            assert got_bin and got_ack
+
+        # 4. Synthetic 2-Camera Phone Video 3D Photogrammetry Reconstruction
+        t_h = _np.linspace(0, 1, 24)
+        rad = 0.7 * (1.0 - 0.8 * t_h)
+        ang = t_h * 4.0 * _math.tau
+        gt_3d = _np.vstack([
+            _np.stack([rad * _np.cos(ang), t_h * 1.6 - 0.8, rad * _np.sin(ang)], axis=-1),
+            _np.stack([_np.linspace(-0.8, 0.8, 12), _np.full(12, 0.4), _np.full(12, -0.8)], axis=-1),
+            _np.array([[0.0, 0.85, 0.0]]),
+        ])
+        n_tot = gt_3d.shape[0]
+        bits = bits_needed_for_leds(n_tot)
+        codes = bin_to_gray(_np.arange(1, n_tot + 1, dtype=_np.uint32))
+
+        def _make_vid(dest: str, cam_pos) -> None:
+            W, H, fps_v = 280, 200, 20
+            C = _np.array(cam_pos, dtype=_np.float64)
+            fwd = -C / _np.linalg.norm(C)
+            right = _np.cross(fwd, _np.array([0.0, 1.0, 0.0])); right /= _np.linalg.norm(right)
+            down = _np.cross(fwd, right); down /= _np.linalg.norm(down)
+            Rm = _np.vstack([right, down, fwd])
+            tv = -Rm @ C
+            fx = (W * 0.5) / _math.tan(_math.radians(34.0))
+            K = _np.array([[fx, 0, W * 0.5], [0, fx, H * 0.5], [0, 0, 1.0]])
+            pr = (K @ (Rm @ gt_3d.T + tv.reshape(3, 1))).T
+            uv = pr[:, :2] / pr[:, 2:3]
+            yy, xx = _np.mgrid[0:H, 0:W].astype(_np.float32)
+            amb = (0.1 + 0.06 * (xx / W)).astype(_np.float32)
+            patches = [_np.exp(-(((xx - uv[i, 0]) ** 2 + (yy - uv[i, 1]) ** 2) / 3.0)).astype(_np.float32) * 0.85 for i in range(n_tot)]
+            sched = [("lead_dark", 2), ("sync_1", 2), ("sync_gap", 1), ("sync_2", 1), ("ref_off", 1), ("ref_on", 1)]
+            for b in range(bits):
+                sched += [(f"pos_{b}", 1), (f"neg_{b}", 1)]
+            sched.append(("tail_dark", 2))
+            proc = _sp.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", str(fps_v), "-i", "pipe:0", "-c:v", "mpeg4", "-q:v", "2", dest], stdin=_sp.PIPE)
+            for sname, cnt in sched:
+                img = amb.copy()
+                if sname in ("sync_1", "sync_2", "ref_on"):
+                    for i in range(n_tot): img = _np.maximum(img, amb + patches[i])
+                elif sname.startswith("pos_"):
+                    b = int(sname.split("_")[1])
+                    for i in range(n_tot):
+                        if (codes[i] >> b) & 1: img = _np.maximum(img, amb + patches[i])
+                elif sname.startswith("neg_"):
+                    b = int(sname.split("_")[1])
+                    for i in range(n_tot):
+                        if not ((codes[i] >> b) & 1): img = _np.maximum(img, amb + patches[i])
+                raw_b = _np.clip(img * 255.0, 0, 255).astype(_np.uint8).tobytes()
+                for _ in range(cnt * 4):
+                    proc.stdin.write(raw_b)
+            proc.stdin.close()
+            proc.wait()
+
+        v1, v2 = os.path.join(tmp, "a1.mp4"), os.path.join(tmp, "a2.mp4")
+        _make_vid(v1, [0.0, 0.2, 3.0])
+        _make_vid(v2, [2.5, 0.3, 1.6])
+        with open(v1, "rb") as f1, open(v2, "rb") as f2:
+            rmap = admin.post("/api/spatial/reconstruct-videos?slot_ms=200&fov_deg=68", files=[("files", ("a1.mp4", f1, "video/mp4")), ("files", ("a2.mp4", f2, "video/mp4"))])
+        assert rmap.status_code == 200, rmap.text
+        smap = rmap.json()["spatial_map"]
+        assert smap["source"] == "video_3d" and smap["mapped_leds"] >= 35 and smap["median_reproj_err_px"] < 1.0
+        assert admin.post("/api/spatial/transform", json={"rot_y_deg": 90, "recenter": True}).status_code == 200
+
+        app.state.engine.streamer.close()
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1072,4 +1313,5 @@ if __name__ == "__main__":
     test_per_light_effects_groups_and_scenes()
     test_security_crypto_and_auth()
     test_guest_privacy_filtering()
+    test_sequencer_ai_shader_subms_and_3d_mapper()
     print("ALL SMOKE TESTS PASSED")

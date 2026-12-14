@@ -11,8 +11,11 @@
     <div class="brand">
       <span class="dot-logo"></span>
       <div>
-        <h1>TetraManager <span class="brand-sub">TetraLED</span></h1>
-        <div id="statusBadge" class="status-pill">Connecting...</div>
+        <h1>TetraManager <span class="brand-sub">TetraLED Studio</span></h1>
+        <div class="status-row-top">
+          <div id="statusBadge" class="status-pill">Connecting...</div>
+          <span id="wsStatusPill" class="ws-pill" title="Real-time WebSocket link"><span class="ws-dot"></span><span id="wsStatusText">WS</span></span>
+        </div>
       </div>
     </div>
 
@@ -29,6 +32,8 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="home">Home</button>
+    <button class="tab" data-tab="sequencer">Sequencer <span class="tab-badge-new">Studio</span></button>
+    <button class="tab" data-tab="mapper">3D Map</button>
     <button class="tab" data-tab="shows">Shows &amp; Media</button>
     <button class="tab" data-tab="nodes">Nodes &amp; Strips</button>
     <button class="tab" data-tab="settings">Settings</button>
@@ -557,8 +562,440 @@
           </div>
         </div>
       </div>
+
+      <!-- ==================== AI SHADER LLM PROVIDER ==================== -->
+      <div class="card" style="margin-top:16px;">
+        <div class="card-head">
+          <div>
+            <h2>AI Shader LLM Provider (Sequencer)</h2>
+            <div class="muted" style="margin-top:2px;">Powers AI Shader clips in the Sequencer with full timeline, song, stem &amp; 3D room context. API keys are stored in <code>0600</code> secrets only.</div>
+          </div>
+          <span id="aiConfigBadge" class="badge">BUILTIN</span>
+        </div>
+        <div class="form-grid-3">
+          <label>
+            <span>LLM Provider</span>
+            <select id="aiProviderSelect">
+              <option value="builtin">Built-in Procedural Synthesizer (Offline · No Key)</option>
+              <option value="gemini">Google Gemini API (Recommended)</option>
+              <option value="openai_compat">OpenAI-Compatible / Local Ollama / OpenRouter</option>
+            </select>
+          </label>
+          <label>
+            <span>Model Name</span>
+            <input id="aiModelInput" type="text" placeholder="gemini-2.5-flash" />
+          </label>
+          <label id="aiBaseUrlWrap">
+            <span>Custom Base URL (OpenAI-compat / Ollama)</span>
+            <input id="aiBaseUrlInput" type="text" placeholder="http://192.168.0.x:11434/v1" />
+          </label>
+          <label>
+            <span>API Key <small id="aiKeyStatus" class="muted"></small></span>
+            <input id="aiApiKeyInput" type="password" placeholder="Leave blank to keep existing key" autocomplete="new-password" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnSaveAiConfig" class="btn btn-primary btn-sm">Save AI Provider</button>
+            <button type="button" id="btnClearAiKey" class="btn btn-danger btn-sm">Clear Key</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB: BROWSER XLIGHTS SEQUENCER STUDIO ==================== -->
+    <section id="tab-sequencer" class="tab-panel">
+      <!-- Top Studio Transport & Project Toolbar -->
+      <div class="seq-toolbar">
+        <div class="seq-toolbar-group">
+          <select id="seqProjectSelect" style="width:200px; padding:5px 9px;"></select>
+          <button type="button" id="btnSeqNew" class="btn btn-primary btn-sm">+ New</button>
+          <button type="button" id="btnSeqSettings" class="btn btn-sm">Project</button>
+          <button type="button" id="btnSeqSave" class="btn btn-sm">Save</button>
+          <button type="button" id="btnSeqBake" class="btn btn-sm" style="border-color:rgba(245,185,91,0.45); color:var(--accent);">Bake .fseq</button>
+          <label class="btn btn-sm" title="Upload stem2xlights JSON cues for stem-reactive AI shaders & timeline markers">
+            + Stems JSON
+            <input id="seqStemsInput" type="file" accept=".json" hidden />
+          </label>
+        </div>
+
+        <div class="seq-toolbar-group">
+          <button type="button" id="btnSeqRewind" class="btn btn-sm" title="Jump to start (Home)">&#9198;</button>
+          <button type="button" id="btnSeqPlay" class="btn btn-primary btn-sm" title="Play / Pause on Pi (Space)">&#9654; Play</button>
+          <button type="button" id="btnSeqStop" class="btn btn-sm" title="Stop">&#9632;</button>
+          <button type="button" id="btnSeqLoop" class="btn btn-sm" title="Toggle Loop">&#128257;</button>
+          <div id="seqTimecode" class="seq-timecode">00:00.000</div>
+          <span id="seqBpmBadge" class="badge">120 BPM · 60 Hz</span>
+        </div>
+
+        <div class="seq-toolbar-group">
+          <button type="button" id="btnSeqLiveOut" class="seq-live-pill on" title="Stream edits & playback directly to live ESP32s & Hue on the Pi">
+            <span class="dot"></span><span>Live Room Output</span>
+          </button>
+          <button type="button" id="btnSeqUndo" class="btn btn-sm" title="Undo (Ctrl+Z)">&#8630;</button>
+          <button type="button" id="btnSeqRedo" class="btn btn-sm" title="Redo (Ctrl+Y)">&#8631;</button>
+        </div>
+      </div>
+
+      <!-- Bake progress bar (hidden unless baking) -->
+      <div id="seqBakeProgressWrap" class="card hidden" style="margin-bottom:10px; padding:10px 14px;">
+        <div class="section-head" style="margin-bottom:6px;">
+          <strong id="seqBakeProgressLabel" style="font-size:0.84rem;">Baking .fseq...</strong>
+          <span id="seqBakeProgressPct" class="mono-code">0%</span>
+        </div>
+        <div class="prog-bar-track"><div id="seqBakeProgressFill" class="prog-bar-fill"></div></div>
+      </div>
+
+      <!-- 3-Pane Studio Top: Effect Library | Live 3D Room Viewport | Multi-Tab Inspector -->
+      <div class="seq-studio-top">
+        <!-- Pane 1: Built-in Effect Library -->
+        <div class="seq-pane">
+          <div class="seq-pane-head">
+            <span>Effects Library</span>
+            <span class="muted" style="font-size:0.7rem;">Drag or Click</span>
+          </div>
+          <div class="seq-pane-body">
+            <div id="seqEffCategories" class="eff-cat-tabs"></div>
+            <div id="seqEffLibrary" class="eff-lib-grid"></div>
+          </div>
+        </div>
+
+        <!-- Pane 2: Live 3D Room Viewport (60fps WS binary frames) -->
+        <div class="seq-pane">
+          <div class="seq-pane-head">
+            <span>3D Room Preview <span id="seqMapStatusBadge" class="badge" style="margin-left:5px;">AUTO</span></span>
+            <div class="btn-row" style="gap:4px;">
+              <button type="button" class="vp-chip" onclick="seqVpPreset('iso')">Iso</button>
+              <button type="button" class="vp-chip" onclick="seqVpPreset('front')">Front</button>
+              <button type="button" class="vp-chip" onclick="seqVpPreset('top')">Top</button>
+              <button type="button" class="vp-chip" onclick="seqVpPreset('side')">Side</button>
+              <button type="button" class="vp-chip" onclick="seqVpPreset('orbit')">Orbit</button>
+            </div>
+          </div>
+          <div class="viewport-wrap">
+            <canvas id="seqViewportCanvas"></canvas>
+            <div class="viewport-hud">
+              <span id="seqVpStats" class="vp-chip" style="pointer-events:none;">0 LEDs</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Pane 3: Context-Aware Clip Inspector (Effect | Palette | Layer | AI Shader | Duplicate) -->
+        <div class="seq-pane seq-inspector-pane">
+          <div class="seq-pane-head">
+            <span id="seqInspTitle">Clip Inspector</span>
+            <div class="btn-row" style="gap:4px;">
+              <button type="button" id="btnSeqDupModal" class="btn btn-sm" title="Modern Duplication Studio (Ctrl+D)">Duplicate</button>
+              <button type="button" id="btnSeqDeleteClip" class="btn btn-danger btn-sm" title="Delete selected clips (Del)">Del</button>
+            </div>
+          </div>
+          <div class="insp-tabs" id="seqInspTabs">
+            <button type="button" class="insp-tab active" data-itab="effect">Effect</button>
+            <button type="button" class="insp-tab" data-itab="palette">Palette</button>
+            <button type="button" class="insp-tab" data-itab="layer">Layer</button>
+            <button type="button" class="insp-tab ai-tab" data-itab="ai">AI Shader</button>
+          </div>
+          <div id="seqInspBody" class="seq-pane-body">
+            <div class="muted">Select a clip on the timeline — or drag an effect from the left library onto any track layer.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Full-Width Modern Multi-Track / Multi-Layer Timeline -->
+      <div class="seq-timeline-shell">
+        <div class="seq-tl-bar">
+          <div class="seq-toolbar-group">
+            <button type="button" id="btnSeqAddTrack" class="btn btn-sm">+ Track</button>
+            <button type="button" id="btnSeqAddMarker" class="btn btn-sm" title="Add timing/section marker at playhead (M)">+ Marker</button>
+            <button type="button" id="btnSeqSplit" class="btn btn-sm" title="Split selected clips at playhead (S)">Split</button>
+            <button type="button" id="btnSeqQuickDup" class="btn btn-sm" title="Duplicate selected clip(s) cleanly (Ctrl+D)">+ Dup (Ctrl+D)</button>
+            <label style="flex-direction:row; align-items:center; gap:5px; font-size:0.76rem;">
+              <span>Snap</span>
+              <select id="seqSnapSelect" style="width:auto; padding:3px 7px; font-size:0.75rem;">
+                <option value="beat">Beat</option>
+                <option value="half_beat">1/2 Beat</option>
+                <option value="quarter_beat">1/4 Beat</option>
+                <option value="eighth_beat">1/8 Beat</option>
+                <option value="sixteenth_beat">1/16 Beat</option>
+                <option value="bar">Bar (4 Beats)</option>
+                <option value="100ms">100 ms</option>
+                <option value="10ms">10 ms</option>
+                <option value="1ms">1 ms</option>
+                <option value="frame">Exact Frame</option>
+                <option value="off">Free (Sub-ms)</option>
+              </select>
+            </label>
+          </div>
+          <div class="seq-toolbar-group">
+            <span class="muted" style="font-size:0.73rem;">Alt+Drag = Copy · Wheel = Zoom · Shift+Wheel = Scroll · Space = Play</span>
+            <button type="button" id="btnSeqZoomOut" class="btn btn-sm">−</button>
+            <button type="button" id="btnSeqZoomFit" class="btn btn-sm">Fit</button>
+            <button type="button" id="btnSeqZoomIn" class="btn btn-sm">+</button>
+          </div>
+        </div>
+        <div class="seq-tl-canvas-wrap">
+          <canvas id="seqTimelineCanvas"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB: PHONE-VIDEO 3D LED MAPPER ==================== -->
+    <section id="tab-mapper" class="tab-panel">
+      <div class="section-head">
+        <div>
+          <h2>3D Room LED Mapper (Phone Video Photogrammetry)</h2>
+          <p class="muted">Map the exact 3D <code>(X, Y, Z)</code> coordinate of every individual LED &amp; Hue bulb using a ~8-second Gray-code video from your phone.</p>
+        </div>
+        <div class="btn-row">
+          <span id="mapperSummaryBadge" class="badge">NOT CALIBRATED</span>
+          <button type="button" id="btnMapperReset" class="btn btn-danger btn-sm">Reset Map</button>
+        </div>
+      </div>
+
+      <div class="mapper-grid">
+        <!-- Left column: 3-Step Guided Phone Workflow -->
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div class="mapper-step-card">
+            <div class="btn-row">
+              <span class="step-num-badge">1</span>
+              <strong style="font-size:0.9rem;">Run Live Gray-Code Pattern &amp; Film with Phone</strong>
+            </div>
+            <p class="muted">Hold your phone steady at Angle 1 (e.g. Front), hit Record, and start the calibration pattern (~8s per angle). With <strong>Auto-Repeat</strong> ON, you can walk to 2–3 angles (~60° apart) in <strong>one continuous video</strong>, pausing 8s at each spot!</p>
+            <div class="form-grid-2">
+              <label>
+                <span>Bit Hold Speed (ms)</span>
+                <input id="mapperSlotMs" type="number" min="120" max="600" step="20" value="240" />
+              </label>
+              <label>
+                <span>Phone Lens HFOV (deg)</span>
+                <input id="mapperFovDeg" type="number" min="35" max="115" step="1" value="68" />
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input id="mapperAutoRepeat" type="checkbox" checked />
+              <span>Auto-repeat bursts (3s dark pause to walk to next camera angle)</span>
+            </label>
+            <div class="btn-row">
+              <button type="button" id="btnMapperStartCalib" class="btn btn-primary btn-sm">&#9654; Start Calibration Pattern</button>
+              <button type="button" id="btnMapperStopCalib" class="btn btn-danger btn-sm hidden">&#9632; Stop Pattern</button>
+            </div>
+            <div id="mapperCalibLiveStatus" class="muted" style="font-size:0.76rem;"></div>
+          </div>
+
+          <div class="mapper-step-card">
+            <div class="btn-row">
+              <span class="step-num-badge">2</span>
+              <strong style="font-size:0.9rem;">Upload Phone Video(s) &amp; Reconstruct 3D</strong>
+            </div>
+            <label id="mapperDropzone" class="video-dropzone">
+              <div style="font-weight:600; font-size:0.86rem; color:var(--cyan);">Drop MP4 / MOV phone video(s) here or click to pick</div>
+              <div class="muted" style="margin-top:3px;">1 walk-around video with multiple bursts, OR 2–4 separate angle videos for true 3D triangulation</div>
+              <input id="mapperVideoInput" type="file" accept="video/*,.mp4,.mov,.mkv,.webm" multiple hidden />
+            </label>
+            <div id="mapperFilesList" class="muted" style="font-size:0.78rem;">No video selected yet.</div>
+            <div class="btn-row">
+              <button type="button" id="btnMapperReconstruct" class="btn btn-primary btn-sm" disabled>Reconstruct 3D LED Map</button>
+            </div>
+            <div id="mapperProgressWrap" class="hidden">
+              <div class="section-head" style="margin-bottom:5px;">
+                <span id="mapperProgressMsg" class="muted">Processing...</span>
+                <strong id="mapperProgressPct" class="mono-code">0%</strong>
+              </div>
+              <div class="prog-bar-track"><div id="mapperProgressFill" class="prog-bar-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="mapper-step-card">
+            <div class="btn-row">
+              <span class="step-num-badge">3</span>
+              <strong style="font-size:0.9rem;">Align &amp; Physically Verify LEDs</strong>
+            </div>
+            <p class="muted">Click any dot in the 3D viewer on the right to physically pulse that exact LED bright cyan in your room! Use quick alignment buttons if the room axis is tilted or mirrored.</p>
+            <div class="btn-row">
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({rot_y_deg:90})">Rot Y +90°</button>
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({rot_x_deg:90})">Tilt X +90°</button>
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({rot_z_deg:90})">Roll Z +90°</button>
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({flip_x:true})">Flip X</button>
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({flip_y:true})">Flip Y</button>
+              <button type="button" class="btn btn-sm" onclick="mapperTransform({recenter:true})">Recenter</button>
+            </div>
+            <div id="mapperStatsBox" class="sec-kv-grid"></div>
+          </div>
+        </div>
+
+        <!-- Right column: Interactive 3D Point-Cloud Inspector -->
+        <div class="seq-pane" style="min-height:540px; max-height:760px;">
+          <div class="seq-pane-head">
+            <span>3D Calibrated Point Cloud</span>
+            <div class="btn-row" style="gap:4px;">
+              <button type="button" id="btnMapColStrip" class="vp-chip active" onclick="mapperColorMode('strip')">By Strip</button>
+              <button type="button" id="btnMapColConf" class="vp-chip" onclick="mapperColorMode('confidence')">Confidence</button>
+              <button type="button" class="vp-chip" onclick="mapperVpPreset('iso')">Iso</button>
+              <button type="button" class="vp-chip" onclick="mapperVpPreset('front')">Front</button>
+              <button type="button" class="vp-chip" onclick="mapperVpPreset('top')">Top</button>
+              <button type="button" class="vp-chip" onclick="mapperVpPreset('orbit')">Orbit</button>
+            </div>
+          </div>
+          <div class="viewport-wrap" style="min-height:480px;">
+            <canvas id="mapperViewportCanvas"></canvas>
+            <div class="viewport-hud">
+              <span id="mapperSelectedLedHud" class="vp-chip" style="pointer-events:none;">Click any LED to blink it live in room</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
+
+  <!-- ==================== MODAL: SEQUENCER PROJECT SETTINGS / NEW ==================== -->
+  <div id="seqProjectModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="seqProjModalTitle">Sequence Project</h2>
+        <button class="btn-icon" onclick="closeModal('seqProjectModal')">&times;</button>
+      </div>
+      <form id="seqProjectForm">
+        <input type="hidden" id="seqProjId" />
+        <div class="form-grid">
+          <label>
+            <span>Sequence Name</span>
+            <input id="seqProjName" required placeholder="Midnight Laser Show" />
+          </label>
+          <div class="form-grid-2">
+            <label>
+              <span>Playback / Default Bake FPS</span>
+              <select id="seqProjFps">
+                <option value="200">200 Hz (5 ms · Future Ultra-High)</option>
+                <option value="125">125 Hz (8 ms)</option>
+                <option value="100">100 Hz (10 ms · xLights Pro)</option>
+                <option value="60" selected>60 Hz (Silky Smooth · Recommended)</option>
+                <option value="50">50 Hz (Hue Sync Match)</option>
+                <option value="40">40 Hz (Standard)</option>
+              </select>
+            </label>
+            <label>
+              <span>Duration (seconds)</span>
+              <input id="seqProjDurSec" type="number" min="5" max="1800" step="1" value="60" />
+            </label>
+          </div>
+          <label>
+            <span>Synced Audio / HDMI Video (auto-analyzes waveform &amp; BPM!)</span>
+            <select id="seqProjMedia"></select>
+          </label>
+          <div class="form-grid-2">
+            <label>
+              <span>BPM (auto-detected if media selected)</span>
+              <input id="seqProjBpm" type="number" min="40" max="260" step="0.5" value="120" />
+            </label>
+            <label>
+              <span>A/V Offset (ms)</span>
+              <input id="seqProjAvOffset" type="number" min="-2000" max="2000" step="5" value="0" />
+            </label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btnSeqDeleteProj" class="btn btn-danger hidden" style="margin-right:auto;">Delete Project</button>
+          <button type="button" class="btn" onclick="closeModal('seqProjectModal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Project</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: MODERN DUPLICATION STUDIO ==================== -->
+  <div id="seqDuplicateModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Duplicate &amp; Array Studio</h2>
+        <button class="btn-icon" onclick="closeModal('seqDuplicateModal')">&times;</button>
+      </div>
+      <form id="seqDuplicateForm">
+        <div class="form-grid">
+          <div class="form-grid-2">
+            <label>
+              <span>Copies to Create</span>
+              <input id="dupCount" type="number" min="1" max="64" value="4" />
+            </label>
+            <label>
+              <span>Spacing Mode</span>
+              <select id="dupSpacingMode">
+                <option value="contiguous">Back-to-Back (Contiguous)</option>
+                <option value="beats">Every N Beats (BPM Synced)</option>
+                <option value="ms">Fixed Step (ms)</option>
+                <option value="fill">Fill Until End of Sequence</option>
+              </select>
+            </label>
+          </div>
+          <div class="form-grid-2">
+            <label>
+              <span>Beat / ms Interval</span>
+              <input id="dupInterval" type="number" min="0.25" max="60000" step="0.25" value="4" />
+            </label>
+            <label>
+              <span>Track Distribution</span>
+              <select id="dupTrackMode">
+                <option value="same">Same Track &amp; Layer</option>
+                <option value="cascade_tracks">Stagger / Cascade Across Tracks</option>
+                <option value="all_tracks">Mirror to All Tracks Simultaneously</option>
+                <option value="alt_layer">Alternate Layers (0 ↔ 1)</option>
+              </select>
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input id="dupShiftPalette" type="checkbox" />
+            <span>Rotate active palette colors on each copy</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="dupAlternateReverse" type="checkbox" />
+            <span>Alternate reverse spatial direction (ping-pong mirror)</span>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" onclick="closeModal('seqDuplicateModal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Copies</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: BAKE SEQUENCE TO .FSEQ SHOW ==================== -->
+  <div id="seqBakeModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Bake Sequence to .fseq Show</h2>
+        <button class="btn-icon" onclick="closeModal('seqBakeModal')">&times;</button>
+      </div>
+      <form id="seqBakeForm">
+        <div class="form-grid">
+          <label>
+            <span>Output .fseq Filename</span>
+            <input id="bakeFilename" required placeholder="MyShow.fseq" />
+          </label>
+          <label>
+            <span>Render Framerate (Sequence preserves exact sub-ms timings!)</span>
+            <select id="bakeTargetFps">
+              <option value="200">200 Hz (5 ms step)</option>
+              <option value="125">125 Hz (8 ms step)</option>
+              <option value="100">100 Hz (10 ms step)</option>
+              <option value="60" selected>60 Hz (16.7 ms step)</option>
+              <option value="50">50 Hz (20 ms step)</option>
+              <option value="40">40 Hz (25 ms step)</option>
+            </select>
+          </label>
+          <label class="checkbox-row">
+            <input id="bakeCreateShow" type="checkbox" checked />
+            <span>Create / Update playable Show in Shows &amp; Media tab</span>
+          </label>
+          <label>
+            <span>Show Title</span>
+            <input id="bakeShowName" placeholder="My Show" />
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" onclick="closeModal('seqBakeModal')">Cancel</button>
+          <button type="submit" class="btn btn-primary">Bake &amp; Export</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- ==================== MODAL: NODE -> GPIO -> STRIPS EDITOR ==================== -->
   <div id="controllerModal" class="modal hidden">
@@ -1100,6 +1537,10 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
+  <script src="/static/ws_client.js"></script>
+  <script src="/static/viewport3d.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/sequencer_ui.js"></script>
+  <script src="/static/mapper3d_ui.js"></script>
 </body>
 </html>
