@@ -601,6 +601,10 @@
               <input id="ctrlFrameInterp" type="checkbox" checked />
               <span>Frame Interpolation</span>
             </label>
+            <label class="checkbox-label">
+              <input id="ctrlPrivate" type="checkbox" />
+              <span>Private (Hide from Guests)</span>
+            </label>
           </div>
         </div>
 
@@ -667,6 +671,10 @@
           <label>
             <span>Notes / Ideas (optional)</span>
             <input id="showNotes" type="text" placeholder="Song link, vibe, drop timestamps, lighting ideas..." />
+          </label>
+          <label class="checkbox-row">
+            <input id="showPrivate" type="checkbox" />
+            <span>Private (hide from Guest Mode)</span>
           </label>
         </div>
         <div class="modal-footer">
@@ -738,6 +746,10 @@
             <input id="sceneIncludeBri" type="checkbox" checked />
             <span>Save current Master Brightness with this scene</span>
           </label>
+          <label class="checkbox-row">
+            <input id="scenePrivate" type="checkbox" />
+            <span>Private (hide from Guest Mode)</span>
+          </label>
           <div id="sceneRecaptureWrap" class="fseq-replace-row hidden">
             <div class="fseq-file-info">
               <strong style="font-size:0.86rem;">Update Scene Snapshot</strong>
@@ -769,6 +781,10 @@
           <label>
             <span>Group Name</span>
             <input id="groupName" required placeholder="Walls, Accent Lights, Living Room..." />
+          </label>
+          <label class="checkbox-row">
+            <input id="groupPrivate" type="checkbox" />
+            <span>Private (hide from Guest Mode)</span>
           </label>
           <div>
             <div class="section-head" style="margin-bottom:8px;">

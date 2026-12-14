@@ -772,6 +772,249 @@ def test_security_crypto_and_auth() -> None:
         app.state.engine.streamer.close()
 
 
+def test_guest_privacy_filtering() -> None:
+    """Verify per-item privacy hides scenes, lights, nodes, zones, Hue, groups & shows from Guest Mode."""
+    from fastapi.testclient import TestClient
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        sm = app.state.engine.security
+        sm.set_ui_password("AdminSecret!1", enable=True)
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminSecret!1"}).status_code == 200
+
+        # Write a tiny valid uncompressed .fseq v2 file so we can test private vs public shows
+        fseq_dir = app.state.engine.fseq_dir
+        os.makedirs(fseq_dir, exist_ok=True)
+        tiny_hdr = struct.pack("<4sHBBHIIBBBBBBQ", b"PSEQ", 32, 0, 2, 32, 6, 5, 50, 0, 0, 0, 0, 0, 42)
+        with open(os.path.join(fseq_dir, "tiny.fseq"), "wb") as fh:
+            fh.write(tiny_hdr + bytes(6 * 5))
+
+        # 1. Seed fully-private controller + mixed controller (private strip 0 + strip 1 w/ private zone 0 & public zone 1)
+        assert admin.post(
+            "/api/controllers?push=false",
+            json={
+                "id": "c_priv",
+                "name": "SecretNode",
+                "ip": "192.168.0.201",
+                "enabled": True,
+                "private": True,
+                "strips": [{"name": "HiddenStrip", "pin": 16, "count": 10, "power": True, "brightness": 220}],
+            },
+        ).status_code == 200
+        assert admin.post(
+            "/api/controllers?push=false",
+            json={
+                "id": "c_mix",
+                "name": "MixedNode",
+                "ip": "192.168.0.202",
+                "enabled": True,
+                "private": False,
+                "strips": [
+                    {
+                        "name": "SecretStrip0",
+                        "pin": 16,
+                        "count": 10,
+                        "power": True,
+                        "brightness": 200,
+                        "private": True,
+                        "effect": {"mode": "solid", "solid_color": [255, 0, 0]},
+                    },
+                    {
+                        "name": "MixedGpio1",
+                        "pin": 17,
+                        "count": 20,
+                        "power": True,
+                        "brightness": 255,
+                        "private": False,
+                        "zones": [
+                            {
+                                "name": "SecretZone",
+                                "start_led": 0,
+                                "stop_led": 10,
+                                "power": True,
+                                "brightness": 210,
+                                "private": True,
+                                "effect": {"mode": "rainbow"},
+                            },
+                            {
+                                "name": "PublicZone",
+                                "start_led": 10,
+                                "stop_led": 20,
+                                "power": True,
+                                "brightness": 180,
+                                "private": False,
+                            },
+                        ],
+                    },
+                ],
+            },
+        ).status_code == 200
+
+        # 2. Seed Hue bulbs: channel 0 private w/ custom effect, channel 1 public
+        assert admin.post(
+            "/api/hue/config",
+            json={
+                "enabled": True,
+                "channels": [
+                    {
+                        "channel_id": 0,
+                        "name": "BedroomBulb",
+                        "power": True,
+                        "brightness": 190,
+                        "private": True,
+                        "effect": {"mode": "solid", "solid_color": [0, 0, 255]},
+                    },
+                    {
+                        "channel_id": 1,
+                        "name": "LivingBulb",
+                        "power": True,
+                        "brightness": 255,
+                        "private": False,
+                    },
+                ],
+            },
+        ).status_code == 200
+
+        # 3. Seed groups: explicit private, all-members-private, and mixed public+private
+        assert admin.post(
+            "/api/groups",
+            json={"id": "g_priv", "name": "SecretGroup", "members": ["zone:c_mix:1:1"], "private": True, "power": True, "brightness": 205},
+        ).status_code == 200
+        assert admin.post(
+            "/api/groups",
+            json={"id": "g_allpriv", "name": "HiddenMembersGrp", "members": ["strip:c_priv:0", "hue:0"], "private": False},
+        ).status_code == 200
+        assert admin.post(
+            "/api/groups",
+            json={
+                "id": "g_mixed",
+                "name": "LivingRoomGroup",
+                "members": ["zone:c_mix:1:0", "zone:c_mix:1:1", "hue:0", "hue:1"],
+                "private": False,
+            },
+        ).status_code == 200
+
+        # 4. Seed scenes: one public, one private
+        sc_pub = admin.post("/api/scenes/capture", json={"name": "PartyScene", "private": False}).json()["scene"]
+        sc_priv = admin.post("/api/scenes/capture", json={"name": "SecretScene", "private": True}).json()["scene"]
+        # Capture leaves sc_priv as active_scene_id -> verify Guest doesn't see active private scene!
+
+        # 5. Seed shows: one public, one private
+        assert admin.post(
+            "/api/shows",
+            json={"id": "sh_pub", "name": "PublicShow", "fseq_file": "tiny.fseq", "progress": "finished", "private": False},
+        ).status_code == 200
+        assert admin.post(
+            "/api/shows",
+            json={"id": "sh_priv", "name": "SecretShow", "fseq_file": "tiny.fseq", "progress": "finished", "private": True},
+        ).status_code == 200
+
+        # Admin sees all 3 custom effects on private lights
+        assert admin.get("/api/status").json()["custom_effects_count"] == 3
+
+        # Open a Guest session
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # --- Verify ZERO metadata leakage across ALL guest GET endpoints ---
+        g_cfg_res = guest.get("/api/config")
+        assert g_cfg_res.status_code == 200
+        g_cfg_txt = g_cfg_res.text
+        for secret_tok in ("SecretNode", "HiddenStrip", "SecretStrip0", "SecretZone", "BedroomBulb", "SecretGroup", "HiddenMembersGrp", "SecretScene", "SecretShow"):
+            assert secret_tok not in g_cfg_txt, f"Guest /api/config leaked private token '{secret_tok}'!"
+        g_cfg = g_cfg_res.json()
+        assert len(g_cfg["controllers"]) == 1 and g_cfg["controllers"][0]["id"] == "c_mix"
+        assert len(g_cfg["controllers"][0]["strips"]) == 1
+        assert g_cfg["controllers"][0]["strips"][0]["strip_idx"] == 1
+        assert len(g_cfg["controllers"][0]["strips"][0]["zones"]) == 1
+        assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["zone_idx"] == 1
+        assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["name"] == "PublicZone"
+        assert [ch["channel_id"] for ch in g_cfg["hue"]["channels"]] == [1]
+        assert [g["id"] for g in g_cfg["groups"]] == ["g_mixed"]
+        assert g_cfg["groups"][0]["members"] == ["zone:c_mix:1:1", "hue:1"]
+        assert [s["id"] for s in g_cfg["scenes"]] == [sc_pub["id"]]
+        assert set(g_cfg["scenes"][0]["lights"].keys()) == {"zone:c_mix:1:1", "hue:1"}
+        assert set(g_cfg["scenes"][0]["groups"].keys()) == {"g_mixed"}
+        assert [s["id"] for s in g_cfg["shows"]] == ["sh_pub"]
+
+        # /api/controllers, /api/hue/status, /api/groups, /api/scenes, /api/shows, /api/status
+        g_ctrls = guest.get("/api/controllers").json()["controllers"]
+        assert len(g_ctrls) == 1 and g_ctrls[0]["config"]["strips"][0]["strip_idx"] == 1
+        assert g_ctrls[0]["config"]["strips"][0]["zones"][0]["zone_idx"] == 1
+        assert [ch["channel_id"] for ch in guest.get("/api/hue/status").json()["config"]["channels"]] == [1]
+        assert [g["id"] for g in guest.get("/api/groups").json()["groups"]] == ["g_mixed"]
+        g_sc = guest.get("/api/scenes").json()
+        assert [s["id"] for s in g_sc["scenes"]] == [sc_pub["id"]] and g_sc["active_scene_id"] == ""
+        assert [s["id"] for s in guest.get("/api/shows").json()["shows"]] == ["sh_pub"]
+        g_st = guest.get("/api/status").json()
+        assert g_st["custom_effects_count"] == 0 and g_st["active_scene_id"] == ""
+
+        # --- Verify 403 Forbidden on ALL direct Guest mutations targeting private items or privacy flags ---
+        for method, path, body in (
+            ("POST", "/api/controllers/c_priv/power", {"enabled": False}),
+            ("PATCH", "/api/controllers/c_priv/brightness", {"brightness": 10}),
+            ("PATCH", "/api/controllers/c_priv/strips/0", {"power": False}),
+            ("PATCH", "/api/controllers/c_mix/strips/0", {"power": False}),
+            ("PATCH", "/api/controllers/c_mix/strips/1/zones/0", {"power": False}),
+            ("PATCH", "/api/controllers/c_mix/strips/1/zones/1", {"private": True}),
+            ("PATCH", "/api/controllers/c_mix/strips/1", {"private": True}),
+            ("PATCH", "/api/hue/channels/0", {"power": False}),
+            ("PATCH", "/api/hue/channels/1", {"private": True}),
+            ("PATCH", "/api/groups/g_priv/state", {"power": False}),
+            ("PATCH", "/api/groups/g_allpriv/state", {"power": False}),
+            ("POST", f"/api/scenes/{sc_priv['id']}/activate", None),
+            ("POST", "/api/playback/start", {"show_id": "sh_priv"}),
+        ):
+            r = guest.request(method, path, json=body)
+            assert r.status_code == 403, f"Guest {method} {path} should be 403, got {r.status_code} ({r.text})"
+
+        # --- Verify Guest mutations on public/mixed items work AND never alter private items ---
+        # 1) Public zone at original index 1 works
+        assert guest.patch("/api/controllers/c_mix/strips/1/zones/1", json={"power": False, "brightness": 77}).status_code == 200
+        # 2) Direct PATCH on mixed strip 1 must NOT touch private zone 0
+        assert guest.patch("/api/controllers/c_mix/strips/1", json={"power": False, "brightness": 50}).status_code == 200
+        # 3) Mixed node power OFF turns off public zone 1 only; private strip 0 & private zone 0 stay ON!
+        assert guest.post("/api/controllers/c_mix/power", json={"enabled": False}).status_code == 200
+        # 4) Mixed group toggle/brightness/clear_effect touches ONLY public members
+        assert guest.patch("/api/groups/g_mixed/state", json={"power": False, "brightness": 40, "clear_effect": True}).status_code == 200
+        # 5) Reset overrides leaves private custom effects untouched
+        assert guest.post("/api/effects/reset-overrides").status_code == 200
+        # 6) Public scene activation leaves private items untouched
+        assert guest.post(f"/api/scenes/{sc_pub['id']}/activate").status_code == 200
+
+        # Inspect Admin config to prove EVERY private item survived untouched!
+        a_cfg = admin.get("/api/config").json()
+        c_priv_now = next(c for c in a_cfg["controllers"] if c["id"] == "c_priv")
+        assert c_priv_now["enabled"] is True and c_priv_now["strips"][0]["power"] is True and c_priv_now["strips"][0]["brightness"] == 220
+        c_mix_now = next(c for c in a_cfg["controllers"] if c["id"] == "c_mix")
+        assert c_mix_now["enabled"] is True
+        assert c_mix_now["strips"][0]["power"] is True and c_mix_now["strips"][0]["brightness"] == 200
+        assert c_mix_now["strips"][0]["effect"]["mode"] == "solid"
+        assert c_mix_now["strips"][1]["power"] is True
+        assert c_mix_now["strips"][1]["zones"][0]["power"] is True and c_mix_now["strips"][1]["zones"][0]["brightness"] == 210
+        assert c_mix_now["strips"][1]["zones"][0]["effect"]["mode"] == "rainbow"
+        hue_priv = next(ch for ch in a_cfg["hue"]["channels"] if ch["channel_id"] == 0)
+        assert hue_priv["power"] is True and hue_priv["brightness"] == 190 and hue_priv["effect"]["mode"] == "solid"
+        g_priv_now = next(g for g in a_cfg["groups"] if g["id"] == "g_priv")
+        assert g_priv_now["power"] is True and g_priv_now["brightness"] == 205
+
+        # --- Verify active private show is hidden from Guest status & protected from interruption ---
+        assert admin.post("/api/playback/start", json={"show_id": "sh_priv", "loop": True}).status_code == 200
+        gst_show = guest.get("/api/status").json()
+        assert gst_show["active_show"] is None and gst_show["mode"] == "idle"
+        assert guest.post("/api/playback/stop").status_code == 403
+        assert guest.post("/api/playback/pause", json={"paused": True}).status_code == 403
+        assert guest.post("/api/playback/seek", json={"seconds": 0.1}).status_code == 403
+        assert guest.post("/api/playback/start", json={"show_id": "sh_pub"}).status_code == 403
+        assert guest.post(f"/api/scenes/{sc_pub['id']}/activate").status_code == 403
+        assert admin.post("/api/playback/stop").status_code == 200
+
+        app.state.engine.streamer.close()
+
+
 def test_incandescent_fader() -> None:
     fader = IncandescentFader()
     # Initial observation snaps without false boot fade
@@ -828,4 +1071,5 @@ if __name__ == "__main__":
     test_show_av_offset_persistence()
     test_per_light_effects_groups_and_scenes()
     test_security_crypto_and_auth()
+    test_guest_privacy_filtering()
     print("ALL SMOKE TESTS PASSED")

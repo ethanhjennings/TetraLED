@@ -359,6 +359,7 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        private: Optional[bool] = None,
     ) -> HueConfig:
         with self._cfg_lock:
             ch = next((c for c in self.config.hue.channels if c.channel_id == channel_id), None)
@@ -372,6 +373,8 @@ class ShowEngine:
                 ch.name = str(name).strip() or ch.name
             if clear_effect or effect is not None:
                 ch.effect = self._normalize_effect(effect, clear_effect)
+            if private is not None:
+                ch.private = bool(private)
             self._save_config_obj(self.config)
             return self.config.hue.model_copy(deep=True)
 
@@ -445,21 +448,125 @@ class ShowEngine:
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
-    def set_controller_enabled(self, controller_id: str, enabled: bool) -> ControllerConfig:
+    @staticmethod
+    def get_private_member_ids(cfg: AppConfig) -> set[str]:
+        """Return canonical IDs of every light (strip/zone/Hue) marked private directly or via parent."""
+        priv: set[str] = set()
+        for ctrl in cfg.controllers:
+            for si, s in enumerate(ctrl.strips):
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if ctrl.private or s.private or z.private:
+                            priv.add(f"zone:{ctrl.id}:{si}:{zi}")
+                    if ctrl.private or s.private or all(z.private for z in s.zones):
+                        priv.add(f"strip:{ctrl.id}:{si}")
+                else:
+                    if ctrl.private or s.private:
+                        priv.add(f"strip:{ctrl.id}:{si}")
+        for ch in cfg.hue.channels:
+            if ch.private:
+                priv.add(f"hue:{ch.channel_id}")
+        return priv
+
+    @staticmethod
+    def is_controller_fully_private(ctrl: ControllerConfig) -> bool:
+        if ctrl.private:
+            return True
+        active_strips = [s for s in ctrl.strips if s.enabled and s.count > 0]
+        if not active_strips:
+            return False
+        for s in active_strips:
+            if s.private:
+                continue
+            if s.zones:
+                if any(not z.private for z in s.zones):
+                    return False
+            else:
+                return False
+        return True
+
+    @staticmethod
+    def controller_has_any_private(ctrl: ControllerConfig) -> bool:
+        if ctrl.private:
+            return True
+        for s in ctrl.strips:
+            if s.private:
+                return True
+            if any(z.private for z in s.zones):
+                return True
+        return False
+
+    def set_controller_enabled(
+        self, controller_id: str, enabled: bool, guest_mode: bool = False
+    ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
             if target is None:
                 raise KeyError(f"Controller '{controller_id}' not found")
+            if guest_mode:
+                if self.is_controller_fully_private(target):
+                    raise PermissionError("This light is private")
+                if self.controller_has_any_private(target):
+                    # Mixed public + private lights on one node: only toggle public strips/zones!
+                    was_disabled = not target.enabled
+                    any_on = False
+                    for s in target.strips:
+                        if not s.enabled or s.count <= 0:
+                            continue
+                        if s.private:
+                            if was_disabled and enabled:
+                                s.power = False
+                            elif s.power:
+                                any_on = True
+                            continue
+                        if s.zones:
+                            strip_any_on = False
+                            for z in s.zones:
+                                if z.private:
+                                    if was_disabled and enabled:
+                                        z.power = False
+                                else:
+                                    z.power = bool(enabled)
+                                if z.power:
+                                    strip_any_on = True
+                            s.power = strip_any_on
+                            if s.power:
+                                any_on = True
+                        else:
+                            s.power = bool(enabled)
+                            if s.power:
+                                any_on = True
+                    target.enabled = (target.enabled and any_on) or bool(enabled)
+                    self._save_config_obj(self.config)
+                    return target.model_copy(deep=True)
             target.enabled = bool(enabled)
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
-    def set_controller_brightness(self, controller_id: str, brightness: int) -> ControllerConfig:
+    def set_controller_brightness(
+        self, controller_id: str, brightness: int, guest_mode: bool = False
+    ) -> ControllerConfig:
+        bri = max(0, min(255, int(brightness)))
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
             if target is None:
                 raise KeyError(f"Controller '{controller_id}' not found")
-            target.brightness = max(0, min(255, int(brightness)))
+            if guest_mode:
+                if self.is_controller_fully_private(target):
+                    raise PermissionError("This light is private")
+                if self.controller_has_any_private(target):
+                    for s in target.strips:
+                        if not s.enabled or s.count <= 0 or s.private:
+                            continue
+                        if s.zones:
+                            for z in s.zones:
+                                if not z.private:
+                                    z.brightness = bri
+                        else:
+                            s.brightness = bri
+                    self._save_config_obj(self.config)
+                    return target.model_copy(deep=True)
+            target.brightness = bri
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
@@ -473,6 +580,7 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        private: Optional[bool] = None,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -492,6 +600,8 @@ class ShowEngine:
                 zone.name = str(name).strip() or zone.name
             if clear_effect or effect is not None:
                 zone.effect = self._normalize_effect(effect, clear_effect)
+            if private is not None:
+                zone.private = bool(private)
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
@@ -504,6 +614,8 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        private: Optional[bool] = None,
+        guest_mode: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -512,6 +624,35 @@ class ShowEngine:
             if strip_index < 0 or strip_index >= len(target.strips):
                 raise IndexError(f"Strip index {strip_index} out of range")
             strip = target.strips[strip_index]
+            if guest_mode:
+                if target.private or strip.private or (strip.zones and all(z.private for z in strip.zones)):
+                    raise PermissionError("This light is private")
+                if strip.zones and any(z.private for z in strip.zones):
+                    # Mixed private + public zones on this GPIO: never let guest affect private zones
+                    if power is not None:
+                        if power:
+                            if not strip.power:
+                                for z in strip.zones:
+                                    if z.private:
+                                        z.power = False
+                            strip.power = True
+                        else:
+                            for z in strip.zones:
+                                if not z.private:
+                                    z.power = False
+                            strip.power = any(z.power for z in strip.zones)
+                    if brightness is not None:
+                        bri = max(0, min(255, int(brightness)))
+                        for z in strip.zones:
+                            if not z.private:
+                                z.brightness = bri
+                    if clear_effect or effect is not None:
+                        norm_eff = self._normalize_effect(effect, clear_effect)
+                        for z in strip.zones:
+                            if not z.private:
+                                z.effect = norm_eff.model_copy(deep=True) if norm_eff else None
+                    self._save_config_obj(self.config)
+                    return target.model_copy(deep=True)
             if power is not None:
                 strip.power = bool(power)
             if brightness is not None:
@@ -520,6 +661,8 @@ class ShowEngine:
                 strip.name = str(name).strip()
             if clear_effect or effect is not None:
                 strip.effect = self._normalize_effect(effect, clear_effect)
+            if private is not None:
+                strip.private = bool(private)
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
@@ -643,12 +786,17 @@ class ShowEngine:
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
         apply_to_members: bool = False,
+        guest_mode: bool = False,
     ) -> LightGroup:
         blackout_targets: List[ControllerConfig] = []
         with self._cfg_lock:
             grp = next((g for g in self.config.groups if g.id == group_id), None)
             if grp is None:
                 raise KeyError(f"Group '{group_id}' not found")
+            priv_ids = self.get_private_member_ids(self.config) if guest_mode else set()
+            if guest_mode:
+                if grp.private or (grp.members and all(m in priv_ids for m in grp.members)):
+                    raise PermissionError("This group is private")
             if power is not None:
                 grp.power = bool(power)
             if brightness is not None:
@@ -657,6 +805,8 @@ class ShowEngine:
                 grp.effect = self._normalize_effect(effect, clear_effect)
             if power is not None or brightness is not None or apply_to_members:
                 for member_id in grp.members:
+                    if guest_mode and member_id in priv_ids:
+                        continue
                     self._apply_member_state(
                         member_id=member_id,
                         power=power,
@@ -668,17 +818,31 @@ class ShowEngine:
             saved = grp.model_copy(deep=True)
         return saved
 
-    def reset_all_effect_overrides(self) -> AppConfig:
-        """Clear every individual light and group effect override back to Global."""
+    def reset_all_effect_overrides(self, guest_mode: bool = False) -> AppConfig:
+        """Clear individual light and group effect overrides back to Global (preserves private items for guests)."""
         with self._cfg_lock:
             for ctrl in self.config.controllers:
+                if guest_mode and ctrl.private:
+                    continue
                 for s in ctrl.strips:
-                    s.effect = None
-                    for z in s.zones:
-                        z.effect = None
+                    if guest_mode and s.private:
+                        continue
+                    if not s.zones:
+                        s.effect = None
+                    else:
+                        if not guest_mode:
+                            s.effect = None
+                        for z in s.zones:
+                            if guest_mode and z.private:
+                                continue
+                            z.effect = None
             for ch in self.config.hue.channels:
+                if guest_mode and ch.private:
+                    continue
                 ch.effect = None
             for g in self.config.groups:
+                if guest_mode and g.private:
+                    continue
                 g.effect = None
             self._save_config_obj(self.config)
             return self.config.model_copy(deep=True)
@@ -692,6 +856,7 @@ class ShowEngine:
         accent_color: str = "#f5b95b",
         scene_id: str = "",
         include_global_brightness: bool = True,
+        private: Optional[bool] = None,
     ) -> SceneItem:
         """Snapshot the current room state (global mode + every light & group) into a Scene."""
         clean_name = (name or "").strip() or "Scene"
@@ -735,6 +900,12 @@ class ShowEngine:
                 )
 
             sid = (scene_id or "").strip() or uuid.uuid4().hex[:10]
+            existing_sc = next((s for s in cfg.scenes if s.id == sid), None)
+            is_private = (
+                bool(private)
+                if private is not None
+                else (bool(existing_sc.private) if existing_sc is not None else False)
+            )
             scene = SceneItem(
                 id=sid,
                 name=clean_name,
@@ -747,6 +918,7 @@ class ShowEngine:
                 shimmer=cfg.shimmer.model_copy(deep=True),
                 lights=lights,
                 groups=groups,
+                private=is_private,
             )
 
             replaced = False
@@ -766,6 +938,7 @@ class ShowEngine:
         scene_id: str,
         name: Optional[str] = None,
         accent_color: Optional[str] = None,
+        private: Optional[bool] = None,
     ) -> SceneItem:
         with self._cfg_lock:
             sc = next((s for s in self.config.scenes if s.id == scene_id), None)
@@ -777,6 +950,8 @@ class ShowEngine:
                 cc = accent_color.strip()
                 if cc.startswith("#") and len(cc) in (4, 7):
                     sc.accent_color = cc
+            if private is not None:
+                sc.private = bool(private)
             self._save_config_obj(self.config)
             return sc.model_copy(deep=True)
 
@@ -791,12 +966,22 @@ class ShowEngine:
                 self._save_config_obj(self.config)
             return changed
 
-    def activate_scene(self, scene_id: str) -> AppConfig:
+    def activate_scene(self, scene_id: str, guest_mode: bool = False) -> AppConfig:
         """Apply a saved Scene atomically across global settings, groups, strips, zones, and Hue."""
+        with self._cfg_lock:
+            sc_check = next((s for s in self.config.scenes if s.id == scene_id), None)
+            if sc_check is None:
+                raise KeyError(f"Scene '{scene_id}' not found")
+            if guest_mode and sc_check.private:
+                raise PermissionError("This scene is private")
+
         # If a show is playing, stop it cleanly so the scene takes over immediately
         with self._state_lock:
             was_show = self._mode == "show"
+            active_show_private = bool(self._active_show and self._active_show.private)
         if was_show:
+            if guest_mode and active_show_private:
+                raise PermissionError("Cannot interrupt a private show in Guest Mode")
             self.stop_show()
 
         blackout_targets: List[ControllerConfig] = []
@@ -804,6 +989,8 @@ class ShowEngine:
             sc = next((s for s in self.config.scenes if s.id == scene_id), None)
             if sc is None:
                 raise KeyError(f"Scene '{scene_id}' not found")
+            if guest_mode and sc.private:
+                raise PermissionError("This scene is private")
 
             cfg = self.config
             cfg.idle_mode = sc.idle_mode
@@ -814,8 +1001,10 @@ class ShowEngine:
             if sc.global_brightness is not None:
                 cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))
 
-            # Restore saved group states/effects
+            # Restore saved group states/effects (preserve private groups when activated by Guest)
             for g in cfg.groups:
+                if guest_mode and g.private:
+                    continue
                 gs = sc.groups.get(g.id)
                 if gs is not None:
                     g.power = bool(gs.power)
@@ -826,16 +1015,28 @@ class ShowEngine:
 
             # Restore saved per-light power/brightness/effect across all strips & zones
             for ctrl in cfg.controllers:
+                if guest_mode and ctrl.private:
+                    continue
                 was_enabled = ctrl.enabled
                 any_member_found = False
                 any_member_on = False
                 for si, s in enumerate(ctrl.strips):
                     if not s.enabled or s.count <= 0:
                         continue
+                    if guest_mode and s.private:
+                        if s.power:
+                            any_member_on = True
+                        continue
                     if s.zones:
-                        s.effect = None
+                        if not guest_mode:
+                            s.effect = None
                         strip_has_on = False
                         for zi, z in enumerate(s.zones):
+                            if guest_mode and z.private:
+                                if z.power:
+                                    strip_has_on = True
+                                    any_member_on = True
+                                continue
                             ls = sc.lights.get(f"zone:{ctrl.id}:{si}:{zi}")
                             if ls is not None:
                                 any_member_found = True
@@ -870,8 +1071,10 @@ class ShowEngine:
                     if was_enabled and not ctrl.enabled:
                         blackout_targets.append(ctrl.model_copy(deep=True))
 
-            # Restore Hue bulbs
+            # Restore Hue bulbs (preserve private bulbs when activated by Guest)
             for ch in cfg.hue.channels:
+                if guest_mode and ch.private:
+                    continue
                 ls = sc.lights.get(f"hue:{ch.channel_id}")
                 if ls is not None:
                     ch.power = bool(ls.power)
@@ -1008,6 +1211,7 @@ class ShowEngine:
             if self._active_show is not None and self._active_show.id == saved.id:
                 self._active_show.av_offset_ms = saved.av_offset_ms
                 self._active_show.name = saved.name
+                self._active_show.private = saved.private
         return saved
 
     def set_show_av_offset(self, show_id: str, av_offset_ms: int) -> ShowItem:
@@ -1241,23 +1445,33 @@ class ShowEngine:
         return best_fps
 
     @staticmethod
-    def _count_custom_effects(cfg: AppConfig) -> int:
+    def _count_custom_effects(cfg: AppConfig, exclude_private: bool = False) -> int:
         n = 0
         for ctrl in cfg.controllers:
+            if exclude_private and ctrl.private:
+                continue
             for s in ctrl.strips:
                 if not s.enabled or s.count <= 0:
                     continue
+                if exclude_private and s.private:
+                    continue
                 if s.zones:
                     for z in s.zones:
+                        if exclude_private and z.private:
+                            continue
                         if z.effect is not None and z.effect.mode and z.effect.mode != "global":
                             n += 1
                 else:
                     if s.effect is not None and s.effect.mode and s.effect.mode != "global":
                         n += 1
         for ch in cfg.hue.channels:
+            if exclude_private and ch.private:
+                continue
             if ch.effect is not None and ch.effect.mode and ch.effect.mode != "global":
                 n += 1
         for g in cfg.groups:
+            if exclude_private and g.private:
+                continue
             if g.effect is not None and g.effect.mode and g.effect.mode != "global":
                 n += 1
         return n

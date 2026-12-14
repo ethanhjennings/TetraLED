@@ -111,6 +111,7 @@ class StripStatePatch(BaseModel):
     name: Optional[str] = None
     effect: Optional[EffectOverride] = None
     clear_effect: bool = False
+    private: Optional[bool] = None
 
 
 class GroupStatePatch(BaseModel):
@@ -126,11 +127,13 @@ class SceneCaptureRequest(BaseModel):
     name: str
     accent_color: str = "#f5b95b"
     include_global_brightness: bool = True
+    private: Optional[bool] = None
 
 
 class SceneMetaPatch(BaseModel):
     name: Optional[str] = None
     accent_color: Optional[str] = None
+    private: Optional[bool] = None
 
 
 class StripPreviewRequest(BaseModel):
@@ -867,38 +870,108 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"USB provisioning failed: {exc}")
 
     # ------------------------------------------------------------------
-    # Status & global settings
+    # Status & global settings (with strict Guest Mode privacy filtering)
     # ------------------------------------------------------------------
-    def _redact_config_for_guest(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
-        out = dict(cfg_dict)
+    def _filter_controller_for_guest(ctrl: ControllerConfig) -> Optional[Dict[str, Any]]:
+        if ctrl.private:
+            return None
+        strips_out: List[Dict[str, Any]] = []
+        for si, s in enumerate(ctrl.strips):
+            if s.private:
+                continue
+            sd = s.model_dump()
+            sd["strip_idx"] = si
+            if s.zones:
+                zones_out = [
+                    {**z.model_dump(), "zone_idx": zi}
+                    for zi, z in enumerate(s.zones)
+                    if not z.private
+                ]
+                if not zones_out:
+                    continue
+                sd["zones"] = zones_out
+            strips_out.append(sd)
+        if ctrl.strips and not strips_out:
+            return None
+        cd = ctrl.model_dump()
+        cd["ip"] = ""
+        cd["strips"] = strips_out
+        return cd
+
+    def _filter_group_for_guest(grp: LightGroup, priv_ids: set[str]) -> Optional[Dict[str, Any]]:
+        if grp.private:
+            return None
+        pub_members = [m for m in grp.members if m not in priv_ids]
+        if grp.members and not pub_members:
+            return None
+        gd = grp.model_dump()
+        gd["members"] = pub_members
+        return gd
+
+    def _filter_scene_for_guest(
+        sc: SceneItem, priv_ids: set[str], priv_gids: set[str]
+    ) -> Optional[Dict[str, Any]]:
+        if sc.private:
+            return None
+        sd = sc.model_dump()
+        sd["lights"] = {k: v for k, v in (sd.get("lights") or {}).items() if k not in priv_ids}
+        sd["groups"] = {k: v for k, v in (sd.get("groups") or {}).items() if k not in priv_gids}
+        return sd
+
+    def _redact_config_for_guest(cfg_obj: AppConfig) -> Dict[str, Any]:
+        priv_ids = engine.get_private_member_ids(cfg_obj)
+        priv_gids = {
+            g.id
+            for g in cfg_obj.groups
+            if g.private or (g.members and all(m in priv_ids for m in g.members))
+        }
+        out = cfg_obj.model_dump()
         if isinstance(out.get("hue"), dict):
             h = dict(out["hue"])
             h["username"] = ""
             h["client_key"] = ""
             h["bridge_ip"] = ""
+            h["channels"] = [ch.model_dump() for ch in cfg_obj.hue.channels if not ch.private]
             out["hue"] = h
-        if isinstance(out.get("controllers"), list):
-            ctrls = []
-            for c in out["controllers"]:
-                cc = dict(c)
-                cc["ip"] = ""
-                ctrls.append(cc)
-            out["controllers"] = ctrls
+        out["controllers"] = [
+            cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
+        ]
+        out["groups"] = [
+            gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, priv_ids)) is not None
+        ]
+        out["scenes"] = [
+            sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
+        ]
+        out["shows"] = [s.model_dump() for s in cfg_obj.shows if not s.private]
         return out
 
     @app.get("/api/status")
     async def get_status(request: Request):
         st = engine.get_status()
         if getattr(request.state, "auth_role", "admin") == "guest":
+            cfg = engine.get_config()
             st.pop("security", None)
+            st["custom_effects_count"] = engine._count_custom_effects(cfg, exclude_private=True)
+            active_sid = st.get("active_scene_id") or ""
+            if active_sid:
+                sc = next((s for s in cfg.scenes if s.id == active_sid), None)
+                if sc is None or sc.private:
+                    st["active_scene_id"] = ""
+            active_show = st.get("active_show")
+            if isinstance(active_show, dict) and active_show.get("private"):
+                st["active_show"] = None
+                st["mode"] = "idle"
+                st["position_sec"] = 0.0
+                st["duration_sec"] = 0.0
+                st["paused"] = False
         return st
 
     @app.get("/api/config")
     async def get_config(request: Request):
-        d = engine.get_config().model_dump()
+        cfg = engine.get_config()
         if getattr(request.state, "auth_role", "admin") == "guest":
-            return _redact_config_for_guest(d)
-        return d
+            return _redact_config_for_guest(cfg)
+        return cfg.model_dump()
 
     @app.patch("/api/settings")
     async def patch_settings(payload: Dict[str, Any], request: Request):
@@ -925,8 +998,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
                     return_exceptions=True,
                 )
-        d = updated.model_dump()
-        return _redact_config_for_guest(d) if is_guest else d
+        return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
 
     # ------------------------------------------------------------------
     # Controllers & WLED-style multi-strip configuration
@@ -939,21 +1011,32 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         result = []
         for ctrl in cfg.controllers:
             t = telem_map.get(ctrl.id)
-            cd = ctrl.model_dump()
             if is_guest:
-                cd["ip"] = ""
+                cd = _filter_controller_for_guest(ctrl)
+                if cd is None:
+                    continue
                 telem_out = {"id": ctrl.id, "online": bool(t and t.online)}
+                result.append(
+                    {
+                        "config": cd,
+                        "total_leds": 0,
+                        "total_channels": 0,
+                        "total_fseq_channels": 0,
+                        "telemetry": telem_out,
+                    }
+                )
             else:
+                cd = ctrl.model_dump()
                 telem_out = t.model_dump() if t else None
-            result.append(
-                {
-                    "config": cd,
-                    "total_leds": ctrl.total_leds(),
-                    "total_channels": ctrl.total_channels(),
-                    "total_fseq_channels": ctrl.total_fseq_channels(),
-                    "telemetry": telem_out,
-                }
-            )
+                result.append(
+                    {
+                        "config": cd,
+                        "total_leds": ctrl.total_leds(),
+                        "total_channels": ctrl.total_channels(),
+                        "total_fseq_channels": ctrl.total_fseq_channels(),
+                        "telemetry": telem_out,
+                    }
+                )
         return {"controllers": result}
 
     @app.post("/api/controllers")
@@ -1072,18 +1155,26 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=502, detail=f"OTA failed for {ctrl.name}: {exc}")
 
     @app.post("/api/controllers/{controller_id}/power")
-    async def set_controller_power(controller_id: str, req: PowerRequest):
+    async def set_controller_power(controller_id: str, req: PowerRequest, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
-            ctrl = engine.set_controller_enabled(controller_id, req.enabled)
-            return {"ok": True, "controller": ctrl.model_dump()}
+            ctrl = engine.set_controller_enabled(controller_id, req.enabled, guest_mode=is_guest)
+            out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
+            return {"ok": True, "controller": out}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.patch("/api/controllers/{controller_id}/brightness")
-    async def set_controller_brightness(controller_id: str, req: BrightnessRequest):
+    async def set_controller_brightness(controller_id: str, req: BrightnessRequest, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
-            ctrl = engine.set_controller_brightness(controller_id, req.brightness)
-            return {"ok": True, "controller": ctrl.model_dump()}
+            ctrl = engine.set_controller_brightness(controller_id, req.brightness, guest_mode=is_guest)
+            out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
+            return {"ok": True, "controller": out}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1091,8 +1182,21 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def patch_strip_zone_state(
         controller_id: str, strip_index: int, zone_index: int, req: StripStatePatch, request: Request
     ):
-        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
-            raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights")
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            if req.name is not None or req.private is not None:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights or change privacy")
+            cfg = engine.get_config()
+            c = next((x for x in cfg.controllers if x.id == controller_id), None)
+            if c is not None:
+                if c.private:
+                    raise HTTPException(status_code=403, detail="This light is private")
+                if 0 <= strip_index < len(c.strips):
+                    st_obj = c.strips[strip_index]
+                    if st_obj.private:
+                        raise HTTPException(status_code=403, detail="This light is private")
+                    if 0 <= zone_index < len(st_obj.zones) and st_obj.zones[zone_index].private:
+                        raise HTTPException(status_code=403, detail="This light is private")
         try:
             ctrl = engine.update_zone_state(
                 controller_id=controller_id,
@@ -1103,8 +1207,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                private=req.private,
             )
-            return {"ok": True, "controller": ctrl.model_dump()}
+            out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
+            return {"ok": True, "controller": out}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except IndexError as exc:
@@ -1114,8 +1220,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def patch_strip_state(
         controller_id: str, strip_index: int, req: StripStatePatch, request: Request
     ):
-        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
-            raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights")
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            if req.name is not None or req.private is not None:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights or change privacy")
+            cfg = engine.get_config()
+            c = next((x for x in cfg.controllers if x.id == controller_id), None)
+            if c is not None:
+                if c.private:
+                    raise HTTPException(status_code=403, detail="This light is private")
+                if 0 <= strip_index < len(c.strips):
+                    st_obj = c.strips[strip_index]
+                    if st_obj.private or (st_obj.zones and all(z.private for z in st_obj.zones)):
+                        raise HTTPException(status_code=403, detail="This light is private")
         try:
             ctrl = engine.update_strip_state(
                 controller_id=controller_id,
@@ -1125,8 +1242,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                private=req.private,
+                guest_mode=is_guest,
             )
-            return {"ok": True, "controller": ctrl.model_dump()}
+            out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
+            return {"ok": True, "controller": out}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except IndexError as exc:
@@ -1193,13 +1315,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # ------------------------------------------------------------------
     @app.get("/api/hue/status")
     async def get_hue_status(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         h = engine.get_hue_config_snapshot()
         cfg_safe = h.model_dump()
         cfg_safe["paired"] = bool(h.username and h.client_key)
         cfg_safe["client_key"] = "***" if h.client_key else ""
         cfg_safe["username"] = "***" if h.username else ""
-        if getattr(request.state, "auth_role", "admin") == "guest":
+        if is_guest:
             cfg_safe["bridge_ip"] = ""
+            cfg_safe["channels"] = [ch.model_dump() for ch in h.channels if not ch.private]
         return {"config": cfg_safe, "status": engine.hue.get_status()}
 
     @app.post("/api/hue/discover")
@@ -1248,8 +1372,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.patch("/api/hue/channels/{channel_id}")
     async def api_patch_hue_channel(channel_id: int, req: StripStatePatch, request: Request):
-        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
-            raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights")
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            if req.name is not None or req.private is not None:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights or change privacy")
+            h_cur = engine.get_hue_config_snapshot()
+            ch_cur = next((c for c in h_cur.channels if c.channel_id == channel_id), None)
+            if ch_cur is not None and ch_cur.private:
+                raise HTTPException(status_code=403, detail="This light is private")
         try:
             saved = engine.update_hue_channel(
                 channel_id=channel_id,
@@ -1258,8 +1388,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                private=req.private,
             )
-            return {"ok": True, "channels": [c.model_dump() for c in saved.channels]}
+            ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
+            return {"ok": True, "channels": ch_list}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1268,15 +1400,22 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # ------------------------------------------------------------------
     @app.post("/api/effects/reset-overrides")
     async def api_reset_effect_overrides(request: Request):
-        saved = engine.reset_all_effect_overrides()
-        d = saved.model_dump()
-        if getattr(request.state, "auth_role", "admin") == "guest":
-            d = _redact_config_for_guest(d)
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        saved = engine.reset_all_effect_overrides(guest_mode=is_guest)
+        d = _redact_config_for_guest(saved) if is_guest else saved.model_dump()
         return {"ok": True, "config": d}
 
     @app.get("/api/groups")
-    async def api_list_groups():
+    async def api_list_groups(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         cfg = engine.get_config()
+        if is_guest:
+            priv_ids = engine.get_private_member_ids(cfg)
+            return {
+                "groups": [
+                    gd for g in cfg.groups if (gd := _filter_group_for_guest(g, priv_ids)) is not None
+                ]
+            }
         return {"groups": [g.model_dump() for g in cfg.groups]}
 
     @app.post("/api/groups")
@@ -1287,7 +1426,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True, "group": saved.model_dump()}
 
     @app.patch("/api/groups/{group_id}/state")
-    async def api_patch_group_state(group_id: str, req: GroupStatePatch):
+    async def api_patch_group_state(group_id: str, req: GroupStatePatch, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
             saved = engine.update_group_state(
                 group_id=group_id,
@@ -1296,8 +1436,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 apply_to_members=req.apply_to_members,
+                guest_mode=is_guest,
             )
+            if is_guest:
+                priv_ids = engine.get_private_member_ids(engine.get_config())
+                gd = _filter_group_for_guest(saved, priv_ids)
+                return {"ok": True, "group": gd}
             return {"ok": True, "group": saved.model_dump()}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1308,12 +1455,27 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/scenes")
-    async def api_list_scenes():
+    async def api_list_scenes(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         cfg = engine.get_config()
         st = engine.get_status()
+        active_sid = st.get("active_scene_id", "")
+        if is_guest:
+            priv_ids = engine.get_private_member_ids(cfg)
+            priv_gids = {
+                g.id
+                for g in cfg.groups
+                if g.private or (g.members and all(m in priv_ids for m in g.members))
+            }
+            pub_scenes = [
+                sd for s in cfg.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
+            ]
+            if active_sid and not any(s["id"] == active_sid for s in pub_scenes):
+                active_sid = ""
+            return {"scenes": pub_scenes, "active_scene_id": active_sid}
         return {
             "scenes": [s.model_dump() for s in cfg.scenes],
-            "active_scene_id": st.get("active_scene_id", ""),
+            "active_scene_id": active_sid,
         }
 
     @app.post("/api/scenes/capture")
@@ -1323,6 +1485,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             accent_color=req.accent_color,
             scene_id=req.id,
             include_global_brightness=req.include_global_brightness,
+            private=req.private,
         )
         return {"ok": True, "scene": saved.model_dump()}
 
@@ -1333,6 +1496,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 scene_id=scene_id,
                 name=req.name,
                 accent_color=req.accent_color,
+                private=req.private,
             )
             return {"ok": True, "scene": saved.model_dump()}
         except KeyError as exc:
@@ -1340,12 +1504,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.post("/api/scenes/{scene_id}/activate")
     async def api_activate_scene(scene_id: str, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
-            cfg = engine.activate_scene(scene_id)
-            d = cfg.model_dump()
-            if getattr(request.state, "auth_role", "admin") == "guest":
-                d = _redact_config_for_guest(d)
+            cfg = engine.activate_scene(scene_id, guest_mode=is_guest)
+            d = _redact_config_for_guest(cfg) if is_guest else cfg.model_dump()
             return {"ok": True, "config": d}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1522,8 +1687,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # Shows & Playback controls
     # ------------------------------------------------------------------
     @app.get("/api/shows")
-    async def list_shows():
-        return {"shows": [s.model_dump() for s in engine.get_config().shows]}
+    async def list_shows(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        shows = engine.get_config().shows
+        if is_guest:
+            shows = [s for s in shows if not s.private]
+        return {"shows": [s.model_dump() for s in shows]}
 
     @app.post("/api/shows")
     async def save_show(show: ShowItem):
@@ -1577,7 +1746,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/playback/start")
-    async def start_playback(req: PlayRequest):
+    async def start_playback(req: PlayRequest, request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            cfg = engine.get_config()
+            target = next((s for s in cfg.shows if s.id == req.show_id), None)
+            if target is not None and target.private:
+                raise HTTPException(status_code=403, detail="This show is private")
+            st = engine.get_status()
+            cur = st.get("active_show")
+            if isinstance(cur, dict) and cur.get("private"):
+                raise HTTPException(status_code=403, detail="Cannot interrupt a private show in Guest Mode")
         try:
             show = engine.start_show(req.show_id, loop=req.loop)
             return {"ok": True, "show": show.model_dump()}
@@ -1587,17 +1765,29 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/playback/stop")
-    async def stop_playback():
+    async def stop_playback(request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            cur = engine.get_status().get("active_show")
+            if isinstance(cur, dict) and cur.get("private"):
+                raise HTTPException(status_code=403, detail="Cannot stop a private show in Guest Mode")
         engine.stop_show()
         return {"ok": True}
 
     @app.post("/api/playback/pause")
-    async def pause_playback(req: PauseRequest):
+    async def pause_playback(req: PauseRequest, request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            cur = engine.get_status().get("active_show")
+            if isinstance(cur, dict) and cur.get("private"):
+                raise HTTPException(status_code=403, detail="Cannot pause a private show in Guest Mode")
         engine.set_paused(req.paused)
         return {"ok": True}
 
     @app.post("/api/playback/seek")
-    async def seek_playback(req: SeekRequest):
+    async def seek_playback(req: SeekRequest, request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            cur = engine.get_status().get("active_show")
+            if isinstance(cur, dict) and cur.get("private"):
+                raise HTTPException(status_code=403, detail="Cannot seek a private show in Guest Mode")
         engine.seek_show(req.seconds)
         return {"ok": True}
 

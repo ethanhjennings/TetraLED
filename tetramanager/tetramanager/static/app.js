@@ -387,14 +387,18 @@ document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
 });
 
 document.getElementById("btnAllOff").addEventListener("click", async () => {
-  await api("/api/playback/stop", { method: "POST" });
-  await api("/api/effects/reset-overrides", { method: "POST" });
-  updateIdleModeUi("off");
-  scheduleSettingsPatch({ idle_mode: "off" });
-  activeSceneId = "";
-  await Promise.all([loadControllers(), loadHueStatus()]);
-  renderHomeScenes();
-  toast("All lights off");
+  try {
+    await api("/api/playback/stop", { method: "POST" });
+    await api("/api/effects/reset-overrides", { method: "POST" });
+    updateIdleModeUi("off");
+    scheduleSettingsPatch({ idle_mode: "off" });
+    activeSceneId = "";
+    await Promise.all([loadControllers(), loadHueStatus()]);
+    renderHomeScenes();
+    toast("All lights off");
+  } catch (e) {
+    toast("All Off failed: " + e.message);
+  }
 });
 
 document.getElementById("btnAllStripsOn").addEventListener("click", () => setAllNodesPower(true));
@@ -720,13 +724,16 @@ function getAllHomeLights() {
 
     (c.strips || []).forEach((s, sIdx) => {
       if (!s.enabled || !s.count) return;
+      const realSIdx = s.strip_idx ?? sIdx;
       const zones = s.zones || [];
       if (zones.length === 0) {
         const isSingle = stripTotalOnNode === 1;
         const label = s.name || (isSingle ? nodeLabel : `${nodeLabel} · GPIO ${s.pin}`);
         const parentHint = !isSingle && s.name ? nodeLabel : "";
+        const ownPrivate = !!s.private;
+        const parentPrivate = !!c.private;
         lights.push({
-          id: `strip:${c.id}:${sIdx}`,
+          id: `strip:${c.id}:${realSIdx}`,
           kind: "strip",
           name: label,
           parent: parentHint || nodeLabel,
@@ -736,17 +743,23 @@ function getAllHomeLights() {
           power: c.enabled && s.power !== false,
           brightness: s.brightness ?? 255,
           effect: s.effect || null,
+          ownPrivate,
+          parentPrivate,
+          isPrivate: ownPrivate || parentPrivate,
           ctrlId: c.id,
-          stripIdx: sIdx,
+          stripIdx: realSIdx,
           zoneIdx: -1,
         });
       } else {
         zones.forEach((z, zIdx) => {
+          const realZIdx = z.zone_idx ?? zIdx;
           const isSingle = stripTotalOnNode === 1;
+          const ownPrivate = !!z.private;
+          const parentPrivate = !!(c.private || s.private);
           lights.push({
-            id: `zone:${c.id}:${sIdx}:${zIdx}`,
+            id: `zone:${c.id}:${realSIdx}:${realZIdx}`,
             kind: "zone",
-            name: z.name || `Strip ${zIdx + 1}`,
+            name: z.name || `Strip ${realZIdx + 1}`,
             parent: nodeLabel,
             parentHint: nodeLabel,
             online,
@@ -754,9 +767,12 @@ function getAllHomeLights() {
             power: c.enabled && s.power !== false && z.power !== false,
             brightness: z.brightness ?? 255,
             effect: z.effect || null,
+            ownPrivate,
+            parentPrivate,
+            isPrivate: ownPrivate || parentPrivate,
             ctrlId: c.id,
-            stripIdx: sIdx,
-            zoneIdx: zIdx,
+            stripIdx: realSIdx,
+            zoneIdx: realZIdx,
           });
         });
       }
@@ -767,6 +783,7 @@ function getAllHomeLights() {
     const hueOnline = !!(hueState.status && hueState.status.connected);
     const areaLabel = hueState.config.area_name || "Hue";
     for (const ch of hueState.config.channels) {
+      const ownPrivate = !!ch.private;
       lights.push({
         id: `hue:${ch.channel_id}`,
         kind: "hue",
@@ -778,6 +795,9 @@ function getAllHomeLights() {
         power: ch.power !== false,
         brightness: ch.brightness ?? 255,
         effect: ch.effect || null,
+        ownPrivate,
+        parentPrivate: false,
+        isPrivate: ownPrivate,
         channelId: ch.channel_id,
       });
     }
@@ -845,11 +865,14 @@ function renderHomeScenes() {
       const modeLbl = EFFECT_MODE_LABELS[sc.idle_mode] || sc.idle_mode || "Ambient";
       const sub = customCount > 0 ? `${modeLbl} · ${customCount} custom` : modeLbl;
       const col = esc(sc.accent_color || "#f5b95b");
+      const privBadge = sc.private
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
+        : "";
       return `
-        <div class="scene-chip ${isActive ? "active" : ""}" style="--scene-accent:${col};" onclick="activateScene('${esc(sc.id)}')">
+        <div class="scene-chip ${isActive ? "active" : ""} ${sc.private ? "is-private-scene" : ""}" style="--scene-accent:${col};" onclick="activateScene('${esc(sc.id)}')">
           <span class="scene-dot"></span>
           <div class="scene-chip-text">
-            <span class="scene-chip-name">${esc(sc.name)}</span>
+            <span class="scene-chip-name">${esc(sc.name)} ${privBadge}</span>
             <span class="scene-chip-sub">${esc(sub)}</span>
           </div>
           <button type="button" class="scene-edit-btn" title="Edit or update scene" onclick="event.stopPropagation(); openSceneModal('${esc(sc.id)}')">&#9998;</button>
@@ -888,6 +911,8 @@ window.openSceneModal = function (sceneId) {
   document.getElementById("sceneColorPicker").value = col;
   renderSceneSwatches(col);
   document.getElementById("sceneIncludeBri").checked = existing ? existing.global_brightness !== null : true;
+  const scPrivEl = document.getElementById("scenePrivate");
+  if (scPrivEl) scPrivEl.checked = !!(existing && existing.private);
   document.getElementById("sceneIncludeBriRow").classList.toggle("hidden", !!existing);
   document.getElementById("sceneRecaptureWrap").classList.toggle("hidden", !existing);
   document.getElementById("sceneHint").classList.toggle("hidden", !!existing);
@@ -903,6 +928,7 @@ document.getElementById("sceneForm")?.addEventListener("submit", async (e) => {
   const name = document.getElementById("sceneName").value.trim();
   const accent_color = document.getElementById("sceneColorPicker").value || "#f5b95b";
   const include_global_brightness = document.getElementById("sceneIncludeBri").checked;
+  const is_private = !!document.getElementById("scenePrivate")?.checked;
   if (!name) return;
 
   try {
@@ -910,14 +936,14 @@ document.getElementById("sceneForm")?.addEventListener("submit", async (e) => {
       await api(`/api/scenes/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, accent_color }),
+        body: JSON.stringify({ name, accent_color, private: is_private }),
       });
       toast(`Updated scene "${name}"`);
     } else {
       const res = await api("/api/scenes/capture", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, accent_color, include_global_brightness }),
+        body: JSON.stringify({ name, accent_color, include_global_brightness, private: is_private }),
       });
       activeSceneId = res.scene?.id || "";
       toast(`Saved scene "${name}"`);
@@ -933,12 +959,13 @@ document.getElementById("btnRecaptureScene")?.addEventListener("click", async ()
   const id = document.getElementById("sceneId").value.trim();
   const name = document.getElementById("sceneName").value.trim();
   const accent_color = document.getElementById("sceneColorPicker").value || "#f5b95b";
+  const is_private = !!document.getElementById("scenePrivate")?.checked;
   if (!id || !name) return;
   try {
     await api("/api/scenes/capture", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, name, accent_color, include_global_brightness: true }),
+      body: JSON.stringify({ id, name, accent_color, include_global_brightness: true, private: is_private }),
     });
     activeSceneId = id;
     closeModal("sceneModal");
@@ -1003,13 +1030,20 @@ function renderHomeGroups() {
       const customEff = hasCustomEffect(g.effect);
       const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
       const dotSt = effectDotStyle(g.effect);
+      const allMembersPrivate = !g.private && members.length > 0 && members.every((m) => m.isPrivate);
+      const privBadge = g.private
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
+        : allMembersPrivate
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
+        : "";
       return `
-        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"}">
+        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"} ${g.private || allMembersPrivate ? "is-private-tile" : ""}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
                 <span class="group-badge">${members.length}</span>
                 <span class="txt">${esc(g.name)}</span>
+                ${privBadge}
               </div>
               <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
             </div>
@@ -1061,7 +1095,7 @@ function renderGroupMembersPicker() {
                 <label class="member-check-card ${sel ? "selected" : ""}">
                   <input type="checkbox" ${sel ? "checked" : ""} onchange="toggleGroupMember('${esc(l.id)}', this.checked)" />
                   <span class="member-check-meta">
-                    <span class="member-check-name">${esc(l.name)}</span>
+                    <span class="member-check-name">${esc(l.name)}${l.isPrivate ? ` <span class="badge badge-private">Private</span>` : ""}</span>
                     <span class="member-check-sub">${esc(l.parent)}</span>
                   </span>
                 </label>`;
@@ -1105,6 +1139,8 @@ window.openGroupEditor = function (groupId) {
   document.getElementById("groupModalTitle").textContent = existing ? `Edit Group · ${existing.name}` : "New Light Group";
   document.getElementById("groupId").value = existing ? existing.id : "";
   document.getElementById("groupName").value = existing ? existing.name : "";
+  const grpPrivEl = document.getElementById("groupPrivate");
+  if (grpPrivEl) grpPrivEl.checked = !!(existing && existing.private);
   groupDraftMembers = new Set(existing ? existing.members || [] : []);
   document.getElementById("btnDeleteGroup").classList.toggle("hidden", !existing);
   renderGroupMembersPicker();
@@ -1125,6 +1161,7 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     power: existing ? existing.power : true,
     brightness: existing ? existing.brightness : 255,
     effect: existing ? existing.effect || null : null,
+    private: !!document.getElementById("groupPrivate")?.checked,
   };
   try {
     await api("/api/groups", {
@@ -1495,6 +1532,40 @@ function countLogicalStrips(ctrl) {
   return n;
 }
 
+const LOCK_SVG_CLOSED = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+const LOCK_SVG_OPEN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.4-2"/></svg>`;
+
+window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, channelId, nextVal, parentPrivate) {
+  if (parentPrivate && nextVal) {
+    toast("Already hidden from Guests because parent node/GPIO is Private (edit in Nodes & Strips)");
+    return;
+  }
+  try {
+    let url = "";
+    if (kind === "hue") {
+      url = `/api/hue/channels/${channelId}`;
+    } else if (kind === "zone") {
+      url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
+    } else {
+      url = `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+    }
+    await api(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ private: nextVal }),
+    });
+    if (kind === "hue") await loadHueStatus();
+    else await loadControllers();
+    if (parentPrivate && !nextVal) {
+      toast("Light un-marked, but parent node/GPIO is still Private");
+    } else {
+      toast(nextVal ? "Hidden from Guest Mode (Private)" : "Visible in Guest Mode");
+    }
+  } catch (err) {
+    toast("Privacy update failed: " + err.message);
+  }
+};
+
 function renderLightEffectRow(light) {
   const ownCustom = hasCustomEffect(light.effect);
   const grpOv = !ownCustom ? findGroupOverrideForLight(light.id) : null;
@@ -1516,6 +1587,15 @@ function renderLightEffectRow(light) {
     ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(light.ctrlId || "")}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
     : "";
 
+  const isPriv = !!light.isPrivate;
+  const isInherited = !!light.parentPrivate && !light.ownPrivate;
+  const privTitle = isInherited
+    ? "Private (inherited from parent node/GPIO — edit in Nodes & Strips)"
+    : isPriv
+    ? "Private — hidden from Guest Mode (click to make visible)"
+    : "Visible to Guests (click to mark Private)";
+  const privBtn = `<button type="button" class="tile-private-btn admin-only ${isPriv ? "is-private" : ""} ${isInherited ? "is-inherited" : ""}" title="${esc(privTitle)}" onclick="toggleLightPrivate('${light.kind}', '${esc(light.ctrlId || "")}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1}, ${light.ownPrivate ? "false" : "true"}, ${light.parentPrivate ? "true" : "false"})">${isPriv ? LOCK_SVG_CLOSED : LOCK_SVG_OPEN}</button>`;
+
   return `
     <div class="tile-effect-row">
       <button type="button" class="effect-pill-btn ${pillClass}" onclick="openLightEffectEditor('${esc(light.id)}')">
@@ -1523,6 +1603,7 @@ function renderLightEffectRow(light) {
         <span class="eff-label">${esc(label)}</span>
       </button>
       ${clearBtn}
+      ${privBtn}
     </div>`;
 }
 
@@ -1533,14 +1614,18 @@ function renderHomeStrips() {
   const lights = getAllHomeLights();
   const tiles = lights.map((l) => {
     const effRow = renderLightEffectRow(l);
+    const privBadge = l.isPrivate
+      ? `<span class="badge badge-private admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
+      : "";
     if (l.kind === "hue") {
       return `
-        <div class="strip-tile ${l.power ? "is-on" : "is-off"}">
+        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
                 <span class="status-dot ${l.online ? "on" : "off"}"></span>
                 <span class="txt">${esc(l.name)}</span>
+                ${privBadge}
               </div>
               <div class="strip-tile-parent">${esc(l.parentHint)}</div>
             </div>
@@ -1558,12 +1643,13 @@ function renderHomeStrips() {
     }
     const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
     return `
-      <div class="strip-tile ${l.power ? "is-on" : "is-off"}">
+      <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
         <div class="strip-tile-head">
           <div style="min-width:0;">
             <div class="strip-tile-name">
               <span class="status-dot ${l.online ? "on" : "off"}"></span>
               <span class="txt">${esc(l.name)}</span>
+              ${privBadge}
             </div>
             ${l.parentHint ? `<div class="strip-tile-parent">${esc(l.parentHint)}</div>` : ""}
           </div>
@@ -1788,6 +1874,7 @@ function renderNodesTree() {
             leavesHtml = `
               <span class="strip-leaf ${s.power === false ? "leaf-off" : ""}">
                 <span>${esc(label)}</span>
+                ${s.private ? `<span class="badge badge-private">Private</span>` : ""}
                 <span class="strip-leaf-range">${s.count} LEDs (#0–${Math.max(0, s.count - 1)})</span>
                 <span class="strip-leaf-ch">Ch ${xStart}–${xEnd}</span>
                 <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, -1, '${esc(label)}')">Light</button>
@@ -1807,6 +1894,7 @@ function renderNodesTree() {
                   <span class="strip-leaf ${!z.power ? "leaf-off" : ""}">
                     <span class="strip-swatch" style="background:${zColor};"></span>
                     <span>${esc(z.name)}${z.reversed ? " ↺" : ""}</span>
+                    ${z.private ? `<span class="badge badge-private">Private</span>` : ""}
                     <span class="strip-leaf-range">${zCount} LEDs (#${st}–${Math.max(st, en - 1)})</span>
                     <span class="strip-leaf-ch">Ch ${zChStart}–${zChEnd}</span>
                     <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, ${zi}, '${esc(z.name)}')">Light</button>
@@ -1825,6 +1913,7 @@ function renderNodesTree() {
                 <div class="btn-row">
                   <span class="gpio-pill">GPIO ${s.pin}</span>
                   <strong>${s.count} LEDs</strong>
+                  ${s.private && zones.length > 0 ? `<span class="badge badge-private">PRIVATE</span>` : ""}
                   <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${s.reversed ? " · Rev" : ""}${chInfo}</span>
                 </div>
               </div>
@@ -1855,6 +1944,7 @@ function renderNodesTree() {
                 <span>${esc(c.name)}</span>
                 ${syncBadge}
                 ${secBadge}
+                ${c.private ? `<span class="badge badge-private" title="All lights on this node are hidden from Guest Mode">PRIVATE</span>` : ""}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
                 ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
@@ -1955,6 +2045,8 @@ window.openControllerEditor = function (id) {
   document.getElementById("ctrlEnabled").checked = c.enabled;
   const ctrlInterpEl = document.getElementById("ctrlFrameInterp");
   if (ctrlInterpEl) ctrlInterpEl.checked = c.frame_interp !== false;
+  const ctrlPrivEl = document.getElementById("ctrlPrivate");
+  if (ctrlPrivEl) ctrlPrivEl.checked = !!c.private;
 
   editingStrips = (c.strips || []).map((s) => ({
     name: s.name || "",
@@ -1969,6 +2061,7 @@ window.openControllerEditor = function (id) {
     fseq_mode: s.fseq_mode || "rgb_auto_white",
     reversed: !!s.reversed,
     start_channel: s.start_channel ?? 0,
+    private: !!s.private,
     zones: (s.zones || []).map((z) => ({
       name: z.name || "Strip",
       start_led: z.start_led ?? 0,
@@ -1976,10 +2069,11 @@ window.openControllerEditor = function (id) {
       power: z.power !== false,
       brightness: z.brightness ?? 255,
       reversed: !!z.reversed,
+      private: !!z.private,
     })),
   }));
   if (!editingStrips.length) {
-    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] });
+    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, zones: [] });
   }
   editorPreview = { active: false, ctrlId: c.id || "", stripIdx: -1, zoneIdx: -1 };
   updatePreviewBanner();
@@ -2194,6 +2288,10 @@ function renderStripsEditor() {
                     <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked, false, true)" />
                     <span>Reversed</span>
                   </label>
+                  <label class="checkbox-label" style="padding-top:18px;">
+                    <input type="checkbox" ${z.private ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'private', this.checked, false, false)" />
+                    <span>Private</span>
+                  </label>
                 </div>
                 <div class="zone-sliders">
                   <div class="zone-slider-row">
@@ -2276,6 +2374,10 @@ function renderStripsEditor() {
             <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
             <span>Reversed</span>
           </label>
+          <label class="checkbox-label" style="padding-top:18px;">
+            <input type="checkbox" ${s.private ? "checked" : ""} onchange="updateStrip(${i}, 'private', this.checked)" />
+            <span>Private</span>
+          </label>
         </div>
 
         <div class="subzones-wrap">
@@ -2318,6 +2420,7 @@ window.addStripZone = function (stripIdx) {
     power: true,
     brightness: 255,
     reversed: false,
+    private: false,
   });
   const newZoneIdx = zones.length - 1;
   const ctrlId = document.getElementById("ctrlId").value || "";
@@ -2405,6 +2508,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     fseq_mode: editingStrips[0]?.fseq_mode || "rgb_auto_white",
     reversed: false,
     start_channel: 0,
+    private: false,
     zones: [],
   });
   recalcStripOffsets();
@@ -2425,6 +2529,7 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     fseq_start_channel: +document.getElementById("ctrlStartCh").value || 1,
     max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
     frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
+    private: !!document.getElementById("ctrlPrivate")?.checked,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
     strips: editingStrips,
   };
@@ -2560,6 +2665,7 @@ function renderShows() {
           <div class="quick-show-meta">
             <span class="prog-dot prog-${esc(prog)}" title="${esc(meta.label)}"></span>
             <strong title="${esc(s.name)} (${esc(meta.label)})">${esc(s.name)}</strong>
+            ${s.private ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>` : ""}
           </div>
           <div class="btn-row">
             <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654;</button>
@@ -2618,6 +2724,7 @@ function renderShows() {
           <div class="show-title-row">
             <strong>${esc(s.name)}</strong>
             <select class="show-prog-select prog-${esc(prog)}" title="Change development progress" onchange="onShowProgressChange('${esc(s.id)}', this.value)">${progOpts}</select>
+            ${s.private ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>` : ""}
           </div>
           <div class="muted" style="margin-top:3px;">${fseqMeta}</div>
           ${s.notes ? `<div class="show-notes-line">${esc(s.notes)}</div>` : ""}
@@ -2697,6 +2804,8 @@ window.editShow = async function (showId) {
   document.getElementById("showProgressSelect").value = show.progress || "finished";
   document.getElementById("showAvOffset").value = Math.round(Number(show.av_offset_ms) || 0);
   document.getElementById("showNotes").value = show.notes || "";
+  const shPrivEl = document.getElementById("showPrivate");
+  if (shPrivEl) shPrivEl.checked = !!show.private;
 
   populateShowFseqSelect(show.fseq_file || "");
 
@@ -2737,6 +2846,8 @@ document.getElementById("btnNewShow").addEventListener("click", async () => {
     activeShowFilter !== "all" ? activeShowFilter : "idea";
   document.getElementById("showAvOffset").value = "0";
   document.getElementById("showNotes").value = "";
+  const shPrivEl = document.getElementById("showPrivate");
+  if (shPrivEl) shPrivEl.checked = false;
 
   populateShowFseqSelect("");
 
@@ -2768,6 +2879,7 @@ document.getElementById("showForm").addEventListener("submit", async (e) => {
       av_offset_ms: +document.getElementById("showAvOffset").value || 0,
       progress,
       notes,
+      private: !!document.getElementById("showPrivate")?.checked,
     }),
   });
   closeModal("showModal");
@@ -3025,7 +3137,7 @@ function renderHueCard() {
       ? chs
           .map((ch, idx) => {
             const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
-            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span><span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`;
+            return `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`;
           })
           .join("")
       : `<span class="muted">Select an Entertainment Area and click Save Hue Config to load bulbs.</span>`;
@@ -3098,6 +3210,7 @@ async function saveHueConfig() {
         brightness: prev ? prev.brightness : 255,
         fseq_start_channel: prev ? prev.fseq_start_channel : 0,
         effect: prev ? prev.effect || null : null,
+        private: prev ? !!prev.private : false,
       };
     });
   }

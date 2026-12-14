@@ -72,6 +72,7 @@ class LightGroup(BaseModel):
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
     effect: Optional[EffectOverride] = None
+    private: bool = False
 
 
 class SceneLightState(BaseModel):
@@ -99,6 +100,7 @@ class SceneItem(BaseModel):
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
+    private: bool = False
 
 
 class StripZone(BaseModel):
@@ -110,6 +112,7 @@ class StripZone(BaseModel):
     brightness: int = Field(default=255, ge=0, le=255)
     reversed: bool = False
     effect: Optional[EffectOverride] = None
+    private: bool = False
 
 
 class StripConfig(BaseModel):
@@ -131,6 +134,7 @@ class StripConfig(BaseModel):
     # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
     zones: List[StripZone] = Field(default_factory=list)
     effect: Optional[EffectOverride] = None
+    private: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -163,6 +167,7 @@ class ControllerConfig(BaseModel):
     frame_interp: bool = True
     sync_interval_s: int = Field(default=60, ge=5, le=600)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
+    private: bool = False
     strips: List[StripConfig] = Field(
         default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
@@ -334,6 +339,7 @@ class ShowItem(BaseModel):
         "idea", "just_starting", "in_progress", "nearly_complete", "finished"
     ] = "finished"
     notes: str = Field(default="")
+    private: bool = False
 
 
 class HueChannelConfig(BaseModel):
@@ -345,6 +351,7 @@ class HueChannelConfig(BaseModel):
     # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel)
     fseq_start_channel: int = Field(default=0, ge=0)
     effect: Optional[EffectOverride] = None
+    private: bool = False
 
 
 class HueConfig(BaseModel):

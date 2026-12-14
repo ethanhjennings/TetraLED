@@ -1165,7 +1165,55 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   white-space: nowrap;
 }
 
-/* ---------------- Guest Mode Party Remote ---------------- */
+/* ---------------- Guest Mode Party Remote & Privacy Badges ---------------- */
+.badge-private {
+  background: rgba(185, 131, 255, 0.14);
+  color: #cfa8ff;
+  border-color: rgba(185, 131, 255, 0.42);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.tile-private-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 7px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.tile-private-btn:hover {
+  color: #cfa8ff;
+  border-color: rgba(185, 131, 255, 0.55);
+  background: rgba(185, 131, 255, 0.10);
+}
+.tile-private-btn.is-private {
+  color: #d6b6ff;
+  border-color: rgba(185, 131, 255, 0.55);
+  background: rgba(185, 131, 255, 0.16);
+}
+.tile-private-btn.is-inherited {
+  border-style: dashed;
+  opacity: 0.85;
+}
+.strip-tile.is-private-tile {
+  border-color: rgba(185, 131, 255, 0.36);
+}
+.scene-chip.is-private-scene {
+  border-style: dashed;
+}
+
 body.guest-mode nav.tabs,
 body.guest-mode .admin-only,
 body.guest-mode .scene-edit-btn {
