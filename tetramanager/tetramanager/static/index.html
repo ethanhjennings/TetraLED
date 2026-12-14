@@ -338,6 +338,7 @@
           <h2>xLights Shows</h2>
           <button id="btnNewShow" class="btn btn-primary btn-sm">+ New Show</button>
         </div>
+        <div id="showProgressFilters" class="show-filter-pills"></div>
         <div id="showsList" class="file-list"></div>
       </div>
 
@@ -634,8 +635,18 @@
             <input id="showName" required placeholder="Carol of the Bells" />
           </label>
           <label>
-            <span>xLights Sequence (.fseq)</span>
-            <select id="showFseqSelect" required></select>
+            <span>Development Progress</span>
+            <select id="showProgressSelect">
+              <option value="idea">Idea</option>
+              <option value="just_starting">Just Starting</option>
+              <option value="in_progress">In Progress</option>
+              <option value="nearly_complete">Nearly Complete</option>
+              <option value="finished">Finished</option>
+            </select>
+          </label>
+          <label>
+            <span>xLights Sequence (.fseq · optional for Idea)</span>
+            <select id="showFseqSelect"></select>
           </label>
           <label>
             <span>Synced Audio or HDMI Video (optional)</span>
@@ -644,6 +655,10 @@
           <label>
             <span>Per-Show A/V Offset (ms)</span>
             <input id="showAvOffset" type="number" min="-2000" max="2000" step="5" value="0" />
+          </label>
+          <label>
+            <span>Notes / Ideas (optional)</span>
+            <input id="showNotes" type="text" placeholder="Song link, vibe, drop timestamps, lighting ideas..." />
           </label>
         </div>
         <div class="modal-footer">

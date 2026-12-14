@@ -44,6 +44,7 @@ from .models import (
     SceneItem,
     SceneLightState,
     ShowItem,
+    SHOW_PROGRESS_STAGES,
     StripConfig,
 )
 from .security import SecurityManager, VALID_SEC_MODES
@@ -923,6 +924,19 @@ class ShowEngine:
                 self._active_show.av_offset_ms = val
         return saved
 
+    def set_show_progress(self, show_id: str, progress: str) -> ShowItem:
+        """Update and persist a show's development progress category."""
+        val = (progress or "").strip().lower()
+        if val not in SHOW_PROGRESS_STAGES:
+            raise ValueError(f"Invalid show progress category: {progress}")
+        with self._cfg_lock:
+            target = next((s for s in self.config.shows if s.id == show_id), None)
+            if target is None:
+                raise KeyError(f"Show '{show_id}' not found")
+            target.progress = val  # type: ignore[assignment]
+            self._save_config_obj(self.config)
+            return target.model_copy(deep=True)
+
     def set_show_fseq(self, show_id: str, fseq_file: str) -> ShowItem:
         """Update and persist the .fseq sequence file used by an existing show."""
         fseq_path = os.path.join(self.fseq_dir, fseq_file)
@@ -1005,6 +1019,8 @@ class ShowEngine:
         if target is None:
             raise KeyError(f"Show '{show_id}' not found")
 
+        if not target.fseq_file:
+            raise FileNotFoundError(f"Show '{target.name}' has no .fseq sequence attached yet")
         fseq_path = os.path.join(self.fseq_dir, target.fseq_file)
         if not os.path.isfile(fseq_path):
             raise FileNotFoundError(f"FSEQ file not found: {target.fseq_file}")

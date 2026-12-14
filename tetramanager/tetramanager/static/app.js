@@ -2473,84 +2473,191 @@ document.getElementById("importXmlInput").addEventListener("change", async (e) =
   e.target.value = "";
 });
 
+const SHOW_PROGRESS_STAGES = [
+  { id: "finished",        label: "Finished" },
+  { id: "nearly_complete", label: "Nearly Complete" },
+  { id: "in_progress",     label: "In Progress" },
+  { id: "just_starting",   label: "Just Starting" },
+  { id: "idea",            label: "Idea" },
+];
+let activeShowFilter = "all";
+
+function showProgressMeta(stage) {
+  return SHOW_PROGRESS_STAGES.find((p) => p.id === stage) || SHOW_PROGRESS_STAGES[0];
+}
+
 // ---------------- Shows & Files ----------------
+window.setShowProgressFilter = function (stage) {
+  activeShowFilter = stage || "all";
+  renderShows();
+};
+
+window.onShowProgressChange = async function (showId, progress) {
+  try {
+    const res = await api(`/api/shows/${encodeURIComponent(showId)}/progress`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ progress }),
+    });
+    const show = ((appConfig && appConfig.shows) || []).find((s) => s.id === showId);
+    if (show && res.show) show.progress = res.show.progress;
+    renderShows();
+    const meta = showProgressMeta(progress);
+    toast(`Moved to "${meta.label}"`);
+  } catch (e) {
+    toast("Update failed: " + e.message);
+    renderShows();
+  }
+};
+
 function renderShows() {
   const shows = (appConfig && appConfig.shows) || [];
+  const stageRank = Object.fromEntries(SHOW_PROGRESS_STAGES.map((p, idx) => [p.id, idx]));
 
-  // Home tab quick-play shows (only visible if shows exist)
+  // Home tab quick-play shows (only playable shows with an attached .fseq, ordered Finished -> Idea)
   const homeSec = document.getElementById("homeShowsSection");
   const homeList = document.getElementById("homeShowsList");
-  if (shows.length) {
+  const playableShows = shows
+    .filter((s) => !!s.fseq_file)
+    .slice()
+    .sort((a, b) => (stageRank[a.progress || "finished"] ?? 0) - (stageRank[b.progress || "finished"] ?? 0));
+
+  if (playableShows.length) {
     homeSec.classList.remove("hidden");
-    homeList.innerHTML = shows
-      .map(
-        (s) => `
+    homeList.innerHTML = playableShows
+      .map((s) => {
+        const prog = s.progress || "finished";
+        const meta = showProgressMeta(prog);
+        return `
         <div class="quick-show-card">
-          <strong>${esc(s.name)}</strong>
-          <div class="btn-row">
-            <button class="btn btn-primary btn-sm" onclick="playShow('${s.id}', false)">&#9654;</button>
-            <button class="btn btn-sm" onclick="playShow('${s.id}', true)">&#128257;</button>
+          <div class="quick-show-meta">
+            <span class="prog-dot prog-${esc(prog)}" title="${esc(meta.label)}"></span>
+            <strong title="${esc(s.name)} (${esc(meta.label)})">${esc(s.name)}</strong>
           </div>
-        </div>`
-      )
+          <div class="btn-row">
+            <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654;</button>
+            <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257;</button>
+          </div>
+        </div>`;
+      })
       .join("");
   } else {
     homeSec.classList.add("hidden");
   }
 
-  // Shows & Media tab full list
+  // Filter pills with per-stage counts
+  const filterBar = document.getElementById("showProgressFilters");
+  if (filterBar) {
+    const counts = { all: shows.length };
+    for (const p of SHOW_PROGRESS_STAGES) counts[p.id] = 0;
+    for (const s of shows) {
+      const k = s.progress || "finished";
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    const pills = [
+      `<button type="button" class="show-filter-pill ${activeShowFilter === "all" ? "active" : ""}" onclick="setShowProgressFilter('all')">All <span class="show-filter-count">${counts.all}</span></button>`,
+      ...SHOW_PROGRESS_STAGES.map(
+        (p) =>
+          `<button type="button" class="show-filter-pill ${activeShowFilter === p.id ? "active" : ""}" onclick="setShowProgressFilter('${p.id}')"><span class="prog-dot prog-${p.id}"></span>${esc(p.label)} <span class="show-filter-count">${counts[p.id] || 0}</span></button>`
+      ),
+    ];
+    filterBar.innerHTML = pills.join("");
+  }
+
+  // Shows & Media tab list (grouped cleanly by progress category)
   const list = document.getElementById("showsList");
   if (!shows.length) {
-    list.innerHTML = `<div class="muted">No shows yet. Upload an xLights .fseq below, then click <strong>+ New Show</strong>.</div>`;
+    list.innerHTML = `<div class="muted">No shows yet. Click <strong>+ New Show</strong> to log an Idea or link an xLights .fseq sequence.</div>`;
     return;
   }
-  list.innerHTML = shows
-    .map((s) => {
-      const mBadge = s.media_file
-        ? `<span class="badge ${s.media_type === "video" ? "badge-video" : "badge-ok"}">${s.media_type === "video" ? "HDMI Video" : "Audio"}: ${esc(s.media_file)}</span>`
-        : `<span class="badge">Lights Only</span>`;
-      const avMs = Math.round(Number(s.av_offset_ms) || 0);
-      return `
-        <div class="list-item">
-          <div style="flex:1; min-width:220px;">
+
+  const renderShowRow = (s) => {
+    const prog = s.progress || "finished";
+    const hasFseq = !!s.fseq_file;
+    const mBadge = s.media_file
+      ? `<span class="badge ${s.media_type === "video" ? "badge-video" : "badge-ok"}">${s.media_type === "video" ? "HDMI Video" : "Audio"}: ${esc(s.media_file)}</span>`
+      : `<span class="badge">Lights Only</span>`;
+    const fseqMeta = hasFseq
+      ? `${esc(s.fseq_file)} ${mBadge}`
+      : `<span class="badge">No .fseq yet</span> ${s.media_file ? mBadge : ""}`;
+    const avMs = Math.round(Number(s.av_offset_ms) || 0);
+    const progOpts = SHOW_PROGRESS_STAGES.slice()
+      .reverse()
+      .map((p) => `<option value="${p.id}" ${p.id === prog ? "selected" : ""}>${esc(p.label)}</option>`)
+      .join("");
+    return `
+      <div class="list-item">
+        <div style="flex:1; min-width:220px;">
+          <div class="show-title-row">
             <strong>${esc(s.name)}</strong>
-            <div class="muted" style="margin-top:3px;">${esc(s.fseq_file)} ${mBadge}</div>
-            <div class="show-av-inline">
-              <span>A/V Delay:</span>
-              <input id="showAvSlider-${esc(s.id)}" type="range" min="-1000" max="1000" step="5" value="${Math.max(-1000, Math.min(1000, avMs))}" oninput="onShowListAvInput('${esc(s.id)}', this.value)" />
-              <strong id="showAvVal-${esc(s.id)}">${fmtSignedMs(avMs)}</strong>
-              <button type="button" class="btn btn-sm btn-subtle" onclick="onShowListAvInput('${esc(s.id)}', 0)">0</button>
-            </div>
+            <select class="show-prog-select prog-${esc(prog)}" title="Change development progress" onchange="onShowProgressChange('${esc(s.id)}', this.value)">${progOpts}</select>
           </div>
-          <div class="btn-row">
-            <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654; Play</button>
-            <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257; Loop</button>
-            <button class="btn btn-sm" onclick="editShow('${esc(s.id)}')">Edit</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteShow('${esc(s.id)}')">Delete</button>
-          </div>
-        </div>`;
-    })
-    .join("");
+          <div class="muted" style="margin-top:3px;">${fseqMeta}</div>
+          ${s.notes ? `<div class="show-notes-line">${esc(s.notes)}</div>` : ""}
+          ${
+            hasFseq
+              ? `<div class="show-av-inline">
+                  <span>A/V Delay:</span>
+                  <input id="showAvSlider-${esc(s.id)}" type="range" min="-1000" max="1000" step="5" value="${Math.max(-1000, Math.min(1000, avMs))}" oninput="onShowListAvInput('${esc(s.id)}', this.value)" />
+                  <strong id="showAvVal-${esc(s.id)}">${fmtSignedMs(avMs)}</strong>
+                  <button type="button" class="btn btn-sm btn-subtle" onclick="onShowListAvInput('${esc(s.id)}', 0)">0</button>
+                </div>`
+              : ""
+          }
+        </div>
+        <div class="btn-row">
+          ${
+            hasFseq
+              ? `<button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654; Play</button>
+                 <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257; Loop</button>`
+              : ""
+          }
+          <button class="btn btn-sm" onclick="editShow('${esc(s.id)}')">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteShow('${esc(s.id)}')">Delete</button>
+        </div>
+      </div>`;
+  };
+
+  const stagesToShow =
+    activeShowFilter === "all"
+      ? SHOW_PROGRESS_STAGES
+      : SHOW_PROGRESS_STAGES.filter((p) => p.id === activeShowFilter);
+
+  const sections = [];
+  for (const st of stagesToShow) {
+    const items = shows.filter((s) => (s.progress || "finished") === st.id);
+    if (!items.length) continue;
+    if (activeShowFilter === "all") {
+      sections.push(
+        `<div class="show-group-head"><span class="prog-dot prog-${st.id}"></span><span>${esc(st.label)}</span><span class="show-filter-count">${items.length}</span></div>`
+      );
+    }
+    sections.push(...items.map(renderShowRow));
+  }
+
+  list.innerHTML = sections.length
+    ? sections.join("")
+    : `<div class="muted">No shows in "${esc(showProgressMeta(activeShowFilter).label)}" yet.</div>`;
 }
 
 function populateShowFseqSelect(selectedName = "") {
   const fSel = document.getElementById("showFseqSelect");
   const list = filesCache.fseq || [];
+  let opts = `<option value="" ${!selectedName ? "selected" : ""}>None (Idea / No sequence yet)</option>`;
   if (list.length) {
-    fSel.innerHTML = list
+    opts += list
       .map(
         (f) =>
           `<option value="${esc(f.filename)}" ${f.filename === selectedName ? "selected" : ""}>${esc(f.filename)} (${f.duration_sec || "?"}s @ ${f.fps || "?"}fps)</option>`
       )
       .join("");
     if (selectedName && !list.some((f) => f.filename === selectedName)) {
-      fSel.innerHTML = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>` + fSel.innerHTML;
+      opts = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>` + opts;
     }
   } else if (selectedName) {
-    fSel.innerHTML = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>`;
-  } else {
-    fSel.innerHTML = `<option value="">-- Upload a .fseq file first --</option>`;
+    opts = `<option value="${esc(selectedName)}" selected>${esc(selectedName)}</option>` + opts;
   }
+  fSel.innerHTML = opts;
 }
 
 window.editShow = async function (showId) {
@@ -2560,9 +2667,11 @@ window.editShow = async function (showId) {
   document.querySelector("#showModal h2").textContent = "Edit Show";
   document.getElementById("showId").value = show.id;
   document.getElementById("showName").value = show.name;
+  document.getElementById("showProgressSelect").value = show.progress || "finished";
   document.getElementById("showAvOffset").value = Math.round(Number(show.av_offset_ms) || 0);
+  document.getElementById("showNotes").value = show.notes || "";
 
-  populateShowFseqSelect(show.fseq_file);
+  populateShowFseqSelect(show.fseq_file || "");
 
   const mSel = document.getElementById("showMediaSelect");
   mSel.innerHTML =
@@ -2597,7 +2706,10 @@ document.getElementById("btnNewShow").addEventListener("click", async () => {
   document.querySelector("#showModal h2").textContent = "New Show";
   document.getElementById("showId").value = "";
   document.getElementById("showName").value = "";
+  document.getElementById("showProgressSelect").value =
+    activeShowFilter !== "all" ? activeShowFilter : "idea";
   document.getElementById("showAvOffset").value = "0";
+  document.getElementById("showNotes").value = "";
 
   populateShowFseqSelect("");
 
@@ -2611,10 +2723,11 @@ document.getElementById("btnNewShow").addEventListener("click", async () => {
 
 document.getElementById("showForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const fseq = document.getElementById("showFseqSelect").value;
-  if (!fseq) return toast("Upload a .fseq file first");
+  const fseq = document.getElementById("showFseqSelect").value || "";
+  const progress = document.getElementById("showProgressSelect").value || "idea";
   const media = document.getElementById("showMediaSelect").value || null;
   const mediaMeta = filesCache.media.find((m) => m.filename === media);
+  const notes = document.getElementById("showNotes").value.trim();
 
   await api("/api/shows", {
     method: "POST",
@@ -2626,6 +2739,8 @@ document.getElementById("showForm").addEventListener("submit", async (e) => {
       media_file: media,
       media_type: mediaMeta ? mediaMeta.media_type : "none",
       av_offset_ms: +document.getElementById("showAvOffset").value || 0,
+      progress,
+      notes,
     }),
   });
   closeModal("showModal");

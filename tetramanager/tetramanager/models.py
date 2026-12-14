@@ -308,13 +308,26 @@ class ControllerTelemetry(BaseModel):
     hw_sec: Dict[str, object] = Field(default_factory=dict)
 
 
+SHOW_PROGRESS_STAGES = (
+    "idea",
+    "just_starting",
+    "in_progress",
+    "nearly_complete",
+    "finished",
+)
+
+
 class ShowItem(BaseModel):
     id: str
     name: str
-    fseq_file: str
+    fseq_file: str = Field(default="")
     media_file: Optional[str] = None
     media_type: str = "none"  # "none" | "audio" | "video"
     av_offset_ms: int = Field(default=0, ge=-2000, le=2000)
+    progress: Literal[
+        "idea", "just_starting", "in_progress", "nearly_complete", "finished"
+    ] = "finished"
+    notes: str = Field(default="")
 
 
 class HueChannelConfig(BaseModel):

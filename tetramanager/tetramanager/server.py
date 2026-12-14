@@ -89,6 +89,10 @@ class ShowFseqUpdateRequest(BaseModel):
     fseq_file: str
 
 
+class ShowProgressUpdateRequest(BaseModel):
+    progress: str
+
+
 class FseqRenameRequest(BaseModel):
     new_filename: str
 
@@ -1322,6 +1326,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "show": saved.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.patch("/api/shows/{show_id}/progress")
+    async def patch_show_progress(show_id: str, req: ShowProgressUpdateRequest):
+        try:
+            saved = engine.set_show_progress(show_id, req.progress)
+            return {"ok": True, "show": saved.model_dump()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/shows/{show_id}/fseq")
     async def patch_show_fseq(show_id: str, req: ShowFseqUpdateRequest):

@@ -681,6 +681,22 @@ def test_security_crypto_and_auth() -> None:
         # Derive per-node key endpoint returns 64-hex key matching expected fingerprint
         r_dk = client.post("/api/security/derive-node-key", json={"mac": "aa:bb:cc:dd:ee:01"})
         assert r_dk.status_code == 200 and r_dk.json()["key_fp"] == b2.key_fp
+
+        # Show development progress categories (Idea -> Finished, optional .fseq for Idea)
+        r_idea = client.post(
+            "/api/shows",
+            json={"id": "idea1", "name": "Daft Punk Concept", "fseq_file": "", "progress": "idea", "notes": "Big drop at 1:15"},
+        )
+        assert r_idea.status_code == 200 and r_idea.json()["show"]["progress"] == "idea"
+        # Starting an Idea with no .fseq returns 400 cleanly
+        r_play_idea = client.post("/api/playback/start", json={"show_id": "idea1"})
+        assert r_play_idea.status_code == 400
+        # Promote through all stages via PATCH /api/shows/{id}/progress
+        for stg in ("just_starting", "in_progress", "nearly_complete", "finished"):
+            rp = client.patch("/api/shows/idea1/progress", json={"progress": stg})
+            assert rp.status_code == 200 and rp.json()["show"]["progress"] == stg
+        assert client.patch("/api/shows/idea1/progress", json={"progress": "bogus"}).status_code == 400
+
         app.state.engine.streamer.close()
 
 
