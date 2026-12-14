@@ -167,6 +167,7 @@ class UiLoginRequest(BaseModel):
 class UiAuthConfigRequest(BaseModel):
     enabled: bool
     password: Optional[str] = None
+    guest_mode_enabled: Optional[bool] = None
 
 
 class FleetSecurityRequest(BaseModel):
@@ -234,75 +235,27 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     # Minimal, self-contained Login Page served at GET / when UI Lock is enabled & unauthenticated.
     # Contains ZERO dashboard markup, ZERO API schema, ZERO JS/CSS bundle access!
-    LOCKED_LOGIN_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Sign In · TetraManager</title>
-  <style>
-    :root { --bg:#0b0d14; --panel:#141824; --border:#252c40; --text:#eef2ff; --muted:#8c96b2; --accent:#f5b95b; --cyan:#38e4ff; }
-    * { box-sizing:border-box; }
-    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
-           background:radial-gradient(circle at top, #171d2e 0%, var(--bg) 62%); color:var(--text);
-           font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-    .card { width:100%; max-width:380px; background:var(--panel); border:1px solid var(--border);
-            border-radius:14px; padding:26px; box-shadow:0 24px 64px rgba(0,0,0,.6); }
-    .brand { display:flex; align-items:center; gap:11px; margin-bottom:18px; }
-    .dot { width:14px; height:14px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--cyan));
-           box-shadow:0 0 14px rgba(245,185,91,.6); flex-shrink:0; }
-    h1 { margin:0; font-size:1.22rem; font-weight:700; }
-    .sub { color:var(--muted); font-size:.82rem; margin-top:2px; }
-    label { display:flex; flex-direction:column; gap:6px; font-size:.82rem; color:var(--muted); margin-bottom:13px; }
-    input[type=password] { width:100%; background:#0e121b; color:var(--text); border:1px solid var(--border);
-                           border-radius:9px; padding:10px 12px; font-size:.94rem; outline:none; }
-    input[type=password]:focus { border-color:var(--cyan); }
-    .chk { flex-direction:row; align-items:center; gap:8px; cursor:pointer; }
-    .chk input { width:auto; margin:0; }
-    button { width:100%; padding:10px 14px; border-radius:9px; border:none; cursor:pointer; font-size:.92rem;
-             font-weight:600; background:linear-gradient(135deg,#f5b95b,#e69a38); color:#12151e; }
-    button:disabled { opacity:.6; cursor:default; }
-    .err { display:none; background:rgba(255,92,114,.14); border:1px solid rgba(255,92,114,.45); color:#ff8c9d;
-           border-radius:8px; padding:8px 10px; font-size:.8rem; margin-bottom:12px; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="brand">
-      <span class="dot"></span>
-      <div>
-        <h1>TetraManager</h1>
-        <div class="sub">Sign in to unlock controls</div>
-      </div>
-    </div>
-    <form id="f">
-      <label>Password
-        <input id="pw" type="password" required autofocus autocomplete="current-password" placeholder="Enter password" />
-      </label>
-      <label class="chk">
-        <input id="rem" type="checkbox" checked />
-        <span>Keep me signed in on this browser (30 days)</span>
-      </label>
-      <div id="err" class="err"></div>
-      <button id="btn" type="submit">Unlock</button>
-    </form>
-  </div>
-  <script>
-    document.getElementById("f").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById("btn");
+    def _render_locked_login_html(guest_enabled: bool) -> str:
+        guest_block = (
+            """
+    <div class="divider"><span>or</span></div>
+    <button id="btnGuest" type="button" class="btn-guest">Guest Mode</button>
+    <div class="guest-hint">Control live lights, brightness, effects &amp; scenes without changing settings.</div>"""
+            if guest_enabled
+            else ""
+        )
+        guest_js = (
+            """
+    document.getElementById("btnGuest")?.addEventListener("click", async () => {
+      const btn = document.getElementById("btnGuest");
       const err = document.getElementById("err");
       err.style.display = "none";
       btn.disabled = true;
       try {
-        const r = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({password: document.getElementById("pw").value, remember: document.getElementById("rem").checked})
-        });
+        const r = await fetch("/api/auth/guest", { method: "POST" });
         const d = await r.json().catch(() => ({}));
         if (!r.ok) {
-          err.textContent = d.detail || "Incorrect password";
+          err.textContent = d.detail || "Guest mode unavailable";
           err.style.display = "block";
           btn.disabled = false;
           return;
@@ -313,22 +266,163 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         err.style.display = "block";
         btn.disabled = false;
       }
-    });
+    });"""
+            if guest_enabled
+            else ""
+        )
+        return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In · TetraManager</title>
+  <style>
+    :root {{ --bg:#0b0d14; --panel:#141824; --border:#252c40; --text:#eef2ff; --muted:#8c96b2; --accent:#f5b95b; --cyan:#38e4ff; }}
+    * {{ box-sizing:border-box; }}
+    body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
+           background:radial-gradient(circle at top, #171d2e 0%, var(--bg) 62%); color:var(--text);
+           font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }}
+    .card {{ width:100%; max-width:380px; background:var(--panel); border:1px solid var(--border);
+            border-radius:14px; padding:26px; box-shadow:0 24px 64px rgba(0,0,0,.6); }}
+    .brand {{ display:flex; align-items:center; gap:11px; margin-bottom:18px; }}
+    .dot {{ width:14px; height:14px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--cyan));
+           box-shadow:0 0 14px rgba(245,185,91,.6); flex-shrink:0; }}
+    h1 {{ margin:0; font-size:1.22rem; font-weight:700; }}
+    .sub {{ color:var(--muted); font-size:.82rem; margin-top:2px; }}
+    label {{ display:flex; flex-direction:column; gap:6px; font-size:.82rem; color:var(--muted); margin-bottom:13px; }}
+    input[type=password] {{ width:100%; background:#0e121b; color:var(--text); border:1px solid var(--border);
+                           border-radius:9px; padding:10px 12px; font-size:.94rem; outline:none; }}
+    input[type=password]:focus {{ border-color:var(--cyan); }}
+    .chk {{ flex-direction:row; align-items:center; gap:8px; cursor:pointer; }}
+    .chk input {{ width:auto; margin:0; }}
+    button {{ width:100%; padding:10px 14px; border-radius:9px; border:none; cursor:pointer; font-size:.92rem;
+             font-weight:600; background:linear-gradient(135deg,#f5b95b,#e69a38); color:#12151e; }}
+    button:disabled {{ opacity:.6; cursor:default; }}
+    .divider {{ display:flex; align-items:center; gap:10px; margin:16px 0 12px; color:var(--muted); font-size:.76rem; }}
+    .divider::before, .divider::after {{ content:""; flex:1; height:1px; background:var(--border); }}
+    .btn-guest {{ background:#1a2033; color:var(--cyan); border:1px solid rgba(56,228,255,.38); }}
+    .btn-guest:hover:not(:disabled) {{ background:rgba(56,228,255,.12); border-color:var(--cyan); }}
+    .guest-hint {{ text-align:center; color:var(--muted); font-size:.75rem; margin-top:8px; line-height:1.35; }}
+    .err {{ display:none; background:rgba(255,92,114,.14); border:1px solid rgba(255,92,114,.45); color:#ff8c9d;
+           border-radius:8px; padding:8px 10px; font-size:.8rem; margin-bottom:12px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>TetraManager</h1>
+        <div class="sub">Sign in to unlock admin controls</div>
+      </div>
+    </div>
+    <form id="f">
+      <label>Admin Password
+        <input id="pw" type="password" required autofocus autocomplete="current-password" placeholder="Enter password" />
+      </label>
+      <label class="chk">
+        <input id="rem" type="checkbox" checked />
+        <span>Keep me signed in on this browser (30 days)</span>
+      </label>
+      <div id="err" class="err"></div>
+      <button id="btn" type="submit">Unlock</button>
+    </form>{guest_block}
+  </div>
+  <script>
+    document.getElementById("f").addEventListener("submit", async (e) => {{
+      e.preventDefault();
+      const btn = document.getElementById("btn");
+      const err = document.getElementById("err");
+      err.style.display = "none";
+      btn.disabled = true;
+      try {{
+        const r = await fetch("/api/auth/login", {{
+          method: "POST",
+          headers: {{"Content-Type": "application/json"}},
+          body: JSON.stringify({{password: document.getElementById("pw").value, remember: document.getElementById("rem").checked}})
+        }});
+        const d = await r.json().catch(() => ({{}}));
+        if (!r.ok) {{
+          err.textContent = d.detail || "Incorrect password";
+          err.style.display = "block";
+          btn.disabled = false;
+          return;
+        }}
+        window.location.replace("/");
+      }} catch (ex) {{
+        err.textContent = "Connection failed";
+        err.style.display = "block";
+        btn.disabled = false;
+      }}
+    }});{guest_js}
   </script>
 </body>
 </html>"""
 
-    def _is_request_authenticated(request: Request) -> bool:
+    # Strict default-deny allowlist for Guest Mode: live lighting & playback controls ONLY!
+    GUEST_GET_PATHS = {
+        "/",
+        "/api/auth/status",
+        "/api/status",
+        "/api/config",
+        "/api/controllers",
+        "/api/hue/status",
+        "/api/scenes",
+        "/api/groups",
+        "/api/shows",
+    }
+    GUEST_POST_PATHS = {
+        "/api/auth/login",
+        "/api/auth/guest",
+        "/api/auth/logout",
+        "/api/effects/reset-overrides",
+        "/api/playback/start",
+        "/api/playback/stop",
+        "/api/playback/pause",
+        "/api/playback/seek",
+    }
+    GUEST_POST_PATTERNS = (
+        re.compile(r"^/api/scenes/[^/]+/activate$"),
+        re.compile(r"^/api/controllers/[^/]+/power$"),
+    )
+    GUEST_PATCH_PATTERNS = (
+        re.compile(r"^/api/settings$"),
+        re.compile(r"^/api/groups/[^/]+/state$"),
+        re.compile(r"^/api/controllers/[^/]+/brightness$"),
+        re.compile(r"^/api/controllers/[^/]+/strips/\d+$"),
+        re.compile(r"^/api/controllers/[^/]+/strips/\d+/zones/\d+$"),
+        re.compile(r"^/api/hue/channels/\d+$"),
+    )
+    GUEST_ALLOWED_SETTINGS_KEYS = {
+        "global_brightness",
+        "idle_mode",
+        "solid_color",
+        "test_speed",
+        "warm_white",
+        "shimmer",
+    }
+
+    def _is_guest_route_allowed(method: str, path: str) -> bool:
+        m = method.upper()
+        if m == "GET":
+            return path in GUEST_GET_PATHS or path.startswith("/static/")
+        if m == "POST":
+            return path in GUEST_POST_PATHS or any(p.match(path) for p in GUEST_POST_PATTERNS)
+        if m == "PATCH":
+            return any(p.match(path) for p in GUEST_PATCH_PATTERNS)
+        return False
+
+    def _get_request_role(request: Request) -> Optional[str]:
         if not engine.security.is_ui_auth_enabled():
-            return True
-        cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
-        if cookie and engine.security.verify_session_cookie(cookie):
-            return True
+            return "admin"
         auth_hdr = request.headers.get("authorization", "")
         if auth_hdr.lower().startswith("bearer "):
             if engine.security.verify_bearer_token(auth_hdr[7:].strip()):
-                return True
-        return False
+                return "admin"
+        cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if cookie:
+            return engine.security.verify_session_role(cookie)
+        return None
 
     def _use_secure_cookie(request: Request) -> bool:
         return request.url.scheme == "https" or bool(engine.security.get_ssl_info().get("enabled"))
@@ -337,30 +431,52 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def security_middleware(request: Request, call_next):
         path = request.url.path
         is_https = _use_secure_cookie(request)
-        if engine.security.is_ui_auth_enabled() and not _is_request_authenticated(request):
-            # Strict zero-leak gate: NOTHING except the minimal login page and auth endpoints is reachable!
-            if path == "/" and request.method == "GET":
-                resp = HTMLResponse(content=LOCKED_LOGIN_HTML, status_code=200)
-                resp.headers["Cache-Control"] = "no-store"
-                resp.headers["X-Content-Type-Options"] = "nosniff"
-                resp.headers["X-Frame-Options"] = "DENY"
-                resp.headers["Referrer-Policy"] = "no-referrer"
-                if is_https:
-                    resp.headers["Strict-Transport-Security"] = "max-age=31536000"
-                return resp
-            if path not in ("/api/auth/status", "/api/auth/login", "/api/auth/logout"):
-                resp = JSONResponse(
-                    status_code=401,
-                    content={"detail": "Authentication required", "auth_required": True},
-                    headers={
-                        "X-Content-Type-Options": "nosniff",
-                        "X-Frame-Options": "DENY",
-                        "Cache-Control": "no-store",
-                    },
-                )
-                if is_https:
-                    resp.headers["Strict-Transport-Security"] = "max-age=31536000"
-                return resp
+        role = _get_request_role(request)
+        request.state.auth_role = role or "none"
+
+        if engine.security.is_ui_auth_enabled():
+            if role is None:
+                # Strict zero-leak gate for unauthenticated visitors
+                if path == "/" and request.method == "GET":
+                    html = _render_locked_login_html(engine.security.is_guest_mode_enabled())
+                    resp = HTMLResponse(content=html, status_code=200)
+                    resp.headers["Cache-Control"] = "no-store"
+                    resp.headers["X-Content-Type-Options"] = "nosniff"
+                    resp.headers["X-Frame-Options"] = "DENY"
+                    resp.headers["Referrer-Policy"] = "no-referrer"
+                    if is_https:
+                        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+                    return resp
+                if path not in ("/api/auth/status", "/api/auth/login", "/api/auth/guest", "/api/auth/logout"):
+                    resp = JSONResponse(
+                        status_code=401,
+                        content={"detail": "Authentication required", "auth_required": True},
+                        headers={
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                    if is_https:
+                        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+                    return resp
+            elif role == "guest":
+                if not _is_guest_route_allowed(request.method, path):
+                    resp = JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": "Guest Mode cannot edit settings, groups, scenes, nodes, or shows. Sign in as Admin.",
+                            "guest_blocked": True,
+                        },
+                        headers={
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Cache-Control": "no-store",
+                        },
+                    )
+                    if is_https:
+                        resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+                    return resp
 
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -379,21 +495,23 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return FileResponse(os.path.join(static_dir, "index.html"))
 
     # ------------------------------------------------------------------
-    # Web UI Authentication (Session Cookie + Bearer API Token)
+    # Web UI Authentication (Admin Session Cookie, Guest Session Cookie, Bearer Token)
     # ------------------------------------------------------------------
     @app.get("/api/auth/status")
     async def auth_status(request: Request):
         pub = engine.security.get_public_status()
-        authed = _is_request_authenticated(request)
+        role = _get_request_role(request)
         return {
             "ui_auth_enabled": pub["ui_auth_enabled"],
-            "authenticated": authed,
+            "guest_mode_enabled": pub["guest_mode_enabled"],
+            "authenticated": role is not None,
+            "role": role or "none",
         }
 
     @app.post("/api/auth/login")
     async def auth_login(req: UiLoginRequest, request: Request, response: Response):
         if not engine.security.is_ui_auth_enabled():
-            return {"ok": True, "authenticated": True}
+            return {"ok": True, "authenticated": True, "role": "admin"}
         client_ip = request.client.host if request.client else "unknown"
         ok, rate_limited = engine.security.verify_ui_login(req.password, client_ip)
         if rate_limited:
@@ -401,7 +519,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=401, detail="Incorrect password")
         ttl = SESSION_TTL_SEC if req.remember else 12 * 3600
-        cookie_val = engine.security.create_session_cookie(ttl_sec=ttl)
+        cookie_val = engine.security.create_session_cookie(ttl_sec=ttl, role="admin")
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
             value=cookie_val,
@@ -411,12 +529,31 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             samesite="strict",
             path="/",
         )
-        return {"ok": True, "authenticated": True}
+        return {"ok": True, "authenticated": True, "role": "admin"}
+
+    @app.post("/api/auth/guest")
+    async def auth_guest(request: Request, response: Response):
+        if not engine.security.is_ui_auth_enabled():
+            return {"ok": True, "authenticated": True, "role": "admin"}
+        if not engine.security.is_guest_mode_enabled():
+            raise HTTPException(status_code=403, detail="Guest Mode is disabled")
+        ttl = 24 * 3600
+        cookie_val = engine.security.create_session_cookie(ttl_sec=ttl, role="guest")
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=cookie_val,
+            max_age=ttl,
+            httponly=True,
+            secure=_use_secure_cookie(request),
+            samesite="strict",
+            path="/",
+        )
+        return {"ok": True, "authenticated": True, "role": "guest"}
 
     @app.post("/api/auth/logout")
     async def auth_logout(response: Response):
         response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
-        return {"ok": True, "authenticated": False}
+        return {"ok": True, "authenticated": False, "role": "none"}
 
     # ------------------------------------------------------------------
     # Fleet & Node Security + Hardware Diagnostics + Pi USB Provisioning
@@ -521,10 +658,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 engine.security.set_ui_password(req.password, enable=req.enabled)
             else:
                 engine.security.set_ui_auth_enabled(req.enabled)
+            if req.guest_mode_enabled is not None:
+                engine.security.set_guest_mode_enabled(req.guest_mode_enabled)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if engine.security.is_ui_auth_enabled():
-            cookie_val = engine.security.create_session_cookie()
+            cookie_val = engine.security.create_session_cookie(role="admin")
             response.set_cookie(
                 key=SESSION_COOKIE_NAME,
                 value=cookie_val,
@@ -724,37 +863,82 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # ------------------------------------------------------------------
     # Status & global settings
     # ------------------------------------------------------------------
+    def _redact_config_for_guest(cfg_dict: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(cfg_dict)
+        if isinstance(out.get("hue"), dict):
+            h = dict(out["hue"])
+            h["username"] = ""
+            h["client_key"] = ""
+            h["bridge_ip"] = ""
+            out["hue"] = h
+        if isinstance(out.get("controllers"), list):
+            ctrls = []
+            for c in out["controllers"]:
+                cc = dict(c)
+                cc["ip"] = ""
+                ctrls.append(cc)
+            out["controllers"] = ctrls
+        return out
+
     @app.get("/api/status")
-    async def get_status():
-        return engine.get_status()
+    async def get_status(request: Request):
+        st = engine.get_status()
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            st.pop("security", None)
+        return st
 
     @app.get("/api/config")
-    async def get_config():
-        return engine.get_config().model_dump()
+    async def get_config(request: Request):
+        d = engine.get_config().model_dump()
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            return _redact_config_for_guest(d)
+        return d
 
     @app.patch("/api/settings")
-    async def patch_settings(payload: Dict[str, Any]):
+    async def patch_settings(payload: Dict[str, Any], request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            forbidden = [k for k in payload.keys() if k not in GUEST_ALLOWED_SETTINGS_KEYS]
+            if forbidden:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Guest Mode cannot change system settings ({', '.join(forbidden)})",
+                )
+            # Prevent guests from changing ambient streaming FPS inside warm_white
+            if isinstance(payload.get("warm_white"), dict) and "fps" in payload["warm_white"]:
+                ww_clean = dict(payload["warm_white"])
+                ww_clean.pop("fps", None)
+                payload = dict(payload)
+                payload["warm_white"] = ww_clean
         logger.info("Settings updated via API: %s", payload)
         updated = engine.update_settings(payload)
-        return updated.model_dump()
+        d = updated.model_dump()
+        return _redact_config_for_guest(d) if is_guest else d
 
     # ------------------------------------------------------------------
     # Controllers & WLED-style multi-strip configuration
     # ------------------------------------------------------------------
     @app.get("/api/controllers")
-    async def list_controllers():
+    async def list_controllers(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         cfg = engine.get_config()
         telem_map = engine.controllers.get_telemetry_map()
         result = []
         for ctrl in cfg.controllers:
             t = telem_map.get(ctrl.id)
+            cd = ctrl.model_dump()
+            if is_guest:
+                cd["ip"] = ""
+                telem_out = {"id": ctrl.id, "online": bool(t and t.online)}
+            else:
+                telem_out = t.model_dump() if t else None
             result.append(
                 {
-                    "config": ctrl.model_dump(),
+                    "config": cd,
                     "total_leds": ctrl.total_leds(),
                     "total_channels": ctrl.total_channels(),
                     "total_fseq_channels": ctrl.total_fseq_channels(),
-                    "telemetry": t.model_dump() if t else None,
+                    "telemetry": telem_out,
                 }
             )
         return {"controllers": result}
@@ -892,8 +1076,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.patch("/api/controllers/{controller_id}/strips/{strip_index}/zones/{zone_index}")
     async def patch_strip_zone_state(
-        controller_id: str, strip_index: int, zone_index: int, req: StripStatePatch
+        controller_id: str, strip_index: int, zone_index: int, req: StripStatePatch, request: Request
     ):
+        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
+            raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights")
         try:
             ctrl = engine.update_zone_state(
                 controller_id=controller_id,
@@ -912,7 +1098,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/controllers/{controller_id}/strips/{strip_index}")
-    async def patch_strip_state(controller_id: str, strip_index: int, req: StripStatePatch):
+    async def patch_strip_state(
+        controller_id: str, strip_index: int, req: StripStatePatch, request: Request
+    ):
+        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
+            raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights")
         try:
             ctrl = engine.update_strip_state(
                 controller_id=controller_id,
@@ -989,12 +1179,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # Philips Hue Bridge Entertainment API v2
     # ------------------------------------------------------------------
     @app.get("/api/hue/status")
-    async def get_hue_status():
+    async def get_hue_status(request: Request):
         h = engine.get_hue_config_snapshot()
         cfg_safe = h.model_dump()
         cfg_safe["paired"] = bool(h.username and h.client_key)
         cfg_safe["client_key"] = "***" if h.client_key else ""
         cfg_safe["username"] = "***" if h.username else ""
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            cfg_safe["bridge_ip"] = ""
         return {"config": cfg_safe, "status": engine.hue.get_status()}
 
     @app.post("/api/hue/discover")
@@ -1042,7 +1234,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True, "config": cfg_safe, "status": engine.hue.get_status()}
 
     @app.patch("/api/hue/channels/{channel_id}")
-    async def api_patch_hue_channel(channel_id: int, req: StripStatePatch):
+    async def api_patch_hue_channel(channel_id: int, req: StripStatePatch, request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest" and req.name is not None:
+            raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights")
         try:
             saved = engine.update_hue_channel(
                 channel_id=channel_id,
@@ -1060,9 +1254,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # Per-light Effect Overrides, Light Groups, and Scenes
     # ------------------------------------------------------------------
     @app.post("/api/effects/reset-overrides")
-    async def api_reset_effect_overrides():
+    async def api_reset_effect_overrides(request: Request):
         saved = engine.reset_all_effect_overrides()
-        return {"ok": True, "config": saved.model_dump()}
+        d = saved.model_dump()
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            d = _redact_config_for_guest(d)
+        return {"ok": True, "config": d}
 
     @app.get("/api/groups")
     async def api_list_groups():
@@ -1129,10 +1326,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/scenes/{scene_id}/activate")
-    async def api_activate_scene(scene_id: str):
+    async def api_activate_scene(scene_id: str, request: Request):
         try:
             cfg = engine.activate_scene(scene_id)
-            return {"ok": True, "config": cfg.model_dump()}
+            d = cfg.model_dump()
+            if getattr(request.state, "auth_role", "admin") == "guest":
+                d = _redact_config_for_guest(d)
+            return {"ok": True, "config": d}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

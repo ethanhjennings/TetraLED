@@ -44,6 +44,7 @@ let effModalTarget = null;
 let effModalDraft = null;
 let effModalTimer = null;
 let securityState = null;
+let authRole = "admin";
 let authRequiredLocked = false;
 let revealedApiToken = "";
 let usbActiveTab = "pi";
@@ -826,8 +827,10 @@ document.getElementById("btnResetOverrides")?.addEventListener("click", async ()
 // ---------------- HOME TAB: SCENES BAR ----------------
 function renderHomeScenes() {
   const wrap = document.getElementById("homeScenesList");
+  const secEl = document.getElementById("homeScenesSection");
   if (!wrap) return;
   const scenes = (appConfig && appConfig.scenes) || [];
+  if (secEl) secEl.classList.toggle("hidden", authRole === "guest" && !scenes.length);
   if (!scenes.length) {
     wrap.innerHTML = `<div class="muted">No saved scenes yet — dial in your lights, groups &amp; effects and click <strong>+ Save Scene</strong>.</div>`;
     return;
@@ -979,8 +982,10 @@ window.activateScene = async function (sceneId) {
 // ---------------- HOME TAB: LIGHT GROUPS & POPUP GROUP EDITOR ----------------
 function renderHomeGroups() {
   const grid = document.getElementById("homeGroupsGrid");
+  const secEl = document.getElementById("homeGroupsSection");
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
+  if (secEl) secEl.classList.toggle("hidden", authRole === "guest" && !groups.length);
   if (!groups.length) {
     grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group strips and Hue bulbs together.</div>`;
     return;
@@ -1023,7 +1028,7 @@ function renderHomeGroups() {
               <span class="eff-label">${esc(effLabel)}</span>
             </button>
             ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
-            <button type="button" class="btn btn-sm" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+            <button type="button" class="btn btn-sm admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
           </div>
         </div>`;
     })
@@ -3221,6 +3226,8 @@ function renderSecuritySettings() {
   }
   const uiChk = document.getElementById("secUiAuthEnabled");
   if (uiChk) uiChk.checked = !!s.ui_auth_enabled;
+  const guestChk = document.getElementById("secGuestModeEnabled");
+  if (guestChk) guestChk.checked = s.guest_mode_enabled !== false;
   document.getElementById("btnLogout")?.classList.toggle("hidden", !s.ui_auth_enabled);
 }
 
@@ -3340,17 +3347,18 @@ document.getElementById("btnCopyFleetToUiPass")?.addEventListener("click", () =>
 
 document.getElementById("btnSaveUiAuth")?.addEventListener("click", async () => {
   const enabled = document.getElementById("secUiAuthEnabled").checked;
+  const guest_mode_enabled = document.getElementById("secGuestModeEnabled")?.checked ?? true;
   const password = document.getElementById("secUiPassword").value;
   try {
     const res = await api("/api/security/ui-auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled, password: password || null }),
+      body: JSON.stringify({ enabled, guest_mode_enabled, password: password || null }),
     });
     securityState = res.security;
     document.getElementById("secUiPassword").value = "";
     renderSecuritySettings();
-    toast(enabled ? "TetraManager Web UI password lock enabled" : "TetraManager Web UI lock disabled");
+    toast(enabled ? "Web UI lock settings saved" : "TetraManager Web UI lock disabled");
   } catch (e) {
     toast("Web UI lock failed: " + e.message);
   }
@@ -3846,19 +3854,34 @@ document.getElementById("btnUsbResetSec")?.addEventListener("click", () => {
 });
 
 // ---------------- Boot ----------------
+function applyAuthRoleUi(role, uiAuthEnabled) {
+  authRole = role || "admin";
+  const isGuest = authRole === "guest";
+  document.body.classList.toggle("guest-mode", isGuest);
+  document.getElementById("guestModeBadge")?.classList.toggle("hidden", !isGuest);
+  const logoutBtn = document.getElementById("btnLogout");
+  if (logoutBtn) {
+    logoutBtn.classList.toggle("hidden", !uiAuthEnabled && !isGuest);
+    logoutBtn.textContent = isGuest ? "Admin Sign In" : "Lock UI";
+    logoutBtn.title = isGuest ? "Exit Guest Mode and sign in as Admin" : "Lock & sign out of TetraManager";
+  }
+}
+
 async function bootAuthenticatedData() {
   await loadConfig();
   await loadControllers();
   await loadHueStatus();
-  await loadFiles();
-  await loadSecurityStatus();
+  if (authRole !== "guest") {
+    await loadFiles();
+    await loadSecurityStatus();
+  }
   await pollStatus();
 }
 
 (async function init() {
   try {
     const authRes = await fetch("/api/auth/status").then((r) => r.json());
-    document.getElementById("btnLogout")?.classList.toggle("hidden", !authRes.ui_auth_enabled);
+    applyAuthRoleUi(authRes.role || "admin", !!authRes.ui_auth_enabled);
     if (authRes.ui_auth_enabled && !authRes.authenticated) {
       showLoginOverlay();
     } else {
@@ -3872,11 +3895,11 @@ async function bootAuthenticatedData() {
   }, 1000);
   setInterval(() => {
     if (authRequiredLocked) return;
-    if (document.getElementById("tab-nodes").classList.contains("active")) {
+    if (authRole !== "guest" && document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
       loadHueStatus();
     }
-    if (document.getElementById("tab-settings").classList.contains("active")) {
+    if (authRole !== "guest" && document.getElementById("tab-settings").classList.contains("active")) {
       loadSecurityStatus();
     }
   }, 3000);

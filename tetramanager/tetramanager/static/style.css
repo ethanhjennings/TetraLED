@@ -1164,3 +1164,10 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---------------- Guest Mode Party Remote ---------------- */
+body.guest-mode nav.tabs,
+body.guest-mode .admin-only,
+body.guest-mode .scene-edit-btn {
+  display: none !important;
+}

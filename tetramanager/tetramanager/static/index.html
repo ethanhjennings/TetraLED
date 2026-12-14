@@ -22,6 +22,7 @@
         <input id="globalBriSlider" type="range" min="0" max="255" value="255" />
       </label>
       <button id="btnAllOff" class="btn btn-subtle">All Off</button>
+      <span id="guestModeBadge" class="badge badge-sec-enc hidden">GUEST MODE</span>
       <button id="btnLogout" class="btn btn-subtle btn-sm hidden" title="Lock &amp; sign out of TetraManager">Lock UI</button>
     </div>
   </header>
@@ -53,7 +54,7 @@
           <span id="timeDur">0:00</span>
         </div>
       </div>
-      <div class="np-av-wrap">
+      <div class="np-av-wrap admin-only">
         <div class="np-av-head">
           <span>Show Lights &harr; Media Delay <strong id="npAvVal">0 ms</strong></span>
           <span class="muted">&larr; Lights earlier &middot; Lights later &rarr; (saved per show)</span>
@@ -67,7 +68,7 @@
           <button type="button" class="btn btn-sm btn-subtle" onclick="setActiveShowAv(0)">0</button>
         </div>
       </div>
-      <div id="npTvAvWrap" class="np-av-wrap hidden">
+      <div id="npTvAvWrap" class="np-av-wrap admin-only hidden">
         <div class="np-av-head">
           <span>TV Audio &harr; Video Delay <strong id="npTvAvVal">0 ms</strong></span>
           <span class="muted">&larr; Audio earlier &middot; Audio later &rarr; (global TV sync)</span>
@@ -87,11 +88,11 @@
     <section id="tab-home" class="tab-panel active">
 
       <!-- Scenes Bar (Top of Home Tab) -->
-      <div class="scenes-section">
+      <div id="homeScenesSection" class="scenes-section">
         <div class="section-head" style="margin-bottom:9px;">
           <h2>Scenes</h2>
           <div class="btn-row">
-            <button id="btnSaveScene" type="button" class="btn btn-primary btn-sm">+ Save Scene</button>
+            <button id="btnSaveScene" type="button" class="btn btn-primary btn-sm admin-only">+ Save Scene</button>
           </div>
         </div>
         <div id="homeScenesList" class="scenes-grid"></div>
@@ -136,7 +137,7 @@
             <span>Speed <strong id="testSpeedVal">1.00x</strong></span>
             <input id="testSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
           </label>
-          <label>
+          <label class="admin-only">
             <span>Framerate <strong id="ambientFpsVal">40</strong> Hz</span>
             <input id="ambientFpsSlider" type="range" min="20" max="200" step="5" value="40" />
           </label>
@@ -205,13 +206,15 @@
       </div>
 
       <!-- Light Groups (Created & Edited via Popup Group Editor) -->
-      <div class="section-head" style="margin-top:4px;">
-        <h2>Groups</h2>
-        <div class="btn-row">
-          <button id="btnNewGroup" type="button" class="btn btn-sm">+ New Group</button>
+      <div id="homeGroupsSection">
+        <div class="section-head" style="margin-top:4px;">
+          <h2>Groups</h2>
+          <div class="btn-row">
+            <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
+          </div>
         </div>
+        <div id="homeGroupsGrid" class="strips-home-grid" style="margin-bottom:20px;"></div>
       </div>
-      <div id="homeGroupsGrid" class="strips-home-grid" style="margin-bottom:20px;"></div>
 
       <!-- Clean Lights Grid (Every Strip, Zone, and Hue Bulb with Per-Light Effect) -->
       <div class="section-head">
@@ -514,6 +517,11 @@
             <label class="checkbox-row">
               <input id="secUiAuthEnabled" type="checkbox" />
               <span>Require password to access TetraManager Web UI &amp; API</span>
+            </label>
+
+            <label class="checkbox-row">
+              <input id="secGuestModeEnabled" type="checkbox" checked />
+              <span>Allow <strong>Guest Mode</strong> button on Login Screen (live light/effect control only; blocks editing)</span>
             </label>
 
             <label>

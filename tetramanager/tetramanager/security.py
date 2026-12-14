@@ -610,6 +610,7 @@ class SecurityManager:
         self._ddp_bridge_enabled: bool = True
         self._ddp_bridge_allowed_ips: List[str] = []
         self._ui_auth_enabled: bool = False
+        self._guest_mode_enabled: bool = True
         self._ui_password_hash: str = ""
         self._session_secret: bytes = secrets.token_bytes(32)
         self._api_token: str = secrets.token_urlsafe(32)
@@ -643,6 +644,7 @@ class SecurityManager:
             if isinstance(raw_ips, list):
                 self._ddp_bridge_allowed_ips = [str(x).strip() for x in raw_ips if str(x).strip()]
             self._ui_auth_enabled = bool(raw.get("ui_auth_enabled", False))
+            self._guest_mode_enabled = bool(raw.get("guest_mode_enabled", True))
             self._ui_password_hash = str(raw.get("ui_password_hash", ""))
             ss = str(raw.get("session_secret_hex", "")).strip()
             if len(ss) == 64:
@@ -665,6 +667,7 @@ class SecurityManager:
             "ddp_bridge_enabled": self._ddp_bridge_enabled,
             "ddp_bridge_allowed_ips": self._ddp_bridge_allowed_ips,
             "ui_auth_enabled": self._ui_auth_enabled,
+            "guest_mode_enabled": self._guest_mode_enabled,
             "ui_password_hash": self._ui_password_hash,
             "session_secret_hex": self._session_secret.hex(),
             "api_token": self._api_token,
@@ -829,6 +832,15 @@ class SecurityManager:
             self._session_secret = secrets.token_bytes(32)
             self._save()
 
+    def is_guest_mode_enabled(self) -> bool:
+        with self._lock:
+            return self._guest_mode_enabled
+
+    def set_guest_mode_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._guest_mode_enabled = bool(enabled)
+            self._save()
+
     def set_ui_auth_enabled(self, enabled: bool) -> None:
         with self._lock:
             if enabled and not self._ui_password_hash:
@@ -875,30 +887,48 @@ class SecurityManager:
                 self._login_failures.setdefault(client_ip, []).append(now)
         return ok, False
 
-    def create_session_cookie(self, ttl_sec: int = SESSION_TTL_SEC) -> str:
+    def create_session_cookie(self, ttl_sec: int = SESSION_TTL_SEC, role: str = "admin") -> str:
+        r = "guest" if role == "guest" else "admin"
         exp = int(time.time()) + max(300, int(ttl_sec))
         nonce = secrets.token_hex(12)
-        payload = f"{exp}.{nonce}"
+        payload = f"{r}.{exp}.{nonce}"
         with self._lock:
             sig = hmac.new(self._session_secret, payload.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload}.{sig}"
 
-    def verify_session_cookie(self, cookie_val: str) -> bool:
+    def verify_session_role(self, cookie_val: str) -> Optional[str]:
+        """Verify signed session cookie and return 'admin', 'guest', or None."""
         if not cookie_val:
-            return False
+            return None
         parts = cookie_val.split(".")
-        if len(parts) != 3:
-            return False
+        if len(parts) == 4:
+            role, exp_str, nonce, sig = parts
+            if role not in ("admin", "guest"):
+                return None
+            payload = f"{role}.{exp_str}.{nonce}"
+        elif len(parts) == 3:
+            # Backwards-compatible legacy admin session cookie
+            role = "admin"
+            exp_str, nonce, sig = parts
+            payload = f"{exp_str}.{nonce}"
+        else:
+            return None
         try:
-            exp = int(parts[0])
+            exp = int(exp_str)
         except ValueError:
-            return False
+            return None
         if exp < int(time.time()):
-            return False
-        payload = f"{parts[0]}.{parts[1]}"
+            return None
         with self._lock:
+            if role == "guest" and not self._guest_mode_enabled:
+                return None
             expected = hmac.new(self._session_secret, payload.encode("ascii"), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, parts[2])
+        if not hmac.compare_digest(expected, sig):
+            return None
+        return role
+
+    def verify_session_cookie(self, cookie_val: str) -> bool:
+        return self.verify_session_role(cookie_val) == "admin"
 
     def get_public_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -911,6 +941,7 @@ class SecurityManager:
                 "ddp_bridge_enabled": self._ddp_bridge_enabled,
                 "ddp_bridge_allowed_ips": list(self._ddp_bridge_allowed_ips),
                 "ui_auth_enabled": self._ui_auth_enabled and bool(self._ui_password_hash),
+                "guest_mode_enabled": self._guest_mode_enabled,
                 "ui_password_set": bool(self._ui_password_hash),
                 "ssl_enabled": bool(self._ssl_info.get("enabled", False)),
                 "ssl_https_port": int(self._ssl_info.get("https_port", 8443)),

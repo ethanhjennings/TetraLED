@@ -697,6 +697,60 @@ def test_security_crypto_and_auth() -> None:
             assert rp.status_code == 200 and rp.json()["show"]["progress"] == stg
         assert client.patch("/api/shows/idea1/progress", json={"progress": "bogus"}).status_code == 400
 
+        # Seed a controller, group, and scene as Admin so we can test Guest Mode enforcement
+        client.post(
+            "/api/controllers?push=false",
+            json={"id": "cguest", "name": "GuestStrip", "ip": "192.168.0.222", "strips": [{"pin": 16, "count": 10}]},
+        )
+        client.post("/api/groups", json={"id": "g_guest", "name": "Room", "members": ["strip:cguest:0"]})
+        sc_res = client.post("/api/scenes/capture", json={"name": "Cozy", "accent_color": "#f5b95b"})
+        sc_id = sc_res.json()["scene"]["id"]
+
+        # Switch to a fresh Guest Mode client
+        gclient = TestClient(app)
+        assert "Guest Mode" in gclient.get("/").text
+        rg = gclient.post("/api/auth/guest")
+        assert rg.status_code == 200 and rg.json()["role"] == "guest"
+
+        # Guest CAN read Home state (with IPs & secrets redacted!) and adjust live lighting/effects
+        gcfg = gclient.get("/api/config")
+        assert gcfg.status_code == 200
+        assert gcfg.json()["controllers"][0]["ip"] == ""
+        assert gclient.patch("/api/settings", json={"global_brightness": 180, "idle_mode": "shimmer"}).status_code == 200
+        assert gclient.patch("/api/controllers/cguest/strips/0", json={"power": False, "brightness": 120}).status_code == 200
+        assert gclient.patch("/api/groups/g_guest/state", json={"power": True, "brightness": 200}).status_code == 200
+        assert gclient.post(f"/api/scenes/{sc_id}/activate").status_code == 200
+        assert gclient.post("/api/effects/reset-overrides").status_code == 200
+
+        # Guest CANNOT change system settings, rename lights, edit shows/groups/scenes, or touch admin/security/OTA APIs!
+        assert gclient.patch("/api/settings", json={"lookahead_ms": 100}).status_code == 403
+        assert gclient.patch("/api/settings", json={"volume": 10}).status_code == 403
+        assert gclient.patch("/api/controllers/cguest/strips/0", json={"name": "Hacked"}).status_code == 403
+        for method, path, body in (
+            ("GET", "/api/security/status", None),
+            ("GET", "/api/security/api-token", None),
+            ("GET", "/api/security/ca-cert", None),
+            ("GET", "/api/usb/ports", None),
+            ("GET", "/api/files", None),
+            ("POST", "/api/shows", {"id": "x", "name": "Bad", "fseq_file": ""}),
+            ("PATCH", "/api/shows/idea1/progress", {"progress": "idea"}),
+            ("DELETE", "/api/shows/idea1", None),
+            ("POST", "/api/scenes/capture", {"name": "Rogue"}),
+            ("DELETE", f"/api/scenes/{sc_id}", None),
+            ("POST", "/api/groups", {"id": "g2", "name": "Rogue", "members": []}),
+            ("DELETE", "/api/groups/g_guest", None),
+            ("POST", "/api/controllers?push=false", {"id": "c2", "name": "Rogue", "ip": "1.2.3.4"}),
+            ("POST", "/api/controllers/cguest/reboot", None),
+            ("POST", "/api/hue/config", {"enabled": False}),
+        ):
+            r_blk = gclient.request(method, path, json=body)
+            assert r_blk.status_code == 403, f"Guest {method} {path} should be 403, got {r_blk.status_code}"
+
+        # Admin disabling Guest Mode immediately invalidates active guest session cookies!
+        assert client.post("/api/security/ui-auth", json={"enabled": True, "guest_mode_enabled": False}).status_code == 200
+        assert gclient.get("/api/config").status_code == 401
+        assert gclient.post("/api/auth/guest").status_code == 403
+
         app.state.engine.streamer.close()
 
 
