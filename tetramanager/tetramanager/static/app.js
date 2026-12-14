@@ -175,6 +175,9 @@ function syncControlsFromConfig() {
   document.getElementById("settingsFpsSlider").value = fps;
   document.getElementById("settingsFpsVal").textContent = fps;
 
+  const sm = appConfig.shimmer || {};
+  syncShimmerUi(sm);
+
   const [r, g, b] = appConfig.solid_color || [255, 190, 100];
   document.getElementById("solidColorPicker").value =
     "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
@@ -182,11 +185,58 @@ function syncControlsFromConfig() {
   updateIdleModeUi(appConfig.idle_mode);
 }
 
+function syncShimmerUi(sm) {
+  const pal = sm.palette || "warm_gold";
+  const [sr, sg, sb] = sm.base_color || [255, 185, 110];
+  const smInt = Number(sm.intensity ?? 0.45);
+  const smSpd = Number(sm.speed ?? 1.2);
+  const smSpk = Number(sm.sparkle_density ?? 0.30);
+  const smShp = Number(sm.sharpness ?? 2.0);
+  const smSpr = Number(sm.color_spread ?? 0.35);
+  const smFlw = Number(sm.wave_flow ?? 0.30);
+  const smBst = Number(sm.strobe_burst ?? 0.0);
+
+  document.getElementById("smPaletteSelect").value = pal;
+  document.getElementById("smCustomColorWrap").classList.toggle("hidden", pal !== "custom");
+  document.getElementById("smColorPicker").value =
+    "#" + [sr, sg, sb].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
+
+  document.getElementById("smIntSlider").value = Math.round(smInt * 100);
+  document.getElementById("smIntVal").textContent = Math.round(smInt * 100) + "%";
+  document.getElementById("smSpdSlider").value = Math.round(smSpd * 100);
+  document.getElementById("smSpdVal").textContent = smSpd.toFixed(2) + "x";
+  document.getElementById("smSpkSlider").value = Math.round(smSpk * 100);
+  document.getElementById("smSpkVal").textContent = Math.round(smSpk * 100) + "%";
+  document.getElementById("smShpSlider").value = Math.round(smShp * 10);
+  document.getElementById("smShpVal").textContent = smShp.toFixed(1);
+  document.getElementById("smSprSlider").value = Math.round(smSpr * 100);
+  document.getElementById("smSprVal").textContent = Math.round(smSpr * 100) + "%";
+  document.getElementById("smFlwSlider").value = Math.round(smFlw * 100);
+  document.getElementById("smFlwVal").textContent = Math.round(smFlw * 100) + "%";
+  document.getElementById("smBstSlider").value = Math.round(smBst * 100);
+  document.getElementById("smBstVal").textContent = Math.round(smBst * 100) + "%";
+}
+
+const SHIMMER_PRESETS = {
+  subtle:  { palette: "warm_gold",     intensity: 0.20, speed: 0.50, sparkle_density: 0.10, sharpness: 1.2, color_spread: 0.15, wave_flow: 0.20, strobe_burst: 0.00 },
+  fairy:   { palette: "warm_gold",     intensity: 0.58, speed: 1.40, sparkle_density: 0.50, sharpness: 3.2, color_spread: 0.35, wave_flow: 0.25, strobe_burst: 0.00 },
+  prism:   { palette: "prism_rainbow", intensity: 0.78, speed: 2.80, sparkle_density: 0.65, sharpness: 3.6, color_spread: 0.85, wave_flow: 0.85, strobe_burst: 0.15 },
+  extreme: { palette: "prism_rainbow", intensity: 1.00, speed: 10.50, sparkle_density: 1.00, sharpness: 8.5, color_spread: 1.00, wave_flow: 0.65, strobe_burst: 0.90 },
+};
+
+window.applyShimmerPreset = function (name) {
+  const p = SHIMMER_PRESETS[name];
+  if (!p) return;
+  syncShimmerUi({ ...(appConfig?.shimmer || {}), ...p });
+  scheduleSettingsPatch({ idle_mode: "shimmer", shimmer: p });
+};
+
 function updateIdleModeUi(mode) {
   document.querySelectorAll("#idleModePills .pill").forEach((p) => {
     p.classList.toggle("active", p.dataset.mode === mode);
   });
   document.getElementById("warmWhiteControls").classList.toggle("hidden", mode !== "warm_white_shimmer");
+  document.getElementById("shimmerControls").classList.toggle("hidden", mode !== "shimmer");
   document.getElementById("testEffectControls").classList.toggle(
     "hidden",
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
@@ -228,6 +278,27 @@ bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightne
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
 bindSlider("wwShimmerSlider", "wwShimmerVal", (v) => v + "%", (v) => ({ warm_white: { shimmer_amount: +v / 100 } }));
 bindSlider("wwSpeedSlider", "wwSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ warm_white: { shimmer_speed: +v / 100 } }));
+bindSlider("smIntSlider", "smIntVal", (v) => v + "%", (v) => ({ shimmer: { intensity: +v / 100 } }));
+bindSlider("smSpdSlider", "smSpdVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ shimmer: { speed: +v / 100 } }));
+bindSlider("smSpkSlider", "smSpkVal", (v) => v + "%", (v) => ({ shimmer: { sparkle_density: +v / 100 } }));
+bindSlider("smShpSlider", "smShpVal", (v) => (+v / 10).toFixed(1), (v) => ({ shimmer: { sharpness: +v / 10 } }));
+bindSlider("smSprSlider", "smSprVal", (v) => v + "%", (v) => ({ shimmer: { color_spread: +v / 100 } }));
+bindSlider("smFlwSlider", "smFlwVal", (v) => v + "%", (v) => ({ shimmer: { wave_flow: +v / 100 } }));
+bindSlider("smBstSlider", "smBstVal", (v) => v + "%", (v) => ({ shimmer: { strobe_burst: +v / 100 } }));
+document.getElementById("smPaletteSelect").addEventListener("change", (e) => {
+  const pal = e.target.value;
+  document.getElementById("smCustomColorWrap").classList.toggle("hidden", pal !== "custom");
+  scheduleSettingsPatch({ shimmer: { palette: pal } });
+});
+document.getElementById("smColorPicker").addEventListener("input", (e) => {
+  const hex = e.target.value.replace("#", "");
+  const rgb = [
+    parseInt(hex.slice(0, 2), 16),
+    parseInt(hex.slice(2, 4), 16),
+    parseInt(hex.slice(4, 6), 16),
+  ];
+  scheduleSettingsPatch({ shimmer: { base_color: rgb } });
+});
 bindSlider("testSpeedSlider", "testSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ test_speed: +v / 100 }));
 bindSlider("ambientFpsSlider", "ambientFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "settingsFpsSlider", "settingsFpsVal");
 bindSlider("settingsFpsSlider", "settingsFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "ambientFpsSlider", "ambientFpsVal");
@@ -352,6 +423,7 @@ async function pollStatus() {
       npCard.classList.add("hidden");
       const modeNames = {
         warm_white_shimmer: "Warm White",
+        shimmer: "Shimmer",
         chase_strobe: "Chase + Strobe",
         fast_chase: "Fast Chase",
         sync_strobe: "Sync Strobe",

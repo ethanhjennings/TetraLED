@@ -89,6 +89,7 @@
       <div class="card mode-bar-card">
         <div class="mode-pills" id="idleModePills">
           <button class="pill active" data-mode="warm_white_shimmer">Warm White</button>
+          <button class="pill" data-mode="shimmer">Shimmer</button>
           <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
           <button class="pill" data-mode="fast_chase">Fast Chase</button>
           <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
@@ -121,6 +122,60 @@
             <span>Framerate <strong id="ambientFpsVal">40</strong> Hz</span>
             <input id="ambientFpsSlider" type="range" min="20" max="200" step="5" value="40" />
           </label>
+        </div>
+
+        <div id="shimmerControls" class="hidden" style="margin-top:12px;">
+          <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center;">
+            <span class="muted" style="font-size:0.82rem; margin-right:4px;">Presets:</span>
+            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('subtle')">Subtle</button>
+            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('fairy')">Fairy Lights</button>
+            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('prism')">Prism Wave</button>
+            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('extreme')">Extreme</button>
+            <label style="display:inline-flex; align-items:center; gap:6px; margin-left:auto;">
+              <span class="muted" style="font-size:0.82rem;">Palette</span>
+              <select id="smPaletteSelect" style="width:auto; padding:4px 8px;">
+                <option value="warm_gold">Warm Gold</option>
+                <option value="cool_ice">Cool Ice</option>
+                <option value="prism_rainbow">Prism Rainbow</option>
+                <option value="aurora">Aurora</option>
+                <option value="sunset_fire">Sunset Fire</option>
+                <option value="custom">Custom Color</option>
+              </select>
+            </label>
+            <label id="smCustomColorWrap" class="color-inline hidden" style="margin-left:4px;">
+              <input id="smColorPicker" type="color" value="#ffb96e" />
+            </label>
+          </div>
+          <div class="inline-sliders">
+            <label>
+              <span>Depth <strong id="smIntVal">45%</strong></span>
+              <input id="smIntSlider" type="range" min="5" max="100" step="1" value="45" />
+            </label>
+            <label>
+              <span>Speed <strong id="smSpdVal">1.20x</strong></span>
+              <input id="smSpdSlider" type="range" min="10" max="1200" step="10" value="120" />
+            </label>
+            <label>
+              <span>Sparkles <strong id="smSpkVal">30%</strong></span>
+              <input id="smSpkSlider" type="range" min="0" max="100" step="1" value="30" />
+            </label>
+            <label>
+              <span>Sharpness <strong id="smShpVal">2.0</strong></span>
+              <input id="smShpSlider" type="range" min="5" max="100" step="1" value="20" />
+            </label>
+            <label>
+              <span>Color Spread <strong id="smSprVal">35%</strong></span>
+              <input id="smSprSlider" type="range" min="0" max="100" step="1" value="35" />
+            </label>
+            <label>
+              <span>Wave Flow <strong id="smFlwVal">30%</strong></span>
+              <input id="smFlwSlider" type="range" min="0" max="100" step="1" value="30" />
+            </label>
+            <label>
+              <span>Chaos Burst <strong id="smBstVal">0%</strong></span>
+              <input id="smBstSlider" type="range" min="0" max="100" step="1" value="0" />
+            </label>
+          </div>
         </div>
 
         <div id="solidControls" class="inline-sliders hidden">

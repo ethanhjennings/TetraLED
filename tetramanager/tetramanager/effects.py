@@ -10,7 +10,7 @@ import colorsys
 import math
 from typing import Dict, List, Optional
 
-from .models import ControllerConfig, WarmWhiteConfig
+from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 
 class WarmWhiteShimmerEffect:
@@ -112,6 +112,255 @@ class WarmWhiteShimmerEffect:
                     buf[off + 2] = _encode_linear(base_b * level, lut)
 
             cursor = start + strip.count * bpp
+
+        return bytes(buf)
+
+
+# Cyclic color palettes for ShimmerEffect (linear RGB stops in [0, 1])
+_SHIMMER_PALETTES: Dict[str, List[tuple[float, float, float]]] = {
+    "warm_gold": [
+        (1.00, 0.56, 0.14),  # Candlelight warm gold
+        (1.00, 0.78, 0.42),  # Champagne warm white
+        (1.00, 0.42, 0.06),  # Deep honey amber
+        (1.00, 0.88, 0.65),  # Soft ivory gleam
+    ],
+    "cool_ice": [
+        (0.76, 0.94, 1.00),  # Crisp glacier white
+        (0.18, 0.78, 1.00),  # Electric ice cyan
+        (0.55, 0.72, 1.00),  # Arctic frost blue
+        (0.95, 0.99, 1.00),  # Pure diamond starlight
+    ],
+    "prism_rainbow": [
+        (1.00, 0.04, 0.12),  # Ruby red
+        (1.00, 0.46, 0.00),  # Tangerine
+        (1.00, 0.92, 0.00),  # Gold
+        (0.02, 0.94, 0.30),  # Emerald
+        (0.00, 0.86, 1.00),  # Cyan
+        (0.18, 0.24, 1.00),  # Royal blue
+        (0.68, 0.04, 1.00),  # Violet
+        (1.00, 0.06, 0.62),  # Hot magenta
+    ],
+    "aurora": [
+        (0.00, 0.96, 0.48),  # Aurora emerald
+        (0.00, 0.84, 0.95),  # Glacial teal
+        (0.32, 0.16, 1.00),  # Polar indigo
+        (0.82, 0.08, 0.96),  # Ultraviolet orchid
+        (0.08, 0.98, 0.72),  # Seafoam shimmer
+    ],
+    "sunset_fire": [
+        (1.00, 0.08, 0.02),  # Ember crimson
+        (1.00, 0.38, 0.00),  # Molten orange
+        (1.00, 0.78, 0.08),  # Solar gold
+        (0.96, 0.06, 0.48),  # Sunset magenta
+        (0.58, 0.04, 0.86),  # Dusk violet
+    ],
+}
+
+
+def _sample_shimmer_palette(stops: List[tuple[float, float, float]], u: float) -> tuple[float, float, float]:
+    n = len(stops)
+    pos = (u % 1.0) * n
+    i0 = int(pos) % n
+    i1 = (i0 + 1) % n
+    f = pos - int(pos)
+    c0 = stops[i0]
+    c1 = stops[i1]
+    return (
+        c0[0] + (c1[0] - c0[0]) * f,
+        c0[1] + (c1[1] - c0[1]) * f,
+        c0[2] + (c1[2] - c0[2]) * f,
+    )
+
+
+class ShimmerEffect:
+    """Highly configurable Shimmer mode from subtle starlight to extreme chaotic crystal storms."""
+
+    def __init__(self) -> None:
+        self._hash_cache: Dict[int, List[tuple[float, float, float, float, float]]] = {}
+
+    def _get_pixel_hashes(self, count: int) -> List[tuple[float, float, float, float, float]]:
+        cached = self._hash_cache.get(count)
+        if cached is not None:
+            return cached
+        hashes: List[tuple[float, float, float, float, float]] = []
+        for i in range(count):
+            p1 = ((i * 2654435761) & 0xFFFF) / 65535.0 * math.tau
+            p2 = ((i * 2246822519 + 1337) & 0xFFFF) / 65535.0 * math.tau
+            p3 = ((i * 3266489917 + 7919) & 0xFFFF) / 65535.0 * math.tau
+            spd = 0.65 + (((i * 668265263) & 0xFF) / 255.0) * 0.75
+            col_off = ((i * 374761393 + 97) & 0xFFFF) / 65535.0
+            hashes.append((p1, p2, p3, spd, col_off))
+        self._hash_cache[count] = hashes
+        return hashes
+
+    def render_controller(
+        self,
+        controller: ControllerConfig,
+        t_sec: float,
+        cfg: ShimmerConfig,
+        gamma: float = 2.2,
+    ) -> bytes:
+        total_ch = controller.total_channels()
+        if total_ch <= 0:
+            return b""
+
+        buf = bytearray(total_ch)
+        lut = _get_inv_gamma_lut(gamma)
+
+        intensity = max(0.05, min(1.0, float(cfg.intensity)))
+        speed = max(0.1, min(12.0, float(cfg.speed)))
+        sparkle = max(0.0, min(1.0, float(cfg.sparkle_density)))
+        sharpness = max(0.5, min(10.0, float(cfg.sharpness)))
+        spread = max(0.0, min(1.0, float(cfg.color_spread)))
+        flow = max(0.0, min(1.0, float(cfg.wave_flow)))
+        burst = max(0.0, min(1.0, float(cfg.strobe_burst)))
+        pal_name = (cfg.palette or "warm_gold").lower()
+
+        if pal_name == "custom":
+            rgb = cfg.base_color or [255, 185, 110]
+            cr = max(0.0, min(1.0, (rgb[0] if len(rgb) > 0 else 255) / 255.0))
+            cg = max(0.0, min(1.0, (rgb[1] if len(rgb) > 1 else 185) / 255.0))
+            cb = max(0.0, min(1.0, (rgb[2] if len(rgb) > 2 else 110) / 255.0))
+            h, s, v = colorsys.rgb_to_hsv(cr, cg, cb)
+            c_shift1 = colorsys.hsv_to_rgb((h + 0.09) % 1.0, min(1.0, s * 1.08), v)
+            c_shift2 = colorsys.hsv_to_rgb((h - 0.09) % 1.0, min(1.0, s * 1.08), v)
+            c_bright = (min(1.0, cr * 0.6 + 0.4), min(1.0, cg * 0.6 + 0.4), min(1.0, cb * 0.6 + 0.4))
+            stops = [(cr, cg, cb), c_shift1, c_bright, c_shift2]
+        else:
+            stops = _SHIMMER_PALETTES.get(pal_name, _SHIMMER_PALETTES["warm_gold"])
+
+        is_white_family = pal_name in ("warm_gold", "cool_ice")
+        is_cool_ice = pal_name == "cool_ice"
+
+        cname = (controller.name or "").lower()
+        if "front" in cname:
+            room_off = 0.0
+        elif "window" in cname:
+            room_off = 0.25
+        elif "back" in cname or "periodic" in cname:
+            room_off = 0.50
+        else:
+            room_off = 0.15
+
+        burst_tick = int(t_sec * (10.0 + 18.0 * speed * 0.25))
+        burst_hash = (((burst_tick * 1103515245 + 12345) >> 16) & 0xFF) / 255.0
+        global_surge = 1.0 if (burst > 0.05 and burst_hash < burst * 0.36) else 0.0
+        burst_drop = (burst > 0.45) and (burst_hash > 0.92 - 0.20 * burst)
+
+        sin = math.sin
+        tau = math.tau
+        global_pixel_offset = (controller.fseq_start_channel - 1) // 3
+        t_drift = t_sec * (0.08 + 0.22 * speed * (0.25 + 0.75 * spread))
+        t_tw = t_sec * (2.2 + 3.2 * speed)
+
+        cursor = 0
+        for strip_idx, strip in enumerate(controller.strips):
+            if not strip.enabled or strip.count <= 0:
+                continue
+            bpp = strip.ddp_channels_per_led()
+            start = strip.start_channel if strip.start_channel >= 0 else cursor
+            n = strip.count
+            inv_n = 1.0 / max(1, n - 1)
+            hashes = self._get_pixel_hashes(n + global_pixel_offset)
+
+            for p in range(n):
+                off = start + p * bpp
+                if off + bpp > total_ch:
+                    break
+
+                p1, p2, p3, pspd, col_off = hashes[p + global_pixel_offset]
+                u = p * inv_n
+
+                w_ind = 0.5 + 0.28 * sin(t_sec * 1.65 * speed * pspd + p1) + 0.22 * sin(t_sec * 3.10 * speed * (1.3 - 0.3 * pspd) + p2)
+                w_flow = 0.5 + 0.5 * sin((u * 2.2 + room_off + strip_idx * 0.18) * tau - t_sec * 1.9 * speed)
+                wave01 = w_ind * (1.0 - flow) + (w_ind * 0.45 + w_flow * 0.55) * flow
+                if wave01 < 0.0:
+                    wave01 = 0.0
+                elif wave01 > 1.0:
+                    wave01 = 1.0
+
+                shaped = wave01 ** sharpness
+                base_lvl = (1.0 - intensity) * 0.88 + intensity * shaped
+
+                spark_val = 0.0
+                if sparkle > 0.01:
+                    tw_s = 0.5 + 0.5 * sin(t_tw * (0.85 + 0.55 * pspd) + p3)
+                    tw_s2 = 0.5 + 0.5 * sin(t_tw * 1.73 * pspd + p1 * 1.7)
+                    tw_peak = (tw_s * tw_s2) ** (2.5 + 0.85 * sharpness)
+                    thresh = 0.62 - 0.56 * sparkle
+                    if tw_peak > thresh:
+                        spark_val = min(1.0, ((tw_peak - thresh) / max(0.08, 1.0 - thresh)) * (0.65 + 0.65 * sparkle))
+
+                burst_white = 0.0
+                if burst > 0.01:
+                    if burst_drop and (((p + burst_tick) & 3) != 0):
+                        base_lvl *= (1.0 - 0.82 * burst)
+                    elif global_surge > 0.0:
+                        cluster_hit = (((p >> 1) + burst_tick) & 3) == (burst_tick & 3)
+                        if cluster_hit:
+                            burst_white = 0.85 * burst
+                            base_lvl = min(1.0, base_lvl + 0.75 * burst)
+
+                lvl = min(1.0, base_lvl + spark_val * 0.95)
+                if lvl <= 0.002:
+                    continue
+
+                pal_u = t_drift + spread * (col_off * 0.65 + u * 0.85 + room_off + (0.25 * spark_val if spread > 0.5 else 0.0))
+                rf, gf, bf = _sample_shimmer_palette(stops, pal_u)
+
+                white_kiss = min(1.0, spark_val * (0.45 + 0.35 * (1.0 - spread * 0.5)) + burst_white)
+
+                if bpp >= 5:
+                    if is_white_family:
+                        if is_cool_ice:
+                            ww_v = lvl * (0.35 + 0.30 * white_kiss)
+                            cw_v = lvl * min(1.0, 0.85 + 0.35 * white_kiss)
+                            r_v = rf * lvl * 0.15
+                            g_v = gf * lvl * (0.35 * spread + 0.20)
+                            b_v = bf * lvl * (0.55 * spread + 0.25)
+                        else:
+                            ww_v = lvl * min(1.0, 0.92 + 0.20 * white_kiss)
+                            cw_v = lvl * (0.18 + 0.72 * white_kiss)
+                            r_v = rf * lvl * (0.28 * spread + 0.14)
+                            g_v = gf * lvl * (0.12 * spread + 0.05)
+                            b_v = 0.0
+                    else:
+                        sat_scale = 1.0 - 0.55 * white_kiss
+                        r_v = rf * lvl * sat_scale
+                        g_v = gf * lvl * sat_scale
+                        b_v = bf * lvl * sat_scale
+                        ww_v = lvl * white_kiss * 0.85
+                        cw_v = lvl * white_kiss * 1.00
+                    _set_pixel(
+                        buf, off, bpp,
+                        _encode_linear(r_v, lut),
+                        _encode_linear(g_v, lut),
+                        _encode_linear(b_v, lut),
+                        _encode_linear(ww_v, lut),
+                        _encode_linear(cw_v, lut),
+                    )
+                elif bpp == 4:
+                    sat_scale = 1.0 - 0.55 * white_kiss
+                    w_out = lvl * (0.90 if is_white_family else white_kiss)
+                    _set_pixel(
+                        buf, off, bpp,
+                        _encode_linear(rf * lvl * (0.35 if is_white_family else sat_scale), lut),
+                        _encode_linear(gf * lvl * (0.25 if is_white_family else sat_scale), lut),
+                        _encode_linear(bf * lvl * (0.20 if is_white_family else sat_scale), lut),
+                        _encode_linear(w_out, lut),
+                    )
+                else:
+                    r_v = (rf * (1.0 - white_kiss) + white_kiss) * lvl
+                    g_v = (gf * (1.0 - white_kiss) + white_kiss) * lvl
+                    b_v = (bf * (1.0 - white_kiss) + white_kiss) * lvl
+                    _set_pixel(
+                        buf, off, bpp,
+                        _encode_linear(r_v, lut),
+                        _encode_linear(g_v, lut),
+                        _encode_linear(b_v, lut),
+                    )
+
+            cursor = start + n * bpp
 
         return bytes(buf)
 

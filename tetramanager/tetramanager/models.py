@@ -274,6 +274,19 @@ class HueConfig(BaseModel):
         return 5 if self.fseq_mode == "native" else 3
 
 
+class ShimmerConfig(BaseModel):
+    """Expressive Shimmer mode ranging from subtle candlelight to extreme crystalline chaos."""
+    palette: str = Field(default="warm_gold")  # warm_gold | cool_ice | prism_rainbow | aurora | sunset_fire | custom
+    base_color: List[int] = Field(default_factory=lambda: [255, 185, 110])
+    intensity: float = Field(default=0.45, ge=0.05, le=1.0)       # Contrast / modulation depth (0.05 subtle -> 1.0 full black-to-peak)
+    speed: float = Field(default=1.2, ge=0.1, le=12.0)            # Shimmer & wave speed (0.1x dreamy -> 12x frantic)
+    sparkle_density: float = Field(default=0.30, ge=0.0, le=1.0)  # Pinpoint diamond twinkle bursts
+    sharpness: float = Field(default=2.0, ge=0.5, le=10.0)        # Curve exponent (0.5 silky glow -> 10 razor pinpoint glints)
+    color_spread: float = Field(default=0.35, ge=0.0, le=1.0)     # Per-pixel color & iridescence variation
+    wave_flow: float = Field(default=0.30, ge=0.0, le=1.0)        # Blend of traveling room waves vs independent pixel twinkles
+    strobe_burst: float = Field(default=0.0, ge=0.0, le=1.0)      # Extreme chaos: random surge pops & hyper-flicker clusters
+
+
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -284,10 +297,11 @@ class AppConfig(BaseModel):
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing
-    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "off"
+    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "off"
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
+    shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
     controllers: List[ControllerConfig] = Field(default_factory=list)
     hue: HueConfig = Field(default_factory=HueConfig)
     shows: List[ShowItem] = Field(default_factory=list)

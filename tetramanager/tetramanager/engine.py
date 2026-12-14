@@ -21,6 +21,7 @@ from .controller_mgr import ControllerManager
 from .ddp_bridge import DdpBridgeReceiver
 from .ddp_streamer import DdpStreamer, build_brightness_gamma_lut
 from .effects import (
+    ShimmerEffect,
     WarmWhiteShimmerEffect,
     render_chase_strobe_controller,
     render_fast_chase_controller,
@@ -56,6 +57,7 @@ class ShowEngine:
         self.streamer = DdpStreamer()
         self._tx_lock = threading.Lock()
         self.shimmer_effect = WarmWhiteShimmerEffect()
+        self.rich_shimmer_effect = ShimmerEffect()
         self.media = MpvMediaPlayer(
             video_output=self.config.hdmi_video_output,
             black_screen=self.config.hdmi_black_screen,
@@ -232,8 +234,8 @@ class ShowEngine:
             merged = self.config.model_dump()
             for key, val in updates.items():
                 if key in merged and key not in ("controllers", "shows"):
-                    if key == "warm_white" and isinstance(val, dict):
-                        merged["warm_white"].update(val)
+                    if key in ("warm_white", "shimmer") and isinstance(val, dict):
+                        merged[key].update(val)
                     else:
                         merged[key] = val
             self.config = AppConfig(**merged)
@@ -599,10 +601,16 @@ class ShowEngine:
 
         bridge_st = self.ddp_bridge.get_status()
         eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
+        if cfg.idle_mode == "shimmer":
+            sm = cfg.shimmer
+            min_sm_fps = 100 if (sm.speed >= 4.0 or sm.strobe_burst >= 0.25) else 60
+            idle_eff_fps = float(max(min_sm_fps, cfg.warm_white.fps))
+        else:
+            idle_eff_fps = float(cfg.warm_white.fps)
         eff_fps = (
             fps
             if mode == "show"
-            else (bridge_st["rx_fps"] if eff_mode == "bridge" else float(cfg.warm_white.fps))
+            else (bridge_st["rx_fps"] if eff_mode == "bridge" else idle_eff_fps)
         )
 
         return {
@@ -663,9 +671,14 @@ class ShowEngine:
             cfg = self.config
             all_controllers = [c for c in cfg.controllers if c.ip]
             controllers = [c for c in all_controllers if c.enabled]
-            fps = max(10, min(200, cfg.warm_white.fps))
-            lookahead_ms = cfg.lookahead_ms
             idle_mode = cfg.idle_mode
+            shimmer_cfg = cfg.shimmer
+            if idle_mode == "shimmer":
+                min_sm_fps = 100 if (shimmer_cfg.speed >= 4.0 or shimmer_cfg.strobe_burst >= 0.25) else 60
+                fps = max(min_sm_fps, min(200, cfg.warm_white.fps))
+            else:
+                fps = max(10, min(200, cfg.warm_white.fps))
+            lookahead_ms = cfg.lookahead_ms
             test_speed = cfg.test_speed
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
@@ -724,6 +737,11 @@ class ShowEngine:
                     frames.append(
                         (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white, gamma))
                     )
+            elif idle_mode == "shimmer":
+                for ctrl in normal_controllers:
+                    frames.append(
+                        (ctrl, self.rich_shimmer_effect.render_controller(ctrl, t_sec, shimmer_cfg, gamma))
+                    )
             elif idle_mode == "fast_chase":
                 for ctrl in normal_controllers:
                     frames.append((ctrl, render_fast_chase_controller(ctrl, t_sec, test_speed, gamma)))
@@ -777,6 +795,7 @@ class ShowEngine:
                 t_sec=t_sec,
                 target_us=target_us,
                 warm_white=warm_white,
+                shimmer_cfg=shimmer_cfg,
                 test_speed=test_speed,
                 solid_color=solid_color,
                 global_brightness=global_brightness,
@@ -1111,6 +1130,7 @@ class ShowEngine:
         t_sec: float,
         target_us: int,
         warm_white,
+        shimmer_cfg,
         test_speed: float,
         solid_color: List[int],
         global_brightness: int,
@@ -1178,6 +1198,8 @@ class ShowEngine:
         )
         if idle_mode == "warm_white_shimmer":
             raw = self.shimmer_effect.render_controller(vctrl, t_sec, warm_white, gamma)
+        elif idle_mode == "shimmer":
+            raw = self.rich_shimmer_effect.render_controller(vctrl, t_sec, shimmer_cfg, gamma)
         elif idle_mode == "fast_chase":
             raw = render_fast_chase_controller(vctrl, t_sec, test_speed, gamma)
         elif idle_mode == "sync_strobe":
