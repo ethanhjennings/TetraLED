@@ -108,13 +108,14 @@ static void onSecurityChanged() {
   }
 }
 
-// High-priority Core 0 task: fast non-blocking UDP DDP & Clock Sync polling
+// High-priority Core 0 task: fast non-blocking UDP DDP, Clock Sync & Discovery/Heartbeat crypto
 static void netPollTask(void* param) {
   (void)param;
   while (true) {
     if (!g_otaInProgress && WiFi.status() == WL_CONNECTED) {
       g_clockSync.poll();
       g_ddp.poll(g_clockSync.nowPiMs(), g_clockSync.isSynced());
+      g_api.pollNetwork();
     }
     vTaskDelay(1);  // 1 tick (~1 ms) yield to LwIP & Wi-Fi driver
   }
@@ -533,10 +534,10 @@ void setup() {
   g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged, onSecurityChanged);
 
 #if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE
-  xTaskCreate(netPollTask, "net_poll", 4096, nullptr, 4, nullptr);
+  xTaskCreate(netPollTask, "net_poll", 8192, nullptr, 4, nullptr);
   xTaskCreate(ledOutputTask, "led_out", 4096, nullptr, 5, nullptr);
 #else
-  xTaskCreatePinnedToCore(netPollTask, "net_poll", 4096, nullptr, 4, nullptr, 0);
+  xTaskCreatePinnedToCore(netPollTask, "net_poll", 8192, nullptr, 4, nullptr, 0);
   xTaskCreatePinnedToCore(ledOutputTask, "led_out", 4096, nullptr, 5, nullptr, 1);
 #endif
 
@@ -585,7 +586,7 @@ void loop() {
     }
   }
 
-  g_api.poll();
+  g_api.pollHttp();
   g_otaGuard.poll(g_cfg.wifiSsid[0] != '\0', g_ledDriver.activeStripCount() > 0, g_ddpReady);
 
   // Auto-reset drop counters once clock sync locks after boot, power loss, OTA, or Pi restart

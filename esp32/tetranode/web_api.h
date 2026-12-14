@@ -180,8 +180,14 @@ class NodeControlApi {
     Serial.println("[API] HTTP server listening on port 80; Discovery on UDP 4050");
   }
 
-  void poll() {
+  // Core 1: HTTP control server only (zero periodic crypto or UDP allocations on the RMT core!)
+  void pollHttp() {
     _server.handleClient();
+  }
+
+  // Core 0: UDP discovery & encrypted heartbeats (serialized with DDP/Sync on Core 0 so
+  // Hardware AES/SHA never contends across cores and Core 1 RMT LED output stays 100% glitch-free!)
+  void pollNetwork() {
     if (WiFi.status() != WL_CONNECTED) return;
 
     pollDiscovery();
@@ -191,6 +197,11 @@ class NodeControlApi {
       _lastHeartbeatMs = nowMs;
       sendHeartbeat();
     }
+  }
+
+  void poll() {
+    pollHttp();
+    pollNetwork();
   }
 
   bool hasPiIp() const { return _hasPiIp; }
@@ -1017,10 +1028,13 @@ class NodeControlApi {
 
   void sendHeartbeat() {
     if (_discSock < 0) return;
-    String payload = buildStatusJson(true);
+    bool useEnc = _sec.requiresEncryption();
+    // When AES-256-GCM encrypting enc_hello, GCM already authenticates the entire payload,
+    // so omit redundant disc_auth/disc_ts HMAC to keep packet compact & avoid extra SHA work.
+    String payload = buildStatusJson(!useEnc);
     String wireMsg = payload;
 
-    if (_sec.requiresEncryption()) {
+    if (useEnc) {
       String ivHex, ctB64, tagHex;
       if (_sec.encryptDiscoveryPayload("node_hello", payload, ivHex, ctB64, tagHex)) {
         wireMsg = String("{\"type\":\"enc_hello\",\"id\":\"") + _macHex +

@@ -119,6 +119,19 @@ class MultiStripLedDriver {
     initLedTimings();
     _maxBrightness = cfg.maxBrightness;
 
+    // Count enabled strips so we can allocate deeper hardware RMT memory blocks per strip!
+    // Classic ESP32 has 8 total blocks (512 symbols): giving 1-2 strip nodes 256 symbols (4 blocks)
+    // raises RMT refill interrupt margin from 38 us -> 153 us and eliminates mid-strip flicker glitches.
+    int desiredStrips = 0;
+    for (int i = 0; i < cfg.stripCount && i < MAX_STRIPS; i++) {
+      if (cfg.strips[i].enabled && cfg.strips[i].count > 0) desiredStrips++;
+    }
+    if (desiredStrips < 1) desiredStrips = 1;
+    int blocksPerStrip = MAX_STRIPS / desiredStrips;
+    if (blocksPerStrip < 1) blocksPerStrip = 1;
+    if (blocksPerStrip > 4) blocksPerStrip = 4;  // Cap at 4 blocks (256 symbols = 153.6 us half-FIFO margin)
+    size_t memSymbols = (size_t)blocksPerStrip * SOC_RMT_MEM_WORDS_PER_CHANNEL;
+
     for (int i = 0; i < cfg.stripCount && i < MAX_STRIPS; i++) {
       const StripConfig& sc = cfg.strips[i];
       if (!sc.enabled || sc.count == 0) continue;
@@ -131,14 +144,20 @@ class MultiStripLedDriver {
       txCfg.gpio_num = static_cast<gpio_num_t>(sc.pin);
       txCfg.clk_src = RMT_CLK_SRC_DEFAULT;
       txCfg.resolution_hz = 20000000;  // 20 MHz -> 50 ns ticks
-      txCfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
+      txCfg.mem_block_symbols = memSymbols;
       txCfg.trans_queue_depth = 2;
-      txCfg.intr_priority = 0;
+      txCfg.intr_priority = 3;  // Highest C-callable ISR priority so Wi-Fi/crypto never delays RMT refill
       txCfg.flags.invert_out = (sc.stripType == STRIP_TM1814) ? 1 : 0;
       txCfg.flags.with_dma = 0;
 
       rmt_channel_handle_t chan = nullptr;
       esp_err_t err = rmt_new_tx_channel(&txCfg, &chan);
+      if (err != ESP_OK) {
+        // Fallback to single block & default priority if RMT resources are tight
+        txCfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
+        txCfg.intr_priority = 0;
+        err = rmt_new_tx_channel(&txCfg, &chan);
+      }
       if (err != ESP_OK) {
         Serial.printf("[LED] Failed to create RMT channel for strip %d (GPIO %d): err=%d\n",
                       i, sc.pin, (int)err);
