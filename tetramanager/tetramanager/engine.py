@@ -126,25 +126,58 @@ class ShowEngine:
         self.streamer.close()
 
     # ------------------------------------------------------------------
-    # Config persistence
+    # Config persistence (power-cut safe atomic write + fsync + backup)
     # ------------------------------------------------------------------
     def _load_config(self) -> AppConfig:
-        if os.path.isfile(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                return AppConfig(**raw)
-            except Exception as exc:
-                logger.warning("Failed to load %s (%s); using defaults", self.config_path, exc)
+        bak_path = self.config_path + ".bak"
+        for cand in (self.config_path, bak_path):
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8") as f:
+                        raw = json.load(f)
+                    cfg = AppConfig(**raw)
+                    if cand == bak_path:
+                        logger.warning(
+                            "Primary %s was unreadable after power loss; restored from %s",
+                            self.config_path,
+                            bak_path,
+                        )
+                        self._save_config_obj(cfg)
+                    return cfg
+                except Exception as exc:
+                    logger.warning("Failed to load %s (%s)", cand, exc)
+        logger.warning("No valid settings file found; initializing defaults")
         cfg = AppConfig()
         self._save_config_obj(cfg)
         return cfg
 
     def _save_config_obj(self, cfg: AppConfig) -> None:
+        payload = cfg.model_dump_json(indent=2)
         tmp = self.config_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(cfg.model_dump_json(indent=2))
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, self.config_path)
+        # Keep a fsynced backup copy so a mid-write power cut can never wipe saved light states
+        bak_tmp = self.config_path + ".bak.tmp"
+        try:
+            with open(bak_tmp, "w", encoding="utf-8") as bf:
+                bf.write(payload)
+                bf.flush()
+                os.fsync(bf.fileno())
+            os.replace(bak_tmp, self.config_path + ".bak")
+        except OSError:
+            pass
+        # Fsync directory entry so the atomic rename is durable across sudden power cuts
+        try:
+            dir_fd = os.open(os.path.dirname(self.config_path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     def save_config(self) -> None:
         with self._cfg_lock:

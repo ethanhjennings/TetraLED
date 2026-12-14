@@ -4,9 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "==> Installing system dependencies (python3-venv, mpv for audio & HDMI video)..."
+echo "==> Installing system dependencies (python3-venv, vlc/libvlc, mpv, tkinter for HDMI display)..."
 sudo apt-get update
-sudo apt-get install -y python3 python3-venv python3-pip mpv
+sudo apt-get install -y python3 python3-venv python3-pip python3-tk vlc mpv
 
 echo "==> Creating Python virtual environment..."
 python3 -m venv .venv
@@ -14,37 +14,55 @@ source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 
-# Clean up any legacy lightautomation service if present
-if systemctl list-unit-files | grep -q "^lightautomation.service"; then
-  sudo systemctl disable --now lightautomation.service || true
-  sudo rm -f /etc/systemd/system/lightautomation.service
-fi
+# Clean up any legacy system-level service if present
+for legacy in lightautomation.service tetramanager.service; do
+  if systemctl list-unit-files | grep -q "^${legacy}"; then
+    sudo systemctl disable --now "${legacy}" || true
+    sudo rm -f "/etc/systemd/system/${legacy}"
+  fi
+done
+sudo systemctl daemon-reload || true
 
-SERVICE_FILE="/etc/systemd/system/tetramanager.service"
-echo "==> Creating systemd service at $SERVICE_FILE..."
-sudo tee "$SERVICE_FILE" >/dev/null <<EOF
+# Install persistent systemd --user service so TetraManager auto-starts after power cuts
+# with full access to desktop PipeWire audio + XWayland/HDMI video display.
+USER_UNIT_DIR="$HOME/.config/systemd/user"
+mkdir -p "$USER_UNIT_DIR"
+SERVICE_FILE="$USER_UNIT_DIR/tetramanager.service"
+UID_NUM="$(id -u)"
+
+echo "==> Creating systemd user service at $SERVICE_FILE..."
+cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=TetraManager — TetraLED Synced DDP Show Player
-After=network-online.target sound.target
-Wants=network-online.target
+After=network-online.target pipewire-pulse.service
+Wants=pipewire-pulse.service
 
 [Service]
 Type=simple
-User=$USER
 WorkingDirectory=$SCRIPT_DIR
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=$HOME/.Xauthority
+Environment=XDG_RUNTIME_DIR=/run/user/$UID_NUM
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_NUM/bus
 ExecStart=$SCRIPT_DIR/.venv/bin/python $SCRIPT_DIR/run.py --host 0.0.0.0 --port 8080
 Restart=always
 RestartSec=3
+StandardOutput=append:$SCRIPT_DIR/server.log
+StandardError=append:$SCRIPT_DIR/server.log
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
 EOF
 
+# Enable linger so the user service starts on boot even without interactive login
+loginctl enable-linger "$USER" || sudo loginctl enable-linger "$USER" || true
+
 pkill -f "[r]un.py --host" 2>/dev/null || true
-sudo systemctl daemon-reload
-sudo systemctl enable tetramanager.service
-sudo systemctl restart tetramanager.service
+export XDG_RUNTIME_DIR="/run/user/$UID_NUM"
+systemctl --user daemon-reload
+systemctl --user enable tetramanager.service
+systemctl --user restart tetramanager.service
 
 echo ""
 echo "Done! TetraManager is running on http://$(hostname -I | awk '{print $1}'):8080"
-echo "View logs with: journalctl -u tetramanager -f"
+echo "View logs with: journalctl --user -u tetramanager -f"

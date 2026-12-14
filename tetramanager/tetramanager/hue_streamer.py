@@ -572,6 +572,10 @@ class HueEntertainmentStreamer:
         self._native_targets: Dict[int, Dict[str, Any]] = {}
         self._last_applied_native: Dict[int, Dict[str, Any]] = {}
         self._last_native_sync_mono: float = 0.0
+        self._boot_mono: float = time.monotonic()
+        # After a power cut, Zigbee Hue bulbs may rejoin 15-80s after the Pi boots;
+        # schedule idempotent state re-sync checkpoints during the first 90s of uptime.
+        self._boot_resync_offsets: List[float] = [15.0, 40.0, 80.0]
         self._channel_lights_key: Tuple[str, str] = ("", "")
         self._channel_lights: Dict[int, List[Tuple[str, int, int]]] = {}
 
@@ -1012,25 +1016,38 @@ class HueEntertainmentStreamer:
                     self._stop.wait(timeout=0.08)
 
                 if native_targets:
+                    now_mono = time.monotonic()
+                    boot_elapsed = now_mono - self._boot_mono
+                    boot_resync_due = bool(
+                        self.mode == "native_idle"
+                        and self._boot_resync_offsets
+                        and boot_elapsed >= self._boot_resync_offsets[0]
+                    )
                     needs_sync = (
                         self.mode != "native_idle"
+                        or boot_resync_due
                         or any(self._last_applied_native.get(k) != v for k, v in native_targets.items())
                     )
                     if needs_sync:
-                        now_mono = time.monotonic()
                         if now_mono < retry_after:
                             self._wake.wait(timeout=0.25)
                             self._wake.clear()
                             continue
                         # Gently coalesce rapid UI slider drags (max 1 batch per 0.25s)
-                        if not came_from_dtls and (now_mono - self._last_native_sync_mono) < 0.25:
+                        if not came_from_dtls and not boot_resync_due and (now_mono - self._last_native_sync_mono) < 0.25:
                             self._wake.wait(timeout=0.25 - (now_mono - self._last_native_sync_mono))
                             self._wake.clear()
                             continue
+                        if boot_resync_due:
+                            # Force full re-apply of every bulb so any Zigbee bulb that booted late restores its saved state
+                            self._last_applied_native.clear()
                         dur_ms = 400 if came_from_dtls else 200
                         if not self._sync_native_idle(cfg, native_targets, duration_ms=dur_ms):
                             retry_after = time.monotonic() + 3.0
                             continue
+                        if boot_resync_due:
+                            while self._boot_resync_offsets and boot_elapsed >= self._boot_resync_offsets[0]:
+                                self._boot_resync_offsets.pop(0)
 
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()

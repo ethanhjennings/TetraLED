@@ -190,9 +190,28 @@ class MpvMediaPlayer:
         return self.backend_name != "none"
 
     def start(self) -> None:
-        """Start the persistent HDMI black screen player if enabled."""
-        if self.black_screen:
-            self._ensure_vlc_worker(show_black=True)
+        """Start the persistent HDMI black screen player if enabled.
+
+        On Raspberry Pi boot after a power cut, TetraManager may start a few seconds
+        before XWayland/labwc creates `/tmp/.X11-unix/X0`. If no display is ready yet,
+        wait asynchronously (up to 30s) without delaying Web UI or LED restoration!
+        """
+        if not self.black_screen:
+            return
+        if not self._is_windows and not os.path.exists("/tmp/.X11-unix/X0") and not os.environ.get("WAYLAND_DISPLAY"):
+            def _deferred_display_start() -> None:
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline and self.black_screen:
+                    if os.path.exists("/tmp/.X11-unix/X0") or os.environ.get("WAYLAND_DISPLAY"):
+                        self._ensure_vlc_worker(show_black=True)
+                        return
+                    time.sleep(1.5)
+                if self.black_screen:
+                    self._ensure_vlc_worker(show_black=True)
+
+            threading.Thread(target=_deferred_display_start, name="DisplayBootWait", daemon=True).start()
+            return
+        self._ensure_vlc_worker(show_black=True)
 
     def set_black_screen(self, enabled: bool) -> None:
         """Enable or disable the persistent fullscreen black HDMI backdrop."""
