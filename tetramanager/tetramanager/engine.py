@@ -89,6 +89,8 @@ class ShowEngine:
         self._pending_seek: Optional[float] = None
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
+        self._idle_last_hue_us: int = 0
+        self._idle_shimmer_frame: int = 0
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
 
@@ -602,9 +604,7 @@ class ShowEngine:
         bridge_st = self.ddp_bridge.get_status()
         eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
         if cfg.idle_mode == "shimmer":
-            sm = cfg.shimmer
-            min_sm_fps = 100 if (sm.speed >= 4.0 or sm.strobe_burst >= 0.25) else 60
-            idle_eff_fps = float(max(min_sm_fps, cfg.warm_white.fps))
+            idle_eff_fps = float(max(140, cfg.warm_white.fps))
         else:
             idle_eff_fps = float(cfg.warm_white.fps)
         eff_fps = (
@@ -674,8 +674,7 @@ class ShowEngine:
             idle_mode = cfg.idle_mode
             shimmer_cfg = cfg.shimmer
             if idle_mode == "shimmer":
-                min_sm_fps = 100 if (shimmer_cfg.speed >= 4.0 or shimmer_cfg.strobe_burst >= 0.25) else 60
-                fps = max(min_sm_fps, min(200, cfg.warm_white.fps))
+                fps = max(140, min(200, cfg.warm_white.fps))
             else:
                 fps = max(10, min(200, cfg.warm_white.fps))
             lookahead_ms = cfg.lookahead_ms
@@ -738,9 +737,21 @@ class ShowEngine:
                         (ctrl, self.shimmer_effect.render_controller(ctrl, t_sec, warm_white, gamma))
                     )
             elif idle_mode == "shimmer":
+                self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
+                f_idx = self._idle_shimmer_frame
                 for ctrl in normal_controllers:
                     frames.append(
-                        (ctrl, self.rich_shimmer_effect.render_controller(ctrl, t_sec, shimmer_cfg, gamma))
+                        (
+                            ctrl,
+                            self.rich_shimmer_effect.render_controller(
+                                ctrl,
+                                t_sec,
+                                shimmer_cfg,
+                                gamma=1.0,
+                                brightness=global_brightness,
+                                frame_idx=f_idx,
+                            ),
+                        )
                     )
             elif idle_mode == "fast_chase":
                 for ctrl in normal_controllers:
@@ -770,8 +781,8 @@ class ShowEngine:
                     self.streamer.send_paced_frames(
                         frames,
                         target_ms=target_ms,
-                        brightness=global_brightness,
-                        gamma=gamma,
+                        brightness=255 if idle_mode == "shimmer" else global_brightness,
+                        gamma=1.0 if idle_mode == "shimmer" else gamma,
                         pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
                     )
 
@@ -1184,6 +1195,18 @@ class ShowEngine:
                             "xy": (x, y),
                         }
             self.hue.submit_native_idle(targets)
+            return
+
+        if idle_mode == "shimmer":
+            # Full floating-point RGBCCT -> 16-bit Hue CIE xy + Brightness (zero 8-bit stepping!)
+            out = self.rich_shimmer_effect.render_hue_channels(
+                hue_cfg.channels,
+                hue_cfg.fseq_start_channel,
+                t_sec,
+                shimmer_cfg,
+                global_brightness=global_brightness,
+            )
+            self.hue.submit_frame(target_us, out)
             return
 
         n = len(hue_cfg.channels)
