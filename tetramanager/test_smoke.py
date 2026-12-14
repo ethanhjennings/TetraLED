@@ -1618,6 +1618,123 @@ def test_kasa_devices_privacy_and_show_exclusion():
     print("test_kasa_devices_privacy_and_show_exclusion OK")
 
 
+def test_custom_domain_acme_and_sni_router():
+    """Verify generic custom domain normalization, RFC 8555 ACME helpers, SNI hot-reload, and RBAC."""
+    import datetime as _dt
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import hashes as _hashes, serialization as _ser
+    from cryptography.hazmat.primitives.asymmetric import ec as _ec
+    from cryptography.x509.oid import NameOID as _NameOID
+    from fastapi.testclient import TestClient
+    from tetramanager.acme_tls import (
+        AcmeDns01Client,
+        hostname_matches_sans,
+        normalize_domain,
+        split_domain_host_and_apex,
+        validate_cert_key_pair,
+    )
+    from tetramanager.server import create_app
+
+    # 1. Domain normalization & host/apex splitting
+    assert normalize_domain("https://Lights.EthanJ.House:8443/home") == "lights.ethanj.house"
+    assert normalize_domain("*.ethanj.house.") == "ethanj.house"
+    assert normalize_domain("192.168.0.53") == ""
+    assert normalize_domain("not a domain!") == ""
+    assert split_domain_host_and_apex("lights.ethanj.house") == ("lights", "ethanj.house")
+    assert split_domain_host_and_apex("_acme-challenge.lights.ethanj.house") == ("_acme-challenge.lights", "ethanj.house")
+    assert split_domain_host_and_apex("ethanj.house") == ("@", "ethanj.house")
+
+    # 2. RFC 6125 SAN matching
+    assert hostname_matches_sans("lights.ethanj.house", ["lights.ethanj.house"])
+    assert hostname_matches_sans("lights.ethanj.house", ["*.ethanj.house"])
+    assert not hostname_matches_sans("deep.lights.ethanj.house", ["*.ethanj.house"])
+    assert not hostname_matches_sans("evil.com", ["*.ethanj.house"])
+
+    # 3. Synthetic ECDSA cert + mismatched key rejection + ACME client key/TXT derivation + API & Guest RBAC
+    key_a = _ec.generate_private_key(_ec.SECP256R1())
+    key_b = _ec.generate_private_key(_ec.SECP256R1())
+    now = _dt.datetime.now(_dt.timezone.utc)
+    cert_a = (
+        _x509.CertificateBuilder()
+        .subject_name(_x509.Name([_x509.NameAttribute(_NameOID.COMMON_NAME, "lights.ethanj.house")]))
+        .issuer_name(_x509.Name([_x509.NameAttribute(_NameOID.ORGANIZATION_NAME, "Let's Encrypt"), _x509.NameAttribute(_NameOID.COMMON_NAME, "E6")]))
+        .public_key(key_a.public_key())
+        .serial_number(_x509.random_serial_number())
+        .not_valid_before(now - _dt.timedelta(minutes=5))
+        .not_valid_after(now + _dt.timedelta(days=89))
+        .add_extension(_x509.SubjectAlternativeName([_x509.DNSName("lights.ethanj.house")]), critical=False)
+        .sign(key_a, _hashes.SHA256())
+    )
+    cert_pem = cert_a.public_bytes(_ser.Encoding.PEM)
+    key_a_pem = key_a.private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption())
+    key_b_pem = key_b.private_bytes(_ser.Encoding.PEM, _ser.PrivateFormat.PKCS8, _ser.NoEncryption())
+
+    meta = validate_cert_key_pair(cert_pem, key_a_pem)
+    assert "lights.ethanj.house" in meta["sans"] and meta["days_remaining"] > 80.0 and not meta["is_expired"]
+    try:
+        validate_cert_key_pair(cert_pem, key_b_pem)
+        assert False, "Mismatched key must be rejected"
+    except ValueError:
+        pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        acme = AcmeDns01Client(os.path.join(tmp, "config"), staging=True)
+        txt1 = acme.dns01_txt_value("test-token-123")
+        txt2 = acme.dns01_txt_value("test-token-123")
+        assert len(txt1) == 43 and txt1 == txt2  # base64url(32-byte SHA-256)
+        acme.close()
+
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminDom!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminDom!1"}).status_code == 200
+
+        # Reject invalid IP as custom domain
+        assert admin.post("/api/domain/config", json={"domain": "192.168.0.53"}).status_code == 400
+
+        # Save valid custom domain + secret DNS token -> token stored 0600, NEVER leaked!
+        r_save = admin.post(
+            "/api/domain/config",
+            json={
+                "enabled": True,
+                "domain": "https://Lights.EthanJ.House/",
+                "provider": "cloudflare",
+                "api_token": "cf_super_secret_token_999",
+                "email": "ethan@ethanj.house",
+            },
+        )
+        assert r_save.status_code == 200, r_save.text
+        assert "cf_super_secret_token_999" not in r_save.text
+        assert r_save.json()["config"]["domain"] == "lights.ethanj.house"
+        assert r_save.json()["config"]["has_api_token"] is True
+        assert r_save.json()["dns_hint"]["host"] == "lights"
+        assert r_save.json()["dns_hint"]["apex"] == "ethanj.house"
+
+        # Upload valid cert/key -> hot-reloads SNI immediately; mismatched key returns 400
+        assert admin.post("/api/domain/cert/upload", json={"cert_pem": cert_pem.decode(), "key_pem": key_b_pem.decode()}).status_code == 400
+        r_up = admin.post("/api/domain/cert/upload", json={"cert_pem": cert_pem.decode(), "key_pem": key_a_pem.decode()})
+        assert r_up.status_code == 200, r_up.text
+        assert r_up.json()["tls"]["active_sni"] is True and r_up.json()["tls"]["has_custom_cert"] is True
+
+        # Guest Mode MUST be strictly blocked (403) from ALL /api/domain/* endpoints!
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        assert guest.get("/api/domain/status").status_code == 403
+        assert guest.post("/api/domain/config", json={"domain": "evil.com"}).status_code == 403
+        assert guest.post("/api/domain/acme/start-manual").status_code == 403
+        assert guest.delete("/api/domain/cert").status_code == 403
+
+        # Admin delete reverts cleanly
+        r_del = admin.delete("/api/domain/cert")
+        assert r_del.status_code == 200 and r_del.json()["tls"]["has_custom_cert"] is False
+
+        eng.streamer.close()
+    print("test_custom_domain_acme_and_sni_router OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1633,4 +1750,5 @@ if __name__ == "__main__":
     test_sequencer_ai_shader_subms_and_3d_mapper()
     test_hue_extra_lights_and_show_exclusion()
     test_kasa_devices_privacy_and_show_exclusion()
+    test_custom_domain_acme_and_sni_router()
     print("ALL SMOKE TESTS PASSED")

@@ -667,6 +667,22 @@ class SecurityManager:
         # TP-Link Kasa/Tapo local auth credentials (KLAP/TPAP devices; stored 0600 ONLY here)
         self._kasa_username: str = ""
         self._kasa_password: str = ""
+        # Custom Domain & Let's Encrypt DNS-01 config (API tokens stored 0600 ONLY here)
+        self._domain_cfg: Dict[str, Any] = {
+            "enabled": False,
+            "domain": "",
+            "wildcard": False,
+            "email": "",
+            "provider": "manual",
+            "staging": False,
+            "auto_renew": True,
+            "redirect_http_to_domain": False,
+            "api_token": "",
+            "api_key": "",
+            "api_secret": "",
+            "api_user": "",
+            "webhook_url": "",
+        }
 
         # Cached per-node derived bundles for zero-allocation 256 FPS DDP/Sync
         self._bundle_cache: Dict[str, NodeKeyBundle] = {}
@@ -710,6 +726,11 @@ class SecurityManager:
             self._ai_api_key = str(raw.get("ai_api_key", "")).strip()
             self._kasa_username = str(raw.get("kasa_username", "")).strip()
             self._kasa_password = str(raw.get("kasa_password", ""))
+            raw_dom = raw.get("custom_domain")
+            if isinstance(raw_dom, dict):
+                for k in list(self._domain_cfg.keys()):
+                    if k in raw_dom:
+                        self._domain_cfg[k] = raw_dom[k]
             if self._ui_auth_enabled and not self._ui_password_hash:
                 self._ui_auth_enabled = False
         except Exception as exc:
@@ -735,6 +756,7 @@ class SecurityManager:
             "ai_api_key": self._ai_api_key,
             "kasa_username": self._kasa_username,
             "kasa_password": self._kasa_password,
+            "custom_domain": dict(self._domain_cfg),
         }
         payload = json.dumps(data, indent=2)
         tmp = self.secrets_path + ".tmp"
@@ -950,6 +972,51 @@ class SecurityManager:
                     self._kasa_password = str(password)
             self._save()
         return self.get_kasa_public_status()
+
+    # ------------------------------------------------------------------
+    # Custom Domain & Let's Encrypt DNS-01 Config (0600 secrets only)
+    # ------------------------------------------------------------------
+    def get_domain_config(self, include_secrets: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            d = dict(self._domain_cfg)
+        out: Dict[str, Any] = {
+            "enabled": bool(d.get("enabled", False)),
+            "domain": str(d.get("domain") or ""),
+            "wildcard": bool(d.get("wildcard", False)),
+            "email": str(d.get("email") or ""),
+            "provider": str(d.get("provider") or "manual"),
+            "staging": bool(d.get("staging", False)),
+            "auto_renew": bool(d.get("auto_renew", True)),
+            "redirect_http_to_domain": bool(d.get("redirect_http_to_domain", False)),
+            "api_user": str(d.get("api_user") or ""),
+            "webhook_url": str(d.get("webhook_url") or ""),
+            "has_api_token": bool(d.get("api_token")),
+            "has_api_key": bool(d.get("api_key")),
+            "has_api_secret": bool(d.get("api_secret")),
+        }
+        if include_secrets:
+            out["api_token"] = str(d.get("api_token") or "")
+            out["api_key"] = str(d.get("api_key") or "")
+            out["api_secret"] = str(d.get("api_secret") or "")
+        return out
+
+    def set_domain_config(self, updates: Dict[str, Any], clear_secrets: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            if clear_secrets:
+                self._domain_cfg["api_token"] = ""
+                self._domain_cfg["api_key"] = ""
+                self._domain_cfg["api_secret"] = ""
+            for bool_k in ("enabled", "wildcard", "staging", "auto_renew", "redirect_http_to_domain"):
+                if bool_k in updates and updates[bool_k] is not None:
+                    self._domain_cfg[bool_k] = bool(updates[bool_k])
+            for str_k in ("domain", "email", "provider", "api_user", "webhook_url"):
+                if str_k in updates and updates[str_k] is not None:
+                    self._domain_cfg[str_k] = str(updates[str_k]).strip()
+            for sec_k in ("api_token", "api_key", "api_secret"):
+                if sec_k in updates and updates[sec_k] is not None and str(updates[sec_k]).strip():
+                    self._domain_cfg[sec_k] = str(updates[sec_k]).strip()
+            self._save()
+        return self.get_domain_config(include_secrets=False)
 
     def clear_fleet_key(self) -> None:
         with self._lock:

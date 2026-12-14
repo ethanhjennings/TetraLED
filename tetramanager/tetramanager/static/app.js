@@ -239,6 +239,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (tab === "shows") loadFiles();
     if (tab === "settings") {
       loadSecurityStatus();
+      loadDomainStatus();
       loadAiConfig();
     }
     if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
@@ -4580,6 +4581,378 @@ function syncAiProviderFields() {
 }
 document.getElementById("aiProviderSelect")?.addEventListener("change", syncAiProviderFields);
 
+// ---------------- Custom Domain & Trusted HTTPS (Let's Encrypt DNS-01) ----------------
+let domainState = null;
+
+function syncDomainProviderUi() {
+  const prov = document.getElementById("domProviderSelect")?.value || "manual";
+  const isManual = prov === "manual";
+  const isUpload = prov === "upload";
+  const isAuto = !isManual && !isUpload;
+  const usesToken = ["cloudflare", "duckdns", "digitalocean", "webhook"].includes(prov);
+  const usesKeySecret = ["porkbun", "namecheap"].includes(prov);
+  const supportsARecord = ["cloudflare", "porkbun", "duckdns"].includes(prov);
+
+  document.getElementById("domProvTokenRow")?.classList.toggle("hidden", !usesToken);
+  document.getElementById("domWebhookUrlWrap")?.classList.toggle("hidden", prov !== "webhook");
+  document.getElementById("domProvKeySecretRow")?.classList.toggle("hidden", !usesKeySecret);
+  document.getElementById("domApiUserWrap")?.classList.toggle("hidden", prov !== "namecheap");
+  document.getElementById("domApiSecretWrap")?.classList.toggle("hidden", prov !== "porkbun");
+  document.getElementById("domUploadRow")?.classList.toggle("hidden", !isUpload);
+  document.getElementById("domAutoRenewWrap")?.classList.toggle("hidden", !isAuto);
+
+  const tokLbl = document.getElementById("domApiTokenLabel");
+  if (tokLbl) {
+    const saved = domainState?.config?.has_api_token ? "(saved)" : "";
+    const txt =
+      prov === "cloudflare"
+        ? "Cloudflare API Token (Zone:DNS:Edit)"
+        : prov === "duckdns"
+        ? "DuckDNS Token"
+        : prov === "digitalocean"
+        ? "DigitalOcean API Token"
+        : "Webhook Bearer Token (optional)";
+    tokLbl.innerHTML = `${txt} <small id="domTokenStatus" class="muted">${saved}</small>`;
+  }
+
+  const hasPending = !!(domainState?.tls?.pending_manual?.challenges?.length);
+  document.getElementById("btnSetDomainARecord")?.classList.toggle("hidden", !supportsARecord);
+  document.getElementById("btnDomStartManual")?.classList.toggle("hidden", !isManual);
+  document.getElementById("btnDomCompleteManual")?.classList.toggle("hidden", !(isManual && hasPending));
+  document.getElementById("btnDomIssueAuto")?.classList.toggle("hidden", !isAuto);
+
+  const hasSec = !!(
+    domainState?.config?.has_api_token ||
+    domainState?.config?.has_api_key ||
+    domainState?.config?.has_api_secret
+  );
+  document.getElementById("btnDomClearSecrets")?.classList.toggle("hidden", !hasSec);
+}
+
+function renderDomainStatus() {
+  if (!domainState) return;
+  const c = domainState.config || {};
+  const tls = domainState.tls || {};
+  const cert = tls.cert || null;
+  const hint = domainState.dns_hint || {};
+  const httpsPort = domainState.https_port || 8443;
+
+  const badge = document.getElementById("domStatusBadge");
+  if (badge) {
+    if (c.enabled && tls.active_sni && cert && !cert.is_expired) {
+      badge.className = cert.is_staging ? "badge badge-warn" : "badge badge-ok";
+      badge.textContent = cert.is_staging
+        ? `STAGING CERT · ${Math.round(cert.days_remaining)}d`
+        : `TRUSTED HTTPS · ${Math.round(cert.days_remaining)}d`;
+    } else if (tls.pending_manual?.challenges?.length) {
+      badge.className = "badge badge-warn";
+      badge.textContent = "AWAITING DNS TXT";
+    } else if (c.domain) {
+      badge.className = "badge badge-warn";
+      badge.textContent = c.enabled ? "CERT NEEDED" : "SAVED (OFF)";
+    } else {
+      badge.className = "badge";
+      badge.textContent = "NOT CONFIGURED";
+    }
+  }
+
+  const setIfIdle = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && !el.matches(":focus")) el.value = val ?? "";
+  };
+  setIfIdle("domNameInput", c.domain || "");
+  setIfIdle("domEmailInput", c.email || "");
+  setIfIdle("domProviderSelect", c.provider || "manual");
+  setIfIdle("domApiUserInput", c.api_user || "");
+  setIfIdle("domWebhookUrlInput", c.webhook_url || "");
+
+  const setCb = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && !el.matches(":focus")) el.checked = !!val;
+  };
+  setCb("domEnabledCb", c.enabled);
+  setCb("domWildcardCb", c.wildcard);
+  setCb("domAutoRenewCb", c.auto_renew !== false);
+  setCb("domRedirectHttpCb", c.redirect_http_to_domain);
+  setCb("domStagingCb", c.staging);
+
+  const keySt = document.getElementById("domKeyStatus");
+  if (keySt) keySt.textContent = c.has_api_key ? "(saved)" : "";
+  const secSt = document.getElementById("domSecretStatus");
+  if (secSt) secSt.textContent = c.has_api_secret ? "(saved)" : "";
+
+  // Active cert banner
+  const banner = document.getElementById("domActiveCertBanner");
+  if (banner) {
+    banner.classList.toggle("hidden", !cert);
+    if (cert) {
+      const titleEl = document.getElementById("domCertTitle");
+      const metaEl = document.getElementById("domCertMeta");
+      const openEl = document.getElementById("domOpenLink");
+      const sans = (cert.sans || []).join(", ");
+      const sniBadge = tls.active_sni && c.enabled
+        ? `<span class="badge badge-ok" style="margin-left:6px;">SNI HOT-RELOAD ACTIVE</span>`
+        : `<span class="badge badge-warn" style="margin-left:6px;">INACTIVE</span>`;
+      if (titleEl) titleEl.innerHTML = `${esc(sans || cert.subject_cn || c.domain)} ${sniBadge}`;
+      if (metaEl) {
+        metaEl.textContent = `Issuer: ${cert.issuer || "Unknown"} · Expires in ${cert.days_remaining} days (${(cert.not_after || "").slice(0, 10)}) · SHA-256: ${(cert.sha256 || "").slice(0, 16)}…`;
+      }
+      if (openEl) {
+        openEl.href = domainState.access_url || "#";
+        openEl.classList.toggle("hidden", !domainState.access_url);
+      }
+    }
+  }
+
+  // Guided Manual DNS-01 pending box
+  const pendBox = document.getElementById("domManualPendingBox");
+  const pend = tls.pending_manual;
+  if (pendBox) {
+    if (pend && (pend.challenges || []).length) {
+      pendBox.classList.remove("hidden");
+      const rows = pend.challenges
+        .map((ch) => {
+          const validTag = ch.already_valid ? `<span class="badge badge-ok">VALID</span>` : `<span class="badge badge-warn">ADD TXT</span>`;
+          return `
+            <div style="margin-top:8px; padding:8px 10px; background:rgba(0,0,0,0.22); border:1px solid var(--border); border-radius:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <strong>${esc(ch.domain)}</strong> ${validTag}
+              </div>
+              <div class="muted" style="margin-top:4px; font-size:0.78rem;">
+                Type: <code>TXT</code> &nbsp;·&nbsp; Host / Name: <code>${esc(ch.relative_host)}</code> <span style="opacity:0.7;">(FQDN: <code>${esc(ch.fqdn)}</code>)</span>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; margin-top:5px;">
+                <code class="mono-code" style="font-size:0.76rem; word-break:break-all; flex:1;">${esc(ch.txt_value)}</code>
+                <button type="button" class="btn btn-sm" onclick="copyTextVal('${esc(ch.txt_value)}', 'TXT value copied!')">Copy Value</button>
+              </div>
+            </div>`;
+        })
+        .join("");
+      pendBox.innerHTML = `
+        <strong>Pending Manual Let&rsquo;s Encrypt DNS-01 Challenge</strong>
+        <div class="muted" style="margin-top:3px;">Add the TXT record(s) below in your DNS registrar (TTL 1 min / Auto), click <strong>Check DNS</strong> until propagated, then click <strong>Step 2: Verify TXT &amp; Issue Cert</strong>.</div>
+        ${rows}`;
+    } else {
+      pendBox.classList.add("hidden");
+    }
+  }
+
+  // Quick setup & Port 443 guide
+  const guideEl = document.getElementById("domQuickGuide");
+  if (guideEl) {
+    const dom = c.domain || "lights.example.com";
+    const hostLabel = hint.host || "lights";
+    const apexLabel = hint.apex || "example.com";
+    const lanIp = hint.lan_ip || "192.168.0.x";
+    const portNote =
+      httpsPort === 443
+        ? `<strong>Port 443 Active:</strong> Guests can visit <a href="https://${esc(dom)}/" target="_blank" rel="noopener"><code>https://${esc(dom)}/</code></a> with no port number!`
+        : `<strong>Optional Clean No-Port URL (Port 443):</strong> Currently on port <code>:${httpsPort}</code>. Run once on the Pi to switch to clean <code>https://${esc(dom)}/</code>: <code>bash ~/TetraLED/tetramanager/setup_port443.sh</code>`;
+    const errNote = tls.last_error
+      ? `<div style="margin-top:6px; color:var(--danger);"><strong>Last ACME Error:</strong> ${esc(tls.last_error)}</div>`
+      : "";
+    guideEl.innerHTML = `
+      <strong>DNS A Record Setup (Required Once):</strong> In <strong>${esc(apexLabel)}</strong> DNS, add an <code>A</code> record: Host <code>${esc(hostLabel)}</code> &rarr; Value <code>${esc(lanIp)}</code> (your Pi&rsquo;s LAN IP).
+      <div style="margin-top:5px;">${portNote}</div>
+      ${errNote}`;
+  }
+
+  syncDomainProviderUi();
+}
+
+window.copyTextVal = async function (txt, msg) {
+  try {
+    await navigator.clipboard.writeText(txt);
+    toast(msg || "Copied!");
+  } catch {
+    toast("Select and copy manually");
+  }
+};
+
+async function loadDomainStatus() {
+  try {
+    domainState = await api("/api/domain/status");
+    renderDomainStatus();
+  } catch {
+    // Ignore when not logged in as admin
+  }
+}
+
+document.getElementById("domProviderSelect")?.addEventListener("change", syncDomainProviderUi);
+
+async function saveDomainSettings(silent = false) {
+  const payload = {
+    enabled: !!document.getElementById("domEnabledCb")?.checked,
+    domain: (document.getElementById("domNameInput")?.value || "").trim(),
+    email: (document.getElementById("domEmailInput")?.value || "").trim(),
+    provider: document.getElementById("domProviderSelect")?.value || "manual",
+    wildcard: !!document.getElementById("domWildcardCb")?.checked,
+    auto_renew: !!document.getElementById("domAutoRenewCb")?.checked,
+    redirect_http_to_domain: !!document.getElementById("domRedirectHttpCb")?.checked,
+    staging: !!document.getElementById("domStagingCb")?.checked,
+    api_user: (document.getElementById("domApiUserInput")?.value || "").trim(),
+    webhook_url: (document.getElementById("domWebhookUrlInput")?.value || "").trim(),
+  };
+  const tok = (document.getElementById("domApiTokenInput")?.value || "").trim();
+  const key = (document.getElementById("domApiKeyInput")?.value || "").trim();
+  const sec = (document.getElementById("domApiSecretInput")?.value || "").trim();
+  if (tok) payload.api_token = tok;
+  if (key) payload.api_key = key;
+  if (sec) payload.api_secret = sec;
+
+  domainState = await api("/api/domain/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  ["domApiTokenInput", "domApiKeyInput", "domApiSecretInput"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  });
+  renderDomainStatus();
+  if (!silent) toast("Custom domain settings saved");
+}
+
+document.getElementById("btnSaveDomain")?.addEventListener("click", async () => {
+  try {
+    await saveDomainSettings(false);
+  } catch (e) {
+    toast("Save domain failed: " + e.message);
+  }
+});
+
+document.getElementById("btnCheckDomainDns")?.addEventListener("click", async () => {
+  const box = document.getElementById("domDnsResultBox");
+  const txt = document.getElementById("domDnsResultText");
+  const dom = (document.getElementById("domNameInput")?.value || "").trim();
+  try {
+    toast("Checking public DoH & local DNS...");
+    const res = await api("/api/domain/check-dns", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domain: dom || undefined }),
+    });
+    if (box && txt) {
+      box.classList.remove("hidden");
+      const pubA = (res.public_a || []).join(", ") || "none yet";
+      const locA = (res.local_a || []).join(", ") || "none";
+      const aBadge = res.a_matches_lan
+        ? `<span class="badge badge-ok">A RECORD OK (${esc(res.lan_ip)})</span>`
+        : `<span class="badge badge-warn">A RECORD NOT POINTING TO ${esc(res.lan_ip)}</span>`;
+      let html = `<div>${aBadge} &nbsp; Public DoH: <code>${esc(pubA)}</code> · Local Pi DNS: <code>${esc(locA)}</code></div>`;
+      if (res.rebinding_suspected) {
+        html += `<div style="margin-top:4px; color:var(--warn);"><strong>Router DNS Rebinding Protection Detected:</strong> Public DNS sees <code>${esc(pubA)}</code>, but your router blocked local resolution of a private IP. Whitelist your domain in your router's DNS rebinding settings or add a local DNS entry.</div>`;
+      }
+      if (res.txt_fqdn) {
+        const tBadge = res.txt_matched
+          ? `<span class="badge badge-ok">ACME TXT PROPAGATED!</span>`
+          : `<span class="badge badge-warn">ACME TXT NOT SEEN YET</span>`;
+        const tVals = (res.txt_records || []).join(", ") || "none";
+        html += `<div style="margin-top:4px;">${tBadge} &nbsp; <code>${esc(res.txt_fqdn)}</code> &rarr; <code>${esc(tVals)}</code></div>`;
+      }
+      txt.innerHTML = html;
+    }
+  } catch (e) {
+    toast("DNS check failed: " + e.message);
+  }
+});
+
+document.getElementById("btnSetDomainARecord")?.addEventListener("click", async () => {
+  try {
+    await saveDomainSettings(true);
+    toast("Updating DNS A record to Pi LAN IP...");
+    const res = await api("/api/domain/set-a-record", { method: "POST" });
+    toast(`Set ${res.domain} → ${res.ip} in ${res.zone}!`);
+  } catch (e) {
+    toast("Set A record failed: " + e.message);
+  }
+});
+
+document.getElementById("btnDomStartManual")?.addEventListener("click", async () => {
+  try {
+    await saveDomainSettings(true);
+    toast("Contacting Let's Encrypt ACME v2...");
+    domainState = await api("/api/domain/acme/start-manual", { method: "POST" });
+    renderDomainStatus();
+    toast("Challenge ready! Add the TXT record shown below, then click Step 2.");
+  } catch (e) {
+    toast("ACME start failed: " + e.message);
+  }
+});
+
+document.getElementById("btnDomCompleteManual")?.addEventListener("click", async () => {
+  try {
+    toast("Validating DNS-01 TXT & issuing certificate (may take ~10–25s)...");
+    domainState = await api("/api/domain/acme/complete-manual", { method: "POST" });
+    renderDomainStatus();
+    await loadSecurityStatus();
+    toast("Trusted Let's Encrypt certificate issued & hot-reloaded!");
+  } catch (e) {
+    toast("Certificate validation failed: " + e.message);
+    await loadDomainStatus();
+  }
+});
+
+document.getElementById("btnDomIssueAuto")?.addEventListener("click", async () => {
+  try {
+    await saveDomainSettings(true);
+    toast("Running automated Let's Encrypt DNS-01 (typically 20–60s)...");
+    domainState = await api("/api/domain/acme/issue", { method: "POST" });
+    renderDomainStatus();
+    await loadSecurityStatus();
+    toast("Trusted Let's Encrypt certificate issued & hot-reloaded!");
+  } catch (e) {
+    toast("Automated ACME issuance failed: " + e.message);
+    await loadDomainStatus();
+  }
+});
+
+document.getElementById("btnDomUploadCert")?.addEventListener("click", async () => {
+  const cert_pem = (document.getElementById("domCertPemInput")?.value || "").trim();
+  const key_pem = (document.getElementById("domKeyPemInput")?.value || "").trim();
+  if (!cert_pem || !key_pem) return toast("Paste both Certificate PEM and Private Key PEM");
+  try {
+    await saveDomainSettings(true);
+    domainState = await api("/api/domain/cert/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cert_pem, key_pem }),
+    });
+    document.getElementById("domCertPemInput").value = "";
+    document.getElementById("domKeyPemInput").value = "";
+    renderDomainStatus();
+    await loadSecurityStatus();
+    toast("Custom certificate installed & hot-reloaded!");
+  } catch (e) {
+    toast("Cert upload failed: " + e.message);
+  }
+});
+
+document.getElementById("btnDomRemoveCert")?.addEventListener("click", async () => {
+  try {
+    domainState = await api("/api/domain/cert", { method: "DELETE" });
+    renderDomainStatus();
+    await loadSecurityStatus();
+    toast("Custom certificate removed (reverted to local CA)");
+  } catch (e) {
+    toast("Remove cert failed: " + e.message);
+  }
+});
+
+document.getElementById("btnDomClearSecrets")?.addEventListener("click", async () => {
+  try {
+    domainState = await api("/api/domain/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_secrets: true }),
+    });
+    renderDomainStatus();
+    toast("Cleared stored DNS API secrets");
+  } catch (e) {
+    toast("Clear secrets failed: " + e.message);
+  }
+});
+
 // ---------------- WebSocket Real-Time State Sync Wiring ----------------
 let _wsSyncTimer = null;
 function initWebSocketBridge() {
@@ -4632,6 +5005,7 @@ async function bootAuthenticatedData() {
   if (authRole !== "guest") {
     await loadFiles();
     await loadSecurityStatus();
+    await loadDomainStatus();
     await loadAiConfig();
   }
   await pollStatus();

@@ -19,6 +19,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .acme_tls import TlsCertificateRouter
 from .controller_mgr import ControllerManager
 from .ddp_bridge import DdpBridgeReceiver
 from .ddp_streamer import DdpStreamer, build_brightness_gamma_lut
@@ -157,6 +158,10 @@ class ShowEngine:
         self._cfg_lock = threading.RLock()
         self.config: AppConfig = self._load_config()
         self.security = SecurityManager(base_dir=base_dir)
+        self.tls_router = TlsCertificateRouter(
+            base_dir=base_dir,
+            get_domain_config=self.security.get_domain_config,
+        )
 
         self.time_sync = TimeSyncServer(security=self.security)
         self.streamer = DdpStreamer(
@@ -335,6 +340,7 @@ class ShowEngine:
         self.controllers.start()
         self.hue.start()
         self.kasa.start()
+        self.tls_router.start_auto_renew()
         self.ddp_bridge.start()
         self.media.start()
         self._stop.clear()
@@ -353,6 +359,7 @@ class ShowEngine:
             self._thread = None
         self.hue.stop()
         self.kasa.stop()
+        self.tls_router.stop_auto_renew()
         self.controllers.stop()
         self.time_sync.stop()
         self.streamer.close()

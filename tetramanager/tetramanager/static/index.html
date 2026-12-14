@@ -615,6 +615,141 @@
         </div>
       </div>
 
+      <!-- ==================== CUSTOM DOMAIN & TRUSTED HTTPS (LET'S ENCRYPT) ==================== -->
+      <div class="card" style="margin-top:16px;">
+        <div class="card-head">
+          <div>
+            <h2>Custom Domain &amp; Trusted HTTPS (Let&rsquo;s Encrypt)</h2>
+            <div class="muted" style="margin-top:2px;">
+              Serve TetraManager on your own domain (e.g. <code>lights.example.com</code>) with a globally trusted Let&rsquo;s Encrypt certificate via <code>DNS-01</code> &mdash; zero browser SSL warnings for guests and zero open ports.
+            </div>
+          </div>
+          <span id="domStatusBadge" class="badge">NOT CONFIGURED</span>
+        </div>
+
+        <div id="domActiveCertBanner" class="sec-token-box hidden" style="margin-bottom:12px;">
+          <div class="fseq-file-info" style="min-width:0;">
+            <strong id="domCertTitle" style="font-size:0.86rem;"></strong>
+            <div id="domCertMeta" class="muted" style="margin-top:3px; font-size:0.78rem;"></div>
+          </div>
+          <div class="btn-row" style="flex-shrink:0;">
+            <a id="domOpenLink" href="#" target="_blank" rel="noopener" class="btn btn-primary btn-sm">Open Domain</a>
+            <button type="button" id="btnDomRemoveCert" class="btn btn-sm btn-danger">Remove Cert</button>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <label>
+            <span>Custom Domain Name</span>
+            <input id="domNameInput" type="text" placeholder="lights.example.com" autocomplete="off" />
+          </label>
+          <label>
+            <span>Let&rsquo;s Encrypt Email <small class="muted">(optional expiry notices)</small></span>
+            <input id="domEmailInput" type="email" placeholder="you@example.com" autocomplete="off" />
+          </label>
+          <label>
+            <span>Certificate / DNS-01 Mode</span>
+            <select id="domProviderSelect">
+              <option value="manual">Guided Manual DNS-01 (Any Registrar · No API Key)</option>
+              <option value="cloudflare">Cloudflare DNS API (Free · Auto-Renew + 1-Click A Record)</option>
+              <option value="porkbun">Porkbun DNS API (Auto-Renew + 1-Click A Record)</option>
+              <option value="namecheap">Namecheap DNS API (Auto-Renew)</option>
+              <option value="duckdns">DuckDNS (Free Subdomain · Auto-Renew)</option>
+              <option value="digitalocean">DigitalOcean DNS API (Auto-Renew)</option>
+              <option value="webhook">Custom DNS Webhook (Auto-Renew)</option>
+              <option value="upload">Upload Custom PEM Certificate &amp; Key</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Dynamic provider-specific credential inputs (stored 0600 only) -->
+        <div id="domProvTokenRow" class="form-grid-3 hidden" style="margin-top:10px;">
+          <label id="domApiTokenWrap">
+            <span id="domApiTokenLabel">DNS API Token <small id="domTokenStatus" class="muted"></small></span>
+            <input id="domApiTokenInput" type="password" placeholder="Leave blank to keep saved token" autocomplete="new-password" />
+          </label>
+          <label id="domWebhookUrlWrap" class="hidden">
+            <span>DNS Webhook URL</span>
+            <input id="domWebhookUrlInput" type="url" placeholder="https://dns-hook.local/acme" />
+          </label>
+        </div>
+
+        <div id="domProvKeySecretRow" class="form-grid-3 hidden" style="margin-top:10px;">
+          <label id="domApiUserWrap" class="hidden">
+            <span>API Username</span>
+            <input id="domApiUserInput" type="text" placeholder="Namecheap username" autocomplete="off" />
+          </label>
+          <label>
+            <span>API Key <small id="domKeyStatus" class="muted"></small></span>
+            <input id="domApiKeyInput" type="password" placeholder="Leave blank to keep saved key" autocomplete="new-password" />
+          </label>
+          <label id="domApiSecretWrap">
+            <span>Secret API Key <small id="domSecretStatus" class="muted"></small></span>
+            <input id="domApiSecretInput" type="password" placeholder="Leave blank to keep saved secret" autocomplete="new-password" />
+          </label>
+        </div>
+
+        <div id="domUploadRow" class="form-grid hidden" style="margin-top:10px;">
+          <label>
+            <span>Certificate Fullchain PEM (<code>fullchain.pem</code>)</span>
+            <textarea id="domCertPemInput" rows="4" class="mono-code" placeholder="-----BEGIN CERTIFICATE-----&#10;..."></textarea>
+          </label>
+          <label>
+            <span>Private Key PEM (<code>privkey.pem</code>)</span>
+            <textarea id="domKeyPemInput" rows="4" class="mono-code" placeholder="-----BEGIN PRIVATE KEY-----&#10;..."></textarea>
+          </label>
+          <div class="btn-row">
+            <button type="button" id="btnDomUploadCert" class="btn btn-primary btn-sm">Upload &amp; Hot-Reload Certificate</button>
+          </div>
+        </div>
+
+        <div class="form-grid" style="margin-top:10px; gap:6px;">
+          <label class="checkbox-row">
+            <input id="domEnabledCb" type="checkbox" />
+            <span>Enable Custom Domain SNI Certificate (serves trusted cert for this domain while keeping local CA for LAN IP)</span>
+          </label>
+          <div style="display:flex; flex-wrap:wrap; gap:14px;">
+            <label class="checkbox-row">
+              <input id="domWildcardCb" type="checkbox" />
+              <span>Include wildcard (<code>*.domain</code>)</span>
+            </label>
+            <label class="checkbox-row" id="domAutoRenewWrap">
+              <input id="domAutoRenewCb" type="checkbox" checked />
+              <span>Auto-renew 30 days before expiry</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="domRedirectHttpCb" type="checkbox" />
+              <span>Redirect HTTP LAN visits to custom domain</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="domStagingCb" type="checkbox" />
+              <span>Let&rsquo;s Encrypt Staging (dry-run test)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-top:12px;">
+          <button type="button" id="btnSaveDomain" class="btn btn-primary btn-sm">Save Domain Settings</button>
+          <button type="button" id="btnCheckDomainDns" class="btn btn-sm">Check DNS</button>
+          <button type="button" id="btnSetDomainARecord" class="btn btn-sm hidden">Set DNS A Record &rarr; Pi IP</button>
+          <button type="button" id="btnDomStartManual" class="btn btn-sm">Step 1: Start Let&rsquo;s Encrypt Request</button>
+          <button type="button" id="btnDomCompleteManual" class="btn btn-primary btn-sm hidden">Step 2: Verify TXT &amp; Issue Cert</button>
+          <button type="button" id="btnDomIssueAuto" class="btn btn-primary btn-sm hidden">Issue / Renew Certificate Now</button>
+          <button type="button" id="btnDomClearSecrets" class="btn btn-sm btn-danger hidden">Clear DNS Secrets</button>
+        </div>
+
+        <!-- Guided Manual DNS-01 Pending Challenge Box -->
+        <div id="domManualPendingBox" class="sec-hw-note hidden" style="margin-top:12px;"></div>
+
+        <!-- Live DNS Propagation & Rebinding Diagnostics -->
+        <div id="domDnsResultBox" class="sec-token-box hidden" style="margin-top:10px;">
+          <div id="domDnsResultText" style="font-size:0.8rem; line-height:1.5;"></div>
+        </div>
+
+        <!-- DNS & Port 443 Quick Guide -->
+        <div id="domQuickGuide" class="sec-hw-note" style="margin-top:12px;"></div>
+      </div>
+
       <!-- ==================== AI SHADER LLM PROVIDER ==================== -->
       <div class="card" style="margin-top:16px;">
         <div class="card-head">
