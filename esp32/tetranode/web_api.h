@@ -392,14 +392,29 @@ class NodeControlApi {
     }
   }
 
+  // Send JSON response — encrypted with Hardware AES-256-GCM when in encrypted mode
+  void sendProtectedJson(int code, const char* method, const char* path,
+                         const String& nonceHex, const String& plainJson) {
+    if (_sec.requiresEncryption() && nonceHex.length() == 32) {
+      String encEnv;
+      if (_sec.encryptHttpResponse(method, path, nonceHex, plainJson, encEnv)) {
+        _server.send(code, "application/json", encEnv);
+        return;
+      }
+    }
+    _server.send(code, "application/json", plainJson);
+  }
+
   // Verify challenge-response HMAC and unwrap AES-256-GCM JSON envelope when present/required
   bool requireAuthenticatedRequest(const char* method, const char* path,
                                    String& plainBodyOut,
+                                   String& nonceOut,
                                    bool forceRequireAuth = false) {
     String rawBody = _server.arg("plain");
     String nonceHex = _server.header("X-Tetra-Nonce");
     String authHex = _server.header("X-Tetra-Auth");
     String bodyShaHex = _server.header("X-Tetra-Body-SHA256");
+    nonceOut = nonceHex;
 
     bool mustAuth = forceRequireAuth || _sec.requiresAuth();
     bool hasAuthHeaders = (nonceHex.length() > 0 || authHex.length() > 0);
@@ -480,15 +495,17 @@ class NodeControlApi {
 
     _server.on("/api/security", HTTP_GET, [this]() {
       sendSecurityHeaders();
-      _server.send(200, "application/json", buildSecurityJson());
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("GET", "/api/security", unused, nonce)) return;
+      sendProtectedJson(200, "GET", "/api/security", nonce, buildSecurityJson());
     });
 
     _server.on("/api/security", HTTP_POST, [this]() {
       sendSecurityHeaders();
       // If already paired, ALWAYS require valid challenge-response HMAC with current key!
       // If unpaired, allow initial over-LAN pairing cleanly from TetraManager.
-      String body;
-      if (!requireAuthenticatedRequest("POST", "/api/security", body, _sec.isPaired())) {
+      String body, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/security", body, nonce, _sec.isPaired())) {
         return;
       }
       if (body.length() == 0) {
@@ -541,25 +558,27 @@ class NodeControlApi {
 
       if (_onSecChanged) _onSecChanged();
       _sync.forceResync();
-      _server.send(200, "application/json", buildSecurityJson());
+      sendProtectedJson(200, "POST", "/api/security", nonce, buildSecurityJson());
     });
 
     _server.on("/api/status", HTTP_GET, [this]() {
       sendSecurityHeaders();
-      _server.send(200, "application/json", buildStatusJson(false));
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("GET", "/api/status", unused, nonce)) return;
+      sendProtectedJson(200, "GET", "/api/status", nonce, buildStatusJson(false));
     });
 
     _server.on("/api/config", HTTP_GET, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("GET", "/api/config", unused)) return;
-      _server.send(200, "application/json", buildConfigJson());
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("GET", "/api/config", unused, nonce)) return;
+      sendProtectedJson(200, "GET", "/api/config", nonce, buildConfigJson());
     });
 
     _server.on("/api/config", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String body;
-      if (!requireAuthenticatedRequest("POST", "/api/config", body)) return;
+      String body, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/config", body, nonce)) return;
       if (body.length() == 0) {
         _server.send(400, "application/json", "{\"error\":\"empty_body\"}");
         return;
@@ -645,55 +664,55 @@ class NodeControlApi {
       ConfigStore::save(_cfg);
       if (_onApplyConfig) _onApplyConfig();
 
-      _server.send(200, "application/json", buildConfigJson());
+      sendProtectedJson(200, "POST", "/api/config", nonce, buildConfigJson());
     });
 
     _server.on("/api/identify", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("POST", "/api/identify", unused)) return;
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/identify", unused, nonce)) return;
       if (_onIdentify) _onIdentify();
-      _server.send(200, "application/json", "{\"ok\":true}");
+      sendProtectedJson(200, "POST", "/api/identify", nonce, "{\"ok\":true}");
     });
 
     _server.on("/api/resync", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("POST", "/api/resync", unused)) return;
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/resync", unused, nonce)) return;
       _sync.forceResync();
-      _server.send(200, "application/json", "{\"ok\":true}");
+      sendProtectedJson(200, "POST", "/api/resync", nonce, "{\"ok\":true}");
     });
 
     _server.on("/api/reset-stats", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("POST", "/api/reset-stats", unused)) return;
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/reset-stats", unused, nonce)) return;
       _ddp.resetDropStats();
       _sec.resetCounters();
-      _server.send(200, "application/json", "{\"ok\":true}");
+      sendProtectedJson(200, "POST", "/api/reset-stats", nonce, "{\"ok\":true}");
     });
 
     _server.on("/api/reboot", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("POST", "/api/reboot", unused)) return;
-      _server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/reboot", unused, nonce)) return;
+      sendProtectedJson(200, "POST", "/api/reboot", nonce, "{\"ok\":true,\"rebooting\":true}");
       delay(250);
       ESP.restart();
     });
 
     _server.on("/api/rollback", HTTP_POST, [this]() {
       sendSecurityHeaders();
-      String unused;
-      if (!requireAuthenticatedRequest("POST", "/api/rollback", unused)) return;
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/rollback", unused, nonce)) return;
       String targetPart, err;
       if (!_otaGuard.prepareManualRollback(targetPart, err)) {
         _server.send(400, "application/json",
                      "{\"ok\":false,\"error\":\"" + MiniJson::escape(err.c_str()) + "\"}");
         return;
       }
-      _server.send(200, "application/json",
-                   "{\"ok\":true,\"rolling_back_to\":\"" + MiniJson::escape(targetPart.c_str()) + "\"}");
+      sendProtectedJson(200, "POST", "/api/rollback", nonce,
+                        "{\"ok\":true,\"rolling_back_to\":\"" + MiniJson::escape(targetPart.c_str()) + "\"}");
       delay(250);
       _otaGuard.executeRollbackReboot();
     });
@@ -913,7 +932,7 @@ class NodeControlApi {
 
   void pollDiscovery() {
     if (_discSock < 0) return;
-    char buf[768];
+    char buf[1536];
     struct sockaddr_in from;
     socklen_t fromLen = sizeof(from);
 
@@ -923,20 +942,52 @@ class NodeControlApi {
       buf[n] = '\0';
       String msg(buf);
       String type;
-      if (MiniJson::getString(msg, "type", type) && type == "pi_hello") {
+      if (!MiniJson::getString(msg, "type", type)) continue;
+
+      if (type == "enc_pi_hello") {
+        String targetId, ivHex, ctB64, tagHex;
+        if (!MiniJson::getString(msg, "target_id", targetId) ||
+            !targetId.equalsIgnoreCase(_macHex)) {
+          continue;
+        }
+        if (!MiniJson::getString(msg, "iv", ivHex) ||
+            !MiniJson::getString(msg, "ct", ctB64) ||
+            !MiniJson::getString(msg, "tag", tagHex)) {
+          continue;
+        }
+        String inner;
+        if (!_sec.decryptDiscoveryPayload("pi_hello", ivHex, ctB64, tagHex, inner)) {
+          continue;
+        }
+        long syncPort = SYNC_PORT_DEFAULT;
+        MiniJson::getInt(inner, "sync_port", syncPort);
+        String epochIdStr;
+        MiniJson::getString(inner, "epoch_id", epochIdStr);
+        uint64_t tsVal = 0;
+        if (!MiniJson::getUint64(inner, "ts", tsVal) || !_sec.acceptPiHelloTimestamp(tsVal)) {
+          continue;
+        }
+        applyPiHello(from, (uint16_t)syncPort, epochIdStr);
+        continue;
+      }
+
+      if (type == "pi_hello") {
+        if (_sec.requiresEncryption()) {
+          // Strict encrypted mode rejects plaintext pi_hello completely!
+          continue;
+        }
         long syncPort = SYNC_PORT_DEFAULT;
         MiniJson::getInt(msg, "sync_port", syncPort);
         String epochIdStr;
         MiniJson::getString(msg, "epoch_id", epochIdStr);
 
         if (_sec.requiresAuth()) {
-          // Only accept unicast pi_hello specifically signed for this node's k_disc!
           String targetId;
           String authHex;
           uint64_t tsVal = 0;
           if (!MiniJson::getString(msg, "target_id", targetId) ||
               !targetId.equalsIgnoreCase(_macHex)) {
-            continue;  // Ignore unsigned fleet broadcasts or packets for other nodes
+            continue;
           }
           if (!MiniJson::getString(msg, "disc_auth", authHex) ||
               !MiniJson::getUint64(msg, "ts", tsVal) ||
@@ -944,29 +995,41 @@ class NodeControlApi {
             continue;
           }
         }
-
-        // Learn Pi IP automatically unless static pi_host is configured
-        if (_cfg.piHost[0] == '\0') {
-          IPAddress senderIp(from.sin_addr.s_addr);
-          _piIp = senderIp;
-          _hasPiIp = true;
-          _sync.setServer(senderIp, (uint16_t)syncPort);
-        }
-
-        // Immediately resync clock if Pi restarted with a new epoch_id
-        if (epochIdStr.length() > 0 && _lastPiEpochId.length() > 0 && epochIdStr != _lastPiEpochId) {
-          _sync.forceResync();
-        }
-        if (epochIdStr.length() > 0) {
-          _lastPiEpochId = epochIdStr;
-        }
+        applyPiHello(from, (uint16_t)syncPort, epochIdStr);
       }
+    }
+  }
+
+  void applyPiHello(const struct sockaddr_in& from, uint16_t syncPort, const String& epochIdStr) {
+    if (_cfg.piHost[0] == '\0') {
+      IPAddress senderIp(from.sin_addr.s_addr);
+      _piIp = senderIp;
+      _hasPiIp = true;
+      _sync.setServer(senderIp, syncPort);
+    }
+    if (epochIdStr.length() > 0 && _lastPiEpochId.length() > 0 && epochIdStr != _lastPiEpochId) {
+      _sync.forceResync();
+    }
+    if (epochIdStr.length() > 0) {
+      _lastPiEpochId = epochIdStr;
     }
   }
 
   void sendHeartbeat() {
     if (_discSock < 0) return;
     String payload = buildStatusJson(true);
+    String wireMsg = payload;
+
+    if (_sec.requiresEncryption()) {
+      String ivHex, ctB64, tagHex;
+      if (_sec.encryptDiscoveryPayload("node_hello", payload, ivHex, ctB64, tagHex)) {
+        wireMsg = String("{\"type\":\"enc_hello\",\"id\":\"") + _macHex +
+                  "\",\"key_fp\":\"" + _sec.keyFingerprint() +
+                  "\",\"iv\":\"" + ivHex +
+                  "\",\"ct\":\"" + ctB64 +
+                  "\",\"tag\":\"" + tagHex + "\"}";
+      }
+    }
 
     struct sockaddr_in dest = {};
     dest.sin_family = AF_INET;
@@ -976,6 +1039,6 @@ class NodeControlApi {
     } else {
       dest.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     }
-    sendto(_discSock, payload.c_str(), payload.length(), 0, (struct sockaddr*)&dest, sizeof(dest));
+    sendto(_discSock, wireMsg.c_str(), wireMsg.length(), 0, (struct sockaddr*)&dest, sizeof(dest));
   }
 };

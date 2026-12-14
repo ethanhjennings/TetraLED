@@ -473,6 +473,19 @@
               <span>Strict Discovery (block unverified new nodes from auto-registering over Wi-Fi)</span>
             </label>
 
+            <label class="checkbox-row">
+              <input id="secDdpBridgeEnabled" type="checkbox" />
+              <span>Allow Live xLights DDP Bridge (UDP 4048 inbound to Pi)</span>
+            </label>
+
+            <label>
+              <span>Allowed xLights Sender IP(s) <small class="muted">(comma-separated, blank = any LAN IP when enabled)</small></span>
+              <div class="btn-row" style="flex-wrap:nowrap;">
+                <input id="secDdpBridgeIps" type="text" placeholder="e.g. 192.168.0.105 (recommended when bridge is on)" />
+                <button type="button" id="btnUseMyIpBridge" class="btn btn-sm btn-subtle" style="white-space:nowrap;">Use My IP</button>
+              </div>
+            </label>
+
             <div class="btn-row" style="margin-top:4px;">
               <button type="button" id="btnSaveFleetSec" class="btn btn-primary btn-sm">Save Fleet Security</button>
               <button type="button" id="btnPairUnpaired" class="btn btn-sm">Pair Unpaired Nodes</button>
@@ -513,6 +526,16 @@
 
             <div class="btn-row">
               <button type="button" id="btnSaveUiAuth" class="btn btn-primary btn-sm">Save Web UI Lock</button>
+            </div>
+
+            <div class="sec-token-box">
+              <div class="fseq-file-info" style="min-width:0;">
+                <strong style="font-size:0.84rem;">HTTPS / SSL Encryption <span id="secSslBadge" class="badge" style="margin-left:6px;">CHECKING</span></strong>
+                <div id="secSslInfo" class="muted" style="margin-top:3px; font-size:0.78rem;">Local ECDSA P-256 TLS certificate (also enables Browser Direct USB / Web Serial over LAN).</div>
+              </div>
+              <div class="btn-row" style="flex-shrink:0;">
+                <a id="btnDownloadCaCert" href="/api/security/ca-cert" class="btn btn-sm" download="TetraLED-Local-Root-CA.crt">Download Root CA (.crt)</a>
+              </div>
             </div>
 
             <div class="sec-token-box">

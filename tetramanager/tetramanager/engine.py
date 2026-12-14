@@ -84,6 +84,7 @@ class ShowEngine:
         self.ddp_bridge = DdpBridgeReceiver(
             on_frame=self._on_bridge_frame,
             idle_timeout_sec=float(self.config.bridge_idle_timeout_sec),
+            is_ip_allowed=self.security.is_ddp_bridge_ip_allowed,
         )
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,

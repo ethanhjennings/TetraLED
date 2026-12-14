@@ -5,7 +5,7 @@ param(
     [string]$Fqbn = "esp32:esp32:esp32",
     [int]$Baud = 115200,
     [string[]]$Targets = @(),
-    [string]$PiUrl = "http://homepi.local:8080",
+    [string]$PiUrl = "https://homepi.local:8443",
     [switch]$Provision,
     [string]$NodeName = "",
     [ValidateSet("open", "auth", "encrypted")]
@@ -185,6 +185,9 @@ if ($Action -eq "ota-fleet") {
     $url = "$($PiUrl.TrimEnd('/'))/api/controllers/ota-all"
     Write-Host "==> Pushing TetraNode firmware to ALL online nodes via TetraManager ($url)..." -ForegroundColor Green
     $curlArgs = @("-sS", "-f", "--max-time", "180")
+    if ($PiUrl.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $curlArgs += "-k"
+    }
     if (-not [string]::IsNullOrWhiteSpace($ApiToken)) {
         $curlArgs += @("-H", "Authorization: Bearer $ApiToken")
     }

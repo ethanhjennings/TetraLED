@@ -532,72 +532,71 @@ class TetraSecurity {
     return copyKey(_kOtaEnc, out32);
   }
 
+  // Encrypt a JSON response into {"enc":1,"iv":"<24-hex>","ct":"<base64>","tag":"<32-hex>"}
+  // using Hardware AES-256-GCM with AAD = "RESP\n<METHOD>\n<PATH>\n<nonce>"
+  bool encryptHttpResponse(const char* method, const char* path,
+                           const String& nonceHex, const String& plainJson,
+                           String& envelopeOut) const {
+    uint8_t kEnc[32];
+    if (!copyKey(_kHttpEnc, kEnc)) return false;
+    String aad = String("RESP\n") + String(method) + "\n" + String(path) + "\n" + nonceHex;
+    bool ok = encryptJsonWithKey(kEnc, aad, plainJson, envelopeOut);
+    mbedtls_platform_zeroize(kEnc, 32);
+    return ok;
+  }
+
+  // Encrypt / Decrypt UDP 4050 Discovery payloads with Hardware AES-256-GCM (k_disc)
+  bool encryptDiscoveryPayload(const char* kind, const String& plainJson,
+                               String& ivHexOut, String& ctB64Out, String& tagHexOut) const {
+    uint8_t kDisc[32];
+    if (!copyKey(_kDisc, kDisc)) return false;
+    String aad = String(kind) + "|" + _macHex;
+    bool ok = encryptPartsWithKey(kDisc, aad, plainJson, ivHexOut, ctB64Out, tagHexOut);
+    mbedtls_platform_zeroize(kDisc, 32);
+    return ok;
+  }
+
+  bool decryptDiscoveryPayload(const char* kind,
+                               const String& ivHex, const String& ctB64, const String& tagHex,
+                               String& plainOut) {
+    uint8_t kDisc[32];
+    if (!copyKey(_kDisc, kDisc)) {
+      _discAuthErrors++;
+      return false;
+    }
+    String aad = String(kind) + "|" + _macHex;
+    String err;
+    bool ok = decryptPartsWithKey(kDisc, aad, ivHex, ctB64, tagHex, plainOut, err);
+    mbedtls_platform_zeroize(kDisc, 32);
+    if (!ok) _discAuthErrors++;
+    return ok;
+  }
+
+  // Validate monotonic anti-replay timestamp for decrypted enc_pi_hello
+  bool acceptPiHelloTimestamp(uint64_t tsVal) {
+    if (tsVal > 0 && tsVal < _lastPiHelloTs) {
+      _discAuthErrors++;
+      return false;
+    }
+    _lastPiHelloTs = tsVal;
+    return true;
+  }
+
   // Decrypt an AES-256-GCM JSON envelope: {"enc":1,"iv":"<24-hex>","ct":"<base64>","tag":"<32-hex>"}
   bool decryptHttpEnvelope(const char* method, const char* path,
                            const String& nonceHex,
                            const String& ivHex, const String& ctB64, const String& tagHex,
                            String& plainOut, String& errOut) {
-    uint8_t iv[12];
-    uint8_t tag[16];
-    if (!fromHex(ivHex, iv, 12) || !fromHex(tagHex, tag, 16)) {
-      errOut = "bad_enc_iv_or_tag";
-      return false;
-    }
-
-    size_t ctMaxLen = (ctB64.length() * 3) / 4 + 4;
-    if (ctMaxLen > 8192) {
-      errOut = "enc_body_too_large";
-      return false;
-    }
-
-    uint8_t* ctBuf = static_cast<uint8_t*>(malloc(ctMaxLen));
-    uint8_t* ptBuf = static_cast<uint8_t*>(malloc(ctMaxLen + 1));
-    if (!ctBuf || !ptBuf) {
-      free(ctBuf);
-      free(ptBuf);
-      errOut = "oom";
-      return false;
-    }
-
-    size_t ctLen = 0;
-    int b64rc = mbedtls_base64_decode(
-        ctBuf, ctMaxLen, &ctLen,
-        reinterpret_cast<const unsigned char*>(ctB64.c_str()), ctB64.length());
-    if (b64rc != 0) {
-      free(ctBuf);
-      free(ptBuf);
-      errOut = "bad_base64";
-      return false;
-    }
-
     uint8_t kEnc[32];
     if (!copyKey(_kHttpEnc, kEnc)) {
-      free(ctBuf);
-      free(ptBuf);
       errOut = "node_unpaired";
       return false;
     }
-
     String aad = String(method) + "\n" + String(path) + "\n" + nonceHex;
-    bool ok = aes256GcmDecrypt(kEnc, iv,
-                               reinterpret_cast<const uint8_t*>(aad.c_str()), aad.length(),
-                               ctBuf, ctLen, tag, ptBuf);
+    bool ok = decryptPartsWithKey(kEnc, aad, ivHex, ctB64, tagHex, plainOut, errOut);
     mbedtls_platform_zeroize(kEnc, 32);
-    free(ctBuf);
-
-    if (!ok) {
-      mbedtls_platform_zeroize(ptBuf, ctMaxLen + 1);
-      free(ptBuf);
-      recordHttpAuthFailure();
-      errOut = "gcm_decrypt_failed";
-      return false;
-    }
-
-    ptBuf[ctLen] = '\0';
-    plainOut = String(reinterpret_cast<const char*>(ptBuf));
-    mbedtls_platform_zeroize(ptBuf, ctMaxLen + 1);
-    free(ptBuf);
-    return true;
+    if (!ok) recordHttpAuthFailure();
+    return ok;
   }
 
   // ------------------------------------------------------------------
@@ -871,6 +870,105 @@ class TetraSecurity {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+  }
+
+  static bool encryptPartsWithKey(const uint8_t key32[32], const String& aad,
+                                  const String& plainJson,
+                                  String& ivHexOut, String& ctB64Out, String& tagHexOut) {
+    size_t ptLen = plainJson.length();
+    if (ptLen > 8192) return false;
+    uint8_t iv[12];
+    esp_fill_random(iv, sizeof(iv));
+    uint8_t tag[16];
+
+    uint8_t* ctBuf = static_cast<uint8_t*>(malloc(ptLen > 0 ? ptLen : 1));
+    size_t b64Max = ((ptLen + 2) / 3) * 4 + 4;
+    uint8_t* b64Buf = static_cast<uint8_t*>(malloc(b64Max));
+    if (!ctBuf || !b64Buf) {
+      free(ctBuf);
+      free(b64Buf);
+      return false;
+    }
+
+    bool ok = aes256GcmEncrypt(
+        key32, iv,
+        reinterpret_cast<const uint8_t*>(aad.c_str()), aad.length(),
+        reinterpret_cast<const uint8_t*>(plainJson.c_str()), ptLen,
+        ctBuf, tag);
+    size_t b64Len = 0;
+    if (ok) {
+      ok = (mbedtls_base64_encode(b64Buf, b64Max, &b64Len, ctBuf, ptLen) == 0);
+    }
+    free(ctBuf);
+    if (!ok) {
+      free(b64Buf);
+      return false;
+    }
+    b64Buf[b64Len] = '\0';
+    ivHexOut = toHex(iv, 12);
+    ctB64Out = String(reinterpret_cast<const char*>(b64Buf));
+    tagHexOut = toHex(tag, 16);
+    free(b64Buf);
+    return true;
+  }
+
+  static bool encryptJsonWithKey(const uint8_t key32[32], const String& aad,
+                                 const String& plainJson, String& envelopeOut) {
+    String ivHex, ctB64, tagHex;
+    if (!encryptPartsWithKey(key32, aad, plainJson, ivHex, ctB64, tagHex)) return false;
+    envelopeOut = String("{\"enc\":1,\"iv\":\"") + ivHex +
+                  "\",\"ct\":\"" + ctB64 +
+                  "\",\"tag\":\"" + tagHex + "\"}";
+    return true;
+  }
+
+  static bool decryptPartsWithKey(const uint8_t key32[32], const String& aad,
+                                  const String& ivHex, const String& ctB64, const String& tagHex,
+                                  String& plainOut, String& errOut) {
+    uint8_t iv[12];
+    uint8_t tag[16];
+    if (!fromHex(ivHex, iv, 12) || !fromHex(tagHex, tag, 16)) {
+      errOut = "bad_enc_iv_or_tag";
+      return false;
+    }
+    size_t ctMaxLen = (ctB64.length() * 3) / 4 + 4;
+    if (ctMaxLen > 8192) {
+      errOut = "enc_body_too_large";
+      return false;
+    }
+    uint8_t* ctBuf = static_cast<uint8_t*>(malloc(ctMaxLen));
+    uint8_t* ptBuf = static_cast<uint8_t*>(malloc(ctMaxLen + 1));
+    if (!ctBuf || !ptBuf) {
+      free(ctBuf);
+      free(ptBuf);
+      errOut = "oom";
+      return false;
+    }
+    size_t ctLen = 0;
+    if (mbedtls_base64_decode(
+            ctBuf, ctMaxLen, &ctLen,
+            reinterpret_cast<const unsigned char*>(ctB64.c_str()), ctB64.length()) != 0) {
+      free(ctBuf);
+      free(ptBuf);
+      errOut = "bad_base64";
+      return false;
+    }
+    bool ok = aes256GcmDecrypt(
+        key32, iv,
+        reinterpret_cast<const uint8_t*>(aad.c_str()), aad.length(),
+        ctBuf, ctLen, tag, ptBuf);
+    free(ctBuf);
+    if (!ok) {
+      mbedtls_platform_zeroize(ptBuf, ctMaxLen + 1);
+      free(ptBuf);
+      errOut = "gcm_decrypt_failed";
+      return false;
+    }
+    ptBuf[ctLen] = '\0';
+    plainOut = String(reinterpret_cast<const char*>(ptBuf));
+    mbedtls_platform_zeroize(ptBuf, ctMaxLen + 1);
+    free(ptBuf);
+    return true;
   }
 
   void zeroKeysLocked() {

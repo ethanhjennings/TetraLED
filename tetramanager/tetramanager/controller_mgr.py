@@ -19,6 +19,9 @@ from .security import (
     VALID_SEC_MODES,
     build_http_auth_headers,
     build_ota_upload,
+    decrypt_discovery_envelope,
+    decrypt_http_response_envelope,
+    encrypt_discovery_envelope,
     encrypt_http_json_envelope,
     normalize_mac,
     sign_pi_hello,
@@ -101,7 +104,13 @@ class ControllerManager:
             self._pi_hello_ts = max(self._pi_hello_ts + 1, now_ms)
             return self._pi_hello_ts
 
-    def _send_unicast_pi_hello(self, ip: str, node_id: str, key_fp: str = "") -> None:
+    def _send_unicast_pi_hello(
+        self,
+        ip: str,
+        node_id: str,
+        key_fp: str = "",
+        sec_mode: str = "open",
+    ) -> None:
         if not self._sock or not ip:
             return
         ts = self._next_hello_ts()
@@ -113,14 +122,18 @@ class ControllerManager:
             "target_id": normalize_mac(node_id),
             "ts": ts,
         }
+        wire_obj: Dict[str, Any] = msg_obj
         if self._security is not None and node_id:
             bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
             if bundle is not None:
-                msg_obj["disc_auth"] = sign_pi_hello(
-                    bundle, node_id, SYNC_PORT, str(self._epoch_id), ts
-                )
+                if sec_mode == "encrypted":
+                    wire_obj = encrypt_discovery_envelope(bundle, "pi_hello", node_id, msg_obj)
+                else:
+                    msg_obj["disc_auth"] = sign_pi_hello(
+                        bundle, node_id, SYNC_PORT, str(self._epoch_id), ts
+                    )
         try:
-            self._sock.sendto(json.dumps(msg_obj).encode("utf-8"), (ip, DISCOVERY_PORT))
+            self._sock.sendto(json.dumps(wire_obj).encode("utf-8"), (ip, DISCOVERY_PORT))
         except OSError:
             pass
 
@@ -141,13 +154,14 @@ class ControllerManager:
         except OSError:
             pass
 
-        # Send per-node HMAC-signed unicast pi_hello to every configured controller
+        # Send per-node signed or AES-256-GCM encrypted unicast pi_hello to every configured controller
         telem_map = self.get_telemetry_map()
         for ctrl in self._get_controllers():
             if ctrl.ip:
                 t = telem_map.get(ctrl.id)
                 fp = t.key_fp if t else ""
-                self._send_unicast_pi_hello(ctrl.ip, ctrl.id, key_fp=fp)
+                mode = (t.sec_mode if t and t.sec_paired else ctrl.security_mode) or "open"
+                self._send_unicast_pi_hello(ctrl.ip, ctrl.id, key_fp=fp, sec_mode=mode)
 
     def _run_loop(self) -> None:
         assert self._sock is not None
@@ -171,7 +185,27 @@ class ControllerManager:
             except json.JSONDecodeError:
                 continue
 
-            if not isinstance(payload, dict) or payload.get("type") != "node_hello":
+            if not isinstance(payload, dict):
+                continue
+
+            decrypted_disc = False
+            if payload.get("type") == "enc_hello":
+                if self._security is None or not self._security.has_fleet_key():
+                    continue
+                enc_id = normalize_mac(str(payload.get("id", "")))
+                enc_fp = str(payload.get("key_fp", "")).strip().lower()
+                if not enc_id:
+                    continue
+                bundle = self._security.get_bundle_for_fingerprint(enc_id, enc_fp)
+                if bundle is None:
+                    continue
+                try:
+                    payload = decrypt_discovery_envelope(bundle, "node_hello", enc_id, payload)
+                    decrypted_disc = True
+                except Exception:
+                    continue
+
+            if payload.get("type") != "node_hello":
                 continue
 
             node_id = normalize_mac(str(payload.get("id", "")))
@@ -189,22 +223,23 @@ class ControllerManager:
             hw_sec = payload.get("hw_sec") if isinstance(payload.get("hw_sec"), dict) else {}
 
             key_match: Optional[bool] = None
-            disc_verified = False
+            disc_verified = decrypted_disc
             if self._security is not None and self._security.has_fleet_key():
                 cur_bundle = self._security.get_node_bundle(node_id)
                 if sec_paired and key_fp:
                     key_match = bool(cur_bundle and cur_bundle.key_fp == key_fp)
-                    match_bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
-                    if match_bundle is not None and disc_auth:
-                        disc_verified = verify_node_hello(
-                            match_bundle,
-                            node_id,
-                            node_ip,
-                            disc_ts,
-                            sec_mode,
-                            key_fp,
-                            disc_auth,
-                        )
+                    if not disc_verified:
+                        match_bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
+                        if match_bundle is not None and disc_auth:
+                            disc_verified = verify_node_hello(
+                                match_bundle,
+                                node_id,
+                                node_ip,
+                                disc_ts,
+                                sec_mode,
+                                key_fp,
+                                disc_auth,
+                            )
                 elif not sec_paired:
                     key_match = None
 
@@ -277,9 +312,9 @@ class ControllerManager:
                 self._telemetry[node_id] = telem
 
             # If a USB-paired secured node is unsynced / just appeared, immediately reply with
-            # a signed unicast pi_hello so it discovers Pi IP & locks Clock Sync v2 in <100ms!
+            # a signed or encrypted unicast pi_hello so it discovers Pi IP & locks Clock Sync v2 in <100ms!
             if sec_paired and disc_verified and not telem.synced:
-                self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp)
+                self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp, sec_mode=sec_mode)
 
             # Auto-register newly discovered controllers
             if node_id not in existing:
@@ -321,7 +356,7 @@ class ControllerManager:
                 )
                 self._on_discovered(new_ctrl)
                 if sec_paired and disc_verified:
-                    self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp)
+                    self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp, sec_mode=sec_mode)
             else:
                 changed = False
                 ctrl = existing[node_id]
@@ -366,6 +401,60 @@ class ControllerManager:
             return None
         return self._security.get_bundle_for_fingerprint(node_mac, key_fp)
 
+    def _maybe_decrypt_response(
+        self,
+        raw_obj: Dict[str, Any],
+        method: str,
+        path: str,
+        nonce: str,
+        bundles: List[Optional[NodeKeyBundle]],
+    ) -> Dict[str, Any]:
+        if raw_obj.get("enc") != 1:
+            return raw_obj
+        last_err: Optional[Exception] = None
+        for b in bundles:
+            if b is None:
+                continue
+            try:
+                return decrypt_http_response_envelope(b, method, path, nonce, raw_obj)
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"Failed to decrypt ESP32 response for {method} {path}: {last_err}")
+
+    async def _signed_get(
+        self,
+        ip: str,
+        path: str,
+        node_id: str = "",
+        override_bundle: Optional[NodeKeyBundle] = None,
+        timeout: float = 4.0,
+    ) -> dict:
+        url = f"http://{ip}{path}"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            ch = await self._fetch_challenge(client, ip)
+            if ch is None:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                return resp.json()
+
+            sec_paired = bool(ch.get("sec_paired", False))
+            key_fp = str(ch.get("key_fp", "")).lower()
+            nonce = str(ch.get("nonce", ""))
+            node_mac = normalize_mac(str(ch.get("id") or node_id))
+            headers: Dict[str, str] = {}
+            bundle: Optional[NodeKeyBundle] = None
+            if sec_paired:
+                bundle = self._resolve_bundle(node_mac, key_fp, override_bundle)
+                if bundle is None:
+                    raise RuntimeError(
+                        f"Node {node_mac} is paired (fp={key_fp}) but no matching Fleet Password is configured"
+                    )
+                headers.update(build_http_auth_headers(bundle, "GET", path, nonce, b""))
+
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            return self._maybe_decrypt_response(resp.json(), "GET", path, nonce, [bundle])
+
     async def _signed_post(
         self,
         ip: str,
@@ -373,6 +462,7 @@ class ControllerManager:
         json_body: Optional[dict] = None,
         node_id: str = "",
         override_bundle: Optional[NodeKeyBundle] = None,
+        response_bundle: Optional[NodeKeyBundle] = None,
         timeout: float = 4.0,
     ) -> dict:
         url = f"http://{ip}{path}"
@@ -396,21 +486,24 @@ class ControllerManager:
             if json_body is not None:
                 headers["Content-Type"] = "application/json"
 
+            auth_bundle: Optional[NodeKeyBundle] = None
             if sec_paired:
-                bundle = self._resolve_bundle(node_mac, key_fp, override_bundle)
-                if bundle is None:
+                auth_bundle = self._resolve_bundle(node_mac, key_fp, override_bundle)
+                if auth_bundle is None:
                     raise RuntimeError(
                         f"Node {node_mac} is paired (fp={key_fp}) but no matching Fleet Password is configured"
                     )
                 if json_body is not None and sec_mode == "encrypted":
                     raw_bytes = encrypt_http_json_envelope(
-                        bundle, "POST", path, nonce, plain_str
+                        auth_bundle, "POST", path, nonce, plain_str
                     ).encode("utf-8")
-                headers.update(build_http_auth_headers(bundle, "POST", path, nonce, raw_bytes))
+                headers.update(build_http_auth_headers(auth_bundle, "POST", path, nonce, raw_bytes))
 
             resp = await client.post(url, content=raw_bytes, headers=headers)
             resp.raise_for_status()
-            return resp.json()
+            return self._maybe_decrypt_response(
+                resp.json(), "POST", path, nonce, [response_bundle, auth_bundle]
+            )
 
     async def push_config(self, ctrl: ControllerConfig) -> dict:
         body = {
@@ -475,13 +568,13 @@ class ControllerManager:
             resp.raise_for_status()
             return resp.json()
 
-    async def get_node_security_info(self, ip: str) -> dict:
-        async with httpx.AsyncClient(timeout=3.5) as client:
-            resp = await client.get(f"http://{ip}/api/security")
-            if resp.status_code == 404:
+    async def get_node_security_info(self, ip: str, node_id: str = "") -> dict:
+        try:
+            return await self._signed_get(ip, "/api/security", node_id=node_id, timeout=3.5)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
                 return {"legacy": True, "sec_mode": "open", "sec_paired": False}
-            resp.raise_for_status()
-            return resp.json()
+            raise
 
     async def configure_node_security(
         self,
@@ -532,13 +625,14 @@ class ControllerManager:
             payload,
             node_id=node_mac,
             override_bundle=override_old_bundle,
+            response_bundle=new_bundle,
             timeout=5.0,
         )
         if str(res.get("key_fp", "")).lower() != new_bundle.key_fp:
             raise RuntimeError("Node reported unexpected key fingerprint after pairing")
 
-        # Immediately send a signed unicast pi_hello + authenticated resync to verify end-to-end auth
-        self._send_unicast_pi_hello(ctrl.ip, node_mac, key_fp=new_bundle.key_fp)
+        # Immediately send a signed or encrypted unicast pi_hello + authenticated resync to verify end-to-end auth
+        self._send_unicast_pi_hello(ctrl.ip, node_mac, key_fp=new_bundle.key_fp, sec_mode=target_mode)
         try:
             await self._signed_post(
                 ctrl.ip,

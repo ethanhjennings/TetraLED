@@ -100,10 +100,12 @@ class DdpBridgeReceiver:
         on_frame: Callable[[bytes, str], None],
         port: int = DDP_BRIDGE_PORT,
         idle_timeout_sec: float = 30.0,
+        is_ip_allowed: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self._on_frame = on_frame
         self.port = port
         self.idle_timeout_sec = idle_timeout_sec
+        self._is_ip_allowed = is_ip_allowed
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -117,6 +119,7 @@ class DdpBridgeReceiver:
         self._source_ip: str = ""
         self._rx_packets: int = 0
         self._rx_frames: int = 0
+        self._blocked_packets: int = 0
         self._fps_window_start: float = 0.0
         self._fps_window_frames: int = 0
         self._rx_fps: float = 0.0
@@ -176,6 +179,7 @@ class DdpBridgeReceiver:
                 "rx_fps": round(self._rx_fps, 1) if streaming else 0.0,
                 "rx_frames": self._rx_frames,
                 "rx_packets": self._rx_packets,
+                "blocked_packets": self._blocked_packets,
                 "channels": self._channels,
                 "error": self._bind_error,
             }
@@ -211,6 +215,11 @@ class DdpBridgeReceiver:
             except OSError:
                 if self._stop.is_set():
                     break
+                continue
+
+            if self._is_ip_allowed is not None and not self._is_ip_allowed(addr[0]):
+                with self._lock:
+                    self._blocked_packets += 1
                 continue
 
             now = time.monotonic()

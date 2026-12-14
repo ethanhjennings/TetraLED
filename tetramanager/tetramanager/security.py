@@ -16,20 +16,27 @@ Implements byte-for-byte compatible cryptography with ESP32 TetraNode v1.5.0
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import secrets
+import socket
 import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +248,273 @@ def decrypt_http_json_envelope(
     return pt.decode("utf-8")
 
 
+def decrypt_http_response_envelope(
+    bundle: NodeKeyBundle,
+    method: str,
+    path: str,
+    nonce_hex: str,
+    obj: Dict[str, Any],
+) -> Dict[str, Any]:
+    if obj.get("enc") != 1:
+        return obj
+    iv = bytes.fromhex(str(obj["iv"]))
+    ct = base64.b64decode(str(obj["ct"]))
+    tag = bytes.fromhex(str(obj["tag"]))
+    aad = f"RESP\n{method}\n{path}\n{nonce_hex}".encode("ascii")
+    pt = AESGCM(bundle.k_http_enc).decrypt(iv, ct + tag, aad)
+    return json.loads(pt.decode("utf-8"))
+
+
+def encrypt_discovery_envelope(
+    bundle: NodeKeyBundle,
+    kind: str,
+    mac_hex: str,
+    plain_obj: Dict[str, Any],
+) -> Dict[str, Any]:
+    mac = normalize_mac(mac_hex)
+    iv = secrets.token_bytes(12)
+    aad = f"{kind}|{mac}".encode("ascii")
+    pt = json.dumps(plain_obj, separators=(",", ":")).encode("utf-8")
+    ct_tag = AESGCM(bundle.k_disc).encrypt(iv, pt, aad)
+    ct, tag = ct_tag[:-16], ct_tag[-16:]
+    env_type = "enc_pi_hello" if kind == "pi_hello" else "enc_hello"
+    out: Dict[str, Any] = {
+        "type": env_type,
+        "iv": iv.hex(),
+        "ct": base64.b64encode(ct).decode("ascii"),
+        "tag": tag.hex(),
+    }
+    if kind == "pi_hello":
+        out["target_id"] = mac
+    else:
+        out["id"] = mac
+        out["key_fp"] = bundle.key_fp
+    return out
+
+
+def decrypt_discovery_envelope(
+    bundle: NodeKeyBundle,
+    kind: str,
+    mac_hex: str,
+    envelope: Dict[str, Any],
+) -> Dict[str, Any]:
+    mac = normalize_mac(mac_hex)
+    iv = bytes.fromhex(str(envelope["iv"]))
+    ct = base64.b64decode(str(envelope["ct"]))
+    tag = bytes.fromhex(str(envelope["tag"]))
+    aad = f"{kind}|{mac}".encode("ascii")
+    pt = AESGCM(bundle.k_disc).decrypt(iv, ct + tag, aad)
+    return json.loads(pt.decode("utf-8"))
+
+
+# ----------------------------------------------------------------------
+# Local ECDSA P-256 Root CA & TLS/SSL Certificate Auto-Provisioner
+# ----------------------------------------------------------------------
+def _collect_local_sans() -> Tuple[List[str], List[ipaddress.IPv4Address | ipaddress.IPv6Address]]:
+    hostnames = {"localhost", "homepi.local", "tetramanager.local"}
+    ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = {
+        ipaddress.ip_address("127.0.0.1"),
+        ipaddress.ip_address("::1"),
+    }
+    try:
+        hn = socket.gethostname().strip()
+        if hn:
+            hostnames.add(hn)
+            hostnames.add(f"{hn}.local")
+    except OSError:
+        pass
+
+    # Primary outbound LAN IPv4 address (no packets actually sent)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = s.getsockname()[0]
+            if ip:
+                ips.add(ipaddress.ip_address(ip))
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            addr = info[4][0].split("%")[0]
+            try:
+                ips.add(ipaddress.ip_address(addr))
+            except ValueError:
+                pass
+    except OSError:
+        pass
+
+    return sorted(hostnames), sorted(ips, key=str)
+
+
+def ensure_tls_certificates(base_dir: str) -> Dict[str, str]:
+    """Ensure a local TetraLED ECDSA P-256 Root CA and TLS server certificate exist.
+
+    Automatically regenerates the leaf server certificate if the Pi's LAN IP changes,
+    while keeping the Root CA stable so trusted clients never need to re-import it.
+    """
+    cfg_dir = os.path.join(base_dir, "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    ca_cert_path = os.path.join(cfg_dir, "tetraled_ca.crt")
+    ca_key_path = os.path.join(cfg_dir, "tetraled_ca.key")
+    cert_path = os.path.join(cfg_dir, "tls_cert.pem")
+    key_path = os.path.join(cfg_dir, "tls_key.pem")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    # 1. Load or generate local Root CA
+    if os.path.isfile(ca_cert_path) and os.path.isfile(ca_key_path):
+        with open(ca_cert_path, "rb") as f:
+            ca_cert = x509.load_pem_x509_certificate(f.read())
+        with open(ca_key_path, "rb") as f:
+            ca_key = serialization.load_pem_private_key(f.read(), password=None)
+    else:
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca_subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "TetraLED"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "TetraLED Local Root CA"),
+            ]
+        )
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_subject)
+            .issuer_name(ca_subject)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    key_encipherment=False,
+                    content_commitment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+            .sign(ca_key, hashes.SHA256())
+        )
+        with open(ca_key_path, "wb") as f:
+            f.write(
+                ca_key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+        try:
+            os.chmod(ca_key_path, 0o600)
+        except OSError:
+            pass
+        with open(ca_cert_path, "wb") as f:
+            f.write(ca_cert.public_bytes(serialization.Encoding.PEM))
+        logger.info("Generated TetraLED ECDSA P-256 Local Root CA at %s", ca_cert_path)
+
+    # 2. Check whether existing leaf cert covers all current SANs & is not near expiry
+    dns_names, ip_addrs = _collect_local_sans()
+    need_leaf = True
+    leaf_cert = None
+    if os.path.isfile(cert_path) and os.path.isfile(key_path):
+        try:
+            with open(cert_path, "rb") as f:
+                leaf_cert = x509.load_pem_x509_certificate(f.read())
+            san_ext = leaf_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            cur_dns = set(san_ext.get_values_for_type(x509.DNSName))
+            cur_ips = set(san_ext.get_values_for_type(x509.IPAddress))
+            expires = leaf_cert.not_valid_after_utc
+            if set(dns_names).issubset(cur_dns) and set(ip_addrs).issubset(cur_ips) and expires > now + datetime.timedelta(days=30):
+                need_leaf = False
+        except Exception:
+            need_leaf = True
+
+    if need_leaf:
+        srv_key = ec.generate_private_key(ec.SECP256R1())
+        srv_subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "TetraLED"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "TetraManager"),
+            ]
+        )
+        san_entries: List[x509.GeneralName] = [x509.DNSName(d) for d in dns_names] + [
+            x509.IPAddress(ip) for ip in ip_addrs
+        ]
+        leaf_cert = (
+            x509.CertificateBuilder()
+            .subject_name(srv_subject)
+            .issuer_name(ca_cert.subject)
+            .public_key(srv_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=1825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    key_encipherment=True,
+                    content_commitment=False,
+                    data_encipherment=False,
+                    key_agreement=True,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+                critical=False,
+            )
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        with open(key_path, "wb") as f:
+            f.write(
+                srv_key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        # Write fullchain (server cert + Root CA cert) so clients can validate cleanly
+        with open(cert_path, "wb") as f:
+            f.write(leaf_cert.public_bytes(serialization.Encoding.PEM))
+            f.write(ca_cert.public_bytes(serialization.Encoding.PEM))
+        logger.info(
+            "Generated TetraManager TLS certificate for SANs: %s, %s",
+            dns_names,
+            [str(i) for i in ip_addrs],
+        )
+
+    assert leaf_cert is not None
+    fp = leaf_cert.fingerprint(hashes.SHA256()).hex()
+    ca_fp = ca_cert.fingerprint(hashes.SHA256()).hex()
+    return {
+        "cert_path": cert_path,
+        "key_path": key_path,
+        "ca_cert_path": ca_cert_path,
+        "cert_sha256": fp,
+        "ca_sha256": ca_fp,
+        "sans": dns_names + [str(i) for i in ip_addrs],
+    }
+
+
 def build_http_auth_headers(
     bundle: NodeKeyBundle,
     method: str,
@@ -333,10 +607,13 @@ class SecurityManager:
         self._prev_fleet_key: Optional[bytes] = None
         self._fleet_default_mode: str = "encrypted"
         self._strict_discovery: bool = False
+        self._ddp_bridge_enabled: bool = True
+        self._ddp_bridge_allowed_ips: List[str] = []
         self._ui_auth_enabled: bool = False
         self._ui_password_hash: str = ""
         self._session_secret: bytes = secrets.token_bytes(32)
         self._api_token: str = secrets.token_urlsafe(32)
+        self._ssl_info: Dict[str, Any] = {}
 
         # Cached per-node derived bundles for zero-allocation 256 FPS DDP/Sync
         self._bundle_cache: Dict[str, NodeKeyBundle] = {}
@@ -361,6 +638,10 @@ class SecurityManager:
             mode = str(raw.get("fleet_default_mode", "encrypted")).lower()
             self._fleet_default_mode = mode if mode in VALID_SEC_MODES else "encrypted"
             self._strict_discovery = bool(raw.get("strict_discovery", False))
+            self._ddp_bridge_enabled = bool(raw.get("ddp_bridge_enabled", not bool(raw.get("ui_auth_enabled", False))))
+            raw_ips = raw.get("ddp_bridge_allowed_ips")
+            if isinstance(raw_ips, list):
+                self._ddp_bridge_allowed_ips = [str(x).strip() for x in raw_ips if str(x).strip()]
             self._ui_auth_enabled = bool(raw.get("ui_auth_enabled", False))
             self._ui_password_hash = str(raw.get("ui_password_hash", ""))
             ss = str(raw.get("session_secret_hex", "")).strip()
@@ -381,6 +662,8 @@ class SecurityManager:
             "prev_fleet_key_hex": self._prev_fleet_key.hex() if self._prev_fleet_key else "",
             "fleet_default_mode": self._fleet_default_mode,
             "strict_discovery": self._strict_discovery,
+            "ddp_bridge_enabled": self._ddp_bridge_enabled,
+            "ddp_bridge_allowed_ips": self._ddp_bridge_allowed_ips,
             "ui_auth_enabled": self._ui_auth_enabled,
             "ui_password_hash": self._ui_password_hash,
             "session_secret_hex": self._session_secret.hex(),
@@ -486,6 +769,8 @@ class SecurityManager:
         self,
         default_mode: Optional[str] = None,
         strict_discovery: Optional[bool] = None,
+        ddp_bridge_enabled: Optional[bool] = None,
+        ddp_bridge_allowed_ips: Optional[List[str]] = None,
         clear_prev_key: bool = False,
     ) -> None:
         with self._lock:
@@ -493,10 +778,30 @@ class SecurityManager:
                 self._fleet_default_mode = default_mode
             if strict_discovery is not None:
                 self._strict_discovery = bool(strict_discovery)
+            if ddp_bridge_enabled is not None:
+                self._ddp_bridge_enabled = bool(ddp_bridge_enabled)
+            if ddp_bridge_allowed_ips is not None:
+                self._ddp_bridge_allowed_ips = [str(x).strip() for x in ddp_bridge_allowed_ips if str(x).strip()]
             if clear_prev_key:
                 self._prev_fleet_key = None
                 self._prev_bundle_cache.clear()
             self._save()
+
+    def is_ddp_bridge_ip_allowed(self, src_ip: str) -> bool:
+        with self._lock:
+            if not self._ddp_bridge_enabled:
+                return False
+            if not self._ddp_bridge_allowed_ips:
+                return True
+            return src_ip in self._ddp_bridge_allowed_ips
+
+    def set_ssl_info(self, info: Dict[str, Any]) -> None:
+        with self._lock:
+            self._ssl_info = dict(info)
+
+    def get_ssl_info(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._ssl_info)
 
     def clear_fleet_key(self) -> None:
         with self._lock:
@@ -603,8 +908,14 @@ class SecurityManager:
                 "has_prev_fleet_key": self._prev_fleet_key is not None,
                 "fleet_default_mode": self._fleet_default_mode,
                 "strict_discovery": self._strict_discovery,
+                "ddp_bridge_enabled": self._ddp_bridge_enabled,
+                "ddp_bridge_allowed_ips": list(self._ddp_bridge_allowed_ips),
                 "ui_auth_enabled": self._ui_auth_enabled and bool(self._ui_password_hash),
                 "ui_password_set": bool(self._ui_password_hash),
+                "ssl_enabled": bool(self._ssl_info.get("enabled", False)),
+                "ssl_https_port": int(self._ssl_info.get("https_port", 8443)),
+                "ssl_ca_sha256": str(self._ssl_info.get("ca_sha256", "")),
+                "ssl_sans": list(self._ssl_info.get("sans", [])),
             }
 
 

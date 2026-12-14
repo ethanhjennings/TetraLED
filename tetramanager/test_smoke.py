@@ -495,10 +495,14 @@ def test_security_crypto_and_auth() -> None:
         build_http_auth_headers,
         build_ota_upload,
         compute_sync_tag,
+        decrypt_discovery_envelope,
         decrypt_http_json_envelope,
+        decrypt_http_response_envelope,
         derive_fleet_key,
         derive_node_key,
+        encrypt_discovery_envelope,
         encrypt_http_json_envelope,
+        ensure_tls_certificates,
         sign_pi_hello,
         unwrap_secure_ddp,
         verify_node_hello,
@@ -560,8 +564,30 @@ def test_security_crypto_and_auth() -> None:
     assert verify_node_hello(ba, "aabbccddee01", "192.168.0.50", 12345, "encrypted", ba.key_fp, nh_sig)
     assert not verify_node_hello(ba, "aabbccddee01", "192.168.0.99", 12345, "encrypted", ba.key_fp, nh_sig)
 
-    # 5. HTTP Challenge-Response Auth + AES-256-GCM JSON Envelope (with AAD path/nonce binding)
+    # 4b. Encrypted UDP Discovery (enc_hello & enc_pi_hello) + tamper rejection
+    enc_nh = encrypt_discovery_envelope(ba, "node_hello", "aabbccddee01", {"type": "node_hello", "name": "SecretNode"})
+    assert enc_nh["type"] == "enc_hello" and "SecretNode" not in str(enc_nh)
+    dec_nh = decrypt_discovery_envelope(ba, "node_hello", "aabbccddee01", enc_nh)
+    assert dec_nh["name"] == "SecretNode"
+    try:
+        decrypt_discovery_envelope(bb, "node_hello", "aabbccddee01", enc_nh)
+        assert False, "Wrong node key must fail enc_hello decrypt"
+    except Exception:
+        pass
+    enc_ph = encrypt_discovery_envelope(ba, "pi_hello", "aabbccddee01", {"sync_port": 4049, "ts": 999})
+    assert enc_ph["type"] == "enc_pi_hello"
+    assert decrypt_discovery_envelope(ba, "pi_hello", "aabbccddee01", enc_ph)["ts"] == 999
+
+    # 5b. Encrypted HTTP Response Envelope (AAD = RESP\nMETHOD\nPATH\nnonce)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+    import base64 as _b64
     nonce = "00112233445566778899aabbccddeeff"
+    r_iv = os.urandom(12)
+    r_ct_tag = _AESGCM(ba.k_http_enc).encrypt(r_iv, b'{"ok":true,"secret":1}', f"RESP\nGET\n/api/status\n{nonce}".encode("ascii"))
+    r_env = {"enc": 1, "iv": r_iv.hex(), "ct": _b64.b64encode(r_ct_tag[:-16]).decode("ascii"), "tag": r_ct_tag[-16:].hex()}
+    assert decrypt_http_response_envelope(ba, "GET", "/api/status", nonce, r_env)["secret"] == 1
+
+    # 5. HTTP Challenge-Response Auth + AES-256-GCM JSON Envelope (with AAD path/nonce binding)
     plain_cfg = '{"name":"Tree","max_brightness":255}'
     env = encrypt_http_json_envelope(ba, "POST", "/api/config", nonce, plain_cfg)
     assert "Tree" not in env
@@ -610,22 +636,44 @@ def test_security_crypto_and_auth() -> None:
         ok2, rl2 = sm.verify_ui_login("AdminPass!99", "10.0.0.6")
         assert ok2 and not rl2
 
-        # End-to-end FastAPI middleware check (without starting UDP threads)
-        app = create_app(base_dir=tmp, http_port=8080)
+        # TLS Root CA + Server Certificate auto-generation & stability
+        tls1 = ensure_tls_certificates(tmp)
+        assert os.path.isfile(tls1["cert_path"]) and os.path.isfile(tls1["key_path"]) and os.path.isfile(tls1["ca_cert_path"])
+        tls2 = ensure_tls_certificates(tmp)
+        assert tls1["ca_sha256"] == tls2["ca_sha256"] and tls1["cert_sha256"] == tls2["cert_sha256"]
+
+        # DDP Bridge IP allowlist firewall
+        sm.update_fleet_options(ddp_bridge_enabled=False)
+        assert not sm.is_ddp_bridge_ip_allowed("192.168.0.100")
+        sm.update_fleet_options(ddp_bridge_enabled=True, ddp_bridge_allowed_ips=["192.168.0.50"])
+        assert sm.is_ddp_bridge_ip_allowed("192.168.0.50")
+        assert not sm.is_ddp_bridge_ip_allowed("192.168.0.99")
+
+        # End-to-end FastAPI strict zero-leak middleware check (without starting UDP threads)
+        app = create_app(base_dir=tmp, http_port=8443)
         client = TestClient(app)
-        # Unauthenticated request blocked with 401
-        r_unauth = client.get("/api/config")
-        assert r_unauth.status_code == 401 and r_unauth.json().get("auth_required") is True
-        # Public /api/auth/status works
+        # Unauthenticated GET / returns ONLY standalone login page (ZERO dashboard/JS leakage!)
+        r_root = client.get("/")
+        assert r_root.status_code == 200
+        assert "Sign In" in r_root.text and "homeStripsGrid" not in r_root.text and "/static/app.js" not in r_root.text
+        # Static JS/CSS, OpenAPI docs, CA cert, and ALL API endpoints MUST be 401 when unauthenticated!
+        for blocked_path in ("/static/app.js", "/static/style.css", "/docs", "/openapi.json", "/api/config", "/api/status", "/api/security/ca-cert"):
+            rb = client.get(blocked_path)
+            assert rb.status_code == 401, f"{blocked_path} should be 401 when locked, got {rb.status_code}"
+        # Public /api/auth/status returns minimal auth state
         r_st = client.get("/api/auth/status")
         assert r_st.status_code == 200 and r_st.json()["ui_auth_enabled"] is True and r_st.json()["authenticated"] is False
         # Bearer API token works
         tok = app.state.engine.security.get_api_token()
         r_tok = client.get("/api/security/status", headers={"Authorization": f"Bearer {tok}"})
         assert r_tok.status_code == 200 and r_tok.json()["fleet_configured"] is True
-        # Cookie login works & /api/config NEVER leaks fleet_key or password hash
+        # Cookie login unlocks dashboard, static assets, CA cert, and API; /api/config NEVER leaks secrets
         r_login = client.post("/api/auth/login", json={"password": "AdminPass!99", "remember": True})
         assert r_login.status_code == 200
+        r_root_ok = client.get("/")
+        assert r_root_ok.status_code == 200 and "homeStripsGrid" in r_root_ok.text
+        assert client.get("/static/app.js").status_code == 200
+        assert client.get("/api/security/ca-cert").status_code == 200
         r_cfg = client.get("/api/config")
         assert r_cfg.status_code == 200
         cfg_txt = r_cfg.text

@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -169,6 +169,8 @@ class FleetSecurityRequest(BaseModel):
     password: Optional[str] = None
     default_mode: Optional[str] = None
     strict_discovery: Optional[bool] = None
+    ddp_bridge_enabled: Optional[bool] = None
+    ddp_bridge_allowed_ips: Optional[List[str]] = None
     rotate_online_nodes: bool = True
     clear_prev_key: bool = False
 
@@ -217,8 +219,100 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         finally:
             engine.stop()
 
-    app = FastAPI(title="TetraManager — TetraLED", lifespan=lifespan)
+    app = FastAPI(
+        title="TetraManager — TetraLED",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.engine = engine
+
+    # Minimal, self-contained Login Page served at GET / when UI Lock is enabled & unauthenticated.
+    # Contains ZERO dashboard markup, ZERO API schema, ZERO JS/CSS bundle access!
+    LOCKED_LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sign In · TetraManager</title>
+  <style>
+    :root { --bg:#0b0d14; --panel:#141824; --border:#252c40; --text:#eef2ff; --muted:#8c96b2; --accent:#f5b95b; --cyan:#38e4ff; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:16px;
+           background:radial-gradient(circle at top, #171d2e 0%, var(--bg) 62%); color:var(--text);
+           font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    .card { width:100%; max-width:380px; background:var(--panel); border:1px solid var(--border);
+            border-radius:14px; padding:26px; box-shadow:0 24px 64px rgba(0,0,0,.6); }
+    .brand { display:flex; align-items:center; gap:11px; margin-bottom:18px; }
+    .dot { width:14px; height:14px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--cyan));
+           box-shadow:0 0 14px rgba(245,185,91,.6); flex-shrink:0; }
+    h1 { margin:0; font-size:1.22rem; font-weight:700; }
+    .sub { color:var(--muted); font-size:.82rem; margin-top:2px; }
+    label { display:flex; flex-direction:column; gap:6px; font-size:.82rem; color:var(--muted); margin-bottom:13px; }
+    input[type=password] { width:100%; background:#0e121b; color:var(--text); border:1px solid var(--border);
+                           border-radius:9px; padding:10px 12px; font-size:.94rem; outline:none; }
+    input[type=password]:focus { border-color:var(--cyan); }
+    .chk { flex-direction:row; align-items:center; gap:8px; cursor:pointer; }
+    .chk input { width:auto; margin:0; }
+    button { width:100%; padding:10px 14px; border-radius:9px; border:none; cursor:pointer; font-size:.92rem;
+             font-weight:600; background:linear-gradient(135deg,#f5b95b,#e69a38); color:#12151e; }
+    button:disabled { opacity:.6; cursor:default; }
+    .err { display:none; background:rgba(255,92,114,.14); border:1px solid rgba(255,92,114,.45); color:#ff8c9d;
+           border-radius:8px; padding:8px 10px; font-size:.8rem; margin-bottom:12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>TetraManager</h1>
+        <div class="sub">Sign in to unlock controls</div>
+      </div>
+    </div>
+    <form id="f">
+      <label>Password
+        <input id="pw" type="password" required autofocus autocomplete="current-password" placeholder="Enter password" />
+      </label>
+      <label class="chk">
+        <input id="rem" type="checkbox" checked />
+        <span>Keep me signed in on this browser (30 days)</span>
+      </label>
+      <div id="err" class="err"></div>
+      <button id="btn" type="submit">Unlock</button>
+    </form>
+  </div>
+  <script>
+    document.getElementById("f").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("btn");
+      const err = document.getElementById("err");
+      err.style.display = "none";
+      btn.disabled = true;
+      try {
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({password: document.getElementById("pw").value, remember: document.getElementById("rem").checked})
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          err.textContent = d.detail || "Incorrect password";
+          err.style.display = "block";
+          btn.disabled = false;
+          return;
+        }
+        window.location.replace("/");
+      } catch (ex) {
+        err.textContent = "Connection failed";
+        err.style.display = "block";
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>"""
 
     def _is_request_authenticated(request: Request) -> bool:
         if not engine.security.is_ui_auth_enabled():
@@ -232,21 +326,45 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 return True
         return False
 
+    def _use_secure_cookie(request: Request) -> bool:
+        return request.url.scheme == "https" or bool(engine.security.get_ssl_info().get("enabled"))
+
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
         path = request.url.path
-        if engine.security.is_ui_auth_enabled() and path.startswith("/api/"):
-            public_api = path in ("/api/auth/status", "/api/auth/login", "/api/auth/logout")
-            if not public_api and not _is_request_authenticated(request):
-                return JSONResponse(
+        is_https = _use_secure_cookie(request)
+        if engine.security.is_ui_auth_enabled() and not _is_request_authenticated(request):
+            # Strict zero-leak gate: NOTHING except the minimal login page and auth endpoints is reachable!
+            if path == "/" and request.method == "GET":
+                resp = HTMLResponse(content=LOCKED_LOGIN_HTML, status_code=200)
+                resp.headers["Cache-Control"] = "no-store"
+                resp.headers["X-Content-Type-Options"] = "nosniff"
+                resp.headers["X-Frame-Options"] = "DENY"
+                resp.headers["Referrer-Policy"] = "no-referrer"
+                if is_https:
+                    resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+                return resp
+            if path not in ("/api/auth/status", "/api/auth/login", "/api/auth/logout"):
+                resp = JSONResponse(
                     status_code=401,
                     content={"detail": "Authentication required", "auth_required": True},
-                    headers={"X-Content-Type-Options": "nosniff"},
+                    headers={
+                        "X-Content-Type-Options": "nosniff",
+                        "X-Frame-Options": "DENY",
+                        "Cache-Control": "no-store",
+                    },
                 )
+                if is_https:
+                    resp.headers["Strict-Transport-Security"] = "max-age=31536000"
+                return resp
+
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        if is_https:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         return response
 
     static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -262,10 +380,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.get("/api/auth/status")
     async def auth_status(request: Request):
         pub = engine.security.get_public_status()
+        authed = _is_request_authenticated(request)
         return {
             "ui_auth_enabled": pub["ui_auth_enabled"],
-            "ui_password_set": pub["ui_password_set"],
-            "authenticated": _is_request_authenticated(request),
+            "authenticated": authed,
         }
 
     @app.post("/api/auth/login")
@@ -285,6 +403,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             value=cookie_val,
             max_age=ttl,
             httponly=True,
+            secure=_use_secure_cookie(request),
             samesite="strict",
             path="/",
         )
@@ -363,8 +482,24 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         }
 
     @app.get("/api/security/status")
-    async def get_security_status():
-        return _build_security_summary()
+    async def get_security_status(request: Request):
+        summary = _build_security_summary()
+        summary["client_ip"] = request.client.host if request.client else ""
+        return summary
+
+    @app.get("/api/security/ca-cert")
+    async def download_ca_cert():
+        ssl_info = engine.security.get_ssl_info()
+        ca_path = str(ssl_info.get("ca_cert_path", ""))
+        if not ca_path or not os.path.isfile(ca_path):
+            ca_path = os.path.join(engine.base_dir, "config", "tetraled_ca.crt")
+        if not os.path.isfile(ca_path):
+            raise HTTPException(status_code=404, detail="Local CA certificate not generated yet")
+        return FileResponse(
+            ca_path,
+            media_type="application/x-x509-ca-cert",
+            filename="TetraLED-Local-Root-CA.crt",
+        )
 
     @app.get("/api/security/api-token")
     async def get_security_api_token():
@@ -376,7 +511,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True, "api_token": tok}
 
     @app.post("/api/security/ui-auth")
-    async def update_ui_auth(req: UiAuthConfigRequest, response: Response):
+    async def update_ui_auth(req: UiAuthConfigRequest, request: Request, response: Response):
         try:
             if req.password is not None and req.password != "":
                 engine.security.set_ui_password(req.password, enable=req.enabled)
@@ -391,6 +526,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 value=cookie_val,
                 max_age=SESSION_TTL_SEC,
                 httponly=True,
+                secure=_use_secure_cookie(request),
                 samesite="strict",
                 path="/",
             )
@@ -433,6 +569,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         engine.security.update_fleet_options(
             default_mode=req.default_mode,
             strict_discovery=req.strict_discovery,
+            ddp_bridge_enabled=req.ddp_bridge_enabled,
+            ddp_bridge_allowed_ips=req.ddp_bridge_allowed_ips,
             clear_prev_key=req.clear_prev_key,
         )
         return {"ok": True, "rotated": rotated_results, "security": _build_security_summary()}

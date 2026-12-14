@@ -122,7 +122,8 @@ async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && data.auth_required) {
-    showLoginOverlay();
+    authRequiredLocked = true;
+    window.location.replace("/");
     throw new Error("Authentication required");
   }
   if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
@@ -3037,8 +3038,8 @@ document.getElementById("btnLogout")?.addEventListener("click", async () => {
   try {
     await fetch("/api/auth/logout", { method: "POST" });
   } catch (_) {}
-  showLoginOverlay();
-  toast("TetraManager locked");
+  authRequiredLocked = true;
+  window.location.replace("/");
 });
 
 // ---------------- SECURITY & HARDWARE ENCRYPTION PANEL ----------------
@@ -3076,6 +3077,27 @@ function renderSecuritySettings() {
   if (modeSel && s.fleet_default_mode) modeSel.value = s.fleet_default_mode;
   const strictEl = document.getElementById("secStrictDisc");
   if (strictEl) strictEl.checked = !!s.strict_discovery;
+  const brEnEl = document.getElementById("secDdpBridgeEnabled");
+  if (brEnEl) brEnEl.checked = !!s.ddp_bridge_enabled;
+  const brIpsEl = document.getElementById("secDdpBridgeIps");
+  if (brIpsEl && document.activeElement !== brIpsEl) {
+    brIpsEl.value = (s.ddp_bridge_allowed_ips || []).join(", ");
+  }
+
+  const sslBadge = document.getElementById("secSslBadge");
+  const sslInfo = document.getElementById("secSslInfo");
+  if (sslBadge && sslInfo) {
+    if (s.ssl_enabled) {
+      sslBadge.textContent = `TLS ACTIVE (:${s.ssl_https_port || 8443})`;
+      sslBadge.className = "badge badge-sec-enc";
+      const fpShort = s.ssl_ca_sha256 ? s.ssl_ca_sha256.slice(0, 16) + "…" : "";
+      sslInfo.textContent = `HTTPS ECDSA P-256 active · CA SHA-256: ${fpShort}. Install Root CA once on your PC/phone for a green padlock & LAN Web Serial.`;
+    } else {
+      sslBadge.textContent = "HTTP ONLY";
+      sslBadge.className = "badge badge-warn";
+      sslInfo.textContent = "TLS is disabled (--no-ssl). Restart TetraManager without --no-ssl to enable HTTPS.";
+    }
+  }
 
   const uiBadge = document.getElementById("secUiBadge");
   if (uiBadge) {
@@ -3109,10 +3131,24 @@ document.getElementById("btnToggleFleetPass")?.addEventListener("click", () => {
   document.getElementById("btnToggleFleetPass").textContent = show ? "Hide" : "Show";
 });
 
+document.getElementById("btnUseMyIpBridge")?.addEventListener("click", () => {
+  const myIp = securityState?.client_ip || "";
+  if (!myIp) return toast("Could not detect client IP");
+  document.getElementById("secDdpBridgeIps").value = myIp;
+  document.getElementById("secDdpBridgeEnabled").checked = true;
+  toast(`Filled your IP (${myIp}) — click Save Fleet Security to apply`);
+});
+
 document.getElementById("btnSaveFleetSec")?.addEventListener("click", async () => {
   const pw = document.getElementById("secFleetPass").value;
   const default_mode = document.getElementById("secDefaultMode").value;
   const strict_discovery = document.getElementById("secStrictDisc").checked;
+  const ddp_bridge_enabled = document.getElementById("secDdpBridgeEnabled").checked;
+  const ddp_bridge_allowed_ips = document
+    .getElementById("secDdpBridgeIps")
+    .value.split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
   const rotate_online_nodes = document.getElementById("secRotateOnline").checked;
   try {
     const res = await api("/api/security/fleet", {
@@ -3122,6 +3158,8 @@ document.getElementById("btnSaveFleetSec")?.addEventListener("click", async () =
         password: pw || null,
         default_mode,
         strict_discovery,
+        ddp_bridge_enabled,
+        ddp_bridge_allowed_ips,
         rotate_online_nodes,
       }),
     });
