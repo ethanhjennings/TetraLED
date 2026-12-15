@@ -1967,13 +1967,13 @@ class HueEntertainmentStreamer:
             anim_ids = {k for k in changed_ids if k in anim_chs} - power_ids
 
             to_send: set[int] = set(power_ids)
-            send_dur = 100
+            send_dur = 50
 
             if boot_resync_due or not self.extra_connected:
                 to_send = set(targets.keys())
             else:
                 if static_ids:
-                    if power_ids or (now_mono - self._last_extra_sync_mono) >= 0.12:
+                    if power_ids or (now_mono - self._last_extra_sync_mono) >= 0.065:
                         to_send |= static_ids
                 if anim_ids:
                     # Keep Zigbee healthy when extra lights participate in animated effects (Shimmer/Rainbow)
@@ -1985,7 +1985,7 @@ class HueEntertainmentStreamer:
                         self._last_extra_anim_mono = now_mono
 
             if not to_send:
-                wait_s = 0.12 if static_ids else 0.18
+                wait_s = max(0.01, 0.065 - (now_mono - self._last_extra_sync_mono)) if static_ids else 0.18
                 self._extra_wake.wait(timeout=wait_s)
                 self._extra_wake.clear()
                 continue
@@ -2240,14 +2240,14 @@ class HueEntertainmentStreamer:
                     any_power_changed = ent_power_changed or bool(extra_power_ids)
 
                     extra_to_send: set[int] = set(extra_power_ids)
-                    extra_dur = 100
+                    extra_dur = 50
                     if boot_resync_due or (extra_chs and not self.extra_connected and extra_targets):
                         extra_to_send = set(extra_targets.keys())
                     else:
                         if extra_static_ids and (
                             any_power_changed
                             or came_from_dtls
-                            or (now_mono - self._last_native_sync_mono) >= 0.12
+                            or (now_mono - self._last_native_sync_mono) >= 0.065
                         ):
                             extra_to_send |= extra_static_ids
                         if extra_anim_ids:
@@ -2270,15 +2270,15 @@ class HueEntertainmentStreamer:
                             self._wake.clear()
                             continue
                         # Fire power On/Off immediately so Hue starts its incandescent fade in lockstep
-                        # with ESP32 LED strips; coalesce rapid brightness slider drags to ~120 ms.
+                        # with ESP32 LED strips; coalesce rapid brightness slider drags to ~65 ms (~15 Hz).
                         if (
                             not came_from_dtls
                             and not boot_resync_due
                             and not any_power_changed
                             and not extra_to_send
-                            and (now_mono - self._last_native_sync_mono) < 0.12
+                            and (now_mono - self._last_native_sync_mono) < 0.065
                         ):
-                            self._wake.wait(timeout=0.12 - (now_mono - self._last_native_sync_mono))
+                            self._wake.wait(timeout=max(0.005, 0.065 - (now_mono - self._last_native_sync_mono)))
                             self._wake.clear()
                             continue
                         if boot_resync_due:
@@ -2294,7 +2294,7 @@ class HueEntertainmentStreamer:
                             extra_channels=extra_chs,
                             extra_targets=extra_targets,
                             extra_only_ch_ids=extra_to_send,
-                            duration_ms=100,
+                            duration_ms=50,
                             extra_duration_ms=extra_dur,
                             came_from_dtls=came_from_dtls,
                         ):

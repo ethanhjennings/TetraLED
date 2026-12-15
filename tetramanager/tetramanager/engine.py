@@ -71,7 +71,7 @@ class IncandescentFader:
 
     POWER_OFF_SEC: float = 0.55
     POWER_ON_SEC: float = 0.28
-    SLIDER_TAU_SEC: float = 0.038
+    SLIDER_TAU_SEC: float = 0.010
     OPTICAL_GAMMA: float = 2.2
 
     def __init__(self) -> None:
@@ -158,6 +158,12 @@ class ShowEngine:
 
         self._cfg_lock = threading.RLock()
         self._disk_save_lock = threading.Lock()
+        self._disk_pending_lock = threading.Lock()
+        self._disk_wake = threading.Event()
+        self._pending_disk_rev: int = 0
+        self._pending_disk_payload: Optional[str] = None
+        self._pending_disk_due_mono: float = 0.0
+        self._disk_thread: Optional[threading.Thread] = None
         self._cfg_rev: int = 0
         self._disk_rev_written: int = 0
         self.config: AppConfig = self._load_config()
@@ -242,6 +248,9 @@ class ShowEngine:
         self._seq_session_project_id: str = ""
         self._seq_session_media_file: Optional[str] = None
         self._seq_wake = threading.Event()
+        self._idle_wake = threading.Event()
+        self._interactive_until_mono: float = 0.0
+        self._idle_sent_targets: Deque[int] = deque(maxlen=32)
         self._seq_frame_lock = threading.Lock()
         self._seq_sent_targets: Deque[int] = deque(maxlen=24)
         self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
@@ -477,6 +486,10 @@ class ShowEngine:
         self.ddp_bridge.start()
         self.media.start()
         self._stop.clear()
+        self._disk_thread = threading.Thread(
+            target=self._disk_writer_loop, name="ConfigDiskWriter", daemon=True
+        )
+        self._disk_thread.start()
         self._thread = threading.Thread(
             target=self._run_loop, name="ShowEngine", daemon=True
         )
@@ -486,17 +499,30 @@ class ShowEngine:
     def stop(self) -> None:
         self._stop.set()
         self._seq_wake.set()
+        self._idle_wake.set()
+        self._disk_wake.set()
         self.media.shutdown()
         self.ddp_bridge.stop()
         if self._thread:
             self._thread.join(timeout=3.0)
             self._thread = None
+        if self._disk_thread:
+            self._disk_thread.join(timeout=3.0)
+            self._disk_thread = None
+        self.flush_pending_config_save()
         self.hue.stop()
         self.kasa.stop()
         self.tls_router.stop_auto_renew()
         self.controllers.stop()
         self.time_sync.stop()
         self.streamer.close()
+
+    def _notify_interactive_control(self, window_sec: float = 0.45) -> None:
+        """Temporarily switch idle LED streaming to ultra-low-latency immediate mode during slider drags."""
+        deadline = time.monotonic() + max(0.15, float(window_sec))
+        if deadline > self._interactive_until_mono:
+            self._interactive_until_mono = deadline
+        self._idle_wake.set()
 
     # ------------------------------------------------------------------
     # Config persistence (power-cut safe atomic write + fsync + backup)
@@ -530,7 +556,7 @@ class ShowEngine:
 
     def _write_config_payload(self, rev: int, payload: str) -> None:
         with self._disk_save_lock:
-            if rev < self._disk_rev_written:
+            if rev <= self._disk_rev_written:
                 return
             tmp = self.config_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -575,9 +601,51 @@ class ShowEngine:
                 pass
             self._disk_rev_written = rev
 
-    def _save_config_obj(self, cfg: AppConfig) -> None:
+    def _persist_config_payload(self, rev: int, payload: str, defer_save: bool = False) -> None:
+        if not defer_save:
+            self._write_config_payload(rev, payload)
+            return
+        with self._disk_pending_lock:
+            if rev >= self._pending_disk_rev:
+                self._pending_disk_rev = rev
+                self._pending_disk_payload = payload
+                self._pending_disk_due_mono = time.monotonic() + 0.35
+        if self._disk_thread is not None and self._disk_thread.is_alive():
+            self._disk_wake.set()
+        else:
+            # Engine loop not started (e.g., direct unit tests): persist synchronously
+            self._write_config_payload(rev, payload)
+
+    def flush_pending_config_save(self) -> None:
+        with self._disk_pending_lock:
+            rev = self._pending_disk_rev
+            payload = self._pending_disk_payload
+            self._pending_disk_payload = None
+            self._pending_disk_due_mono = 0.0
+        if payload is not None and rev > 0:
+            self._write_config_payload(rev, payload)
+
+    def _disk_writer_loop(self) -> None:
+        """Coalesces rapid live slider updates into durable power-cut-safe disk writes."""
+        while not self._stop.is_set():
+            with self._disk_pending_lock:
+                has_pending = self._pending_disk_payload is not None
+                due = self._pending_disk_due_mono
+            if not has_pending:
+                self._disk_wake.wait(timeout=1.0)
+                self._disk_wake.clear()
+                continue
+            rem = due - time.monotonic()
+            if rem > 0.005:
+                self._disk_wake.wait(timeout=min(rem, 0.5))
+                self._disk_wake.clear()
+                continue
+            self.flush_pending_config_save()
+        self.flush_pending_config_save()
+
+    def _save_config_obj(self, cfg: AppConfig, defer_save: bool = False) -> None:
         rev, payload = self._next_config_payload_unlocked(cfg)
-        self._write_config_payload(rev, payload)
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
 
     def save_config(self) -> None:
         with self._cfg_lock:
@@ -635,6 +703,7 @@ class ShowEngine:
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
         private: Optional[bool] = None,
+        defer_save: bool = False,
     ) -> HueConfig:
         with self._cfg_lock:
             ch = next((c for c in self.config.hue.channels if c.channel_id == channel_id), None)
@@ -652,8 +721,10 @@ class ShowEngine:
                 ch.private = bool(private)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.hue.model_copy(deep=True)
+        if defer_save or brightness is not None or clear_effect or effect is not None:
+            self._notify_interactive_control()
         self._sync_extra_hue_static_snapshot()
-        self._write_config_payload(rev, payload)
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
     def get_kasa_config_snapshot(self) -> KasaConfig:
@@ -688,6 +759,7 @@ class ShowEngine:
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
         private: Optional[bool] = None,
+        defer_save: bool = False,
     ) -> KasaConfig:
         with self._cfg_lock:
             dev = next((d for d in self.config.kasa.devices if d.id == device_id), None)
@@ -703,9 +775,10 @@ class ShowEngine:
                 dev.effect = self._normalize_effect(effect, clear_effect)
             if private is not None:
                 dev.private = bool(private)
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.kasa.model_copy(deep=True)
         self._sync_kasa_static_snapshot()
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
     def delete_kasa_device(self, device_id: str) -> bool:
@@ -719,7 +792,7 @@ class ShowEngine:
             self.kasa.notify_config_changed()
         return changed
 
-    def update_settings(self, updates: dict) -> AppConfig:
+    def update_settings(self, updates: dict, defer_save: bool = False) -> AppConfig:
         with self._cfg_lock:
             merged = self.config.model_dump()
             for key, val in updates.items():
@@ -744,9 +817,14 @@ class ShowEngine:
                 self._active_scene_id = ""
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
+        if defer_save or any(
+            k in updates
+            for k in ("global_brightness", "gamma", "idle_mode", "solid_color", "warm_white", "shimmer", "test_speed")
+        ):
+            self._notify_interactive_control()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
-        self._write_config_payload(rev, payload)
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
     def upsert_controller(
@@ -892,7 +970,11 @@ class ShowEngine:
             return target.model_copy(deep=True)
 
     def set_controller_brightness(
-        self, controller_id: str, brightness: int, guest_mode: bool = False
+        self,
+        controller_id: str,
+        brightness: int,
+        guest_mode: bool = False,
+        defer_save: bool = False,
     ) -> ControllerConfig:
         bri = max(0, min(255, int(brightness)))
         with self._cfg_lock:
@@ -912,11 +994,17 @@ class ShowEngine:
                                     z.brightness = bri
                         else:
                             s.brightness = bri
-                    self._save_config_obj(self.config)
-                    return target.model_copy(deep=True)
+                    rev, payload = self._next_config_payload_unlocked(self.config)
+                    saved = target.model_copy(deep=True)
+                    self._notify_interactive_control()
+                    self._persist_config_payload(rev, payload, defer_save=defer_save)
+                    return saved
             target.brightness = bri
-            self._save_config_obj(self.config)
-            return target.model_copy(deep=True)
+            rev, payload = self._next_config_payload_unlocked(self.config)
+            saved = target.model_copy(deep=True)
+        self._notify_interactive_control()
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
+        return saved
 
     def update_zone_state(
         self,
@@ -929,6 +1017,7 @@ class ShowEngine:
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
         private: Optional[bool] = None,
+        defer_save: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -950,8 +1039,12 @@ class ShowEngine:
                 zone.effect = self._normalize_effect(effect, clear_effect)
             if private is not None:
                 zone.private = bool(private)
-            self._save_config_obj(self.config)
-            return target.model_copy(deep=True)
+            rev, payload = self._next_config_payload_unlocked(self.config)
+            saved = target.model_copy(deep=True)
+        if defer_save or brightness is not None or clear_effect or effect is not None:
+            self._notify_interactive_control()
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
+        return saved
 
     def update_strip_state(
         self,
@@ -964,6 +1057,7 @@ class ShowEngine:
         clear_effect: bool = False,
         private: Optional[bool] = None,
         guest_mode: bool = False,
+        defer_save: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
@@ -999,8 +1093,12 @@ class ShowEngine:
                         for z in strip.zones:
                             if not z.private:
                                 z.effect = norm_eff.model_copy(deep=True) if norm_eff else None
-                    self._save_config_obj(self.config)
-                    return target.model_copy(deep=True)
+                    rev, payload = self._next_config_payload_unlocked(self.config)
+                    saved = target.model_copy(deep=True)
+                    if defer_save or brightness is not None or clear_effect or effect is not None:
+                        self._notify_interactive_control()
+                    self._persist_config_payload(rev, payload, defer_save=defer_save)
+                    return saved
             if power is not None:
                 strip.power = bool(power)
             if brightness is not None:
@@ -1011,8 +1109,12 @@ class ShowEngine:
                 strip.effect = self._normalize_effect(effect, clear_effect)
             if private is not None:
                 strip.private = bool(private)
-            self._save_config_obj(self.config)
-            return target.model_copy(deep=True)
+            rev, payload = self._next_config_payload_unlocked(self.config)
+            saved = target.model_copy(deep=True)
+        if defer_save or brightness is not None or clear_effect or effect is not None:
+            self._notify_interactive_control()
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
+        return saved
 
     # ------------------------------------------------------------------
     # Light Groups & Per-Light Effect Overrides
@@ -1145,6 +1247,7 @@ class ShowEngine:
         clear_effect: bool = False,
         apply_to_members: bool = False,
         guest_mode: bool = False,
+        defer_save: bool = False,
     ) -> LightGroup:
         blackout_targets: List[ControllerConfig] = []
         with self._cfg_lock:
@@ -1174,9 +1277,11 @@ class ShowEngine:
                     )
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = grp.model_copy(deep=True)
+        if defer_save or brightness is not None or clear_effect or effect is not None:
+            self._notify_interactive_control()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
-        self._write_config_payload(rev, payload)
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
     def reset_all_effect_overrides(self, guest_mode: bool = False) -> AppConfig:
@@ -2644,13 +2749,29 @@ class ShowEngine:
                 normal_controllers.append(ctrl)
                 ctrl_fade_data[ctrl.id] = (s_map, e_map)
 
-        # Keep fades buttery smooth (>= 40 Hz) if user lowered ambient FPS below 40 (never alters test modes)
-        if any_fade_active and fps < 40 and idle_mode_snap not in ("fast_chase", "chase_strobe", "sync_strobe"):
+        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe")
+        interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
+
+        # Keep fades buttery smooth (>= 40 Hz) and interactive slider drags locked at >= 60 Hz
+        if interactive and fps < 60:
+            fps = 60
+        elif any_fade_active and fps < 40 and not is_sync_test:
             fps = 40
 
-        # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-256 Hz
+        # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-256 Hz.
+        # In normal ambient modes, cap idle lookahead tight (~55-90 ms) so cold slider taps & toggles
+        # never wait behind 250 ms of queued frames (while precision sync tests keep full lookahead).
         max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
-        lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms)
+        if not is_sync_test:
+            hue_lead = (
+                int(hue_cfg.latency_offset_ms)
+                if (hue_cfg.enabled and hue_cfg.entertainment_channels())
+                else 0
+            )
+            ambient_la_cap = max(55, min(90, hue_lead + 15))
+            lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms, ambient_la_cap)
+        else:
+            lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms)
 
         global_brightness = smooth_global_bri
         # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
@@ -2665,22 +2786,28 @@ class ShowEngine:
         lookahead_us = lookahead_ms * 1000
         now_us = master_clock_us()
 
-        # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter, exact rational grid)
-        resnap_threshold_us = max(80_000, frame_period_us * 2)
-        if (
-            self._idle_next_target_us == 0
-            or self._idle_last_fps != fps
-            or abs((self._idle_next_target_us - now_us) - lookahead_us) > resnap_threshold_us
-        ):
-            # Epoch-aligned rational grid rounded to nearest us so t_sec * fps stays within +-0.0001 of an integer
-            base_us = now_us + lookahead_us
-            self._idle_tick = (base_us * fps + 500_000) // 1_000_000
-            self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
-            self._idle_last_fps = fps
+        if interactive:
+            # Zero-lookahead immediate mode during active slider dragging:
+            # ESP32 latches immediate frames in ~2-4 ms; force resnap once drag finishes.
+            self._idle_next_target_us = 0
+            target_us = now_us
+        else:
+            # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter, exact rational grid)
+            resnap_threshold_us = max(80_000, frame_period_us * 2)
+            if (
+                self._idle_next_target_us == 0
+                or self._idle_last_fps != fps
+                or abs((self._idle_next_target_us - now_us) - lookahead_us) > resnap_threshold_us
+            ):
+                # Epoch-aligned rational grid rounded to nearest us so t_sec * fps stays within +-0.0001 of an integer
+                base_us = now_us + lookahead_us
+                self._idle_tick = (base_us * fps + 500_000) // 1_000_000
+                self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
+                self._idle_last_fps = fps
 
-        target_us = self._idle_next_target_us
-        self._idle_tick += 1
-        self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
+            target_us = self._idle_next_target_us
+            self._idle_tick += 1
+            self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
 
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
@@ -2730,14 +2857,55 @@ class ShowEngine:
                     frames.append((ctrl, data))
 
             if frames:
-                with self._tx_lock:
-                    self.streamer.send_paced_frames(
-                        frames,
-                        target_ms=target_ms,
-                        brightness=255,
-                        gamma=1.0,
-                        pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
-                    )
+                if interactive:
+                    # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs)
+                    with self._tx_lock:
+                        self.streamer.send_paced_frames(
+                            frames,
+                            target_ms=target_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=0.0,
+                            immediate=True,
+                        )
+                    # 2. Overwrite any <=2 still-future buffered lookahead slots in-place so zero old
+                    #    frames pop & flicker backwards during the first ~55 ms of a drag.
+                    if self._idle_sent_targets:
+                        now_ms_u32 = target_ms
+                        live_future: List[int] = []
+                        seen_ts: set[int] = set()
+                        for ts in list(self._idle_sent_targets):
+                            u32 = ts & 0xFFFFFFFF
+                            if u32 in seen_ts:
+                                continue
+                            delta = ((u32 - now_ms_u32 + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+                            if -15 <= delta <= 400:
+                                seen_ts.add(u32)
+                                live_future.append(u32)
+                        self._idle_sent_targets.clear()
+                        for ts in live_future:
+                            self._idle_sent_targets.append(ts)
+                        if live_future:
+                            with self._tx_lock:
+                                for ts in live_future:
+                                    self.streamer.send_paced_frames(
+                                        frames,
+                                        target_ms=ts,
+                                        brightness=255,
+                                        gamma=1.0,
+                                        pace_window_sec=0.0,
+                                        immediate=False,
+                                    )
+                else:
+                    with self._tx_lock:
+                        self.streamer.send_paced_frames(
+                            frames,
+                            target_ms=target_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=(frame_period_us / 1_000_000.0) * 0.45,
+                        )
+                    self._idle_sent_targets.append(target_ms)
 
         if preview_frames:
             with self._tx_lock:
@@ -2749,9 +2917,15 @@ class ShowEngine:
                     pace_window_sec=0.002,
                 )
 
-        # Stream synchronized Hue Entertainment frame (or native CLIP v2 static idle) if enabled
-        # Throttle submissions during high-FPS modes to <= 100 Hz (Hue caps at 50 Hz)
-        if hue_cfg.enabled and hue_cfg.channels and (fps <= 100 or (target_us - self._idle_last_hue_us) >= 9_500):
+        # Stream synchronized Hue Entertainment frame (or native CLIP v2 static idle) if enabled.
+        # In interactive drag mode, immediately flush DTLS at up to 50 Hz (19.5 ms min gap) and
+        # always push native static target updates without delay.
+        hue_due = (
+            (self.hue.mode == "native_idle" or (target_us - self._idle_last_hue_us) >= 19_500)
+            if interactive
+            else (fps <= 100 or (target_us - self._idle_last_hue_us) >= 9_500)
+        )
+        if hue_cfg.enabled and hue_cfg.channels and hue_due:
             self._idle_last_hue_us = target_us
             self._submit_hue_idle_frame(
                 hue_cfg=hue_cfg,
@@ -2763,6 +2937,7 @@ class ShowEngine:
                 raw_global_brightness=raw_global_brightness,
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
+                flush_immediate=interactive,
             )
 
         # Gentle LAN control for TP-Link Kasa devices (throttled to <= 10 Hz here; worker enforces safe <= 1.25 Hz for animations)
@@ -2778,13 +2953,32 @@ class ShowEngine:
                 gamma=gamma,
             )
 
-        # Sleep precisely until the next fixed-grid send time (sub-ms accuracy at up to 200 Hz)
-        next_send_us = self._idle_next_target_us - lookahead_us
-        wait_us = next_send_us - master_clock_us()
-        if wait_us > 1500:
-            self._stop.wait(timeout=(wait_us - 1000) / 1_000_000.0)
-        while not self._stop.is_set() and master_clock_us() < next_send_us:
-            time.sleep(0.0001)
+        if interactive:
+            # Minimum 10 ms pacing (<= 100 Hz UDP ceiling), then wake immediately on next slider event
+            # or render at 60 Hz continuously while dragging.
+            min_gap_s = 0.010
+            frame_gap_s = 1.0 / max(60, fps)
+            rem_min = min_gap_s - (time.monotonic() - now_mono)
+            if rem_min > 0.001:
+                self._stop.wait(timeout=rem_min)
+            if not self._stop.is_set():
+                rem_frame = frame_gap_s - (time.monotonic() - now_mono)
+                if rem_frame > 0.001:
+                    self._idle_wake.wait(timeout=rem_frame)
+                    self._idle_wake.clear()
+        else:
+            # Sleep precisely until the next fixed-grid send time, waking immediately on interactive control!
+            next_send_us = self._idle_next_target_us - lookahead_us
+            wait_us = next_send_us - master_clock_us()
+            if wait_us > 1500:
+                if self._idle_wake.wait(timeout=(wait_us - 1000) / 1_000_000.0):
+                    self._idle_wake.clear()
+                    return
+            while not self._stop.is_set() and master_clock_us() < next_send_us:
+                if self._idle_wake.is_set():
+                    self._idle_wake.clear()
+                    break
+                time.sleep(0.0001)
 
     def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)
@@ -3635,6 +3829,7 @@ class ShowEngine:
         gamma: float,
         is_fading: bool = False,
         raw_global_brightness: Optional[int] = None,
+        flush_immediate: bool = False,
     ) -> None:
         native_gb = raw_global_brightness if raw_global_brightness is not None else global_brightness
 
@@ -3728,7 +3923,11 @@ class ShowEngine:
                 unique_effs[id(r_eff)] = r_eff
 
         if not unique_effs:
-            self.hue.submit_frame(target_us, [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels])
+            zeros = [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels]
+            if flush_immediate:
+                self.hue.flush_and_hold(zeros)
+            else:
+                self.hue.submit_frame(target_us, zeros)
             return
 
         full_channels = [ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels]
@@ -3748,7 +3947,10 @@ class ShowEngine:
                     (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
                     for row, s in zip(raw_f, bulb_scales)
                 ]
-                self.hue.submit_frame(target_us, out_f)
+                if flush_immediate:
+                    self.hue.flush_and_hold(out_f)
+                else:
+                    self.hue.submit_frame(target_us, out_f)
                 return
 
         vctrl = ControllerConfig(
@@ -3822,7 +4024,10 @@ class ShowEngine:
             else:
                 table = rendered_tables.get(id(eff))
                 out.append(table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
-        self.hue.submit_frame(target_us, out)
+        if flush_immediate:
+            self.hue.flush_and_hold(out)
+        else:
+            self.hue.submit_frame(target_us, out)
 
     def _submit_hue_fseq_frame(
         self,

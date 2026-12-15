@@ -211,20 +211,169 @@ window.closeModal = function (id) {
   document.getElementById(id).classList.add("hidden");
 };
 
-function scheduleSettingsPatch(patch) {
-  clearTimeout(settingsTimer);
-  const delay = window.TetraWS && window.TetraWS.connected ? 32 : 85;
-  settingsTimer = setTimeout(async () => {
-    try {
-      appConfig = await api("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-    } catch (e) {
-      toast("Save failed: " + e.message);
+// ---------------- Instant Leading+Trailing Live Slider Engine ----------------
+// Fires immediately (0 ms) on first finger movement, streams continuously at 60 Hz over
+// WebSocket with single-flight coalescing (never starves drags, never piles up backlogs),
+// and guarantees a durable disk commit on release.
+const _activeSliders = new WeakSet();
+const _sliderTouchTs = new WeakMap();
+const _liveDispatchers = new Map();
+
+function _isSliderEl(el) {
+  return !!(el && el.tagName === "INPUT" && (el.type === "range" || el.type === "color"));
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (_isSliderEl(e.target)) {
+    _activeSliders.add(e.target);
+    _sliderTouchTs.set(e.target, performance.now());
+  }
+}, true);
+document.addEventListener("touchstart", (e) => {
+  if (_isSliderEl(e.target)) {
+    _activeSliders.add(e.target);
+    _sliderTouchTs.set(e.target, performance.now());
+  }
+}, { capture: true, passive: true });
+document.addEventListener("mousedown", (e) => {
+  if (_isSliderEl(e.target)) {
+    _activeSliders.add(e.target);
+    _sliderTouchTs.set(e.target, performance.now());
+  }
+}, true);
+document.addEventListener("input", (e) => {
+  if (_isSliderEl(e.target)) {
+    _sliderTouchTs.set(e.target, performance.now());
+  }
+}, true);
+for (const evName of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup"]) {
+  document.addEventListener(evName, (e) => {
+    if (_isSliderEl(e.target)) {
+      _activeSliders.delete(e.target);
+      _sliderTouchTs.set(e.target, performance.now());
     }
-  }, delay);
+  }, { capture: true, passive: true });
+}
+
+function isSliderBusy(el) {
+  if (!el) return false;
+  if (_activeSliders.has(el)) return true;
+  if (el.matches && el.matches(":active")) return true;
+  const ts = _sliderTouchTs.get(el) || 0;
+  return ts > 0 && performance.now() - ts < 450;
+}
+
+function setSliderIfIdle(el, value, lblEl = null, labelText = null) {
+  if (!el || isSliderBusy(el)) return false;
+  if (String(el.value) !== String(value)) el.value = value;
+  if (lblEl && labelText !== null) lblEl.textContent = labelText;
+  return true;
+}
+
+function liveDispatch(key, value, sendFn, opts = {}) {
+  const isFinal = !!opts.final;
+  const wsConnected = !!(window.TetraWS && window.TetraWS.connected);
+  const intervalMs = opts.intervalMs ?? (wsConnected ? 16 : 45);
+  let st = _liveDispatchers.get(key);
+  if (!st) {
+    st = {
+      timer: null,
+      inFlight: false,
+      hasPending: false,
+      pendingVal: null,
+      pendingFinal: false,
+      lastSentAt: 0,
+      sendFn,
+    };
+    _liveDispatchers.set(key, st);
+  }
+  st.sendFn = sendFn;
+  st.pendingVal = opts.merge && st.hasPending ? opts.merge(st.pendingVal, value) : value;
+  st.hasPending = true;
+  if (isFinal) st.pendingFinal = true;
+
+  const flush = () => {
+    st.timer = null;
+    if (st.inFlight || !st.hasPending) return;
+    const valToSend = st.pendingVal;
+    const finalToSend = st.pendingFinal;
+    st.hasPending = false;
+    st.pendingFinal = false;
+    st.inFlight = true;
+    st.lastSentAt = performance.now();
+    Promise.resolve()
+      .then(() => st.sendFn(valToSend, !finalToSend))
+      .catch(() => {})
+      .finally(() => {
+        st.inFlight = false;
+        if (!st.hasPending) return;
+        const elapsed = performance.now() - st.lastSentAt;
+        const wait = st.pendingFinal ? 0 : Math.max(0, intervalMs - elapsed);
+        if (wait <= 1) flush();
+        else if (!st.timer) st.timer = setTimeout(flush, wait);
+      });
+  };
+
+  if (st.inFlight) return;
+  const elapsed = performance.now() - st.lastSentAt;
+  if (isFinal || elapsed >= intervalMs) {
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    flush();
+  } else if (!st.timer) {
+    st.timer = setTimeout(flush, Math.max(1, intervalMs - elapsed));
+  }
+}
+
+function _mergeSettingsPatch(base, add) {
+  const out = { ...(base || {}), ...(add || {}) };
+  for (const nested of ["warm_white", "shimmer"]) {
+    if (base && base[nested] && add && add[nested]) {
+      out[nested] = { ...base[nested], ...add[nested] };
+    }
+  }
+  return out;
+}
+
+function _applySettingsOptimistic(patch) {
+  if (!appConfig || !patch) return;
+  for (const [k, v] of Object.entries(patch)) {
+    if ((k === "warm_white" || k === "shimmer") && v && typeof v === "object") {
+      appConfig[k] = { ...(appConfig[k] || {}), ...v };
+    } else if (k !== "live") {
+      appConfig[k] = v;
+    }
+  }
+}
+
+function scheduleSettingsPatch(patch, isLive = false) {
+  _applySettingsOptimistic(patch);
+  liveDispatch(
+    "settings",
+    patch,
+    async (mergedPatch, liveFlag) => {
+      try {
+        const body = liveFlag ? { ...mergedPatch, live: true } : mergedPatch;
+        const res = await api("/api/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const st = _liveDispatchers.get("settings");
+        if (!liveFlag || !st || !st.hasPending) {
+          appConfig = res;
+        }
+      } catch (e) {
+        toast("Save failed: " + e.message);
+      }
+    },
+    {
+      final: !isLive,
+      merge: _mergeSettingsPatch,
+    }
+  );
 }
 
 // ---------------- Navigation Tabs ----------------
@@ -266,48 +415,94 @@ async function loadConfig() {
 
 function syncControlsFromConfig() {
   if (!appConfig) return;
-  document.getElementById("globalBriSlider").value = appConfig.global_brightness;
-  document.getElementById("globalBriPct").textContent = pct(appConfig.global_brightness);
+  setSliderIfIdle(
+    document.getElementById("globalBriSlider"),
+    appConfig.global_brightness,
+    document.getElementById("globalBriPct"),
+    pct(appConfig.global_brightness)
+  );
 
-  document.getElementById("lookaheadSlider").value = appConfig.lookahead_ms;
-  document.getElementById("lookaheadVal").textContent = appConfig.lookahead_ms;
+  setSliderIfIdle(
+    document.getElementById("lookaheadSlider"),
+    appConfig.lookahead_ms,
+    document.getElementById("lookaheadVal"),
+    appConfig.lookahead_ms
+  );
   const bto = appConfig.bridge_idle_timeout_sec ?? 30;
-  document.getElementById("bridgeTimeoutSlider").value = bto;
-  document.getElementById("bridgeTimeoutVal").textContent = bto;
-  document.getElementById("avOffsetSlider").value = appConfig.av_offset_ms;
-  document.getElementById("avOffsetVal").textContent = appConfig.av_offset_ms;
+  setSliderIfIdle(
+    document.getElementById("bridgeTimeoutSlider"),
+    bto,
+    document.getElementById("bridgeTimeoutVal"),
+    bto
+  );
+  setSliderIfIdle(
+    document.getElementById("avOffsetSlider"),
+    appConfig.av_offset_ms,
+    document.getElementById("avOffsetVal"),
+    appConfig.av_offset_ms
+  );
   syncTvAudioDelayUi(appConfig.media_audio_delay_ms ?? 0);
-  document.getElementById("volumeSlider").value = appConfig.volume;
-  document.getElementById("volumeVal").textContent = appConfig.volume;
-  document.getElementById("gammaSlider").value = appConfig.gamma;
-  document.getElementById("gammaVal").textContent = Number(appConfig.gamma).toFixed(1);
+  setSliderIfIdle(
+    document.getElementById("volumeSlider"),
+    appConfig.volume,
+    document.getElementById("volumeVal"),
+    appConfig.volume
+  );
+  setSliderIfIdle(
+    document.getElementById("gammaSlider"),
+    appConfig.gamma,
+    document.getElementById("gammaVal"),
+    Number(appConfig.gamma).toFixed(1)
+  );
   document.getElementById("hdmiVoSelect").value = appConfig.hdmi_video_output || "auto";
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
   const interpEl = document.getElementById("nodeFrameInterpToggle");
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
 
   const ww = appConfig.warm_white;
-  document.getElementById("wwBriSlider").value = ww.brightness;
-  document.getElementById("wwBriVal").textContent = ww.brightness;
-  document.getElementById("wwWarmthSlider").value = Math.round(ww.warmth * 100);
-  document.getElementById("wwWarmthVal").textContent = Math.round(ww.warmth * 100) + "%";
+  setSliderIfIdle(
+    document.getElementById("wwBriSlider"),
+    ww.brightness,
+    document.getElementById("wwBriVal"),
+    ww.brightness
+  );
+  setSliderIfIdle(
+    document.getElementById("wwWarmthSlider"),
+    Math.round(ww.warmth * 100),
+    document.getElementById("wwWarmthVal"),
+    Math.round(ww.warmth * 100) + "%"
+  );
 
   const tSpeed = Number(appConfig.test_speed || 1.0);
-  document.getElementById("testSpeedSlider").value = Math.round(tSpeed * 100);
-  document.getElementById("testSpeedVal").textContent = tSpeed.toFixed(2) + "x";
+  setSliderIfIdle(
+    document.getElementById("testSpeedSlider"),
+    Math.round(tSpeed * 100),
+    document.getElementById("testSpeedVal"),
+    tSpeed.toFixed(2) + "x"
+  );
 
   const fps = ww.fps || 40;
-  document.getElementById("ambientFpsSlider").value = fps;
-  document.getElementById("ambientFpsVal").textContent = fps;
-  document.getElementById("settingsFpsSlider").value = fps;
-  document.getElementById("settingsFpsVal").textContent = fps;
+  setSliderIfIdle(
+    document.getElementById("ambientFpsSlider"),
+    fps,
+    document.getElementById("ambientFpsVal"),
+    fps
+  );
+  setSliderIfIdle(
+    document.getElementById("settingsFpsSlider"),
+    fps,
+    document.getElementById("settingsFpsVal"),
+    fps
+  );
 
   const sm = appConfig.shimmer || {};
   syncShimmerUi(sm);
 
   const [r, g, b] = appConfig.solid_color || [255, 190, 100];
-  document.getElementById("solidColorPicker").value =
-    "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("");
+  setSliderIfIdle(
+    document.getElementById("solidColorPicker"),
+    "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")
+  );
 
   updateIdleModeUi(appConfig.idle_mode);
 }
@@ -325,23 +520,18 @@ function syncShimmerUi(sm) {
 
   document.getElementById("smPaletteSelect").value = pal;
   document.getElementById("smCustomColorWrap").classList.toggle("hidden", pal !== "custom");
-  document.getElementById("smColorPicker").value =
-    "#" + [sr, sg, sb].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
+  setSliderIfIdle(
+    document.getElementById("smColorPicker"),
+    "#" + [sr, sg, sb].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("")
+  );
 
-  document.getElementById("smIntSlider").value = Math.round(smInt * 100);
-  document.getElementById("smIntVal").textContent = Math.round(smInt * 100) + "%";
-  document.getElementById("smSpdSlider").value = Math.round(smSpd * 100);
-  document.getElementById("smSpdVal").textContent = smSpd.toFixed(2) + "x";
-  document.getElementById("smSpkSlider").value = Math.round(smSpk * 100);
-  document.getElementById("smSpkVal").textContent = Math.round(smSpk * 100) + "%";
-  document.getElementById("smShpSlider").value = Math.round(smShp * 10);
-  document.getElementById("smShpVal").textContent = smShp.toFixed(1);
-  document.getElementById("smSprSlider").value = Math.round(smSpr * 100);
-  document.getElementById("smSprVal").textContent = Math.round(smSpr * 100) + "%";
-  document.getElementById("smFlwSlider").value = Math.round(smFlw * 100);
-  document.getElementById("smFlwVal").textContent = Math.round(smFlw * 100) + "%";
-  document.getElementById("smBstSlider").value = Math.round(smBst * 100);
-  document.getElementById("smBstVal").textContent = Math.round(smBst * 100) + "%";
+  setSliderIfIdle(document.getElementById("smIntSlider"), Math.round(smInt * 100), document.getElementById("smIntVal"), Math.round(smInt * 100) + "%");
+  setSliderIfIdle(document.getElementById("smSpdSlider"), Math.round(smSpd * 100), document.getElementById("smSpdVal"), smSpd.toFixed(2) + "x");
+  setSliderIfIdle(document.getElementById("smSpkSlider"), Math.round(smSpk * 100), document.getElementById("smSpkVal"), Math.round(smSpk * 100) + "%");
+  setSliderIfIdle(document.getElementById("smShpSlider"), Math.round(smShp * 10), document.getElementById("smShpVal"), smShp.toFixed(1));
+  setSliderIfIdle(document.getElementById("smSprSlider"), Math.round(smSpr * 100), document.getElementById("smSprVal"), Math.round(smSpr * 100) + "%");
+  setSliderIfIdle(document.getElementById("smFlwSlider"), Math.round(smFlw * 100), document.getElementById("smFlwVal"), Math.round(smFlw * 100) + "%");
+  setSliderIfIdle(document.getElementById("smBstSlider"), Math.round(smBst * 100), document.getElementById("smBstVal"), Math.round(smBst * 100) + "%");
 }
 
 const SHIMMER_PRESETS = {
@@ -373,13 +563,23 @@ function updateIdleModeUi(mode) {
 
 function bindSlider(id, valId, formatter, buildPatch, mirrorId = null, mirrorValId = null) {
   const el = document.getElementById(id);
-  el.addEventListener("input", () => {
+  if (!el) return;
+  const apply = (isLive) => {
     const formatted = formatter(el.value);
-    document.getElementById(valId).textContent = formatted;
-    if (mirrorId) document.getElementById(mirrorId).value = el.value;
-    if (mirrorValId) document.getElementById(mirrorValId).textContent = formatted;
-    scheduleSettingsPatch(buildPatch(el.value));
-  });
+    const vEl = document.getElementById(valId);
+    if (vEl) vEl.textContent = formatted;
+    if (mirrorId) {
+      const mEl = document.getElementById(mirrorId);
+      if (mEl) mEl.value = el.value;
+    }
+    if (mirrorValId) {
+      const mvEl = document.getElementById(mirrorValId);
+      if (mvEl) mvEl.textContent = formatted;
+    }
+    scheduleSettingsPatch(buildPatch(el.value), isLive);
+  };
+  el.addEventListener("input", () => apply(true));
+  el.addEventListener("change", () => apply(false));
 }
 
 bindSlider("globalBriSlider", "globalBriPct", (v) => pct(v), (v) => ({ global_brightness: +v }));
@@ -415,15 +615,17 @@ document.getElementById("smPaletteSelect").addEventListener("change", (e) => {
   document.getElementById("smCustomColorWrap").classList.toggle("hidden", pal !== "custom");
   scheduleSettingsPatch({ shimmer: { palette: pal } });
 });
-document.getElementById("smColorPicker").addEventListener("input", (e) => {
+const _pushSmColor = (e, isLive) => {
   const hex = e.target.value.replace("#", "");
   const rgb = [
     parseInt(hex.slice(0, 2), 16),
     parseInt(hex.slice(2, 4), 16),
     parseInt(hex.slice(4, 6), 16),
   ];
-  scheduleSettingsPatch({ shimmer: { base_color: rgb } });
-});
+  scheduleSettingsPatch({ shimmer: { base_color: rgb } }, isLive);
+};
+document.getElementById("smColorPicker").addEventListener("input", (e) => _pushSmColor(e, true));
+document.getElementById("smColorPicker").addEventListener("change", (e) => _pushSmColor(e, false));
 bindSlider("testSpeedSlider", "testSpeedVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ test_speed: +v / 100 }));
 bindSlider("ambientFpsSlider", "ambientFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "settingsFpsSlider", "settingsFpsVal");
 bindSlider("settingsFpsSlider", "settingsFpsVal", (v) => v, (v) => ({ warm_white: { fps: +v } }), "ambientFpsSlider", "ambientFpsVal");
@@ -440,15 +642,17 @@ document.getElementById("nodeFrameInterpToggle")?.addEventListener("change", (e)
   scheduleSettingsPatch({ node_frame_interp: e.target.checked });
 });
 
-document.getElementById("solidColorPicker").addEventListener("input", (e) => {
+const _pushSolidColor = (e, isLive) => {
   const hex = e.target.value.replace("#", "");
   const rgb = [
     parseInt(hex.slice(0, 2), 16),
     parseInt(hex.slice(2, 4), 16),
     parseInt(hex.slice(4, 6), 16),
   ];
-  scheduleSettingsPatch({ solid_color: rgb });
-});
+  scheduleSettingsPatch({ solid_color: rgb }, isLive);
+};
+document.getElementById("solidColorPicker").addEventListener("input", (e) => _pushSolidColor(e, true));
+document.getElementById("solidColorPicker").addEventListener("change", (e) => _pushSolidColor(e, false));
 
 document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
   pill.addEventListener("click", () => {
@@ -626,13 +830,13 @@ function applyStatusPayload(st) {
       : "Lights only";
     document.getElementById("npSub").textContent = `${st.active_show.fseq_file} · ${st.fps} Hz · ${mediaTag}`;
     seek.max = Math.max(1, st.duration_sec);
-    if (!seek.matches(":active")) seek.value = st.position_sec;
+    if (!isSliderBusy(seek)) seek.value = st.position_sec;
     document.getElementById("timeCur").textContent = fmtTime(st.position_sec);
     document.getElementById("timeDur").textContent = fmtTime(st.duration_sec);
     btnPause.textContent = st.paused ? "Resume" : "Pause";
     btnPause.dataset.paused = st.paused ? "1" : "0";
     const npAvSlider = document.getElementById("npAvSlider");
-    if (npAvSlider && !npAvDragging && !npAvSlider.matches(":active") && !showAvTimers[activeShowId]) {
+    if (npAvSlider && !npAvDragging && !isSliderBusy(npAvSlider)) {
       activeShowAvMs = srvAv;
       npAvSlider.value = Math.max(-1000, Math.min(1000, srvAv));
       document.getElementById("npAvVal").textContent = fmtSignedMs(srvAv);
@@ -641,7 +845,7 @@ function applyStatusPayload(st) {
     const npTvWrap = document.getElementById("npTvAvWrap");
     if (npTvWrap) npTvWrap.classList.toggle("hidden", !isVideoShow);
     const npTvSlider = document.getElementById("npTvAvSlider");
-    if (isVideoShow && npTvSlider && !npTvAvDragging && !npTvSlider.matches(":active") && !settingsTimer) {
+    if (isVideoShow && npTvSlider && !npTvAvDragging && !isSliderBusy(npTvSlider)) {
       syncTvAudioDelayUi(st.media_audio_delay_ms ?? 0);
     }
   } else if (st.mode === "bridge" && st.bridge) {
@@ -733,7 +937,7 @@ function syncShowAvUi(showId, ms) {
   }
   const listSlider = document.getElementById(`showAvSlider-${showId}`);
   const listVal = document.getElementById(`showAvVal-${showId}`);
-  if (listSlider && !listSlider.matches(":active")) {
+  if (listSlider && !isSliderBusy(listSlider)) {
     listSlider.value = Math.max(-1000, Math.min(1000, clamped));
   }
   if (listVal) listVal.textContent = fmtSignedMs(clamped);
@@ -743,29 +947,26 @@ function pushShowAvOffset(showId, ms, immediate = false) {
   if (!showId) return;
   const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
   syncShowAvUi(showId, clamped);
-  clearTimeout(showAvTimers[showId]);
-  const send = async () => {
-    try {
-      await api(`/api/shows/${encodeURIComponent(showId)}/av-offset`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ av_offset_ms: clamped }),
-      });
-    } catch (e) {
-      toast("A/V delay save failed: " + e.message);
-    } finally {
-      delete showAvTimers[showId];
-    }
-  };
-  if (immediate) {
-    showAvTimers[showId] = setTimeout(send, 0);
-  } else {
-    showAvTimers[showId] = setTimeout(send, 45);
-  }
+  liveDispatch(
+    `showAv:${showId}`,
+    clamped,
+    async (val) => {
+      try {
+        await api(`/api/shows/${encodeURIComponent(showId)}/av-offset`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ av_offset_ms: val }),
+        });
+      } catch (e) {
+        toast("A/V delay save failed: " + e.message);
+      }
+    },
+    { final: immediate, intervalMs: window.TetraWS && window.TetraWS.connected ? 25 : 60 }
+  );
 }
 
-window.onShowListAvInput = function (showId, val) {
-  pushShowAvOffset(showId, +val, false);
+window.onShowListAvInput = function (showId, val, isFinal = false) {
+  pushShowAvOffset(showId, +val, !!isFinal);
 };
 
 window.setActiveShowAv = function (ms) {
@@ -801,20 +1002,20 @@ function syncTvAudioDelayUi(ms) {
   const v1 = document.getElementById("mediaAudioDelayVal");
   const s2 = document.getElementById("npTvAvSlider");
   const v2 = document.getElementById("npTvAvVal");
-  if (s1 && !s1.matches(":active")) s1.value = Math.max(-1000, Math.min(1000, clamped));
+  if (s1 && !isSliderBusy(s1)) s1.value = Math.max(-1000, Math.min(1000, clamped));
   if (v1) v1.textContent = fmtSignedMs(clamped);
-  if (s2 && !s2.matches(":active")) s2.value = Math.max(-1000, Math.min(1000, clamped));
+  if (s2 && !isSliderBusy(s2)) s2.value = Math.max(-1000, Math.min(1000, clamped));
   if (v2) v2.textContent = fmtSignedMs(clamped);
 }
 
-window.setTvAudioDelay = function (ms) {
+window.setTvAudioDelay = function (ms, isLive = false) {
   const clamped = Math.max(-2000, Math.min(2000, Math.round(Number(ms) || 0)));
   syncTvAudioDelayUi(clamped);
-  scheduleSettingsPatch({ media_audio_delay_ms: clamped });
+  scheduleSettingsPatch({ media_audio_delay_ms: clamped }, isLive);
 };
 
 window.nudgeTvAudioDelay = function (delta) {
-  setTvAudioDelay(tvAudioDelayMs + delta);
+  setTvAudioDelay(tvAudioDelayMs + delta, false);
 };
 
 const npTvAvEl = document.getElementById("npTvAvSlider");
@@ -823,11 +1024,11 @@ if (npTvAvEl) {
   npTvAvEl.addEventListener("pointerup", () => { npTvAvDragging = false; });
   npTvAvEl.addEventListener("pointercancel", () => { npTvAvDragging = false; });
   npTvAvEl.addEventListener("input", (e) => {
-    setTvAudioDelay(+e.target.value);
+    setTvAudioDelay(+e.target.value, true);
   });
   npTvAvEl.addEventListener("change", (e) => {
     npTvAvDragging = false;
-    setTvAudioDelay(+e.target.value);
+    setTvAudioDelay(+e.target.value, false);
   });
 }
 
@@ -1266,7 +1467,7 @@ function renderHomeGroups() {
       tile.classList.toggle("is-on", it.anyOn);
       tile.classList.toggle("is-off", !it.anyOn);
       const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-      if (rng && !rng.matches(":active") && +rng.value !== it.bri) {
+      if (rng && !isSliderBusy(rng) && +rng.value !== it.bri) {
         rng.value = it.bri;
         const lbl = document.getElementById(`gbri-${it.g.id}`);
         if (lbl) lbl.textContent = pct(it.bri);
@@ -1299,7 +1500,7 @@ function renderHomeGroups() {
             </label>
           </div>
           <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value)" />
+            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
             <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
           </div>
           <div class="tile-effect-row">
@@ -1485,24 +1686,69 @@ window.homeToggleGroup = async function (groupId, power) {
   }
 };
 
-window.homeBriGroup = function (groupId, brightness) {
+function _applyGroupBrightnessOptimistic(groupId, brightness) {
+  const grp = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  if (!grp) return;
+  grp.brightness = brightness;
+  const grid = document.getElementById("homeStripsGrid");
+  for (const mid of grp.members || []) {
+    if (mid.startsWith("hue:")) {
+      const chId = +mid.slice(4);
+      const ch = hueState?.config?.channels?.find((c) => c.channel_id === chId);
+      if (ch) ch.brightness = brightness;
+    } else if (mid.startsWith("kasa:")) {
+      const kid = mid.slice(5);
+      const kd = kasaState?.config?.devices?.find((d) => d.id === kid);
+      if (kd && kd.supports_dimming) kd.brightness = brightness;
+    } else if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
+      const parts = mid.split(":");
+      const item = controllersCache.find((x) => x.config.id === parts[1]);
+      const st = item?.config?.strips?.[+parts[2]];
+      if (st) {
+        if (parts[0] === "zone") {
+          const zn = st.zones?.[+parts[3]];
+          if (zn) zn.brightness = brightness;
+        } else {
+          st.brightness = brightness;
+        }
+      }
+    }
+    if (grid) {
+      for (const tile of grid.children) {
+        if (tile.dataset && tile.dataset.lightId === mid) {
+          const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+          if (rng && !isSliderBusy(rng)) {
+            rng.value = brightness;
+            const lbl = tile.querySelector(".strip-tile-bri strong");
+            if (lbl) lbl.textContent = pct(brightness);
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+window.homeBriGroup = function (groupId, brightness, isFinal = false) {
   const lbl = document.getElementById(`gbri-${groupId}`);
   if (lbl) lbl.textContent = pct(brightness);
-  clearTimeout(groupBriTimers[groupId]);
-  groupBriTimers[groupId] = setTimeout(async () => {
-    try {
-      await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-      const g = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
-      if (g) g.brightness = brightness;
-      await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
-    } catch (err) {
-      toast("Group brightness failed: " + err.message);
-    }
-  }, 75);
+  _applyGroupBrightnessOptimistic(groupId, brightness);
+  liveDispatch(
+    `grpBri:${groupId}`,
+    brightness,
+    async (bri, isLive) => {
+      try {
+        await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+        });
+      } catch (err) {
+        toast("Group brightness failed: " + err.message);
+      }
+    },
+    { final: !!isFinal }
+  );
 };
 
 window.clearGroupEffect = async function (groupId) {
@@ -1614,98 +1860,93 @@ function syncEffectModalUi() {
 
   // Warm White
   const ww = d.warm_white;
-  document.getElementById("effWwWarmthSlider").value = Math.round(ww.warmth * 100);
-  document.getElementById("effWwWarmthVal").textContent = Math.round(ww.warmth * 100) + "%";
-  document.getElementById("effWwBriSlider").value = ww.brightness;
-  document.getElementById("effWwBriVal").textContent = ww.brightness;
+  setSliderIfIdle(document.getElementById("effWwWarmthSlider"), Math.round(ww.warmth * 100), document.getElementById("effWwWarmthVal"), Math.round(ww.warmth * 100) + "%");
+  setSliderIfIdle(document.getElementById("effWwBriSlider"), ww.brightness, document.getElementById("effWwBriVal"), ww.brightness);
 
   // Shimmer
   const sm = d.shimmer;
   document.getElementById("effSmPaletteSelect").value = sm.palette || "warm_gold";
   document.getElementById("effSmCustomColorWrap").classList.toggle("hidden", sm.palette !== "custom");
-  document.getElementById("effSmColorPicker").value = rgbToHex(sm.base_color, "#ffb96e");
-  document.getElementById("effSmIntSlider").value = Math.round(sm.intensity * 100);
-  document.getElementById("effSmIntVal").textContent = Math.round(sm.intensity * 100) + "%";
-  document.getElementById("effSmSpdSlider").value = Math.round(sm.speed * 100);
-  document.getElementById("effSmSpdVal").textContent = Number(sm.speed).toFixed(2) + "x";
-  document.getElementById("effSmSpkSlider").value = Math.round(sm.sparkle_density * 100);
-  document.getElementById("effSmSpkVal").textContent = Math.round(sm.sparkle_density * 100) + "%";
-  document.getElementById("effSmShpSlider").value = Math.round(sm.sharpness * 10);
-  document.getElementById("effSmShpVal").textContent = Number(sm.sharpness).toFixed(1);
-  document.getElementById("effSmSprSlider").value = Math.round(sm.color_spread * 100);
-  document.getElementById("effSmSprVal").textContent = Math.round(sm.color_spread * 100) + "%";
-  document.getElementById("effSmFlwSlider").value = Math.round(sm.wave_flow * 100);
-  document.getElementById("effSmFlwVal").textContent = Math.round(sm.wave_flow * 100) + "%";
-  document.getElementById("effSmBstSlider").value = Math.round(sm.strobe_burst * 100);
-  document.getElementById("effSmBstVal").textContent = Math.round(sm.strobe_burst * 100) + "%";
+  setSliderIfIdle(document.getElementById("effSmColorPicker"), rgbToHex(sm.base_color, "#ffb96e"));
+  setSliderIfIdle(document.getElementById("effSmIntSlider"), Math.round(sm.intensity * 100), document.getElementById("effSmIntVal"), Math.round(sm.intensity * 100) + "%");
+  setSliderIfIdle(document.getElementById("effSmSpdSlider"), Math.round(sm.speed * 100), document.getElementById("effSmSpdVal"), Number(sm.speed).toFixed(2) + "x");
+  setSliderIfIdle(document.getElementById("effSmSpkSlider"), Math.round(sm.sparkle_density * 100), document.getElementById("effSmSpkVal"), Math.round(sm.sparkle_density * 100) + "%");
+  setSliderIfIdle(document.getElementById("effSmShpSlider"), Math.round(sm.sharpness * 10), document.getElementById("effSmShpVal"), Number(sm.sharpness).toFixed(1));
+  setSliderIfIdle(document.getElementById("effSmSprSlider"), Math.round(sm.color_spread * 100), document.getElementById("effSmSprVal"), Math.round(sm.color_spread * 100) + "%");
+  setSliderIfIdle(document.getElementById("effSmFlwSlider"), Math.round(sm.wave_flow * 100), document.getElementById("effSmFlwVal"), Math.round(sm.wave_flow * 100) + "%");
+  setSliderIfIdle(document.getElementById("effSmBstSlider"), Math.round(sm.strobe_burst * 100), document.getElementById("effSmBstVal"), Math.round(sm.strobe_burst * 100) + "%");
 
   // Test Speed, Test Framerate & Solid Color
-  document.getElementById("effTestSpeedSlider").value = Math.round(d.test_speed * 100);
-  document.getElementById("effTestSpeedVal").textContent = Number(d.test_speed).toFixed(2) + "x";
+  setSliderIfIdle(document.getElementById("effTestSpeedSlider"), Math.round(d.test_speed * 100), document.getElementById("effTestSpeedVal"), Number(d.test_speed).toFixed(2) + "x");
   const effFps = Math.max(10, Math.min(200, Math.round(Number(d.test_fps >= 10 ? d.test_fps : (appConfig?.warm_white?.fps || 40)))));
-  document.getElementById("effTestFpsSlider").value = effFps;
-  document.getElementById("effTestFpsVal").textContent = effFps + " Hz";
-  document.getElementById("effSolidColorPicker").value = rgbToHex(d.solid_color, "#ffbe64");
+  setSliderIfIdle(document.getElementById("effTestFpsSlider"), effFps, document.getElementById("effTestFpsVal"), effFps + " Hz");
+  setSliderIfIdle(document.getElementById("effSolidColorPicker"), rgbToHex(d.solid_color, "#ffbe64"));
 }
 
 function pushEffectModalLive(immediate = false) {
   if (!effModalTarget || !effModalDraft) return;
-  clearTimeout(effModalTimer);
   const target = { ...effModalTarget };
   const draft = JSON.parse(JSON.stringify(effModalDraft));
   const isClear = !draft.mode || draft.mode === "global";
 
-  const send = async () => {
-    try {
-      activeSceneId = "";
-      if (target.kind === "group") {
-        const applyMembers = document.getElementById("effGroupApplyMembers")?.checked ?? true;
-        await api(`/api/groups/${encodeURIComponent(target.groupId)}/state`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            effect: isClear ? null : draft,
-            clear_effect: isClear,
-            apply_to_members: applyMembers,
-          }),
-        });
-        await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
-      } else if (target.kind === "hue") {
-        await api(`/api/hue/channels/${target.channelId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
-        });
-        await loadHueStatus();
-      } else if (target.kind === "kasa") {
-        await api(`/api/kasa/devices/${encodeURIComponent(target.kasaId)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
-        });
-        await loadKasaStatus();
-      } else if (target.kind === "zone") {
-        await api(`/api/controllers/${target.ctrlId}/strips/${target.stripIdx}/zones/${target.zoneIdx}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
-        });
-        await loadControllers();
-      } else {
-        await api(`/api/controllers/${target.ctrlId}/strips/${target.stripIdx}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ effect: isClear ? null : draft, clear_effect: isClear }),
-        });
-        await loadControllers();
-      }
-      renderHomeScenes();
-    } catch (err) {
-      toast("Effect update failed: " + err.message);
-    }
-  };
+  liveDispatch(
+    `effModal:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId}`,
+    { target, draft, isClear },
+    async (item, isLive) => {
+      try {
+        activeSceneId = "";
+        const t = item.target;
+        const d = item.draft;
+        const clr = item.isClear;
+        const baseBody = { effect: clr ? null : d, clear_effect: clr };
+        if (isLive) baseBody.live = true;
 
-  effModalTimer = setTimeout(send, immediate ? 0 : 75);
+        if (t.kind === "group") {
+          const applyMembers = document.getElementById("effGroupApplyMembers")?.checked ?? true;
+          await api(`/api/groups/${encodeURIComponent(t.groupId)}/state`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...baseBody, apply_to_members: applyMembers }),
+          });
+          if (!isLive) {
+            await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+          }
+        } else if (t.kind === "hue") {
+          await api(`/api/hue/channels/${t.channelId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) await loadHueStatus();
+        } else if (t.kind === "kasa") {
+          await api(`/api/kasa/devices/${encodeURIComponent(t.kasaId)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) await loadKasaStatus();
+        } else if (t.kind === "zone") {
+          await api(`/api/controllers/${t.ctrlId}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) await loadControllers();
+        } else {
+          await api(`/api/controllers/${t.ctrlId}/strips/${t.stripIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) await loadControllers();
+        }
+        if (!isLive) renderHomeScenes();
+      } catch (err) {
+        toast("Effect update failed: " + err.message);
+      }
+    },
+    { final: !!immediate }
+  );
 }
 
 window.openLightEffectEditor = function (targetId) {
@@ -1777,12 +2018,31 @@ document.getElementById("btnEffResetGlobal")?.addEventListener("click", () => {
 function bindEffSlider(id, applyFn) {
   const el = document.getElementById(id);
   if (!el) return;
-  el.addEventListener("input", () => {
+  const handle = (isFinal) => {
     if (!effModalDraft) return;
     applyFn(el.value, effModalDraft);
     syncEffectModalUi();
-    pushEffectModalLive(false);
-  });
+    // Update the edited slider's readout immediately (syncEffectModalUi skips busy sliders)
+    const valId = id.replace(/Slider$/, "Val");
+    const vEl = document.getElementById(valId);
+    if (vEl && effModalDraft) {
+      const d = effModalDraft;
+      if (id === "effWwWarmthSlider") vEl.textContent = Math.round(d.warm_white.warmth * 100) + "%";
+      else if (id === "effWwBriSlider") vEl.textContent = d.warm_white.brightness;
+      else if (id === "effSmIntSlider") vEl.textContent = Math.round(d.shimmer.intensity * 100) + "%";
+      else if (id === "effSmSpdSlider") vEl.textContent = Number(d.shimmer.speed).toFixed(2) + "x";
+      else if (id === "effSmSpkSlider") vEl.textContent = Math.round(d.shimmer.sparkle_density * 100) + "%";
+      else if (id === "effSmShpSlider") vEl.textContent = Number(d.shimmer.sharpness).toFixed(1);
+      else if (id === "effSmSprSlider") vEl.textContent = Math.round(d.shimmer.color_spread * 100) + "%";
+      else if (id === "effSmFlwSlider") vEl.textContent = Math.round(d.shimmer.wave_flow * 100) + "%";
+      else if (id === "effSmBstSlider") vEl.textContent = Math.round(d.shimmer.strobe_burst * 100) + "%";
+      else if (id === "effTestSpeedSlider") vEl.textContent = Number(d.test_speed).toFixed(2) + "x";
+      else if (id === "effTestFpsSlider") vEl.textContent = Math.round(d.test_fps) + " Hz";
+    }
+    pushEffectModalLive(isFinal);
+  };
+  el.addEventListener("input", () => handle(false));
+  el.addEventListener("change", () => handle(true));
 }
 
 bindEffSlider("effWwWarmthSlider", (v, d) => { d.warm_white.warmth = +v / 100; });
@@ -1806,6 +2066,11 @@ document.getElementById("effSmColorPicker")?.addEventListener("input", (e) => {
   effModalDraft.shimmer.base_color = hexToRgb(e.target.value);
   pushEffectModalLive(false);
 });
+document.getElementById("effSmColorPicker")?.addEventListener("change", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.shimmer.base_color = hexToRgb(e.target.value);
+  pushEffectModalLive(true);
+});
 
 bindEffSlider("effTestSpeedSlider", (v, d) => { d.test_speed = +v / 100; });
 bindEffSlider("effTestFpsSlider", (v, d) => { d.test_fps = +v; });
@@ -1813,6 +2078,11 @@ document.getElementById("effSolidColorPicker")?.addEventListener("input", (e) =>
   if (!effModalDraft) return;
   effModalDraft.solid_color = hexToRgb(e.target.value);
   pushEffectModalLive(false);
+});
+document.getElementById("effSolidColorPicker")?.addEventListener("change", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.solid_color = hexToRgb(e.target.value);
+  pushEffectModalLive(true);
 });
 
 function countLogicalStrips(ctrl) {
@@ -1943,7 +2213,7 @@ function renderHomeStrips() {
       tile.classList.toggle("is-on", !!l.power);
       tile.classList.toggle("is-off", !l.power);
       const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-      if (rng && !rng.matches(":active") && +rng.value !== (l.brightness ?? 255)) {
+      if (rng && !isSliderBusy(rng) && +rng.value !== (l.brightness ?? 255)) {
         rng.value = l.brightness ?? 255;
         const lbl = tile.querySelector(".strip-tile-bri strong");
         if (lbl) lbl.textContent = pct(l.brightness ?? 255);
@@ -1986,7 +2256,7 @@ function renderHomeStrips() {
             </label>
           </div>
           <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriHue(${l.channelId}, +this.value)" />
+            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriHue(${l.channelId}, +this.value, false)" onchange="homeBriHue(${l.channelId}, +this.value, true)" />
             <strong id="huebri-${l.channelId}">${pct(l.brightness)}</strong>
           </div>
           ${effRow}
@@ -1995,7 +2265,7 @@ function renderHomeStrips() {
     if (l.kind === "kasa") {
       const briRow = l.supportsDimming
         ? `<div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriKasa('${esc(l.kasaId)}', +this.value)" />
+            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriKasa('${esc(l.kasaId)}', +this.value, false)" onchange="homeBriKasa('${esc(l.kasaId)}', +this.value, true)" />
             <strong id="kasabri-${esc(l.kasaId)}">${pct(l.brightness)}</strong>
           </div>`
         : "";
@@ -2037,7 +2307,7 @@ function renderHomeStrips() {
           </label>
         </div>
         <div class="strip-tile-bri">
-          <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value)" />
+          <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
           <strong id="${briId}">${pct(l.brightness)}</strong>
         </div>
         ${effRow}
@@ -2084,22 +2354,32 @@ window.homeToggleHue = async function (channelId, power) {
   }
 };
 
-window.homeBriHue = function (channelId, brightness) {
+window.homeBriHue = function (channelId, brightness, isFinal = false) {
   const lblId = `huebri-${channelId}`;
   const lbl = document.getElementById(lblId);
   if (lbl) lbl.textContent = pct(brightness);
-  clearTimeout(briTimers[lblId]);
-  briTimers[lblId] = setTimeout(async () => {
-    try {
-      await api(`/api/hue/channels/${channelId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-    } catch (e) {
-      toast("Hue brightness failed: " + e.message);
-    }
-  }, 70);
+  if (hueState?.config?.channels) {
+    const ch = hueState.config.channels.find((x) => x.channel_id === channelId);
+    if (ch) ch.brightness = brightness;
+  }
+  const inDtls = hueState?.status?.mode === "entertainment";
+  const intervalMs = window.TetraWS && window.TetraWS.connected ? (inDtls ? 18 : 45) : 70;
+  liveDispatch(
+    lblId,
+    brightness,
+    async (bri, isLive) => {
+      try {
+        await api(`/api/hue/channels/${channelId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+        });
+      } catch (e) {
+        toast("Hue brightness failed: " + e.message);
+      }
+    },
+    { final: !!isFinal, intervalMs }
+  );
 };
 
 window.homeToggleKasa = async function (deviceId, power) {
@@ -2124,22 +2404,30 @@ window.homeToggleKasa = async function (deviceId, power) {
   }
 };
 
-window.homeBriKasa = function (deviceId, brightness) {
+window.homeBriKasa = function (deviceId, brightness, isFinal = false) {
   const lblId = `kasabri-${deviceId}`;
   const lbl = document.getElementById(lblId);
   if (lbl) lbl.textContent = pct(brightness);
-  clearTimeout(briTimers[lblId]);
-  briTimers[lblId] = setTimeout(async () => {
-    try {
-      await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-    } catch (e) {
-      toast("Kasa brightness failed: " + e.message);
-    }
-  }, 90);
+  if (kasaState?.config?.devices) {
+    const kd = kasaState.config.devices.find((x) => x.id === deviceId);
+    if (kd) kd.brightness = brightness;
+  }
+  liveDispatch(
+    lblId,
+    brightness,
+    async (bri, isLive) => {
+      try {
+        await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+        });
+      } catch (e) {
+        toast("Kasa brightness failed: " + e.message);
+      }
+    },
+    { final: !!isFinal, intervalMs: 80 }
+  );
 };
 
 // Smart strip power toggle: never gets stuck behind a disabled parent node
@@ -2236,26 +2524,39 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
   }
 };
 
-window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness) {
+window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal = false) {
   const lblId = zoneIdx >= 0 ? `hbri-${ctrlId}-${stripIdx}-${zoneIdx}` : `hbri-${ctrlId}-${stripIdx}`;
   const lbl = document.getElementById(lblId);
   if (lbl) lbl.textContent = pct(brightness);
-
-  clearTimeout(briTimers[lblId]);
-  briTimers[lblId] = setTimeout(async () => {
-    try {
-      const url = zoneIdx >= 0
-        ? `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`
-        : `/api/controllers/${ctrlId}/strips/${stripIdx}`;
-      await api(url, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ brightness }),
-      });
-    } catch (e) {
-      toast("Brightness failed: " + e.message);
+  const item = controllersCache.find((x) => x.config.id === ctrlId);
+  const st = item?.config?.strips?.[stripIdx];
+  if (st) {
+    if (zoneIdx >= 0) {
+      const zn = st.zones?.[zoneIdx];
+      if (zn) zn.brightness = brightness;
+    } else {
+      st.brightness = brightness;
     }
-  }, 70);
+  }
+  liveDispatch(
+    lblId,
+    brightness,
+    async (bri, isLive) => {
+      try {
+        const url = zoneIdx >= 0
+          ? `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`
+          : `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+        await api(url, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+        });
+      } catch (e) {
+        toast("Brightness failed: " + e.message);
+      }
+    },
+    { final: !!isFinal }
+  );
 };
 
 // ---------------- NODES & GPIOs TAB: Hierarchy View ----------------
@@ -2602,24 +2903,30 @@ function updatePreviewBanner() {
 
 function scheduleEditorPreviewPush() {
   if (!editorPreview.active || !editorPreview.ctrlId) return;
-  clearTimeout(previewTimer);
-  previewTimer = setTimeout(async () => {
-    try {
-      await api(`/api/controllers/${editorPreview.ctrlId}/preview`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          active: true,
-          strips: editingStrips,
-          highlight_strip: editorPreview.stripIdx,
-          highlight_zone: editorPreview.zoneIdx,
-          duration_sec: 45.0,
-        }),
-      });
-    } catch {
-      // Ignore transient network blips while sliding
-    }
-  }, 45);
+  const ctrlId = editorPreview.ctrlId;
+  const payload = {
+    active: true,
+    strips: editingStrips,
+    highlight_strip: editorPreview.stripIdx,
+    highlight_zone: editorPreview.zoneIdx,
+    duration_sec: 45.0,
+  };
+  liveDispatch(
+    `editorPreview:${ctrlId}`,
+    payload,
+    async (body) => {
+      try {
+        await api(`/api/controllers/${ctrlId}/preview`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      } catch {
+        // Ignore transient network blips while sliding
+      }
+    },
+    { intervalMs: 25 }
+  );
 }
 
 window.toggleEditorPreview = function (stripIdx, zoneIdx) {
@@ -3201,7 +3508,7 @@ function renderShows() {
             hasFseq
               ? `<div class="show-av-inline">
                   <span>A/V Delay:</span>
-                  <input id="showAvSlider-${esc(s.id)}" type="range" min="-1000" max="1000" step="5" value="${Math.max(-1000, Math.min(1000, avMs))}" oninput="onShowListAvInput('${esc(s.id)}', this.value)" />
+                  <input id="showAvSlider-${esc(s.id)}" type="range" min="-1000" max="1000" step="5" value="${Math.max(-1000, Math.min(1000, avMs))}" oninput="onShowListAvInput('${esc(s.id)}', this.value, false)" onchange="onShowListAvInput('${esc(s.id)}', this.value, true)" />
                   <strong id="showAvVal-${esc(s.id)}">${fmtSignedMs(avMs)}</strong>
                   <button type="button" class="btn btn-sm btn-subtle" onclick="onShowListAvInput('${esc(s.id)}', 0)">0</button>
                 </div>`

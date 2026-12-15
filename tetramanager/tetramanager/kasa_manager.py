@@ -640,9 +640,9 @@ class KasaManager:
                 anim_changed = {did for did in changed_ids if did in anim_ids} - power_ids
 
                 to_send: set[str] = set(power_ids)
-                send_dur = 120
+                send_dur = 60
 
-                if static_ids and (power_ids or (now_mono - self._last_static_sync_mono) >= 0.15):
+                if static_ids and (power_ids or (now_mono - self._last_static_sync_mono) >= 0.10):
                     to_send |= static_ids
 
                 if anim_changed:
@@ -655,7 +655,8 @@ class KasaManager:
                         self._last_anim_sync_mono = now_mono
 
                 if not to_send:
-                    await asyncio.to_thread(self._wake.wait, 0.15)
+                    wait_s = max(0.015, 0.10 - (now_mono - self._last_static_sync_mono)) if static_ids else 0.15
+                    await asyncio.to_thread(self._wake.wait, wait_s)
                     self._wake.clear()
                     continue
 

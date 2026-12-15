@@ -185,34 +185,68 @@
   }
 
   // ---------------- WebSocket Real-Time Sync & Scrubbing ----------------
+  let _hotPatchInFlight = false;
+  let _hotPatchPending = false;
+  let _hotPatchPendingPersist = false;
+  let _hotPatchLastTs = 0;
+
   function syncHotProject(persist = false, immediate = false) {
     if (!project) return Promise.resolve();
     _projectDirty = true;
-    clearTimeout(hotPatchTimer);
-    const send = async () => {
-      if (window.TetraWS && window.TetraWS.connected) {
-        try {
-          await window.TetraWS.call("seq.patch_project", {
-            project,
-            persist,
-            t_ms: isPlaying ? undefined : playheadMs,
-          });
-          _projectDirty = false;
-          return;
-        } catch {}
-      }
-      if (persist) {
-        await api("/api/sequencer/projects", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(project),
-        })
-          .then(() => { _projectDirty = false; })
-          .catch(() => {});
+    _hotPatchPending = true;
+    if (persist) _hotPatchPendingPersist = true;
+
+    const flush = async () => {
+      hotPatchTimer = null;
+      if (_hotPatchInFlight || !_hotPatchPending || !project) return;
+      const doPersist = _hotPatchPendingPersist;
+      _hotPatchPending = false;
+      _hotPatchPendingPersist = false;
+      _hotPatchInFlight = true;
+      _hotPatchLastTs = performance.now();
+      try {
+        if (window.TetraWS && window.TetraWS.connected) {
+          try {
+            await window.TetraWS.call("seq.patch_project", {
+              project,
+              persist: doPersist,
+              t_ms: isPlaying ? undefined : playheadMs,
+            });
+            if (!_hotPatchPending) _projectDirty = false;
+            return;
+          } catch {}
+        }
+        if (doPersist) {
+          await api("/api/sequencer/projects", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(project),
+          })
+            .then(() => { if (!_hotPatchPending) _projectDirty = false; })
+            .catch(() => {});
+        }
+      } finally {
+        _hotPatchInFlight = false;
+        if (_hotPatchPending) {
+          const wait = _hotPatchPendingPersist ? 0 : Math.max(0, 16 - (performance.now() - _hotPatchLastTs));
+          if (wait <= 1) flush();
+          else if (!hotPatchTimer) hotPatchTimer = setTimeout(flush, wait);
+        }
       }
     };
-    if (immediate) return send();
-    hotPatchTimer = setTimeout(send, 16); // ~60 Hz ultra-snappy live slider updates!
+
+    if (_hotPatchInFlight) return Promise.resolve();
+    const elapsed = performance.now() - _hotPatchLastTs;
+    if (immediate || persist || elapsed >= 16) {
+      if (hotPatchTimer) {
+        clearTimeout(hotPatchTimer);
+        hotPatchTimer = null;
+      }
+      return flush();
+    }
+    if (!hotPatchTimer) {
+      hotPatchTimer = setTimeout(flush, Math.max(1, 16 - elapsed));
+    }
     return Promise.resolve();
   }
 

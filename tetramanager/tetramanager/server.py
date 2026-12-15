@@ -81,7 +81,7 @@ from .security import (
     probe_usb_node,
     provision_usb_node,
 )
-from .ws_hub import WebSocketHub
+from .ws_hub import WebSocketHub, WsClient
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,7 @@ class MasterPowerRequest(BaseModel):
 
 class BrightnessRequest(BaseModel):
     brightness: int
+    live: bool = False
 
 
 class StripStatePatch(BaseModel):
@@ -155,6 +156,7 @@ class StripStatePatch(BaseModel):
     effect: Optional[EffectOverride] = None
     clear_effect: bool = False
     private: Optional[bool] = None
+    live: bool = False
 
 
 class GroupStatePatch(BaseModel):
@@ -163,6 +165,7 @@ class GroupStatePatch(BaseModel):
     effect: Optional[EffectOverride] = None
     clear_effect: bool = False
     apply_to_members: bool = False
+    live: bool = False
 
 
 class SceneCaptureRequest(BaseModel):
@@ -1339,22 +1342,28 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.patch("/api/settings")
     async def patch_settings(payload: Dict[str, Any], request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        clean_payload = dict(payload or {})
+        live = bool(clean_payload.pop("live", False))
         if is_guest:
-            forbidden = [k for k in payload.keys() if k not in GUEST_ALLOWED_SETTINGS_KEYS]
+            forbidden = [k for k in clean_payload.keys() if k not in GUEST_ALLOWED_SETTINGS_KEYS]
             if forbidden:
                 raise HTTPException(
                     status_code=403,
                     detail=f"Guest Mode cannot change system settings ({', '.join(forbidden)})",
                 )
             # Prevent guests from changing ambient streaming FPS inside warm_white
-            if isinstance(payload.get("warm_white"), dict) and "fps" in payload["warm_white"]:
-                ww_clean = dict(payload["warm_white"])
+            if isinstance(clean_payload.get("warm_white"), dict) and "fps" in clean_payload["warm_white"]:
+                ww_clean = dict(clean_payload["warm_white"])
                 ww_clean.pop("fps", None)
-                payload = dict(payload)
-                payload["warm_white"] = ww_clean
-        logger.info("Settings updated via API: %s", payload)
-        updated = engine.update_settings(payload)
-        if "node_frame_interp" in payload:
+                clean_payload["warm_white"] = ww_clean
+        if not live:
+            logger.info("Settings updated via API: %s", clean_payload)
+        updated = (
+            engine.update_settings(clean_payload, defer_save=True)
+            if live
+            else await asyncio.to_thread(engine.update_settings, clean_payload, False)
+        )
+        if "node_frame_interp" in clean_payload:
             targets = [c for c in updated.controllers if c.ip]
             if targets:
                 await asyncio.gather(
@@ -1535,7 +1544,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def set_controller_brightness(controller_id: str, req: BrightnessRequest, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
-            ctrl = engine.set_controller_brightness(controller_id, req.brightness, guest_mode=is_guest)
+            ctrl = (
+                engine.set_controller_brightness(controller_id, req.brightness, guest_mode=is_guest, defer_save=True)
+                if req.live
+                else await asyncio.to_thread(
+                    engine.set_controller_brightness, controller_id, req.brightness, is_guest, False
+                )
+            )
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
@@ -1564,7 +1579,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     if 0 <= zone_index < len(st_obj.zones) and st_obj.zones[zone_index].private:
                         raise HTTPException(status_code=403, detail="This light is private")
         try:
-            ctrl = engine.update_zone_state(
+            _zone_kwargs = dict(
                 controller_id=controller_id,
                 strip_index=strip_index,
                 zone_index=zone_index,
@@ -1574,6 +1589,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
+            )
+            ctrl = (
+                engine.update_zone_state(**_zone_kwargs)
+                if req.live
+                else await asyncio.to_thread(engine.update_zone_state, **_zone_kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
@@ -1601,7 +1622,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     if st_obj.private or (st_obj.zones and all(z.private for z in st_obj.zones)):
                         raise HTTPException(status_code=403, detail="This light is private")
         try:
-            ctrl = engine.update_strip_state(
+            _strip_kwargs = dict(
                 controller_id=controller_id,
                 strip_index=strip_index,
                 power=req.power,
@@ -1611,6 +1632,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 private=req.private,
                 guest_mode=is_guest,
+                defer_save=req.live,
+            )
+            ctrl = (
+                engine.update_strip_state(**_strip_kwargs)
+                if req.live
+                else await asyncio.to_thread(engine.update_strip_state, **_strip_kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
@@ -1786,7 +1813,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if ch_cur is not None and ch_cur.private:
                 raise HTTPException(status_code=403, detail="This light is private")
         try:
-            saved = engine.update_hue_channel(
+            _hue_kwargs = dict(
                 channel_id=channel_id,
                 power=req.power,
                 brightness=req.brightness,
@@ -1794,6 +1821,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
+            )
+            saved = (
+                engine.update_hue_channel(**_hue_kwargs)
+                if req.live
+                else await asyncio.to_thread(engine.update_hue_channel, **_hue_kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
             ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
@@ -1890,7 +1923,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if d_cur is not None and d_cur.private:
                 raise HTTPException(status_code=403, detail="This light is private")
         try:
-            saved = engine.update_kasa_device(
+            _kasa_kwargs = dict(
                 device_id=device_id,
                 power=req.power,
                 brightness=req.brightness,
@@ -1898,6 +1931,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
+            )
+            saved = (
+                engine.update_kasa_device(**_kasa_kwargs)
+                if req.live
+                else await asyncio.to_thread(engine.update_kasa_device, **_kasa_kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
             d_list = [
@@ -1961,7 +2000,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def api_patch_group_state(group_id: str, req: GroupStatePatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
-            saved = engine.update_group_state(
+            _grp_kwargs = dict(
                 group_id=group_id,
                 power=req.power,
                 brightness=req.brightness,
@@ -1969,6 +2008,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 apply_to_members=req.apply_to_members,
                 guest_mode=is_guest,
+                defer_save=req.live,
+            )
+            saved = (
+                engine.update_group_state(**_grp_kwargs)
+                if req.live
+                else await asyncio.to_thread(engine.update_group_state, **_grp_kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             if is_guest:
@@ -2975,7 +3020,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return engine.security.verify_session_role(cookie)
         return None
 
-    async def _handle_ws_rpc(role: str, msg_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _handle_ws_rpc(
+        role: str,
+        msg_type: str,
+        payload: Dict[str, Any],
+        sender: Optional[WsClient] = None,
+    ) -> Dict[str, Any]:
         is_guest = role == "guest"
 
         if msg_type == "ping":
@@ -2987,6 +3037,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         if msg_type == "settings.patch":
             patch = dict(payload or {})
+            live = bool(patch.pop("live", False))
             if is_guest:
                 forbidden = [k for k in patch.keys() if k not in GUEST_ALLOWED_SETTINGS_KEYS]
                 if forbidden:
@@ -2995,7 +3046,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     ww_clean = dict(patch["warm_white"])
                     ww_clean.pop("fps", None)
                     patch["warm_white"] = ww_clean
-            updated = engine.update_settings(patch)
+            updated = (
+                engine.update_settings(patch, defer_save=True)
+                if live
+                else await asyncio.to_thread(engine.update_settings, patch, False)
+            )
             if "node_frame_interp" in patch:
                 targets = [c for c in updated.controllers if c.ip]
                 if targets:
@@ -3003,21 +3058,26 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
                         return_exceptions=True,
                     )
-            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+            await ws_hub.broadcast_event("state_changed", {"scope": "config"}, exclude=sender if live else None)
             return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
 
         if msg_type == "controller.power":
             cid = str(payload.get("controller_id", ""))
             enabled = bool(payload.get("enabled", True))
-            ctrl = engine.set_controller_enabled(cid, enabled, guest_mode=is_guest)
+            ctrl = await asyncio.to_thread(engine.set_controller_enabled, cid, enabled, is_guest)
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
 
         if msg_type == "controller.brightness":
             cid = str(payload.get("controller_id", ""))
             bri = int(payload.get("brightness", 255))
-            ctrl = engine.set_controller_brightness(cid, bri, guest_mode=is_guest)
-            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            live = bool(payload.get("live", False))
+            ctrl = (
+                engine.set_controller_brightness(cid, bri, guest_mode=is_guest, defer_save=True)
+                if live
+                else await asyncio.to_thread(engine.set_controller_brightness, cid, bri, is_guest, False)
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"}, exclude=sender if live else None)
             return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
 
         if msg_type == "strip.patch":
@@ -3026,7 +3086,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index")})
             if is_guest and (req.name is not None or req.private is not None):
                 raise PermissionError("Guest Mode cannot rename lights or change privacy")
-            ctrl = engine.update_strip_state(
+            _kw = dict(
                 controller_id=cid,
                 strip_index=si,
                 power=req.power,
@@ -3036,8 +3096,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 private=req.private,
                 guest_mode=is_guest,
+                defer_save=req.live,
             )
-            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            ctrl = engine.update_strip_state(**_kw) if req.live else await asyncio.to_thread(engine.update_strip_state, **_kw)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"}, exclude=sender if req.live else None)
             return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
 
         if msg_type == "zone.patch":
@@ -3057,7 +3119,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         st_obj = c.strips[si]
                         if st_obj.private or (0 <= zi < len(st_obj.zones) and st_obj.zones[zi].private):
                             raise PermissionError("This light is private")
-            ctrl = engine.update_zone_state(
+            _kw = dict(
                 controller_id=cid,
                 strip_index=si,
                 zone_index=zi,
@@ -3067,8 +3129,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
             )
-            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+            ctrl = engine.update_zone_state(**_kw) if req.live else await asyncio.to_thread(engine.update_zone_state, **_kw)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"}, exclude=sender if req.live else None)
             return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
 
         if msg_type == "hue.patch":
@@ -3081,7 +3145,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 ch_cur = next((c for c in h_cur.channels if c.channel_id == ch_id), None)
                 if ch_cur is not None and ch_cur.private:
                     raise PermissionError("This light is private")
-            saved = engine.update_hue_channel(
+            _kw = dict(
                 channel_id=ch_id,
                 power=req.power,
                 brightness=req.brightness,
@@ -3089,8 +3153,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
             )
-            await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
+            saved = engine.update_hue_channel(**_kw) if req.live else await asyncio.to_thread(engine.update_hue_channel, **_kw)
+            await ws_hub.broadcast_event("state_changed", {"scope": "hue"}, exclude=sender if req.live else None)
             ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
             return {"ok": True, "channels": ch_list}
 
@@ -3104,7 +3170,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 d_cur = next((d for d in k_cur.devices if d.id == did), None)
                 if d_cur is not None and d_cur.private:
                     raise PermissionError("This light is private")
-            saved = engine.update_kasa_device(
+            _kw = dict(
                 device_id=did,
                 power=req.power,
                 brightness=req.brightness,
@@ -3112,8 +3178,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 effect=req.effect,
                 clear_effect=req.clear_effect,
                 private=req.private,
+                defer_save=req.live,
             )
-            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
+            saved = engine.update_kasa_device(**_kw) if req.live else await asyncio.to_thread(engine.update_kasa_device, **_kw)
+            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"}, exclude=sender if req.live else None)
             d_list = [
                 ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
                 for d in saved.devices
@@ -3123,7 +3191,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         if msg_type == "lights.master_power":
             pwr = bool(payload.get("power", False))
-            saved = engine.set_master_power(pwr, guest_mode=is_guest)
+            saved = await asyncio.to_thread(engine.set_master_power, pwr, is_guest)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             return {
                 "ok": True,
@@ -3134,7 +3202,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if msg_type == "group.state":
             gid = str(payload.get("group_id", ""))
             req = GroupStatePatch(**{k: v for k, v in payload.items() if k != "group_id"})
-            saved = engine.update_group_state(
+            _kw = dict(
                 group_id=gid,
                 power=req.power,
                 brightness=req.brightness,
@@ -3142,8 +3210,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 apply_to_members=req.apply_to_members,
                 guest_mode=is_guest,
+                defer_save=req.live,
             )
-            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            saved = engine.update_group_state(**_kw) if req.live else await asyncio.to_thread(engine.update_group_state, **_kw)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"}, exclude=sender if req.live else None)
             if is_guest:
                 priv_ids = engine.get_private_member_ids(engine.get_config())
                 return {"ok": True, "group": _filter_group_for_guest(saved, priv_ids)}
@@ -3292,7 +3362,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_preview}})
                     continue
                 try:
-                    res = await _handle_ws_rpc(role, msg_type, payload)
+                    res = await _handle_ws_rpc(role, msg_type, payload, sender=client)
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": res})
                 except PermissionError as exc:

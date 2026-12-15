@@ -1091,12 +1091,12 @@ def test_incandescent_fader() -> None:
         val = fader.step_power("pwr:l1", False, 0.025)
     assert val == 0.0 and not fader.has_active_power_fade("pwr:l1", False)
 
-    # Brightness slider: much faster response than power Off (~92%+ settled within 100 ms)
-    s0 = fader.step_slider("bri:l1", 0.0, 0.04)
-    assert 70.0 < s0 < 120.0  # >60% moved after just 40 ms
-    s1 = fader.step_slider("bri:l1", 0.0, 0.06)
-    assert s1 < 25.0          # >90% moved after 100 ms total
-    for _ in range(8):
+    # Brightness slider: near-instant tracking while dragging (>75% on 1st 60Hz frame, >97% in 40ms)
+    s0 = fader.step_slider("bri:l1", 0.0, 0.016)
+    assert 20.0 < s0 < 75.0   # Smooth anti-stepped glide, >75% moved within 16 ms
+    s1 = fader.step_slider("bri:l1", 0.0, 0.024)
+    assert s1 < 10.0          # >96% settled within 40 ms total
+    for _ in range(4):
         s_end = fader.step_slider("bri:l1", 0.0, 0.025)
     assert s_end == 0.0
 
@@ -2481,6 +2481,127 @@ def test_sequencer_realtime_pause_and_freeze() -> None:
     print("test_sequencer_realtime_pause_and_freeze OK")
 
 
+def test_live_slider_zero_lag_and_coalesced_save() -> None:
+    """Verify live slider WS RPCs:
+    1. Defer triple-fsync microSD writes during rapid drags (`live=True`) and flush cleanly in background.
+    2. Exclude the dragging sender from self-echo `state_changed` broadcasts while notifying peer clients.
+    3. Trigger immediate 10-byte DDP frames (`0x41`) in `_run_idle_step` with zero 250ms lookahead wait.
+    """
+    import json as _json
+    import time as _time
+    from fastapi.testclient import TestClient
+    from tetramanager.ddp_streamer import DDP_FLAGS_IMM_PUSH
+    from tetramanager.models import ControllerConfig, StripConfig
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8080)
+        eng = app.state.engine
+        eng.upsert_controller(ControllerConfig(
+            id="sl_node",
+            name="Slider Node",
+            ip="127.0.0.1",
+            enabled=True,
+            strips=[StripConfig(pin=16, count=12, strip_type="ws281x", color_order="GRB", start_channel=0)],
+        ))
+        eng.update_settings({"idle_mode": "solid", "solid_color": [255, 180, 90], "global_brightness": 255})
+
+        captured_pkts: list[bytes] = []
+        orig_sock = eng.streamer._sock
+
+        class _CaptureSock:
+            def sendto(self, pkt: bytes, addr):
+                captured_pkts.append(pkt)
+                return len(pkt)
+
+            def close(self):
+                pass
+
+        eng.streamer._sock = _CaptureSock()  # type: ignore[assignment]
+        try:
+            with TestClient(app) as client:
+                with client.websocket_connect("/ws") as ws_sender, client.websocket_connect("/ws") as ws_peer:
+                    # Drain initial status snapshots
+                    _ = ws_sender.receive_json()
+                    _ = ws_peer.receive_json()
+
+                    # Let normal idle mode queue at least 1 timestamped frame first
+                    _time.sleep(0.08)
+                    captured_pkts.clear()
+
+                    # Burst 12 rapid live slider ticks via WebSocket
+                    t0 = _time.perf_counter()
+                    for i in range(1, 13):
+                        bri = i * 20
+                        ws_sender.send_json({
+                            "id": f"s{i}",
+                            "type": "settings.patch",
+                            "payload": {"global_brightness": bri, "live": True},
+                        })
+                        while True:
+                            msg = ws_sender.receive_json()
+                            if msg.get("id") == f"s{i}":
+                                assert msg["ok"] is True
+                                assert msg["data"]["global_brightness"] == bri
+                                break
+                            # Sender MUST NOT receive self-echo state_changed during live drag!
+                            assert msg.get("event") != "state_changed", f"Unexpected self-echo: {msg}"
+                    burst_ms = (_time.perf_counter() - t0) * 1000.0
+                    assert burst_ms < 500.0, f"12 live WS slider ticks took too long: {burst_ms:.1f} ms"
+
+                    # Peer client MUST still receive state_changed sync!
+                    got_peer_evt = False
+                    for _ in range(25):
+                        pmsg = ws_peer.receive_json()
+                        if pmsg.get("event") == "state_changed" and pmsg.get("data", {}).get("scope") == "config":
+                            got_peer_evt = True
+                            break
+                    assert got_peer_evt, "Peer WS client did not receive live slider state_changed event"
+
+                    # Real-time loop MUST have switched into immediate 0x41 DDP bypass!
+                    _time.sleep(0.05)
+                    assert any(p[0] == DDP_FLAGS_IMM_PUSH for p in captured_pkts), (
+                        "Expected immediate 0x41 DDP packet during live slider drag"
+                    )
+
+                    # Final finger-lift commit (`live=False`) flushes durably to settings.json immediately
+                    ws_sender.send_json({
+                        "id": "final1",
+                        "type": "strip.patch",
+                        "payload": {"controller_id": "sl_node", "strip_index": 0, "brightness": 144, "live": False},
+                    })
+                    while True:
+                        msg = ws_sender.receive_json()
+                        if msg.get("id") == "final1":
+                            assert msg["ok"] is True
+                            break
+
+                    with open(eng.config_path, "r", encoding="utf-8") as f:
+                        disk_cfg = _json.load(f)
+                    assert disk_cfg["global_brightness"] == 240
+                    assert disk_cfg["controllers"][0]["strips"][0]["brightness"] == 144
+
+                    # Also verify coalesced background writer persists `live=True` changes even without a final commit!
+                    ws_sender.send_json({
+                        "id": "bg1",
+                        "type": "settings.patch",
+                        "payload": {"global_brightness": 177, "live": True},
+                    })
+                    while True:
+                        msg = ws_sender.receive_json()
+                        if msg.get("id") == "bg1":
+                            assert msg["ok"] is True
+                            break
+                    _time.sleep(0.55)
+                    with open(eng.config_path, "r", encoding="utf-8") as f:
+                        disk_cfg2 = _json.load(f)
+                    assert disk_cfg2["global_brightness"] == 177
+        finally:
+            eng.streamer._sock = orig_sock
+            orig_sock.close()
+    print("test_live_slider_zero_lag_and_coalesced_save OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -2500,4 +2621,5 @@ if __name__ == "__main__":
     test_hue_grouped_multicast_sync_and_master_power()
     test_xlights_effects_models_and_sequence_import()
     test_sequencer_realtime_pause_and_freeze()
+    test_live_slider_zero_lag_and_coalesced_save()
     print("ALL SMOKE TESTS PASSED")
