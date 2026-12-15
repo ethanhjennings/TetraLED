@@ -455,6 +455,11 @@ class AppConfig(BaseModel):
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing
+    show_static_lights_mode: Literal["turn_off", "dim", "keep"] = "turn_off"
+    show_static_lights_dim_pct: int = Field(default=15, ge=1, le=100)
+    show_static_lights_exclude_private: bool = False
+    show_static_lights_apply_sequencer: bool = True
+    show_static_lights_apply_bridge: bool = True
     idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "custom_effect" | "off"
     home_bpm: float = Field(default=120.0, ge=30.0, le=300.0)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)

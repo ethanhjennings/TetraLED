@@ -455,6 +455,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/playback/stop",
         "/api/playback/pause",
         "/api/playback/seek",
+        "/api/playback/static-lights/reset",
         "/api/guest/ai/generate",
     }
     GUEST_POST_PATTERNS = (
@@ -1087,6 +1088,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 st["position_sec"] = 0.0
                 st["duration_sec"] = 0.0
                 st["paused"] = False
+                if isinstance(st.get("static_playback"), dict):
+                    st["static_playback"] = {
+                        **st["static_playback"],
+                        "active": False,
+                        "overrides_count": 0,
+                    }
+            elif isinstance(st.get("static_playback"), dict):
+                st["static_playback"] = {
+                    **st["static_playback"],
+                    "overrides_count": engine.get_public_playback_override_count(guest_mode=True),
+                }
         return st
 
     @app.get("/api/config")
@@ -1131,7 +1143,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
                     return_exceptions=True,
                 )
-        await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+        if any(
+            k in clean_payload
+            for k in (
+                "show_static_lights_mode",
+                "show_static_lights_dim_pct",
+                "show_static_lights_exclude_private",
+                "show_static_lights_apply_sequencer",
+                "show_static_lights_apply_bridge",
+            )
+        ):
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        else:
+            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
         return _dump_config_for_role(updated, is_guest)
 
     # ------------------------------------------------------------------
@@ -1946,6 +1970,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 raise HTTPException(status_code=403, detail="Cannot interrupt a private show in Guest Mode")
         try:
             show = engine.start_show(req.show_id, loop=req.loop)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             return {"ok": True, "show": show.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1959,7 +1984,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if isinstance(cur, dict) and cur.get("private"):
                 raise HTTPException(status_code=403, detail="Cannot stop a private show in Guest Mode")
         engine.stop_show()
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True}
+
+    @app.post("/api/playback/static-lights/reset")
+    async def reset_playback_static_overrides(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest:
+            cur = engine.get_status().get("active_show")
+            if isinstance(cur, dict) and cur.get("private"):
+                raise HTTPException(status_code=403, detail="Cannot modify a private show in Guest Mode")
+        cleared = await asyncio.to_thread(engine.clear_playback_static_overrides, None, is_guest)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "cleared": cleared}
 
     @app.post("/api/playback/pause")
     async def pause_playback(req: PauseRequest, request: Request):
@@ -2027,6 +2064,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             out["position_sec"] = 0.0
             out["duration_sec"] = 0.0
             out["paused"] = False
+            if isinstance(out.get("static_playback"), dict):
+                out["static_playback"] = {
+                    **out["static_playback"],
+                    "active": False,
+                    "overrides_count": 0,
+                }
+        elif isinstance(out.get("static_playback"), dict):
+            out["static_playback"] = {
+                **out["static_playback"],
+                "overrides_count": engine.get_public_playback_override_count(guest_mode=True),
+            }
         return out
 
     async def _ws_status_publisher() -> None:
@@ -2112,7 +2160,21 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
                         return_exceptions=True,
                     )
-            await ws_hub.broadcast_event("state_changed", {"scope": "config"}, exclude=sender if live else None)
+            sc = (
+                "all"
+                if any(
+                    k in patch
+                    for k in (
+                        "show_static_lights_mode",
+                        "show_static_lights_dim_pct",
+                        "show_static_lights_exclude_private",
+                        "show_static_lights_apply_sequencer",
+                        "show_static_lights_apply_bridge",
+                    )
+                )
+                else "config"
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": sc}, exclude=sender if live else None)
             return _dump_config_for_role(updated, is_guest)
 
         if msg_type == "controller.power":
@@ -2282,7 +2344,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if isinstance(cur, dict) and cur.get("private"):
                     raise PermissionError("Cannot interrupt a private show in Guest Mode")
             show = engine.start_show(show_id, loop=loop_flag)
-            await ws_hub.broadcast_event("state_changed", {"scope": "status"})
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             return {"ok": True, "show": show.model_dump()}
 
         if msg_type == "playback.stop":
@@ -2291,7 +2353,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if isinstance(cur, dict) and cur.get("private"):
                     raise PermissionError("Cannot stop a private show in Guest Mode")
             engine.stop_show()
-            await ws_hub.broadcast_event("state_changed", {"scope": "status"})
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             return {"ok": True}
 
         if msg_type == "playback.pause":
@@ -2329,7 +2391,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 live_out = payload.get("live_output")
                 return await asyncio.to_thread(engine.sequencer_scrub, t_ms, live_out, True)
             if msg_type == "seq.play":
-                return await asyncio.to_thread(
+                res = await asyncio.to_thread(
                     engine.sequencer_play,
                     project_id=payload.get("project_id"),
                     start_ms=payload.get("start_ms"),
@@ -2338,6 +2400,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     loop_end_ms=int(payload.get("loop_end_ms") or 0),
                     live_output=payload.get("live_output"),
                 )
+                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+                return res
             if msg_type == "seq.pause":
                 return await asyncio.to_thread(
                     engine.sequencer_pause,
@@ -2349,9 +2413,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     engine.sequencer_stop,
                     keep_pos=bool(payload.get("keep_pos", True)),
                 )
+                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
                 return {"ok": True}
             if msg_type == "seq.live_output":
                 val = engine.sequencer_set_live_output(bool(payload.get("enabled", True)))
+                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
                 return {"ok": True, "live_output": val}
             if msg_type == "seq.patch_project":
                 # Hot-update active project in memory (and optionally disk) + immediate frame render

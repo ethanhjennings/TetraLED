@@ -271,6 +271,7 @@
             const proto = (d.protocol || "xor").toUpperCase();
             const privBadge = d.private ? `<span class="badge badge-private">Private</span>` : "";
             const lid = `kasa:${d.id}`;
+            const curBeh = d.show_behavior || "global";
             return `
               <div class="card node-card ${d.private ? "is-private-node" : ""}" style="padding:14px 16px;">
                 <div class="node-head">
@@ -285,6 +286,12 @@
                     <div class="muted" style="font-size:0.78rem; margin-top:3px;">${esc(d.model || cap)} &middot; ${cap} &middot; ${proto}${d.ip ? " &middot; " + esc(d.ip) : ""}${d.supports_dimming ? " &middot; Brightness " + host.pct(d.brightness ?? 255) : ""}</div>
                   </div>
                   <div class="btn-row" style="align-items:center;">
+                    <select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="How this static Kasa light behaves during show playback" data-kid="${esc(d.id)}" onchange="window._kasaNodeSetShowBehavior(this.dataset.kid, this.value)">
+                      <option value="global" ${curBeh === "global" ? "selected" : ""}>Show: Global</option>
+                      <option value="turn_off" ${curBeh === "turn_off" ? "selected" : ""}>Show: Turn Off</option>
+                      <option value="dim" ${curBeh === "dim" ? "selected" : ""}>Show: Dim</option>
+                      <option value="keep" ${curBeh === "keep" ? "selected" : ""}>Show: Keep</option>
+                    </select>
                     <label class="checkbox-row" style="font-size:0.76rem; margin-right:4px;" title="Hide this Kasa device from Guest Mode">
                       <input type="checkbox" ${d.private ? "checked" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeSetPrivate(this.dataset.kid, this.checked)" />
                       <span>Private</span>
@@ -344,6 +351,20 @@
       host.toast(priv ? "Kasa device marked Private" : "Kasa device visible to Guests");
     } catch (e) {
       host.toast("Update privacy failed: " + e.message);
+    }
+  };
+  window._kasaNodeSetShowBehavior = async (deviceId, behavior) => {
+    try {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ show_behavior: behavior }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+      host.toast(`Updated playback behavior (${behavior.replace("_", " ")})`);
+    } catch (e) {
+      host.toast("Update playback behavior failed: " + e.message);
     }
   };
   window._kasaNodeRename = async (deviceId, currentName) => {
@@ -435,6 +456,8 @@
           isPrivate: ownPrivate,
           kasaId: kd.id,
           supportsDimming: !!kd.supports_dimming,
+          playbackStatus: kd.playback_status || "",
+          showBehavior: kd.show_behavior || "global",
         });
       }
       return out;
@@ -481,6 +504,10 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
             });
+            if (!isLive) {
+              await loadState();
+              host.refreshHomeViews();
+            }
           } catch (e) {
             host.toast("Kasa brightness failed: " + e.message);
           }

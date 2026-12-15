@@ -24,6 +24,7 @@ class HueChannelConfig(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
     in_entertainment: bool = True
     light_id: str = Field(default="")
     room_name: str = Field(default="")

@@ -47,9 +47,10 @@ class ShowPlayerMixin:
         self._seq_wake.set()
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
+        self._enter_playback_static_mode(source="show")
         return target
 
-    def stop_show(self: ShowEngine) -> None:
+    def stop_show(self: ShowEngine, restore_static_lights: bool = True) -> None:
         with self._state_lock:
             self._mode = "idle"
             self._active_show = None
@@ -61,6 +62,7 @@ class ShowPlayerMixin:
             self._command_seq += 1
         self._seq_wake.set()
         self.media.stop()
+        self._exit_playback_static_mode(restore=restore_static_lights)
 
     def set_paused(self: ShowEngine, paused: bool) -> None:
         with self._state_lock:
@@ -447,6 +449,7 @@ class ShowPlayerMixin:
                 gc.enable()
                 gc.collect()
 
+            returned_to_idle = False
             with self._state_lock:
                 if self._command_seq == start_cmd_seq and self._mode == "show":
                     self._mode = "idle"
@@ -455,6 +458,9 @@ class ShowPlayerMixin:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
                     self._idle_fade_start_mono = time.monotonic()
+                    returned_to_idle = True
+            if returned_to_idle:
+                self._exit_playback_static_mode(restore=True)
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _invalidate_show_queue(
@@ -597,6 +603,8 @@ class ShowPlayerMixin:
         for plugin in self.plugins.show_plugins:
             if plugin.has_active_show_lights():
                 plugin.prepare_show()
+        if cfg.show_static_lights_apply_bridge and not self._playback_static_active:
+            self._enter_playback_static_mode(source="bridge")
 
         telem_map = getattr(self.controllers, "_telemetry", None) or {}
         bridge_lead_ms = self.scheduler.compute_bridge_lookahead_ms(

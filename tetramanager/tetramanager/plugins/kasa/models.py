@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from ...models import EffectOverride, TransitionConfig
@@ -26,6 +26,7 @@ class KasaDeviceConfig(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
     supports_dimming: bool = False
     supports_color: bool = False
     supports_ct: bool = False

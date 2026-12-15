@@ -947,6 +947,7 @@ class AmbientRendererMixin:
         if self._was_bridge_active:
             self._was_bridge_active = False
             self._idle_fade_start_mono = time.monotonic()
+            self._exit_playback_static_mode(restore=True, expected_source="bridge")
 
         active_previews = self._get_active_previews()
 

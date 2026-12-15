@@ -888,6 +888,21 @@ function syncControlsFromConfig() {
   );
   document.getElementById("hdmiVoSelect").value = appConfig.hdmi_video_output || "auto";
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
+  const stModeEl = document.getElementById("showStaticModeSelect");
+  if (stModeEl) stModeEl.value = appConfig.show_static_lights_mode || "turn_off";
+  const stDimPct = Math.max(1, Math.min(100, Math.round(Number(appConfig.show_static_lights_dim_pct ?? 15))));
+  setSliderIfIdle(
+    document.getElementById("showStaticDimSlider"),
+    stDimPct,
+    document.getElementById("showStaticDimVal"),
+    `${stDimPct}%`
+  );
+  const stExclPrivEl = document.getElementById("showStaticExcludePrivateToggle");
+  if (stExclPrivEl) stExclPrivEl.checked = !!appConfig.show_static_lights_exclude_private;
+  const stSeqEl = document.getElementById("showStaticApplySeqToggle");
+  if (stSeqEl) stSeqEl.checked = appConfig.show_static_lights_apply_sequencer !== false;
+  const stBridgeEl = document.getElementById("showStaticApplyBridgeToggle");
+  if (stBridgeEl) stBridgeEl.checked = appConfig.show_static_lights_apply_bridge !== false;
   const interpEl = document.getElementById("nodeFrameInterpToggle");
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
   const ditherEl = document.getElementById("enableDitheringToggle");
@@ -1309,6 +1324,31 @@ document.getElementById("hdmiVoSelect").addEventListener("change", (e) => {
 document.getElementById("hdmiBlackScreenToggle").addEventListener("change", (e) => {
   scheduleSettingsPatch({ hdmi_black_screen: e.target.checked });
 });
+document.getElementById("showStaticModeSelect")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ show_static_lights_mode: e.target.value }, false);
+});
+bindSlider("showStaticDimSlider", "showStaticDimVal", (v) => `${Math.round(+v)}%`, (v) => ({
+  show_static_lights_dim_pct: Math.max(1, Math.min(100, Math.round(+v))),
+}));
+document.getElementById("showStaticExcludePrivateToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ show_static_lights_exclude_private: e.target.checked }, false);
+});
+document.getElementById("showStaticApplySeqToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ show_static_lights_apply_sequencer: e.target.checked }, false);
+});
+document.getElementById("showStaticApplyBridgeToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ show_static_lights_apply_bridge: e.target.checked }, false);
+});
+window.resetPlaybackStaticOverrides = async function () {
+  try {
+    await api("/api/playback/static-lights/reset", { method: "POST" });
+    if (window.TetraPlugins?.loadAllStates) await window.TetraPlugins.loadAllStates();
+    pollStatus();
+    toast("Temporary static light changes reset to playback rule");
+  } catch (e) {
+    toast("Reset failed: " + e.message);
+  }
+};
 
 document.getElementById("nodeFrameInterpToggle")?.addEventListener("change", (e) => {
   scheduleSettingsPatch({ node_frame_interp: e.target.checked });
@@ -1558,6 +1598,34 @@ function applyStatusPayload(st) {
   const btnPause = document.getElementById("btnPause");
   const prevShowId = activeShowId;
   const prevShowPaused = activeShowPaused;
+  const sp = st.static_playback || null;
+  if (sp && sp.rev !== undefined) {
+    if (window._lastStaticPlaybackRev !== undefined && window._lastStaticPlaybackRev !== sp.rev) {
+      window.TetraPlugins?.loadAllStates?.();
+    }
+    window._lastStaticPlaybackRev = sp.rev;
+  }
+  const npStaticWrap = document.getElementById("npStaticWrap");
+  const npStaticText = document.getElementById("npStaticText");
+  const btnNpResetStatic = document.getElementById("btnNpResetStatic");
+  if (npStaticWrap && npStaticText) {
+    const showBar = !!(sp && sp.active && st.mode === "show");
+    npStaticWrap.classList.toggle("hidden", !showBar);
+    if (showBar) {
+      const modeLbl =
+        sp.mode === "dim"
+          ? `Dimmed to ${sp.dim_pct || 15}% (restores on stop)`
+          : sp.mode === "keep"
+          ? "Kept on (per-light overrides may apply)"
+          : "Turned off (restores on stop)";
+      const ovCnt = Number(sp.overrides_count || 0);
+      npStaticText.textContent =
+        ovCnt > 0
+          ? `Static lights: ${modeLbl} · ${ovCnt} temp override${ovCnt === 1 ? "" : "s"}`
+          : `Static lights: ${modeLbl}`;
+      if (btnNpResetStatic) btnNpResetStatic.classList.toggle("hidden", ovCnt <= 0);
+    }
+  }
 
   if (st.mode === "sequencer") {
     activeShowId = "";
@@ -3199,7 +3267,7 @@ function _lightTileSig(l) {
     ? `grp:${grpOv.name}:${describeEffect(grpOv.effect)}:${effectDotStyle(grpOv.effect)}`
     : "global";
   const trSig = hasCustomTransition(l.transition) ? fmtFadeShort(l.transition) : "";
-  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${effSig}|${trSig}`;
+  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${effSig}|${trSig}`;
 }
 
 function renderHomeStrips() {
@@ -3248,6 +3316,14 @@ function renderHomeStrips() {
     const privBadge = l.isPrivate
       ? `<span class="badge badge-private admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
       : "";
+    const pbBadge =
+      l.playbackStatus === "override"
+        ? `<span class="badge badge-warn" style="font-size:0.64rem; padding:1px 6px;" title="Temporarily changed during playback — automatically restores when playback stops">Temp</span>`
+        : l.playbackStatus === "turned_off"
+        ? `<span class="badge" style="font-size:0.64rem; padding:1px 6px; opacity:0.82;" title="Turned off for playback — toggle anytime to turn on temporarily; restores on stop">Show: Off</span>`
+        : l.playbackStatus === "dimmed"
+        ? `<span class="badge" style="font-size:0.64rem; padding:1px 6px; opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
+        : "";
     if (l.pluginId) {
       const briRow =
         l.supportsDimming !== false
@@ -3263,6 +3339,7 @@ function renderHomeStrips() {
               <div class="strip-tile-name">
                 <span class="status-dot ${l.online ? "on" : "off"}"></span>
                 <span class="txt">${esc(l.name)}</span>
+                ${pbBadge}
                 ${privBadge}
               </div>
               <div class="strip-tile-parent">${esc(l.parentHint)}</div>

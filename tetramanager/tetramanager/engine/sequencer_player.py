@@ -58,6 +58,10 @@ class SequencerPlayerMixin:
             pos_out = self._seq_pos_ms
             live_out = self._seq_live_output
         self._seq_wake.set()
+        if live_out:
+            for plugin in self.plugins.show_plugins:
+                plugin.prepare_show()
+            self._enter_playback_static_mode(source="sequencer")
         return {
             "ok": True,
             "project_id": proj.id,
@@ -178,11 +182,21 @@ class SequencerPlayerMixin:
                 self._command_seq += 1
         self._seq_wake.set()
         self.media.stop()
+        self._exit_playback_static_mode(restore=True)
 
     def sequencer_set_live_output(self: ShowEngine, enabled: bool) -> bool:
         with self._state_lock:
             self._seq_live_output = bool(enabled)
-            return self._seq_live_output
+            in_seq = self._mode == "sequencer"
+            val = self._seq_live_output
+        if in_seq:
+            if val:
+                for plugin in self.plugins.show_plugins:
+                    plugin.prepare_show()
+                self._enter_playback_static_mode(source="sequencer")
+            else:
+                self._exit_playback_static_mode(restore=True, expected_source="sequencer")
+        return val
 
     def sequencer_scrub(
         self: ShowEngine,
@@ -409,11 +423,15 @@ class SequencerPlayerMixin:
                     next_frame_mono = time.monotonic()
         finally:
             self.media.stop()
+            returned_idle = False
             with self._state_lock:
                 self._media_synced = False
                 self._seq_session_project_id = ""
                 self._seq_session_media_file = None
                 self._seq_sent_targets.clear()
+                returned_idle = (self._mode == "idle")
+            if returned_idle:
+                self._exit_playback_static_mode(restore=True, expected_source="sequencer")
 
     def _freeze_sequencer_frame(self: ShowEngine, raw_frame: bytes) -> None:
         """Freeze ESP32 TetraNodes and real-time show plugins onto `raw_frame` in <5 ms."""

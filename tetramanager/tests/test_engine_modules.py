@@ -878,5 +878,252 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
         assert max(b_eng_back) == 0
 
 
+def test_static_lights_playback_behavior_and_realtime_overrides() -> None:
+    """Verify static (non-show) light playback policies, live mid-show overrides, exact restore, and RBAC."""
+    import os
+    from fastapi.testclient import TestClient
+    from tetramanager.models import AppConfig, EffectOverride, LightGroup, ShowItem
+    from tetramanager.plugins.hue.models import HueChannelConfig
+    from tetramanager.plugins.kasa.models import KasaDeviceConfig
+    from tetramanager.sequencer_engine import write_fseq_v2_zlib
+    from tetramanager.server import create_app
+
+    # 1. Verify defaults (turn_off by default)
+    def_cfg = AppConfig()
+    assert def_cfg.show_static_lights_mode == "turn_off"
+    assert def_cfg.show_static_lights_dim_pct == 15
+    assert def_cfg.show_static_lights_exclude_private is False
+    assert def_cfg.show_static_lights_apply_sequencer is True
+    assert def_cfg.show_static_lights_apply_bridge is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminStatic!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # Create dummy FSEQ + Show
+        fseq_path = os.path.join(eng.fseq_dir, "demo_static.fseq")
+        write_fseq_v2_zlib(
+            fseq_path,
+            60,
+            40,
+            lambda: (bytes([120] * 60) for _ in range(20)),
+            frame_count=20,
+            step_ms=25,
+        )
+        eng.upsert_show(ShowItem(id="sh_pub", name="Public Show", fseq_file="demo_static.fseq", private=False))
+        eng.upsert_show(ShowItem(id="sh_priv", name="Private Show", fseq_file="demo_static.fseq", private=True))
+
+        eng.upsert_controller(
+            ControllerConfig(
+                id="c1",
+                name="Wall",
+                ip="192.168.0.50",
+                fseq_start_channel=1,
+                strips=[StripConfig(pin=16, count=10, strip_type="ws281x")],
+            )
+        )
+
+        # Enable Hue with 1 Entertainment show bulb + 3 extra static bulbs
+        eng.enable_plugin("hue")
+        hue_plug = eng.plugins.get("hue")
+        hue_plug.update_config(
+            {
+                "enabled": True,
+                "bridge_ip": "192.168.0.245",
+                "username": "u-test",
+                "client_key": "00112233445566778899aabbccddeeff",
+                "area_id": "area-1",
+                "area_name": "Living Room",
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="Lounge 1", power=True, brightness=255, in_entertainment=True, light_id="l-ent-0").model_dump(),
+                    HueChannelConfig(channel_id=100, name="Edison Bulb", power=True, brightness=180, in_entertainment=False, light_id="l-ext-100").model_dump(),
+                    HueChannelConfig(channel_id=101, name="Mud Room", power=False, brightness=255, in_entertainment=False, light_id="l-ext-101").model_dump(),
+                    HueChannelConfig(channel_id=102, name="Bedroom Lamp", power=True, brightness=200, in_entertainment=False, private=True, light_id="l-ext-102").model_dump(),
+                ],
+            }
+        )
+
+        # Enable Kasa with dimmer, non-dimmable plug, and private dimmer
+        eng.enable_plugin("kasa")
+        kasa_plug = eng.plugins.get("kasa")
+        kasa_plug.update_config(
+            {
+                "enabled": True,
+                "devices": [
+                    KasaDeviceConfig(id="k_dim", name="Kitchen Switch", ip="192.168.0.51", device_type="dimmer", power=True, brightness=210, supports_dimming=True).model_dump(),
+                    KasaDeviceConfig(id="k_plug", name="Lamp Sign", ip="192.168.0.52", device_type="plug", power=True, brightness=255, supports_dimming=False).model_dump(),
+                    KasaDeviceConfig(id="k_priv", name="Lava Lamp", ip="192.168.0.53", device_type="dimmer", power=True, brightness=150, supports_dimming=True, private=True).model_dump(),
+                ],
+            }
+        )
+        eng.upsert_group(LightGroup(id="g_kasa", name="Kasa Room", members=["kasa:k_dim", "kasa:k_plug"]))
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminStatic!1"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # Pre-show sanity: static lights start at their configured ON/OFF states
+        assert hue_plug.streamer._extra_targets[100]["on"] is True
+        assert hue_plug.streamer._extra_targets[101]["on"] is False
+        assert hue_plug.streamer._extra_targets[102]["on"] is True
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+        assert kasa_plug.manager._targets["k_plug"]["on"] is True
+        assert kasa_plug.manager._targets["k_priv"]["on"] is True
+
+        # 2. Start show -> default turn_off immediately turns OFF all static lights without mutating saved config
+        assert admin.post("/api/playback/start", json={"show_id": "sh_pub"}).status_code == 200
+        assert eng._playback_static_active is True
+        assert hue_plug.streamer._extra_targets[100]["on"] is False
+        assert hue_plug.streamer._extra_targets[101]["on"] is False
+        assert hue_plug.streamer._extra_targets[102]["on"] is False
+        assert kasa_plug.manager._targets["k_dim"]["on"] is False
+        assert kasa_plug.manager._targets["k_plug"]["on"] is False
+        assert kasa_plug.manager._targets["k_priv"]["on"] is False
+
+        # Status & plugin status endpoints expose live OFF state + playback_status badges
+        hue_st = admin.get("/api/hue/status").json()["config"]["channels"]
+        ch_by_id = {c["channel_id"]: c for c in hue_st}
+        assert ch_by_id[0]["power"] is True and ch_by_id[0]["playback_status"] == ""
+        assert ch_by_id[100]["power"] is False and ch_by_id[100]["playback_status"] == "turned_off"
+        assert ch_by_id[102]["power"] is False and ch_by_id[102]["playback_status"] == "turned_off"
+        kasa_st = admin.get("/api/kasa/status").json()["config"]["devices"]
+        kd_by_id = {d["id"]: d for d in kasa_st}
+        assert kd_by_id["k_dim"]["power"] is False and kd_by_id["k_dim"]["playback_status"] == "turned_off"
+
+        # Persisted config STILL retains exact pre-show states!
+        assert next(c for c in hue_plug.config.channels if c.channel_id == 100).power is True
+        assert next(c for c in hue_plug.config.channels if c.channel_id == 101).power is False
+        assert next(d for d in kasa_plug.config.devices if d.id == "k_dim").power is True
+
+        # 3. Realtime temporary changes during playback (individual Hue, Kasa brightness, group toggle)
+        r_h101 = admin.patch("/api/hue/channels/101", json={"power": True})
+        assert r_h101.status_code == 200
+        assert hue_plug.streamer._extra_targets[101]["on"] is True
+        c101_live = next(c for c in r_h101.json()["channels"] if c["channel_id"] == 101)
+        assert c101_live["power"] is True and c101_live["playback_status"] == "override"
+
+        r_kd = admin.patch("/api/kasa/devices/k_dim", json={"power": True, "brightness": 90})
+        assert r_kd.status_code == 200
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+        assert 20 <= kasa_plug.manager._targets["k_dim"]["brightness"] <= 40
+
+        r_h100 = admin.patch(
+            "/api/hue/channels/100",
+            json={"power": True, "effect": EffectOverride(mode="solid", solid_color=[255, 0, 0]).model_dump()},
+        )
+        assert r_h100.status_code == 200
+        assert hue_plug.streamer._extra_targets[100]["on"] is True
+
+        # Group toggle ON during playback temporarily turns on group's static members
+        assert admin.patch("/api/groups/g_kasa/state", json={"power": True}).status_code == 200
+        assert kasa_plug.manager._targets["k_plug"]["on"] is True
+
+        st_live = admin.get("/api/status").json()
+        assert st_live["static_playback"]["active"] is True
+        assert st_live["static_playback"]["overrides_count"] >= 4
+
+        # Reset Temp Overrides endpoint returns static lights back to turn_off immediately
+        assert admin.post("/api/playback/static-lights/reset").status_code == 200
+        assert hue_plug.streamer._extra_targets[101]["on"] is False
+        assert kasa_plug.manager._targets["k_dim"]["on"] is False
+        assert admin.get("/api/status").json()["static_playback"]["overrides_count"] == 0
+
+        # Re-apply temporary overrides, then stop show -> MUST restore exact pre-show state!
+        assert admin.patch("/api/hue/channels/101", json={"power": True}).status_code == 200
+        assert admin.patch("/api/kasa/devices/k_dim", json={"power": True, "brightness": 77}).status_code == 200
+        assert admin.post("/api/playback/stop").status_code == 200
+
+        assert eng._playback_static_active is False
+        assert hue_plug.streamer._extra_targets[100]["on"] is True
+        assert hue_plug.streamer._extra_targets[101]["on"] is False  # Restored back to pre-show OFF!
+        assert hue_plug.streamer._extra_targets[102]["on"] is True
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+        assert kasa_plug.manager._targets["k_plug"]["on"] is True
+        assert kasa_plug.manager._targets["k_priv"]["on"] is True
+        assert next(d for d in kasa_plug.config.devices if d.id == "k_dim").brightness == 210
+        assert next(c for c in hue_plug.config.channels if c.channel_id == 100).effect is None
+
+        # 4. Dim mode + exclude_private + per-light show_behavior (live mid-show updates!)
+        assert admin.post("/api/playback/start", json={"show_id": "sh_pub"}).status_code == 200
+        assert admin.patch(
+            "/api/settings",
+            json={
+                "show_static_lights_mode": "dim",
+                "show_static_lights_dim_pct": 20,
+                "show_static_lights_exclude_private": True,
+            },
+        ).status_code == 200
+
+        hue_dim = {c["channel_id"]: c for c in admin.get("/api/hue/status").json()["config"]["channels"]}
+        assert hue_dim[100]["power"] is True and hue_dim[100]["brightness"] == 51 and hue_dim[100]["playback_status"] == "dimmed"
+        assert hue_dim[101]["power"] is False  # Never turns ON a light that was OFF before the show!
+        assert hue_dim[102]["power"] is True and hue_dim[102]["brightness"] == 200 and hue_dim[102]["playback_status"] == ""  # Excluded private!
+
+        kasa_dim = {d["id"]: d for d in admin.get("/api/kasa/status").json()["config"]["devices"]}
+        assert kasa_dim["k_dim"]["power"] is True and kasa_dim["k_dim"]["brightness"] == 51 and kasa_dim["k_dim"]["playback_status"] == "dimmed"
+        assert kasa_dim["k_plug"]["power"] is False and kasa_dim["k_plug"]["playback_status"] == "turned_off"  # Non-dimmable plug turns off
+        assert kasa_dim["k_priv"]["power"] is True and kasa_dim["k_priv"]["brightness"] == 150 and kasa_dim["k_priv"]["playback_status"] == ""
+
+        # Per-light show_behavior overrides global mode & exclude_private live!
+        assert admin.patch("/api/kasa/devices/k_plug", json={"show_behavior": "keep"}).status_code == 200
+        assert kasa_plug.manager._targets["k_plug"]["on"] is True
+        assert admin.patch("/api/hue/channels/102", json={"show_behavior": "turn_off"}).status_code == 200
+        assert hue_plug.streamer._extra_targets[102]["on"] is False
+
+        # 5. Guest RBAC: blocked from global settings & show_behavior, allowed temporary toggle on public static light
+        assert guest.patch("/api/settings", json={"show_static_lights_mode": "keep"}).status_code == 403
+        assert guest.patch("/api/hue/channels/100", json={"show_behavior": "keep"}).status_code == 403
+        assert guest.patch("/api/kasa/devices/k_dim", json={"show_behavior": "keep"}).status_code == 403
+        assert guest.patch("/api/hue/channels/102", json={"power": True}).status_code == 403
+        assert guest.patch("/api/hue/channels/101", json={"power": True}).status_code == 200
+        assert hue_plug.streamer._extra_targets[101]["on"] is True
+
+        # Private show hides static_playback.active from Guest status
+        assert admin.post("/api/playback/start", json={"show_id": "sh_priv"}).status_code == 200
+        gst = guest.get("/api/status").json()
+        assert gst["static_playback"]["active"] is False
+
+        # 6. Master Power OFF during a show stops cleanly without flashing static lights back ON,
+        #    and saves true pre-show states in master_power_memory
+        eng.set_master_power(False)
+        assert eng._playback_static_active is False
+        assert hue_plug.streamer._extra_targets[100]["on"] is False
+        assert eng.config.master_power_memory.get("hue:100") is True
+        assert eng.config.master_power_memory.get("hue:101") is False
+
+        # Restore power for Sequencer & Bridge checks
+        eng.set_master_power(True, restore_last=True)
+        assert admin.patch("/api/settings", json={"show_static_lights_mode": "turn_off", "show_static_lights_exclude_private": False}).status_code == 200
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+
+        # 7. Live Sequencer playback: only affects static lights when live_output=True
+        from tetramanager.models import SequenceProject
+        proj = SequenceProject(id="p_static", name="Static Seq", fps=40, duration_ms=5000.0)
+        eng.sequencer.set_active_project(proj)
+        eng.sequencer_play(live_output=False)
+        assert eng._playback_static_active is False
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+        eng.sequencer_set_live_output(True)
+        assert eng._playback_static_active is True
+        assert kasa_plug.manager._targets["k_dim"]["on"] is False
+        eng.sequencer_stop()
+        assert eng._playback_static_active is False
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+
+        # 8. Live xLights DDP Bridge activates & restores static lights cleanly
+        eng._on_bridge_frame(bytes(60), "192.168.0.10")
+        assert eng._playback_static_active is True
+        assert kasa_plug.manager._targets["k_dim"]["on"] is False
+        eng._was_bridge_active = True
+        eng.ddp_bridge.clear_active()
+        eng._exit_playback_static_mode(restore=True, expected_source="bridge")
+        assert eng._playback_static_active is False
+        assert kasa_plug.manager._targets["k_dim"]["on"] is True
+
+
+
 
 

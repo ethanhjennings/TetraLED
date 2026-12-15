@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -38,6 +38,7 @@ class KasaDevicePatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     live: bool = False
 
 
@@ -51,7 +52,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
         cfg_safe = k.model_dump()
         if is_guest:
             cfg_safe["devices"] = [
-                {**d.model_dump(), "ip": ""}
+                plugin._device_dict_with_playback_overlay(d, strip_ip=True)
                 for d in k.devices
                 if not d.private
             ]
@@ -61,6 +62,11 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             st["devices"] = {
                 did: v for did, v in (st.get("devices") or {}).items() if did not in priv_ids
             }
+        else:
+            cfg_safe["devices"] = [
+                plugin._device_dict_with_playback_overlay(d, strip_ip=False)
+                for d in k.devices
+            ]
         return {"config": cfg_safe, "status": st, "credentials": creds}
 
     @router.get("/api/kasa/status")
@@ -137,10 +143,16 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
     async def api_patch_kasa_device(device_id: str, req: KasaDevicePatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+            if (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.show_behavior is not None
+            ):
                 raise HTTPException(
                     status_code=403,
-                    detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing",
+                    detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show settings",
                 )
             k_cur = plugin.get_config_snapshot()
             d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
@@ -157,6 +169,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                show_behavior=req.show_behavior,
                 defer_save=req.live,
             )
             saved = (
@@ -166,7 +179,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
             d_list = [
-                ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
+                plugin._device_dict_with_playback_overlay(d, strip_ip=is_guest)
                 for d in saved.devices
                 if (not is_guest) or (not d.private)
             ]

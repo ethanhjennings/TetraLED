@@ -195,6 +195,10 @@ class LightProviderPlugin(ABC):
         """Immediately push static state after interactive API mutations (toggle/scene/group)."""
         pass
 
+    def on_playback_static_state_changed(self, active: bool) -> None:
+        """Hook invoked when playback static-light management enters, exits, or updates rules."""
+        pass
+
     def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
         """Optional LED fade-onset holdoff (ms) to align fast ESP32 strips with slower external lights."""
         return 0

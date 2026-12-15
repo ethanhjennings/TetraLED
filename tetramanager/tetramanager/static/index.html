@@ -71,6 +71,10 @@
           <span id="timeDur">0:00</span>
         </div>
       </div>
+      <div id="npStaticWrap" class="hidden" style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-top:8px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08); font-size:0.8rem;">
+        <span id="npStaticText" class="muted">Other lights: Turned off (restores on stop)</span>
+        <button id="btnNpResetStatic" type="button" class="btn btn-sm btn-subtle hidden" onclick="resetPlaybackStaticOverrides()">Reset Temp Changes</button>
+      </div>
       <div class="np-av-wrap admin-only">
         <div class="np-av-head">
           <span>Show Lights &harr; Media Delay <strong id="npAvVal">0 ms</strong></span>
@@ -436,6 +440,40 @@
                     <input id="hdmiBlackScreenToggle" type="checkbox" checked />
                     <span>Keep HDMI screen pure black when no video is playing</span>
                   </label>
+                </div>
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+                  <div style="margin-bottom:8px;">
+                    <strong style="font-size:0.9rem;">Static Lights During Playback</strong>
+                  </div>
+                  <div class="form-grid">
+                    <label>
+                      <span>Behavior for Non-Show Lights</span>
+                      <select id="showStaticModeSelect">
+                        <option value="turn_off">Turn Off &amp; Restore (Default)</option>
+                        <option value="dim">Dim &amp; Restore</option>
+                        <option value="keep">Keep Current State</option>
+                      </select>
+                    </label>
+                    <label id="showStaticDimWrap" title="Brightness target for dimmable static lights when Dim &amp; Restore is active (non-dimmable plugs/switches turn off).">
+                      <span>Dim Target Level (<strong id="showStaticDimVal">15%</strong>)</span>
+                      <input id="showStaticDimSlider" type="range" min="1" max="100" step="1" value="15" />
+                    </label>
+                    <label class="checkbox-row" style="margin-top:2px;">
+                      <input id="showStaticExcludePrivateToggle" type="checkbox" />
+                      <span>Leave Private static lights unchanged during playback</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input id="showStaticApplySeqToggle" type="checkbox" checked />
+                      <span>Apply during live Sequencer playback</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input id="showStaticApplyBridgeToggle" type="checkbox" checked />
+                      <span>Apply during live xLights DDP Bridge</span>
+                    </label>
+                  </div>
+                  <div class="muted" style="font-size:0.76rem; margin-top:6px;">
+                    Controls static non-show lights (extra Hue bulbs &amp; Kasa devices). You can still toggle or dim them live during playback &mdash; temporary changes automatically revert to pre-show state when playback stops. Override individual lights in <strong>Node Settings</strong>.
+                  </div>
                 </div>
               </div>
             </div>

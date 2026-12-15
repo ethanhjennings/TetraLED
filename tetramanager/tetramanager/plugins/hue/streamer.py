@@ -629,7 +629,9 @@ def merge_hue_channels_with_bridge(
                     brightness=prev.brightness if prev is not None else 255,
                     fseq_start_channel=prev.fseq_start_channel if (prev is not None and prev.in_entertainment) else 0,
                     effect=prev.effect.model_copy(deep=True) if (prev is not None and prev.effect is not None) else None,
+                    transition=prev.transition.model_copy(deep=True) if (prev is not None and prev.transition is not None) else None,
                     private=bool(prev.private) if prev is not None else False,
+                    show_behavior=prev.show_behavior if prev is not None else "global",
                     in_entertainment=True,
                     light_id=lid,
                     room_name=str(ch.get("room_name") or (prev.room_name if prev is not None else "")),
@@ -679,7 +681,9 @@ def merge_hue_channels_with_bridge(
                     brightness=prev.brightness if prev is not None else max(1, min(255, int(li.get("brightness", 255)))),
                     fseq_start_channel=0,
                     effect=prev.effect.model_copy(deep=True) if (prev is not None and prev.effect is not None) else None,
+                    transition=prev.transition.model_copy(deep=True) if (prev is not None and prev.transition is not None) else None,
                     private=bool(prev.private) if prev is not None else False,
+                    show_behavior=prev.show_behavior if prev is not None else "global",
                     in_entertainment=False,
                     light_id=str(li["light_id"]),
                     room_name=str(li.get("room_name") or ""),
@@ -2877,9 +2881,16 @@ class HueEntertainmentStreamer:
                 self._extra_wake.wait(timeout=0.4)
                 continue
 
+            extra_ids_set = {c.channel_id for c in extra_chs}
             with self._lock:
                 targets = dict(self._extra_targets)
                 anim_chs = set(self._extra_animated_channels)
+                force_extra_all = self._force_resync_all
+                force_extra_chs = {cid for cid in self._force_resync_chs if cid in extra_ids_set}
+                if force_extra_chs:
+                    self._force_resync_chs.difference_update(force_extra_chs)
+                if force_extra_all and not (cfg.area_id and cfg.entertainment_channels()):
+                    self._force_resync_all = False
 
             if not targets:
                 self._extra_wake.wait(timeout=0.5)
@@ -2887,6 +2898,9 @@ class HueEntertainmentStreamer:
 
             now_mono = time.monotonic()
             if now_mono < retry_after:
+                if force_extra_chs:
+                    with self._lock:
+                        self._force_resync_chs.update(force_extra_chs)
                 self._extra_wake.wait(timeout=0.25)
                 continue
 
@@ -2902,6 +2916,13 @@ class HueEntertainmentStreamer:
                     for ch in extra_chs:
                         if ch.light_id:
                             self._last_lit_by_lid.pop(ch.light_id, None)
+
+            if force_extra_all:
+                for cid in extra_ids_set:
+                    self._last_applied_extra.pop(cid, None)
+            elif force_extra_chs:
+                for cid in force_extra_chs:
+                    self._last_applied_extra.pop(cid, None)
 
             changed_ids = {k for k, v in targets.items() if self._last_applied_extra.get(k) != v}
             if not changed_ids and self.extra_connected:

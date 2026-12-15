@@ -136,11 +136,36 @@ class KasaPlugin(LightProviderPlugin):
         with self.engine._cfg_lock:
             return self.config.model_copy(deep=True)
 
+    def _device_dict_with_playback_overlay(self, dev: KasaDeviceConfig, strip_ip: bool = False) -> Dict[str, Any]:
+        d = dev.model_dump()
+        if strip_ip:
+            d["ip"] = ""
+        eff_power, eff_bri, eff_eff, pstat = self.engine.resolve_static_light_playback_state(
+            f"kasa:{dev.id}",
+            bool(dev.power),
+            int(dev.brightness),
+            dev.effect,
+            private=bool(dev.private),
+            supports_dimming=bool(dev.supports_dimming),
+            show_behavior=str(dev.show_behavior),
+        )
+        d["power"] = eff_power
+        d["brightness"] = eff_bri
+        d["effect"] = eff_eff.model_dump() if eff_eff is not None else None
+        d["playback_status"] = pstat
+        return d
+
+    def redact_config_for_admin(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        k = self.get_config_snapshot()
+        out = k.model_dump()
+        out["devices"] = [self._device_dict_with_playback_overlay(d, strip_ip=False) for d in k.devices]
+        return out
+
     def redact_config_for_guest(self, raw: Dict[str, Any]) -> Dict[str, Any]:
         k = self.get_config_snapshot()
         out = k.model_dump()
         out["devices"] = [
-            {**d.model_dump(), "ip": ""}
+            self._device_dict_with_playback_overlay(d, strip_ip=True)
             for d in k.devices
             if not d.private
         ]
@@ -163,6 +188,12 @@ class KasaPlugin(LightProviderPlugin):
                     dev.effect = prev.effect.model_copy(deep=True)
                 if dev.transition is None and prev is not None and prev.transition is not None:
                     dev.transition = prev.transition.model_copy(deep=True)
+                if dev.show_behavior == "global" and prev is not None and prev.show_behavior != "global":
+                    dev.show_behavior = prev.show_behavior
+                if self.engine._playback_static_active and prev is not None:
+                    dev.power = prev.power
+                    dev.brightness = prev.brightness
+                    dev.effect = prev.effect.model_copy(deep=True) if prev.effect is not None else None
             self.config = new_kasa
             self._refresh_hot_cache()
             self.on_config_persisted()
@@ -184,29 +215,66 @@ class KasaPlugin(LightProviderPlugin):
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        show_behavior: Optional[str] = None,
         defer_save: bool = False,
     ) -> KasaConfig:
+        needs_persist = False
+        rev = 0
+        payload = None
         with self.engine._cfg_lock:
             dev = next((d for d in self.config.devices if d.id == device_id), None)
             if dev is None:
                 raise KeyError(f"Kasa device '{device_id}' not found")
-            if power is not None:
-                dev.power = bool(power)
-            if brightness is not None:
-                dev.brightness = max(0, min(255, int(brightness)))
+
             if name is not None:
                 dev.name = str(name).strip() or dev.name
-            if clear_effect or effect is not None:
-                dev.effect = self.engine._normalize_effect(effect, clear_effect)
+                needs_persist = True
             if clear_transition or transition is not None:
                 dev.transition = self.engine._normalize_transition(transition, clear_transition)
+                needs_persist = True
             if private is not None:
                 dev.private = bool(private)
-            self.on_config_persisted()
-            rev, payload = self.engine._next_config_payload_unlocked(self.engine.config, defer_save=defer_save)
+                needs_persist = True
+            if show_behavior is not None and show_behavior in ("global", "turn_off", "dim", "keep"):
+                dev.show_behavior = show_behavior  # type: ignore[assignment]
+                needs_persist = True
+                if self.engine._playback_static_active:
+                    with self.engine._state_lock:
+                        self.engine._playback_static_overrides.pop(f"kasa:{device_id}", None)
+                        self.engine._playback_static_rev += 1
+
+            managed_static = self.engine.is_static_light_managed_by_playback(
+                private=bool(dev.private),
+                show_behavior=str(dev.show_behavior),
+            )
+            has_live_edit = (power is not None) or (brightness is not None) or clear_effect or (effect is not None)
+            if managed_static and has_live_edit:
+                norm_eff = self.engine._normalize_effect(effect, clear_effect) if (clear_effect or effect is not None) else None
+                self.engine.set_playback_static_override(
+                    f"kasa:{device_id}",
+                    power=power,
+                    brightness=brightness if dev.supports_dimming else None,
+                    effect=norm_eff,
+                    clear_effect=clear_effect or (effect is not None and norm_eff is None),
+                )
+            else:
+                if power is not None:
+                    dev.power = bool(power)
+                    needs_persist = True
+                if brightness is not None:
+                    dev.brightness = max(0, min(255, int(brightness)))
+                    needs_persist = True
+                if clear_effect or effect is not None:
+                    dev.effect = self.engine._normalize_effect(effect, clear_effect)
+                    needs_persist = True
+
+            if needs_persist:
+                self.on_config_persisted()
+                rev, payload = self.engine._next_config_payload_unlocked(self.engine.config, defer_save=defer_save)
             saved = self.config.model_copy(deep=True)
         self.sync_static_snapshot()
-        self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
+        if needs_persist:
+            self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
     def delete_device(self, device_id: str) -> bool:
@@ -263,6 +331,21 @@ class KasaPlugin(LightProviderPlugin):
         kd = next((d for d in self.config.devices if d.id == did), None)
         if kd is None:
             return False
+        if self.engine.is_static_light_managed_by_playback(
+            private=bool(kd.private), show_behavior=str(kd.show_behavior)
+        ):
+            if power is not None or (brightness is not None and kd.supports_dimming) or clear_effect:
+                self.engine.set_playback_static_override(
+                    member_id,
+                    power=power,
+                    brightness=brightness if kd.supports_dimming else None,
+                    clear_effect=clear_effect,
+                )
+            if clear_transition:
+                kd.transition = None
+                if persist:
+                    self.on_config_persisted()
+            return True
         if power is not None:
             kd.power = bool(power)
         if brightness is not None and kd.supports_dimming:
@@ -297,6 +380,11 @@ class KasaPlugin(LightProviderPlugin):
             if kd.unsupported_reason:
                 continue
             if guest_mode and kd.private:
+                continue
+            if target_on and self.engine.is_static_light_managed_by_playback(
+                private=bool(kd.private), show_behavior=str(kd.show_behavior)
+            ):
+                self.engine.set_playback_static_override(f"kasa:{kd.id}", power=True)
                 continue
             kd.power = target_on
         self.on_config_persisted()
@@ -410,20 +498,34 @@ class KasaPlugin(LightProviderPlugin):
             transitions[dev.id] = eng._resolve_transition(
                 dev.transition, tid, group_tr_map, global_on_ms, global_off_ms
             )
-            eff = eng._resolve_effect(dev.effect, tid, group_map, global_eff)
-            if (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not dev.power or native_gb <= 0:
-                targets[dev.id] = self._compute_static_target(dev, eff, native_gb)
+            eff_power, eff_bri, eff_override, _ = eng.resolve_static_light_playback_state(
+                tid,
+                bool(dev.power),
+                int(dev.brightness),
+                dev.effect,
+                private=bool(dev.private),
+                supports_dimming=bool(dev.supports_dimming),
+                show_behavior=str(dev.show_behavior),
+            )
+            eff_dev = (
+                dev.model_copy(update={"power": eff_power, "brightness": eff_bri})
+                if (eff_power != dev.power or eff_bri != dev.brightness)
+                else dev
+            )
+            eff = eng._resolve_effect(eff_override, tid, group_map, global_eff)
+            if (not eff_dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not eff_dev.power or native_gb <= 0:
+                targets[dev.id] = self._compute_static_target(eff_dev, eff, native_gb)
             else:
-                eff_bri = (native_gb / 255.0) * (dev.brightness / 255.0)
-                if eff_bri <= 0.005:
+                eff_bri_f = (native_gb / 255.0) * (eff_dev.brightness / 255.0)
+                if eff_bri_f <= 0.005:
                     targets[dev.id] = {"on": False}
                 else:
                     t_item: Dict[str, Any] = {
                         "on": True,
-                        "brightness": max(1, min(100, int(round(eff_bri * 100.0)))),
+                        "brightness": max(1, min(100, int(round(eff_bri_f * 100.0)))),
                     }
-                    if dev.supports_ct:
-                        t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+                    if eff_dev.supports_ct:
+                        t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, eff_dev.min_kelvin, eff_dev.max_kelvin)
                     targets[dev.id] = t_item
         self.manager.submit_targets(targets, transitions=transitions)
 
@@ -601,8 +703,14 @@ class KasaPlugin(LightProviderPlugin):
         did = str(payload.get("device_id", ""))
         req = KasaDevicePatch(**{k: v for k, v in payload.items() if k != "device_id"})
         if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
+            if (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.show_behavior is not None
+            ):
+                raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show settings")
             k_cur = self.get_config_snapshot()
             d_cur = next((d for d in k_cur.devices if d.id == did), None)
             if d_cur is not None and d_cur.private:
@@ -617,12 +725,13 @@ class KasaPlugin(LightProviderPlugin):
             transition=req.transition,
             clear_transition=req.clear_transition,
             private=req.private,
+            show_behavior=req.show_behavior,
             defer_save=req.live,
         )
         saved = self.update_device(**kw) if req.live else await asyncio.to_thread(self.update_device, **kw)
         await ws_hub.broadcast_event("state_changed", {"scope": "kasa"}, exclude=sender if req.live else None)
         d_list = [
-            ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
+            self._device_dict_with_playback_overlay(d, strip_ip=is_guest)
             for d in saved.devices
             if (not is_guest) or (not d.private)
         ]

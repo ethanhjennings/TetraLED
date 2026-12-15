@@ -207,6 +207,12 @@ class ShowEngine(
         self._seq_sent_targets: Deque[int] = deque(maxlen=24)
         self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
 
+        # Runtime static (non-show) light management during active playback (never mutates saved pre-show config!)
+        self._playback_static_active: bool = False
+        self._playback_static_source: str = ""  # "" | "show" | "sequencer" | "bridge"
+        self._playback_static_overrides: Dict[str, Dict[str, Any]] = {}
+        self._playback_static_rev: int = 0
+
     @property
     def _cfg_rev(self) -> int:
         return self._config_store.rev
@@ -248,6 +254,7 @@ class ShowEngine(
                 self._paused = False
                 self._command_seq += 1
         if fn is not None:
+            self._exit_playback_static_mode(restore=True)
             self._seq_wake.set()
             self.media.stop()
 
@@ -403,6 +410,240 @@ class ShowEngine(
         for plugin in self.plugins.active_plugins:
             plugin.sync_static_snapshot()
 
+    # ------------------------------------------------------------------
+    # Static (Non-Show) Lights Playback Management & Realtime Overrides
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _resolve_static_light_rule(
+        cfg: AppConfig,
+        *,
+        private: bool = False,
+        show_behavior: str = "global",
+    ) -> str:
+        beh = str(show_behavior or "global")
+        if beh in ("turn_off", "dim", "keep"):
+            return beh
+        if cfg.show_static_lights_exclude_private and private:
+            return "keep"
+        mode = str(cfg.show_static_lights_mode or "turn_off")
+        return mode if mode in ("turn_off", "dim", "keep") else "turn_off"
+
+    def is_static_light_managed_by_playback(
+        self,
+        *,
+        private: bool = False,
+        show_behavior: str = "global",
+    ) -> bool:
+        """Return True when active playback is currently managing this static light (turn_off/dim)."""
+        if not self._playback_static_active:
+            return False
+        rule = self._resolve_static_light_rule(
+            self.config,
+            private=private,
+            show_behavior=show_behavior,
+        )
+        return rule in ("turn_off", "dim")
+
+    def resolve_static_light_playback_state(
+        self,
+        member_id: str,
+        base_power: bool,
+        base_brightness: int,
+        base_effect: Optional[EffectOverride],
+        *,
+        private: bool = False,
+        supports_dimming: bool = True,
+        show_behavior: str = "global",
+    ) -> Tuple[bool, int, Optional[EffectOverride], str]:
+        """Resolve effective `(power, brightness, effect, status_tag)` for one static light.
+
+        `status_tag`:
+          - `""`: idle or rule is `"keep"` (not managed by playback)
+          - `"turned_off"`: turned off automatically for playback
+          - `"dimmed"`: dimmed automatically for playback
+          - `"override"`: temporarily adjusted by user in real time during playback
+        """
+        with self._state_lock:
+            active = self._playback_static_active
+            ov = (
+                dict(self._playback_static_overrides[member_id])
+                if (active and member_id in self._playback_static_overrides)
+                else None
+            )
+        if not active:
+            return (base_power, base_brightness, base_effect, "")
+        cfg = self.config
+        rule = self._resolve_static_light_rule(cfg, private=private, show_behavior=show_behavior)
+        if rule == "keep":
+            return (base_power, base_brightness, base_effect, "")
+
+        if rule == "turn_off":
+            rule_power = False
+            rule_bri = base_brightness
+        else:  # "dim"
+            if not base_power or not supports_dimming:
+                rule_power = False
+                rule_bri = base_brightness
+            else:
+                dim_bri = max(1, min(255, int(round(cfg.show_static_lights_dim_pct * 255.0 / 100.0))))
+                rule_power = True
+                rule_bri = min(base_brightness, dim_bri)
+
+        if ov is not None:
+            eff_power = bool(ov["power"]) if "power" in ov else rule_power
+            if "brightness" in ov:
+                eff_bri = max(0, min(255, int(ov["brightness"])))
+            elif "power" in ov and ov["power"]:
+                eff_bri = base_brightness
+            else:
+                eff_bri = rule_bri
+            if ov.get("clear_effect"):
+                eff_effect = None
+            elif "effect" in ov:
+                eff_effect = ov["effect"]
+            else:
+                eff_effect = base_effect
+            return (eff_power, eff_bri, eff_effect, "override")
+
+        tag = "dimmed" if (rule == "dim" and rule_power) else "turned_off"
+        return (rule_power, rule_bri, base_effect, tag)
+
+    def set_playback_static_override(
+        self,
+        member_id: str,
+        *,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
+    ) -> bool:
+        """Record a temporary realtime static-light change during playback (reverted when playback stops)."""
+        with self._state_lock:
+            if not self._playback_static_active:
+                return False
+            cur = dict(self._playback_static_overrides.get(member_id) or {})
+            if power is not None:
+                cur["power"] = bool(power)
+            if brightness is not None:
+                cur["brightness"] = max(0, min(255, int(brightness)))
+            if clear_effect:
+                cur["clear_effect"] = True
+                cur.pop("effect", None)
+            elif effect is not None:
+                cur["effect"] = effect.model_copy(deep=True)
+                cur.pop("clear_effect", None)
+            self._playback_static_overrides[member_id] = cur
+            self._playback_static_rev += 1
+        return True
+
+    def clear_playback_static_overrides(
+        self,
+        member_ids: Optional[set[str]] = None,
+        guest_mode: bool = False,
+    ) -> int:
+        """Clear temporary realtime static-light overrides back to the active playback rule."""
+        priv_ids = self.get_private_member_ids(self.config) if guest_mode else set()
+        removed = 0
+        with self._state_lock:
+            if not self._playback_static_overrides:
+                return 0
+            for mid in list(self._playback_static_overrides.keys()):
+                if member_ids is not None and mid not in member_ids:
+                    continue
+                if guest_mode and mid in priv_ids:
+                    continue
+                self._playback_static_overrides.pop(mid, None)
+                removed += 1
+            if removed:
+                self._playback_static_rev += 1
+        if removed:
+            for plugin in self.plugins.active_plugins:
+                plugin.on_playback_static_state_changed(active=self._playback_static_active)
+            self.sync_plugin_static_snapshots()
+        return removed
+
+    def _enter_playback_static_mode(self, source: str = "show") -> None:
+        """Apply playback static-light policy without mutating saved pre-show light states."""
+        cfg = self.config
+        if source == "sequencer" and not cfg.show_static_lights_apply_sequencer:
+            return
+        if source == "bridge" and not cfg.show_static_lights_apply_bridge:
+            return
+        changed = False
+        with self._state_lock:
+            if not self._playback_static_active:
+                self._playback_static_active = True
+                self._playback_static_overrides.clear()
+                changed = True
+            self._playback_static_source = source
+            if changed:
+                self._playback_static_rev += 1
+        if changed:
+            for plugin in self.plugins.active_plugins:
+                plugin.on_playback_static_state_changed(active=True)
+            self.sync_plugin_static_snapshots()
+
+    def _exit_playback_static_mode(
+        self,
+        restore: bool = True,
+        expected_source: Optional[str] = None,
+    ) -> None:
+        """Exit playback static-light policy and restore every static light to its pre-show state."""
+        was_active = False
+        with self._state_lock:
+            if expected_source is not None and self._playback_static_source != expected_source:
+                return
+            was_active = self._playback_static_active or bool(self._playback_static_overrides)
+            self._playback_static_active = False
+            self._playback_static_source = ""
+            self._playback_static_overrides.clear()
+            if was_active:
+                self._playback_static_rev += 1
+        if was_active:
+            for plugin in self.plugins.active_plugins:
+                plugin.on_playback_static_state_changed(active=False)
+            if restore:
+                self.sync_plugin_static_snapshots()
+                self._idle_wake.set()
+
+    def _sync_playback_static_policy_live(self) -> None:
+        """Re-evaluate static-light playback state live when settings change mid-playback."""
+        cfg = self.config
+        with self._state_lock:
+            mode = self._mode
+            seq_live = self._seq_live_output
+            was_active = self._playback_static_active
+        bridge_active = (mode == "idle") and self.ddp_bridge.is_active()
+        want_source = ""
+        if mode == "show":
+            want_source = "show"
+        elif mode == "sequencer" and seq_live and cfg.show_static_lights_apply_sequencer:
+            want_source = "sequencer"
+        elif bridge_active and cfg.show_static_lights_apply_bridge:
+            want_source = "bridge"
+
+        if want_source:
+            if not was_active:
+                self._enter_playback_static_mode(source=want_source)
+            else:
+                with self._state_lock:
+                    self._playback_static_source = want_source
+                    self._playback_static_rev += 1
+                for plugin in self.plugins.active_plugins:
+                    plugin.on_playback_static_state_changed(active=True)
+                self.sync_plugin_static_snapshots()
+        elif was_active:
+            self._exit_playback_static_mode(restore=True)
+
+    def get_public_playback_override_count(self, guest_mode: bool = False) -> int:
+        priv_ids = self.get_private_member_ids(self.config) if guest_mode else set()
+        with self._state_lock:
+            if not self._playback_static_active:
+                return 0
+            if not guest_mode:
+                return len(self._playback_static_overrides)
+            return sum(1 for mid in self._playback_static_overrides if mid not in priv_ids)
+
     def get_plugin_show_layout_lights(self) -> List[ShowLayoutLight]:
         out: List[ShowLayoutLight] = []
         for plugin in self.plugins.show_plugins:
@@ -461,6 +702,19 @@ class ShowEngine(
                 self._active_scene_id = ""
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = self.config.model_copy(deep=True)
+        if "idle_mode" in updates:
+            self._exit_playback_static_mode(restore=True, expected_source="bridge")
+        if any(
+            k in updates
+            for k in (
+                "show_static_lights_mode",
+                "show_static_lights_dim_pct",
+                "show_static_lights_exclude_private",
+                "show_static_lights_apply_sequencer",
+                "show_static_lights_apply_bridge",
+            )
+        ):
+            self._sync_playback_static_policy_live()
         if defer_save or any(
             k in updates
             for k in (
@@ -1314,7 +1568,7 @@ class ShowEngine(
                     if not guest_mode or self._active_show is None or not self._active_show.private:
                         should_stop_show = True
             if should_stop_show:
-                self.stop_show()
+                self.stop_show(restore_static_lights=False)
 
         sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
         with self._cfg_lock:
@@ -1619,7 +1873,9 @@ class ShowEngine(
         if was_show:
             if guest_mode and active_show_private:
                 raise PermissionError("Cannot interrupt a private show in Guest Mode")
-            self.stop_show()
+            self.stop_show(restore_static_lights=False)
+        else:
+            self._exit_playback_static_mode(restore=False, expected_source="bridge")
 
         blackout_targets: List[ControllerConfig] = []
         sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
@@ -1976,6 +2232,10 @@ class ShowEngine(
             loop = self._loop_show
             fps = round(self._show_fps, 1)
             media_synced = self._media_synced
+            sp_active = self._playback_static_active
+            sp_source = self._playback_static_source
+            sp_overrides = len(self._playback_static_overrides)
+            sp_rev = self._playback_static_rev
 
         bridge_st = self.ddp_bridge.get_status()
         eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
@@ -1992,6 +2252,15 @@ class ShowEngine(
             "active_scene_id": self._active_scene_id,
             "custom_effects_count": self._count_custom_effects(cfg),
             "active_show": active,
+            "static_playback": {
+                "active": sp_active,
+                "source": sp_source,
+                "mode": cfg.show_static_lights_mode,
+                "dim_pct": cfg.show_static_lights_dim_pct,
+                "exclude_private": cfg.show_static_lights_exclude_private,
+                "overrides_count": sp_overrides,
+                "rev": sp_rev,
+            },
             "sequencer": {
                 "active": mode == "sequencer",
                 "paused": bool(mode == "sequencer" and paused),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -54,6 +54,7 @@ class HueChannelPatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     live: bool = False
 
 
@@ -67,7 +68,13 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
         cfg_safe["username"] = "***" if h.username else ""
         if is_guest:
             cfg_safe["bridge_ip"] = ""
-            cfg_safe["channels"] = [ch.model_dump() for ch in h.channels if not ch.private]
+            cfg_safe["channels"] = [
+                plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels if not ch.private
+            ]
+        else:
+            cfg_safe["channels"] = [
+                plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels
+            ]
         return cfg_safe
 
     @router.get("/api/hue/status")
@@ -174,10 +181,16 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
     async def api_patch_hue_channel(channel_id: int, req: HueChannelPatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+            if (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.show_behavior is not None
+            ):
                 raise HTTPException(
                     status_code=403,
-                    detail="Guest Mode cannot rename Hue lights, change privacy, or edit fade timing",
+                    detail="Guest Mode cannot rename Hue lights, change privacy, or edit fade/show settings",
                 )
             h_cur = plugin.get_config_snapshot()
             ch_cur = next((c for c in h_cur.channels if c.channel_id == channel_id), None)
@@ -194,6 +207,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                show_behavior=req.show_behavior,
                 defer_save=req.live,
             )
             saved = (
@@ -202,7 +216,11 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 else await asyncio.to_thread(plugin.update_channel, **kwargs)
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
-            ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
+            ch_list = [
+                plugin._channel_dict_with_playback_overlay(c)
+                for c in saved.channels
+                if (not is_guest) or (not c.private)
+            ]
             return {"ok": True, "channels": ch_list}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))

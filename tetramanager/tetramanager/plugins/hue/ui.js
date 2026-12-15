@@ -518,6 +518,7 @@
             effect: prev ? prev.effect || null : null,
             transition: prev ? prev.transition || null : null,
             private: prev ? !!prev.private : false,
+            show_behavior: prev ? prev.show_behavior || "global" : "global",
             in_entertainment: false,
             light_id: li.light_id,
             room_name: li.room_name || "",
@@ -715,6 +716,15 @@
               : `<span class="badge badge-nonshow">Non-Show</span>`;
             const privBadge = ch.private ? `<span class="badge badge-private">Private</span>` : "";
             const lid = `hue:${ch.channel_id}`;
+            const curBeh = ch.show_behavior || "global";
+            const showBehSelect = !isEnt
+              ? `<select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="How this static Hue light behaves during show playback" onchange="window._hueNodeSetShowBehavior(${ch.channel_id}, this.value)">
+                  <option value="global" ${curBeh === "global" ? "selected" : ""}>Show: Global</option>
+                  <option value="turn_off" ${curBeh === "turn_off" ? "selected" : ""}>Show: Turn Off</option>
+                  <option value="dim" ${curBeh === "dim" ? "selected" : ""}>Show: Dim</option>
+                  <option value="keep" ${curBeh === "keep" ? "selected" : ""}>Show: Keep</option>
+                </select>`
+              : "";
             return `
               <div class="card node-card ${ch.private ? "is-private-node" : ""}" style="padding:14px 16px;">
                 <div class="node-head">
@@ -729,6 +739,7 @@
                     <div class="muted" style="font-size:0.78rem; margin-top:3px;">${metaLine} &middot; Brightness ${host.pct(ch.brightness ?? 255)}</div>
                   </div>
                   <div class="btn-row" style="align-items:center;">
+                    ${showBehSelect}
                     <label class="checkbox-row" style="font-size:0.76rem; margin-right:4px;" title="Hide this Hue bulb from Guest Mode">
                       <input type="checkbox" ${ch.private ? "checked" : ""} onchange="window._hueNodeSetPrivate(${ch.channel_id}, this.checked)" />
                       <span>Private</span>
@@ -787,6 +798,20 @@
       host.toast(priv ? "Hue bulb marked Private" : "Hue bulb visible to Guests");
     } catch (e) {
       host.toast("Update privacy failed: " + e.message);
+    }
+  };
+  window._hueNodeSetShowBehavior = async (channelId, behavior) => {
+    try {
+      await host.api(`/api/hue/channels/${channelId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ show_behavior: behavior }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+      host.toast(`Updated playback behavior (${behavior.replace("_", " ")})`);
+    } catch (e) {
+      host.toast("Update playback behavior failed: " + e.message);
     }
   };
   window._hueNodeRename = async (channelId, currentName) => {
@@ -875,6 +900,8 @@
           channelId: ch.channel_id,
           inEntertainment: isEnt,
           supportsDimming: ch.supports_dimming !== false,
+          playbackStatus: ch.playback_status || "",
+          showBehavior: ch.show_behavior || "global",
         });
       }
       return out;
@@ -923,6 +950,10 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
             });
+            if (!isLive) {
+              await loadState();
+              host.refreshHomeViews();
+            }
           } catch (e) {
             host.toast("Hue brightness failed: " + e.message);
           }
