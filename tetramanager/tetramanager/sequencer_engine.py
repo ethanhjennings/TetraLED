@@ -42,6 +42,7 @@ from .models import (
     TimelineTrack,
 )
 from .ollama_manager import OllamaManager
+from .plugin_host import ShowLayoutLight, extract_show_layout_lights_from_config
 from .sequencer_effects import ShaderStateBox, blend_layers, render_clip_on_leds
 from .video_analyzer import VideoTrackSampler, analyze_media_video
 from .xlights_importer import XlightsRulesStore
@@ -81,7 +82,11 @@ class RoomLayout:
     models_info: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
-def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = None) -> RoomLayout:
+def build_room_layout(
+    cfg: AppConfig,
+    spatial_map: Optional[SpatialMapConfig] = None,
+    show_lights: Optional[List[ShowLayoutLight]] = None,
+) -> RoomLayout:
     """Build flattened vectorized RoomLayout from live AppConfig + optional 3D SpatialMap."""
     smap_pts = spatial_map.points if spatial_map else {}
     has_cal = bool(spatial_map and spatial_map.source in ("video_2d", "video_3d", "manual") and spatial_map.mapped_leds > 0)
@@ -99,10 +104,12 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
     cursor_led = 0
     max_fseq_ch = 0
 
-    # Collect enabled controllers and auto-layout positions if not calibrated
-    ent_hue_channels = cfg.hue.entertainment_channels() if cfg.hue.enabled else []
+    # Collect enabled controllers and real-time show-eligible plugin lights
+    plugin_lights = (
+        show_lights if show_lights is not None else extract_show_layout_lights_from_config(cfg)
+    )
     active_ctrls = [c for c in cfg.controllers if any(s.enabled and s.count > 0 for s in c.strips)]
-    n_rows = max(1, len(active_ctrls) + (1 if ent_hue_channels else 0))
+    n_rows = max(1, len(active_ctrls) + (1 if plugin_lights else 0))
 
     for c_i, ctrl in enumerate(cfg.controllers):
         fseq_cursor = max(0, int(ctrl.fseq_start_channel) - 1)
@@ -194,51 +201,50 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
 
             cursor_led = end_led
 
-    # Philips Hue bulbs (STRICTLY Entertainment Area bulbs ONLY; extra lights cannot be sequenced)
-    if ent_hue_channels:
-        hue_bpp = cfg.hue.fseq_channels_per_bulb()
-        n_hue = len(ent_hue_channels)
-        for h_i, ch in enumerate(ent_hue_channels):
-            h_key = f"hue:{ch.channel_id}"
+    # Show-eligible plugin lights (e.g. Philips Hue Entertainment Area bulbs)
+    if plugin_lights:
+        n_pl = len(plugin_lights)
+        for h_i, pl in enumerate(plugin_lights):
+            h_key = pl.id
             idx_led = cursor_led
             strip_ranges[h_key] = (idx_led, idx_led + 1)
             cal_pt = smap_pts.get(h_key)
             if cal_pt and len(cal_pt) >= 1:
                 pt = np.array([[cal_pt[0].x, cal_pt[0].y, cal_pt[0].z]], dtype=np.float32)
             else:
-                ang = (h_i / max(1, n_hue)) * math.tau
+                ang = (h_i / max(1, n_pl)) * math.tau
                 pt = np.array([[0.72 * math.cos(ang), 0.78, 0.72 * math.sin(ang)]], dtype=np.float32)
             xyz_chunks.append(pt)
 
-            start_1b = ch.fseq_start_channel if ch.fseq_start_channel > 0 else (cfg.hue.fseq_start_channel + h_i * hue_bpp)
-            ch_off = max(0, int(start_1b) - 1)
+            ch_off = max(0, int(pl.fseq_start_channel) - 1)
             arr_id = np.array([idx_led], dtype=np.int32)
             arr_off = np.array([ch_off], dtype=np.int32)
-            if hue_bpp >= 5:
+            if pl.fseq_bpp >= 5:
                 ch5_led_idx_list.append(arr_id)
                 ch5_ch_off_list.append(arr_off)
             else:
                 rgb_led_idx_list.append(arr_id)
                 rgb_ch_off_list.append(arr_off)
-            if ch_off + hue_bpp > max_fseq_ch:
-                max_fseq_ch = ch_off + hue_bpp
+            if ch_off + pl.fseq_bpp > max_fseq_ch:
+                max_fseq_ch = ch_off + pl.fseq_bpp
 
             targets[h_key] = TargetLedSlice(
                 target_id=h_key,
-                name=ch.name,
-                kind="hue",
+                name=pl.name,
+                kind=pl.kind,
                 indices=arr_id,
                 u_1d=np.array([0.5], dtype=np.float32),
             )
             led_meta.append(
                 {
                     "id": h_key,
-                    "kind": "hue",
-                    "channel_id": ch.channel_id,
-                    "name": ch.name,
+                    "kind": pl.kind,
+                    "is_point_light": bool(pl.is_point_light),
+                    "channel_id": pl.channel_id,
+                    "name": pl.name,
                     "start": idx_led,
                     "count": 1,
-                    "private": bool(ch.private),
+                    "private": bool(pl.private),
                 }
             )
             cursor_led += 1
@@ -278,9 +284,9 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
         st_i = int(meta.get("start", 0))
         cnt_i = int(meta.get("count", 0))
         en_i = min(total_leds, st_i + cnt_i)
-        if meta.get("kind") == "hue" and 0 <= st_i < total_leds:
+        if (meta.get("is_point_light") or meta.get("kind") == "hue") and 0 <= st_i < total_leds:
             is_hue_arr[st_i:en_i] = 1.0
-        if meta.get("kind") in ("strip", "hue") and en_i > st_i:
+        if (meta.get("kind") in ("strip", "hue") or meta.get("is_point_light")) and en_i > st_i:
             led_model_idx_arr[st_i:en_i] = float(m_i)
             m_i += 1
         if en_i > st_i:
@@ -428,8 +434,13 @@ def write_fseq_v2_zlib(
 class SequencerManager:
     """Manages SequenceProjects, cached audio analysis, live rendering, and FSEQ baking."""
 
-    def __init__(self, base_dir: str) -> None:
+    def __init__(
+        self,
+        base_dir: str,
+        get_show_lights: Optional[Callable[[], List[ShowLayoutLight]]] = None,
+    ) -> None:
         self.base_dir = base_dir
+        self._get_show_lights = get_show_lights
         self.projects_dir = os.path.join(base_dir, "data", "projects")
         self.analysis_dir = os.path.join(base_dir, "data", "analysis")
         self.spatial_path = os.path.join(base_dir, "config", "spatial_map.json")
@@ -485,19 +496,24 @@ class SequencerManager:
             return self._spatial_map.model_copy(deep=True)
 
     def get_room_layout(self, cfg: AppConfig) -> RoomLayout:
+        show_lights = (
+            self._get_show_lights()
+            if self._get_show_lights is not None
+            else extract_show_layout_lights_from_config(cfg)
+        )
         sig_parts = [
             f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
             for c in cfg.controllers
         ]
-        ent_hue_sig = [(h.channel_id, h.fseq_start_channel) for h in cfg.hue.channels if h.in_entertainment]
-        sig_parts.append(f"hue:{cfg.hue.enabled}:{cfg.hue.fseq_start_channel}:{cfg.hue.fseq_mode}:{ent_hue_sig}")
+        pl_sig = [(pl.id, pl.fseq_start_channel, pl.fseq_bpp, pl.private) for pl in show_lights]
+        sig_parts.append(f"plugins:{tuple(cfg.enabled_plugins)}:{pl_sig}")
         sig_parts.append(f"grp:{[(g.id, tuple(g.members)) for g in cfg.groups]}")
         sig_parts.append(f"smap:{self._spatial_map.updated_at}:{self._spatial_map.mapped_leds}")
         sig = "|".join(sig_parts)
         with self._lock:
             if self._cached_layout is not None and self._cached_layout_sig == sig:
                 return self._cached_layout
-            layout = build_room_layout(cfg, self._spatial_map)
+            layout = build_room_layout(cfg, self._spatial_map, show_lights=show_lights)
             self._cached_layout = layout
             self._cached_layout_sig = sig
             return layout
@@ -618,14 +634,18 @@ class SequencerManager:
                         )
                     )
                     ci += 1
-        ent_hue = cfg.hue.entertainment_channels() if cfg.hue.enabled else []
-        for ch in ent_hue:
+        show_lights = (
+            self._get_show_lights()
+            if self._get_show_lights is not None
+            else extract_show_layout_lights_from_config(cfg)
+        )
+        for pl in show_lights:
             tracks.append(
                 TimelineTrack(
-                    id=f"trk_hue_{ch.channel_id}",
-                    target_id=f"hue:{ch.channel_id}",
-                    target_kind="hue",
-                    name=f"Hue · {ch.name}",
+                    id=f"trk_{pl.kind}_{pl.channel_id}",
+                    target_id=pl.id,
+                    target_kind=pl.kind,
+                    name=f"{pl.kind.title()} · {pl.name}",
                     color=palette_cols[ci % len(palette_cols)],
                     layers_count=1,
                 )

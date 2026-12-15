@@ -674,9 +674,8 @@ class SecurityManager:
         self._guest_ai_provider: str = "ollama_local"  # "ollama_local" | "gemini_flash_lite" | "builtin"
         self._guest_ai_per_min: int = 3
         self._guest_ai_per_hour: int = 15
-        # TP-Link Kasa/Tapo local auth credentials (KLAP/TPAP devices; stored 0600 ONLY here)
-        self._kasa_username: str = ""
-        self._kasa_password: str = ""
+        # Generic per-plugin secrets vault (0600 only, never exposed to UI/guests)
+        self._plugin_secrets: Dict[str, Dict[str, str]] = {}
         # Custom Domain & Let's Encrypt DNS-01 config (API tokens stored 0600 ONLY here)
         self._domain_cfg: Dict[str, Any] = {
             "enabled": False,
@@ -745,8 +744,18 @@ class SecurityManager:
             self._guest_ai_provider = gp if gp in ("ollama_local", "gemini_flash_lite", "builtin") else "ollama_local"
             self._guest_ai_per_min = max(1, min(30, int(raw.get("guest_ai_per_min", 3) or 3)))
             self._guest_ai_per_hour = max(self._guest_ai_per_min, min(200, int(raw.get("guest_ai_per_hour", 15) or 15)))
-            self._kasa_username = str(raw.get("kasa_username", "")).strip()
-            self._kasa_password = str(raw.get("kasa_password", ""))
+            raw_psec = raw.get("plugin_secrets")
+            if isinstance(raw_psec, dict):
+                self._plugin_secrets = {
+                    str(pid): {str(k): str(v) for k, v in vals.items() if v is not None}
+                    for pid, vals in raw_psec.items()
+                    if isinstance(vals, dict)
+                }
+            # Auto-migrate legacy top-level Kasa credentials into plugin_secrets["kasa"]
+            leg_ku = str(raw.get("kasa_username", "")).strip()
+            leg_kp = str(raw.get("kasa_password", ""))
+            if (leg_ku or leg_kp) and "kasa" not in self._plugin_secrets:
+                self._plugin_secrets["kasa"] = {"username": leg_ku, "password": leg_kp}
             raw_dom = raw.get("custom_domain")
             if isinstance(raw_dom, dict):
                 for k in list(self._domain_cfg.keys()):
@@ -784,8 +793,7 @@ class SecurityManager:
             "guest_ai_provider": self._guest_ai_provider,
             "guest_ai_per_min": self._guest_ai_per_min,
             "guest_ai_per_hour": self._guest_ai_per_hour,
-            "kasa_username": self._kasa_username,
-            "kasa_password": self._kasa_password,
+            "plugin_secrets": {pid: dict(vals) for pid, vals in self._plugin_secrets.items()},
             "custom_domain": dict(self._domain_cfg),
         }
         payload = json.dumps(data, indent=2)
@@ -1031,19 +1039,51 @@ class SecurityManager:
         return self.get_ai_config(include_secret=False)
 
     # ------------------------------------------------------------------
-    # TP-Link Kasa / Tapo Local Auth Credentials (0600 only, never exposed)
+    # Generic Per-Plugin Secrets Vault (0600 only, never exposed to UI)
     # ------------------------------------------------------------------
-    def get_kasa_credentials(self) -> Tuple[str, str]:
+    def get_plugin_secrets(self, plugin_id: str) -> Dict[str, str]:
         with self._lock:
-            return self._kasa_username, self._kasa_password
+            return dict(self._plugin_secrets.get(str(plugin_id), {}))
+
+    def get_plugin_secret(self, plugin_id: str, key: str, default: str = "") -> str:
+        with self._lock:
+            return str(self._plugin_secrets.get(str(plugin_id), {}).get(key, default))
+
+    def set_plugin_secrets(
+        self,
+        plugin_id: str,
+        updates: Optional[Dict[str, Optional[str]]] = None,
+        clear: bool = False,
+    ) -> Dict[str, str]:
+        pid = str(plugin_id).strip()
+        with self._lock:
+            if clear:
+                self._plugin_secrets.pop(pid, None)
+            elif updates:
+                bucket = dict(self._plugin_secrets.get(pid, {}))
+                for k, v in updates.items():
+                    if v is None:
+                        continue
+                    bucket[str(k)] = str(v)
+                self._plugin_secrets[pid] = bucket
+            self._save()
+            return dict(self._plugin_secrets.get(pid, {}))
+
+    def clear_plugin_secrets(self, plugin_id: str) -> None:
+        self.set_plugin_secrets(plugin_id, clear=True)
+
+    # Backward-compatible Kasa credential shims backed by plugin_secrets["kasa"]
+    def get_kasa_credentials(self) -> Tuple[str, str]:
+        sec = self.get_plugin_secrets("kasa")
+        return sec.get("username", "").strip(), sec.get("password", "")
 
     def get_kasa_public_status(self) -> Dict[str, Any]:
-        with self._lock:
-            return {
-                "username": self._kasa_username,
-                "has_password": bool(self._kasa_password),
-                "has_credentials": bool(self._kasa_username and self._kasa_password),
-            }
+        u, p = self.get_kasa_credentials()
+        return {
+            "username": u,
+            "has_password": bool(p),
+            "has_credentials": bool(u and p),
+        }
 
     def set_kasa_credentials(
         self,
@@ -1051,16 +1091,16 @@ class SecurityManager:
         password: Optional[str] = None,
         clear: bool = False,
     ) -> Dict[str, Any]:
-        with self._lock:
-            if clear:
-                self._kasa_username = ""
-                self._kasa_password = ""
-            else:
-                if username is not None:
-                    self._kasa_username = str(username).strip()
-                if password is not None and str(password) != "":
-                    self._kasa_password = str(password)
-            self._save()
+        if clear:
+            self.clear_plugin_secrets("kasa")
+        else:
+            upd: Dict[str, Optional[str]] = {}
+            if username is not None:
+                upd["username"] = str(username).strip()
+            if password is not None and str(password) != "":
+                upd["password"] = str(password)
+            if upd:
+                self.set_plugin_secrets("kasa", upd)
         return self.get_kasa_public_status()
 
     # ------------------------------------------------------------------

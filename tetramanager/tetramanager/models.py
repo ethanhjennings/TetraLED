@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 # DDP channels per pixel expected by TetraNode for each strip protocol
@@ -373,102 +373,6 @@ class ShowItem(BaseModel):
     private: bool = False
 
 
-class HueChannelConfig(BaseModel):
-    """One Philips Hue light managed by TetraLED.
-
-    - `in_entertainment=True` (`channel_id` 0..19): inside the selected Entertainment Area;
-      streams over DTLS UDP 2100 and maps into xLights `.fseq` / Sequencer shows.
-    - `in_entertainment=False` (`channel_id` >= 100): extra Hue Bridge light outside the
-      Entertainment Area; controllable in Home, Groups, Scenes, and ambient modes via
-      native CLIP v2 REST, and strictly excluded from shows & Sequencer.
-    """
-    channel_id: int = Field(ge=0, le=255)
-    name: str = Field(default="Hue Bulb")
-    power: bool = True
-    brightness: int = Field(default=255, ge=0, le=255)
-    # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel; entertainment only)
-    fseq_start_channel: int = Field(default=0, ge=0)
-    effect: Optional[EffectOverride] = None
-    transition: Optional[TransitionConfig] = None
-    private: bool = False
-    in_entertainment: bool = True
-    light_id: str = Field(default="")
-    room_name: str = Field(default="")
-    supports_color: bool = True
-    supports_ct: bool = True
-    supports_dimming: bool = True
-
-
-class HueConfig(BaseModel):
-    enabled: bool = False
-    bridge_ip: str = ""
-    username: str = ""
-    client_key: str = ""
-    application_id: str = ""
-    area_id: str = ""
-    area_name: str = ""
-    fseq_start_channel: int = Field(default=2601, ge=1)
-    # Matches FW1906 RGBCCT strip modes:
-    # - "rgb_auto_white": 3-ch xLights RGB -> extracts white into WW+CW (same as FW1906)
-    # - "rgb_only":       3-ch xLights RGB -> pure RGB
-    # - "native":         5-ch xLights RGBCCT (R,G,B,WW,CW) -> direct Warm/Cool White + RGB
-    fseq_mode: Literal["rgb_auto_white", "rgb_only", "native"] = "rgb_auto_white"
-    # Pre-fire lead time in ms so Hue bulbs land in sync with ESP32 lookahead frames
-    latency_offset_ms: int = Field(default=40, ge=0, le=300)
-    max_fps: int = Field(default=50, ge=5, le=50)
-    # Adaptive temporal smoothing in ms (0=raw, 25-60=silky fades with instant strobe snap)
-    smoothing_ms: int = Field(default=35, ge=0, le=200)
-    # Exit Entertainment DTLS during static idle (off/solid/steady warm white) and drive bulbs via
-    # native CLIP v2 color_temperature/xy for full brightness and zero Zigbee streaming traffic.
-    native_static_idle: bool = True
-    # Also discover & control all Hue Bridge lights outside the Entertainment Area
-    # (Home/Groups/Scenes/ambient only — strictly excluded from shows & Sequencer).
-    include_extra_lights: bool = True
-    channels: List[HueChannelConfig] = Field(default_factory=list)
-
-    def fseq_channels_per_bulb(self) -> int:
-        return 5 if self.fseq_mode == "native" else 3
-
-    def entertainment_channels(self) -> List[HueChannelConfig]:
-        return [c for c in self.channels if c.in_entertainment]
-
-    def extra_channels(self) -> List[HueChannelConfig]:
-        return [c for c in self.channels if not c.in_entertainment]
-
-
-class KasaDeviceConfig(BaseModel):
-    """One TP-Link Kasa / Tapo LAN light, dimmer, smart plug, or wall switch.
-
-    Controlled over LAN (XOR port 9999 or KLAP port 80) for Home, Groups, Scenes,
-    and gentle ambient effects — strictly excluded from shows & Sequencer since Kasa
-    devices use discrete request/response commands (~2-5 Hz max) rather than 50 Hz streaming.
-    """
-    id: str
-    name: str = Field(default="Kasa Light")
-    ip: str = Field(default="")
-    model: str = Field(default="")
-    device_type: str = Field(default="plug")  # "bulb" | "dimmer" | "plug" | "strip"
-    protocol: str = Field(default="xor")      # "xor" | "klap" | "tpap" | "aes"
-    child_index: int = Field(default=-1, ge=-1, le=32)
-    power: bool = False
-    brightness: int = Field(default=255, ge=0, le=255)
-    effect: Optional[EffectOverride] = None
-    transition: Optional[TransitionConfig] = None
-    private: bool = False
-    supports_dimming: bool = False
-    supports_color: bool = False
-    supports_ct: bool = False
-    min_kelvin: int = Field(default=2500, ge=1500, le=9000)
-    max_kelvin: int = Field(default=6500, ge=1500, le=9000)
-    requires_auth: bool = False
-    unsupported_reason: str = Field(default="")
-
-
-class KasaConfig(BaseModel):
-    enabled: bool = True
-    devices: List[KasaDeviceConfig] = Field(default_factory=list)
-
-
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -496,9 +400,57 @@ class AppConfig(BaseModel):
     auto_groups_initialized: bool = False
     dismissed_auto_groups: List[str] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
-    hue: HueConfig = Field(default_factory=HueConfig)
-    kasa: KasaConfig = Field(default_factory=KasaConfig)
+    enabled_plugins: List[str] = Field(default_factory=list)
+    plugins_initialized: bool = False
+    plugin_configs: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     shows: List[ShowItem] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_plugins(cls, data):
+        """Migrate legacy top-level `hue`/`kasa` settings.json blocks into `plugin_configs`.
+
+        Existing installations with paired Hue bridges/channels or Kasa devices automatically
+        enable those plugins so upgrades are 100% seamless. Fresh installs start with `enabled_plugins=[]`.
+        """
+        if not isinstance(data, dict):
+            return data
+        has_legacy_hue = "hue" in data and isinstance(data.get("hue"), dict)
+        has_legacy_kasa = "kasa" in data and isinstance(data.get("kasa"), dict)
+        if not has_legacy_hue and not has_legacy_kasa:
+            return data
+
+        data = dict(data)
+        p_cfgs = dict(data.get("plugin_configs") or {})
+        enabled = list(data.get("enabled_plugins") or [])
+        already_init = bool(data.get("plugins_initialized", False))
+
+        if has_legacy_hue:
+            leg_hue = dict(data.pop("hue"))
+            if "hue" not in p_cfgs:
+                p_cfgs["hue"] = leg_hue
+            if not already_init:
+                if (
+                    leg_hue.get("enabled")
+                    or leg_hue.get("channels")
+                    or leg_hue.get("bridge_ip")
+                    or leg_hue.get("area_id")
+                ):
+                    if "hue" not in enabled:
+                        enabled.append("hue")
+
+        if has_legacy_kasa:
+            leg_kasa = dict(data.pop("kasa"))
+            if "kasa" not in p_cfgs:
+                p_cfgs["kasa"] = leg_kasa
+            if not already_init:
+                if leg_kasa.get("devices"):
+                    if "kasa" not in enabled:
+                        enabled.append("kasa")
+
+        data["plugin_configs"] = p_cfgs
+        data["enabled_plugins"] = enabled
+        return data
 
 
 # ----------------------------------------------------------------------
@@ -806,3 +758,16 @@ class XlightsModelRegistry(BaseModel):
     updated_at: float = 0.0
     models: List[XlightsImportedModel] = Field(default_factory=list)
     groups: List[XlightsImportedGroup] = Field(default_factory=list)
+
+
+def __getattr__(name: str):
+    """Lazy backward-compatible re-exports for plugin-owned config models."""
+    if name in ("HueChannelConfig", "HueConfig"):
+        from .plugins.hue import models as _hm
+
+        return getattr(_hm, name)
+    if name in ("KasaConfig", "KasaDeviceConfig"):
+        from .plugins.kasa import models as _km
+
+        return getattr(_km, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

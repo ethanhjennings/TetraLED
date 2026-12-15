@@ -1,0 +1,10 @@
+{
+  "id": "hue",
+  "name": "Philips Hue Bridge",
+  "description": "50 Hz Entertainment API v2 (DTLS-UDP 2100) show-synced streaming + native CLIP v2 full-brightness idle and extra non-show Bridge lights.",
+  "version": "1.0.0",
+  "member_prefix": "hue",
+  "capabilities": ["50Hz Show Sync", "DTLS UDP 2100", "CLIP v2 Native", "Sequencer & 3D Map"],
+  "supports_realtime_show": true,
+  "ui_entry": "ui.js"
+}

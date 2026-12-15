@@ -78,7 +78,7 @@
         ci++;
         const st = m.start || 0;
         const cnt = m.count || 0;
-        const isHue = m.kind === "hue" ? 1 : 0;
+        const isHue = (m.is_point_light || m.kind === "hue") ? 1 : 0;
         const sPts = spatialMap && spatialMap.points ? spatialMap.points[m.id] : null;
         for (let k = 0; k < cnt && st + k < n; k++) {
           this.ledStripColor[st + k] = col;

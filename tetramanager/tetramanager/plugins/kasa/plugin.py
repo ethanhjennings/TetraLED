@@ -1,0 +1,631 @@
+"""TP-Link Kasa / Tapo LAN Light Provider Plugin for TetraManager."""
+
+from __future__ import annotations
+
+import os
+import re
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter
+
+from ...ddp_streamer import build_brightness_gamma_lut
+from ...effects import (
+    render_chase_strobe_controller,
+    render_fast_chase_controller,
+    render_rainbow_controller,
+    render_solid_controller,
+    render_sync_strobe_controller,
+)
+from ...models import (
+    AppConfig,
+    ControllerConfig,
+    EffectOverride,
+    SceneLightState,
+    StripConfig,
+    TransitionConfig,
+)
+from ...plugin_host import LightProviderPlugin, PluginMetadata
+from .manager import KASA_AVAILABLE, KasaManager, rgb_to_kasa_hsv, warmth_to_kelvin
+from .models import KasaConfig, KasaDeviceConfig
+
+if TYPE_CHECKING:
+    from ...engine import ShowEngine
+
+
+class KasaPlugin(LightProviderPlugin):
+    meta = PluginMetadata(
+        id="kasa",
+        name="TP-Link Kasa Lights & Plugs",
+        description=(
+            "Local LAN control for TP-Link Kasa dimmers, smart plugs, switches & bulbs "
+            "(XOR + KLAP). Home, Groups, Scenes & gentle ambient only — strictly excluded from shows."
+        ),
+        version="1.0.0",
+        member_prefix="kasa",
+        capabilities=("LAN Discovery", "Home & Groups", "Ambient", "Non-Show"),
+        supports_realtime_show=False,
+        ui_script_path=os.path.join(os.path.dirname(__file__), "ui.js"),
+        ws_scopes=("kasa",),
+    )
+
+    def __init__(self, engine: "ShowEngine") -> None:
+        super().__init__(engine)
+        self.config: KasaConfig = KasaConfig()
+        self._last_idle_us: int = 0
+        self._active_devs: Tuple[KasaDeviceConfig, ...] = ()
+        self.manager = KasaManager(
+            get_kasa_config=self.get_config_snapshot,
+            get_credentials=self.get_credentials,
+        )
+
+    def _refresh_hot_cache(self) -> None:
+        self._active_devs = tuple(
+            d for d in self.config.devices if d.ip and not d.unsupported_reason
+        )
+
+    def check_available(self) -> Tuple[bool, str]:
+        if KASA_AVAILABLE:
+            return (True, "")
+        return (False, "python-kasa is not installed in the TetraManager Python environment")
+
+    def get_credentials(self) -> Tuple[str, str]:
+        sec = self.engine.security.get_plugin_secrets("kasa")
+        return sec.get("username", "").strip(), sec.get("password", "")
+
+    def get_credentials_public_status(self) -> Dict[str, Any]:
+        u, p = self.get_credentials()
+        return {
+            "username": u,
+            "has_password": bool(p),
+            "has_credentials": bool(u and p),
+        }
+
+    def set_credentials(
+        self,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        clear: bool = False,
+    ) -> Dict[str, Any]:
+        if clear:
+            self.engine.security.clear_plugin_secrets("kasa")
+        else:
+            upd: Dict[str, Optional[str]] = {}
+            if username is not None:
+                upd["username"] = str(username).strip()
+            if password is not None and str(password) != "":
+                upd["password"] = str(password)
+            if upd:
+                self.engine.security.set_plugin_secrets("kasa", upd)
+        self.manager.notify_config_changed()
+        return self.get_credentials_public_status()
+
+    def load_config(self, raw: Optional[Dict[str, Any]]) -> None:
+        if isinstance(raw, dict) and raw:
+            try:
+                self.config = KasaConfig(**raw)
+            except Exception:
+                self.config = KasaConfig()
+        else:
+            self.config = KasaConfig()
+        self._refresh_hot_cache()
+
+    def dump_config(self) -> Dict[str, Any]:
+        return self.config.model_dump()
+
+    def reset_config(self) -> None:
+        self.config = KasaConfig()
+        self._last_idle_us = 0
+        self._refresh_hot_cache()
+
+    def has_saved_config(self) -> bool:
+        u, p = self.get_credentials()
+        return bool(self.config.devices or u or p)
+
+    def start(self) -> None:
+        self._last_idle_us = 0
+        self.manager.start()
+
+    def stop(self) -> None:
+        self.manager.stop()
+
+    def get_status(self) -> Dict[str, Any]:
+        return self.manager.get_status()
+
+    def get_config_snapshot(self) -> KasaConfig:
+        with self.engine._cfg_lock:
+            return self.config.model_copy(deep=True)
+
+    def redact_config_for_guest(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        k = self.get_config_snapshot()
+        out = k.model_dump()
+        out["devices"] = [
+            {**d.model_dump(), "ip": ""}
+            for d in k.devices
+            if not d.private
+        ]
+        return out
+
+    # ------------------------------------------------------------------
+    # Config & Device Mutators (persist into engine.config.plugin_configs)
+    # ------------------------------------------------------------------
+    def update_config(self, updates: dict) -> KasaConfig:
+        with self.engine._cfg_lock:
+            prev_by_id = {d.id: d for d in self.config.devices}
+            merged = self.config.model_dump()
+            for k, v in updates.items():
+                if k in merged and v is not None:
+                    merged[k] = v
+            new_kasa = KasaConfig(**merged)
+            for dev in new_kasa.devices:
+                prev = prev_by_id.get(dev.id)
+                if dev.effect is None and prev is not None and prev.effect is not None:
+                    dev.effect = prev.effect.model_copy(deep=True)
+                if dev.transition is None and prev is not None and prev.transition is not None:
+                    dev.transition = prev.transition.model_copy(deep=True)
+            self.config = new_kasa
+            self._refresh_hot_cache()
+            self.on_config_persisted()
+            self.engine._sync_auto_groups_unlocked(self.engine.config)
+            self.engine._save_config_obj(self.engine.config)
+            saved = self.config.model_copy(deep=True)
+        self.manager.notify_config_changed()
+        self.sync_static_snapshot()
+        return saved
+
+    def update_device(
+        self,
+        device_id: str,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
+        private: Optional[bool] = None,
+        defer_save: bool = False,
+    ) -> KasaConfig:
+        with self.engine._cfg_lock:
+            dev = next((d for d in self.config.devices if d.id == device_id), None)
+            if dev is None:
+                raise KeyError(f"Kasa device '{device_id}' not found")
+            if power is not None:
+                dev.power = bool(power)
+            if brightness is not None:
+                dev.brightness = max(0, min(255, int(brightness)))
+            if name is not None:
+                dev.name = str(name).strip() or dev.name
+            if clear_effect or effect is not None:
+                dev.effect = self.engine._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                dev.transition = self.engine._normalize_transition(transition, clear_transition)
+            if private is not None:
+                dev.private = bool(private)
+            self.on_config_persisted()
+            rev, payload = self.engine._next_config_payload_unlocked(self.engine.config, defer_save=defer_save)
+            saved = self.config.model_copy(deep=True)
+        self.sync_static_snapshot()
+        self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
+        return saved
+
+    def delete_device(self, device_id: str) -> bool:
+        with self.engine._cfg_lock:
+            before = len(self.config.devices)
+            self.config.devices = [d for d in self.config.devices if d.id != device_id]
+            changed = len(self.config.devices) != before
+            if changed:
+                self._refresh_hot_cache()
+                self.on_config_persisted()
+                self.engine._sync_auto_groups_unlocked(self.engine.config)
+                self.engine._save_config_obj(self.engine.config)
+        if changed:
+            self.manager.notify_config_changed()
+        return changed
+
+    # ------------------------------------------------------------------
+    # Cross-Cutting Room Inventory, Groups, Privacy, Scenes & Master Power
+    # ------------------------------------------------------------------
+    def get_private_member_ids(self) -> set[str]:
+        return {f"kasa:{d.id}" for d in self.config.devices if d.private}
+
+    def get_auto_group_specs(self) -> List[Tuple[str, str, str, List[str]]]:
+        if not self.config.enabled or not self.config.devices:
+            return []
+        active_kasa = [d for d in self.config.devices if not d.unsupported_reason]
+        if not active_kasa:
+            return []
+        kasa_all = [f"kasa:{d.id}" for d in active_kasa]
+        kasa_color: List[str] = []
+        kasa_dimmer: List[str] = []
+        kasa_switch: List[str] = []
+        for d in active_kasa:
+            mid = f"kasa:{d.id}"
+            if d.supports_color:
+                kasa_color.append(mid)
+            elif d.supports_dimming or d.device_type in ("dimmer", "bulb"):
+                kasa_dimmer.append(mid)
+            else:
+                kasa_switch.append(mid)
+        out: List[Tuple[str, str, str, List[str]]] = [
+            ("kasa_all", "auto_kasa_all", "Kasa Lights & Plugs", kasa_all)
+        ]
+        subtypes = [
+            item
+            for item in (
+                ("kasa_color", "auto_kasa_color", "Kasa Color Bulbs", kasa_color),
+                ("kasa_dimmer", "auto_kasa_dimmer", "Kasa Dimmers", kasa_dimmer),
+                ("kasa_switch", "auto_kasa_switch", "Kasa Switches & Plugs", kasa_switch),
+            )
+            if item[3]
+        ]
+        if len(subtypes) > 1:
+            out.extend(subtypes)
+        return out
+
+    def count_custom_effects(self, exclude_private: bool = False) -> int:
+        n = 0
+        for kd in self.config.devices:
+            if exclude_private and kd.private:
+                continue
+            if kd.effect is not None and kd.effect.mode and kd.effect.mode != "global":
+                n += 1
+        return n
+
+    def apply_member_state(
+        self,
+        member_id: str,
+        power: Optional[bool],
+        brightness: Optional[int],
+        clear_effect: bool,
+        clear_transition: bool = False,
+        persist: bool = True,
+    ) -> bool:
+        parts = member_id.split(":", 1)
+        if len(parts) != 2 or parts[0] != "kasa":
+            return False
+        did = parts[1]
+        kd = next((d for d in self.config.devices if d.id == did), None)
+        if kd is None:
+            return False
+        if power is not None:
+            kd.power = bool(power)
+        if brightness is not None and kd.supports_dimming:
+            kd.brightness = max(0, min(255, int(brightness)))
+        if clear_effect:
+            kd.effect = None
+        if clear_transition:
+            kd.transition = None
+        if persist:
+            self.on_config_persisted()
+        return True
+
+    def reset_effect_overrides(self, guest_mode: bool = False) -> None:
+        for kd in self.config.devices:
+            if guest_mode and kd.private:
+                continue
+            kd.effect = None
+        self.on_config_persisted()
+
+    def set_master_power(self, power: bool, guest_mode: bool = False) -> None:
+        target_on = bool(power)
+        for kd in self.config.devices:
+            if kd.unsupported_reason:
+                continue
+            if guest_mode and kd.private:
+                continue
+            kd.power = target_on
+        self.on_config_persisted()
+
+    def capture_scene_lights(self) -> Dict[str, SceneLightState]:
+        out: Dict[str, SceneLightState] = {}
+        for kd in self.config.devices:
+            out[f"kasa:{kd.id}"] = SceneLightState(
+                power=bool(kd.power),
+                brightness=int(kd.brightness),
+                effect=kd.effect.model_copy(deep=True) if kd.effect else None,
+            )
+        return out
+
+    def activate_scene_lights(
+        self,
+        lights: Dict[str, SceneLightState],
+        guest_mode: bool = False,
+    ) -> None:
+        for kd in self.config.devices:
+            if guest_mode and kd.private:
+                continue
+            ls = lights.get(f"kasa:{kd.id}")
+            if ls is not None:
+                kd.power = bool(ls.power)
+                if kd.supports_dimming:
+                    kd.brightness = max(0, min(255, int(ls.brightness)))
+                kd.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+            else:
+                kd.effect = None
+        self.on_config_persisted()
+
+    # ------------------------------------------------------------------
+    # Static Snapshot & Ambient Idle Rendering (Strictly Non-Show)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _compute_static_target(
+        dev: KasaDeviceConfig,
+        eff: EffectOverride,
+        native_gb: int,
+    ) -> Dict[str, Any]:
+        is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+        if not is_on:
+            return {"on": False}
+        if not dev.supports_dimming:
+            return {"on": True}
+        if dev.brightness <= 0:
+            return {"on": False}
+
+        if eff.mode == "warm_white_shimmer":
+            eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
+            if eff_bri <= 0.005:
+                return {"on": False}
+            out: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
+            if dev.supports_ct:
+                out["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+            return out
+
+        sc = eff.solid_color or [255, 190, 100]
+        r0 = max(0, min(255, sc[0] if len(sc) > 0 else 255))
+        g0 = max(0, min(255, sc[1] if len(sc) > 1 else 190))
+        b0 = max(0, min(255, sc[2] if len(sc) > 2 else 100))
+        h, s, v = rgb_to_kasa_hsv(r0, g0, b0)
+        eff_bri = (v / 100.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
+        if eff_bri <= 0.005:
+            return {"on": False}
+        out = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
+        if dev.supports_color and not (r0 == g0 == b0 and r0 > 0):
+            out["hsv"] = (h, s)
+        elif dev.supports_ct:
+            out["kelvin"] = (
+                dev.max_kelvin
+                if (r0 == g0 == b0)
+                else warmth_to_kelvin(0.55, dev.min_kelvin, dev.max_kelvin)
+            )
+        return out
+
+    def sync_static_snapshot(self) -> None:
+        eng = self.engine
+        with eng._cfg_lock:
+            cfg = eng.config
+            kasa_cfg = self.config
+            active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
+            if not kasa_cfg.enabled or not active_devs:
+                return
+            global_eff = eng._global_effect_from_cfg(cfg)
+            group_map = eng._build_group_effect_map(cfg.groups)
+            group_tr_map = eng._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            native_gb = cfg.global_brightness
+
+        targets: Dict[str, Dict[str, Any]] = {}
+        transitions: Dict[str, Tuple[int, int]] = {}
+        for dev in active_devs:
+            tid = f"kasa:{dev.id}"
+            transitions[dev.id] = eng._resolve_transition(
+                dev.transition, tid, group_tr_map, global_on_ms, global_off_ms
+            )
+            eff = eng._resolve_effect(dev.effect, tid, group_map, global_eff)
+            if (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not dev.power or native_gb <= 0:
+                targets[dev.id] = self._compute_static_target(dev, eff, native_gb)
+            else:
+                eff_bri = (native_gb / 255.0) * (dev.brightness / 255.0)
+                if eff_bri <= 0.005:
+                    targets[dev.id] = {"on": False}
+                else:
+                    t_item: Dict[str, Any] = {
+                        "on": True,
+                        "brightness": max(1, min(100, int(round(eff_bri * 100.0)))),
+                    }
+                    if dev.supports_ct:
+                        t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+                    targets[dev.id] = t_item
+        self.manager.submit_targets(targets, transitions=transitions)
+
+    def on_idle_tick(
+        self,
+        cfg: AppConfig,
+        t_sec: float,
+        target_us: int,
+        fps: int,
+        interactive: bool,
+        global_eff: EffectOverride,
+        group_map: Dict[str, EffectOverride],
+        group_tr_map: Dict[str, Tuple[Optional[int], Optional[int]]],
+        global_brightness: int,
+        raw_global_brightness: int,
+        gamma: float,
+        is_fading: bool,
+        global_on_ms: int,
+        global_off_ms: int,
+    ) -> None:
+        kasa_cfg = self.config
+        if not kasa_cfg.enabled or not kasa_cfg.devices:
+            return
+        if (target_us - self._last_idle_us) < 95_000:
+            return
+        self._last_idle_us = target_us
+
+        active_devs = self._active_devs
+        if not active_devs:
+            return
+        eng = self.engine
+        native_gb = raw_global_brightness
+        targets: Dict[str, Dict[str, Any]] = {}
+        animated_items: List[Tuple[int, KasaDeviceConfig, EffectOverride]] = []
+
+        for idx, dev in enumerate(active_devs):
+            eff = eng._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
+            is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+            if (not is_on) or (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer"):
+                targets[dev.id] = self._compute_static_target(dev, eff, native_gb)
+            else:
+                animated_items.append((idx, dev, eff))
+
+        animated_ids: set[str] = set()
+        if animated_items:
+            n_anim = len(animated_items)
+            anim_devs = [item[1] for item in animated_items]
+            vctrl = ControllerConfig(
+                id="kasa-virtual",
+                name="Kasa",
+                ip="127.0.0.1",
+                fseq_start_channel=5001,
+                strips=[StripConfig(pin=16, count=n_anim, strip_type="fw1906", color_order="RGB", start_channel=0)],
+            )
+            anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
+            rendered: Dict[int, List[Tuple[float, float, float, float, float]]] = {}
+            unique_effs = {id(item[2]): item[2] for item in animated_items}
+
+            for eid, eff in unique_effs.items():
+                if eff.mode == "shimmer":
+                    fake_chs = [
+                        SimpleNamespace(channel_id=i, name=d.name, power=True, brightness=255)
+                        for i, d in enumerate(anim_devs)
+                    ]
+                    raw_f = eng.rich_shimmer_effect.render_hue_channels(
+                        fake_chs, 5001, t_sec, eff.shimmer, global_brightness=global_brightness
+                    )
+                    rendered[eid] = [
+                        (
+                            row[1] * (d.brightness / 255.0),
+                            row[2] * (d.brightness / 255.0),
+                            row[3] * (d.brightness / 255.0),
+                            row[4] * (d.brightness / 255.0),
+                            row[5] * (d.brightness / 255.0),
+                        )
+                        for row, d in zip(raw_f, anim_devs)
+                    ]
+                    continue
+
+                if eff.mode == "custom_effect":
+                    rgb_m = eng._render_custom_effect_rgb_samples(
+                        eff, [f"kasa:{d.id}" for d in anim_devs], t_sec, fps=20
+                    )
+                    scale_g = global_brightness / 255.0
+                    rendered[eid] = [
+                        (
+                            float(rgb_m[i, 0]) * scale_g * (d.brightness / 255.0),
+                            float(rgb_m[i, 1]) * scale_g * (d.brightness / 255.0),
+                            float(rgb_m[i, 2]) * scale_g * (d.brightness / 255.0),
+                            0.0,
+                            0.0,
+                        )
+                        for i, d in enumerate(anim_devs)
+                    ]
+                    continue
+
+                if eff.mode == "rainbow":
+                    raw = render_rainbow_controller(vctrl, t_sec)
+                elif eff.mode == "fast_chase":
+                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
+                    raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
+                elif eff.mode == "sync_strobe":
+                    raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
+                elif eff.mode == "chase_strobe":
+                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
+                    raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
+                else:
+                    raw = render_solid_controller(vctrl, eff.solid_color)
+
+                scaled = raw.translate(anim_lut)
+                rows: List[Tuple[float, float, float, float, float]] = []
+                for a_idx, d in enumerate(anim_devs):
+                    cb = d.brightness / 255.0
+                    off = a_idx * 5
+                    rows.append((
+                        scaled[off] * cb,
+                        scaled[off + 1] * cb,
+                        scaled[off + 2] * cb,
+                        scaled[off + 3] * cb,
+                        scaled[off + 4] * cb,
+                    ))
+                rendered[eid] = rows
+
+            for a_idx, (_, dev, eff) in enumerate(animated_items):
+                animated_ids.add(dev.id)
+                table = rendered.get(id(eff))
+                if table is None:
+                    targets[dev.id] = {"on": False}
+                    continue
+                r, g, b, ww, cw = table[a_idx]
+                r_tot = min(255.0, r + ww * 1.0 + cw * 0.85)
+                g_tot = min(255.0, g + ww * 0.78 + cw * 0.92)
+                b_tot = min(255.0, b + ww * 0.42 + cw * 1.0)
+                h, s, v = rgb_to_kasa_hsv(r_tot, g_tot, b_tot)
+                if v <= 1:
+                    targets[dev.id] = {"on": False}
+                else:
+                    t_item = {"on": True, "brightness": max(1, min(100, v))}
+                    if dev.supports_color:
+                        t_item["hsv"] = (h, s)
+                    targets[dev.id] = t_item
+
+        transitions = {
+            dev.id: eng._resolve_transition(
+                dev.transition, f"kasa:{dev.id}", group_tr_map, global_on_ms, global_off_ms
+            )
+            for dev in active_devs
+        }
+        self.manager.submit_targets(targets, animated_ids=animated_ids, transitions=transitions)
+
+    # ------------------------------------------------------------------
+    # REST API & Guest Mode RBAC
+    # ------------------------------------------------------------------
+    def build_router(self, ws_hub: Any) -> Optional[APIRouter]:
+        from .routes import create_kasa_router
+
+        return create_kasa_router(self, ws_hub)
+
+    def guest_get_paths(self) -> Tuple[str, ...]:
+        return ("/api/kasa/status",)
+
+    def guest_patch_patterns(self) -> Tuple[re.Pattern[str], ...]:
+        return (re.compile(r"^/api/kasa/devices/[^/]+$"),)
+
+    async def handle_ws_patch(
+        self,
+        payload: Dict[str, Any],
+        is_guest: bool,
+        ws_hub: Any,
+        sender: Any,
+    ) -> Dict[str, Any]:
+        import asyncio
+        from .routes import KasaDevicePatch
+
+        did = str(payload.get("device_id", ""))
+        req = KasaDevicePatch(**{k: v for k, v in payload.items() if k != "device_id"})
+        if is_guest:
+            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
+            k_cur = self.get_config_snapshot()
+            d_cur = next((d for d in k_cur.devices if d.id == did), None)
+            if d_cur is not None and d_cur.private:
+                raise PermissionError("This light is private")
+        kw = dict(
+            device_id=did,
+            power=req.power,
+            brightness=req.brightness,
+            name=req.name,
+            effect=req.effect,
+            clear_effect=req.clear_effect,
+            transition=req.transition,
+            clear_transition=req.clear_transition,
+            private=req.private,
+            defer_save=req.live,
+        )
+        saved = self.update_device(**kw) if req.live else await asyncio.to_thread(self.update_device, **kw)
+        await ws_hub.broadcast_event("state_changed", {"scope": "kasa"}, exclude=sender if req.live else None)
+        d_list = [
+            ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
+            for d in saved.devices
+            if (not is_guest) or (not d.private)
+        ]
+        return {"ok": True, "devices": d_list}

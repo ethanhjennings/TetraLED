@@ -9,6 +9,7 @@ Features:
 
 from __future__ import annotations
 
+import functools
 import logging
 import socket
 import struct
@@ -31,15 +32,22 @@ DDP_HEADER_IMM_STRUCT = struct.Struct("!BBBBIH")
 DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
 
 
-def build_brightness_gamma_lut(brightness: int, gamma: float) -> bytes:
-    """Precompute a 256-byte lookup table applied in C via bytes.translate()."""
-    bri = max(0, min(255, int(brightness))) / 255.0
-    gam = max(1.0, min(3.0, float(gamma)))
+@functools.lru_cache(maxsize=512)
+def _build_brightness_gamma_lut_cached(bri_int: int, gam_hundredths: int) -> bytes:
+    bri = bri_int / 255.0
+    gam = gam_hundredths / 100.0
     table = bytearray(256)
     for v in range(256):
         scaled = ((v / 255.0) ** gam) * bri
         table[v] = max(0, min(255, int(round(scaled * 255.0))))
     return bytes(table)
+
+
+def build_brightness_gamma_lut(brightness: int, gamma: float) -> bytes:
+    """Precompute (and cache) a 256-byte lookup table applied in C via bytes.translate()."""
+    bri_int = max(0, min(255, int(brightness)))
+    gam_hundredths = max(100, min(300, int(round(float(gamma) * 100.0))))
+    return _build_brightness_gamma_lut_cached(bri_int, gam_hundredths)
 
 
 class DdpStreamer:

@@ -12,6 +12,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -37,25 +38,11 @@ from .ai_shader_gen import (
 )
 from .engine import ShowEngine
 from .fseq import inspect_fseq, parse_xlights_networks_xml
-from .hue_streamer import (
-    discover_hue_bridges,
-    list_hue_areas_and_lights,
-    list_hue_entertainment_areas,
-    merge_hue_channels_with_bridge,
-    pair_hue_bridge,
-)
-from .kasa_manager import (
-    discover_kasa_devices,
-    merge_kasa_devices,
-    probe_single_kasa_device,
-)
 from .media_player import detect_media_type
 from .models import (
     ControllerConfig,
     CustomEffectDef,
     EffectOverride,
-    HueChannelConfig,
-    KasaDeviceConfig,
     LightGroup,
     SequenceProject,
     ShowItem,
@@ -209,37 +196,6 @@ class StripPreviewRequest(BaseModel):
     highlight_strip: int = -1
     highlight_zone: int = -1
     duration_sec: float = 30.0
-
-
-class HuePairRequest(BaseModel):
-    bridge_ip: str
-
-
-class HueConfigUpdate(BaseModel):
-    enabled: Optional[bool] = None
-    bridge_ip: Optional[str] = None
-    area_id: Optional[str] = None
-    area_name: Optional[str] = None
-    fseq_start_channel: Optional[int] = None
-    fseq_mode: Optional[str] = None
-    latency_offset_ms: Optional[int] = None
-    max_fps: Optional[int] = None
-    smoothing_ms: Optional[int] = None
-    native_static_idle: Optional[bool] = None
-    include_extra_lights: Optional[bool] = None
-    channels: Optional[List[HueChannelConfig]] = None
-
-
-class KasaConfigUpdate(BaseModel):
-    enabled: Optional[bool] = None
-    username: Optional[str] = None
-    password: Optional[str] = None
-    clear_credentials: bool = False
-    devices: Optional[List[KasaDeviceConfig]] = None
-
-
-class KasaAddIpRequest(BaseModel):
-    ip: str
 
 
 class DomainConfigRequest(BaseModel):
@@ -635,14 +591,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/status",
         "/api/config",
         "/api/controllers",
-        "/api/hue/status",
-        "/api/kasa/status",
+        "/api/plugins",
         "/api/scenes",
         "/api/groups",
         "/api/shows",
         "/api/effects/custom",
         "/api/guest/ai/status",
     }
+    GUEST_GET_PATTERNS = (
+        re.compile(r"^/api/plugins/[a-zA-Z0-9_-]+/ui\.js$"),
+    )
     GUEST_POST_PATHS = {
         "/api/auth/login",
         "/api/auth/guest",
@@ -665,8 +623,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         re.compile(r"^/api/controllers/[^/]+/brightness$"),
         re.compile(r"^/api/controllers/[^/]+/strips/\d+$"),
         re.compile(r"^/api/controllers/[^/]+/strips/\d+/zones/\d+$"),
-        re.compile(r"^/api/hue/channels/\d+$"),
-        re.compile(r"^/api/kasa/devices/[^/]+$"),
     )
     GUEST_ALLOWED_SETTINGS_KEYS = {
         "global_brightness",
@@ -683,11 +639,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     def _is_guest_route_allowed(method: str, path: str) -> bool:
         m = method.upper()
         if m == "GET":
-            return path in GUEST_GET_PATHS or path.startswith("/static/")
+            if path in GUEST_GET_PATHS or path.startswith("/static/"):
+                return True
+            if any(p.match(path) for p in GUEST_GET_PATTERNS):
+                return True
+            return engine.plugins.is_guest_route_allowed(m, path)
         if m == "POST":
             return path in GUEST_POST_PATHS or any(p.match(path) for p in GUEST_POST_PATTERNS)
         if m == "PATCH":
-            return any(p.match(path) for p in GUEST_PATCH_PATTERNS)
+            if any(p.match(path) for p in GUEST_PATCH_PATTERNS):
+                return True
+            return engine.plugins.is_guest_route_allowed(m, path)
         return False
 
     def _get_request_role(request: Request) -> Optional[str]:
@@ -1365,21 +1327,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if g.private or (g.members and all(m in priv_ids for m in g.members))
         }
         out = cfg_obj.model_dump()
-        if isinstance(out.get("hue"), dict):
-            h = dict(out["hue"])
-            h["username"] = ""
-            h["client_key"] = ""
-            h["bridge_ip"] = ""
-            h["channels"] = [ch.model_dump() for ch in cfg_obj.hue.channels if not ch.private]
-            out["hue"] = h
-        if isinstance(out.get("kasa"), dict):
-            k = dict(out["kasa"])
-            k["devices"] = [
-                {**d.model_dump(), "ip": ""}
-                for d in cfg_obj.kasa.devices
-                if not d.private
-            ]
-            out["kasa"] = k
+        out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_guest(cfg_obj)
+        out.pop("plugins_initialized", None)
         out["controllers"] = [
             cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
         ]
@@ -1392,6 +1341,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
         ]
         out["shows"] = [s.model_dump() for s in cfg_obj.shows if not s.private]
+        return out
+
+    def _dump_config_for_role(cfg_obj: AppConfig, is_guest: bool) -> Dict[str, Any]:
+        if is_guest:
+            return _redact_config_for_guest(cfg_obj)
+        out = cfg_obj.model_dump()
+        out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_admin(cfg_obj)
         return out
 
     @app.get("/api/status")
@@ -1418,9 +1374,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.get("/api/config")
     async def get_config(request: Request):
         cfg = engine.get_config()
-        if getattr(request.state, "auth_role", "admin") == "guest":
-            return _redact_config_for_guest(cfg)
-        return cfg.model_dump()
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        return _dump_config_for_role(cfg, is_guest)
 
     @app.patch("/api/settings")
     async def patch_settings(payload: Dict[str, Any], request: Request):
@@ -1459,7 +1414,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     return_exceptions=True,
                 )
         await ws_hub.broadcast_event("state_changed", {"scope": "config"})
-        return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
+        return _dump_config_for_role(updated, is_guest)
 
     # ------------------------------------------------------------------
     # Controllers & WLED-style multi-strip configuration
@@ -1798,260 +1753,58 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"imported": len(imported), "controllers": imported}
 
     # ------------------------------------------------------------------
-    # Philips Hue Bridge Entertainment API v2
+    # Light Provider Plugin Manager & Dynamic Plugin Routers
     # ------------------------------------------------------------------
-    @app.get("/api/hue/status")
-    async def get_hue_status(request: Request):
+    @app.get("/api/plugins")
+    async def api_list_plugins(request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
-        h = engine.get_hue_config_snapshot()
-        cfg_safe = h.model_dump()
-        cfg_safe["paired"] = bool(h.username and h.client_key)
-        cfg_safe["client_key"] = "***" if h.client_key else ""
-        cfg_safe["username"] = "***" if h.username else ""
-        if is_guest:
-            cfg_safe["bridge_ip"] = ""
-            cfg_safe["channels"] = [ch.model_dump() for ch in h.channels if not ch.private]
-        return {"config": cfg_safe, "status": engine.hue.get_status()}
+        return {"plugins": engine.plugins.list_manifests(is_guest=is_guest)}
 
-    @app.post("/api/hue/discover")
-    async def api_discover_hue():
-        bridges = await discover_hue_bridges()
-        return {"bridges": bridges}
-
-    @app.post("/api/hue/pair")
-    async def api_pair_hue(req: HuePairRequest):
-        ip = req.bridge_ip.strip()
-        if not ip:
-            raise HTTPException(status_code=400, detail="Bridge IP is required")
-        try:
-            creds = await pair_hue_bridge(ip)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-
-        saved = engine.update_hue_config(creds)
-        areas = []
-        lights = []
-        try:
-            areas, lights = await list_hue_areas_and_lights(saved.bridge_ip, saved.username)
-        except Exception as exc:
-            logger.warning("Paired Hue Bridge, but failed to list areas/lights: %s", exc)
-        return {"ok": True, "bridge_ip": saved.bridge_ip, "areas": areas, "lights": lights}
-
-    @app.get("/api/hue/areas")
-    async def api_hue_areas():
-        h = engine.get_hue_config_snapshot()
-        if not h.bridge_ip or not h.username:
-            raise HTTPException(status_code=400, detail="Pair a Hue Bridge first")
-        try:
-            areas, lights = await list_hue_areas_and_lights(h.bridge_ip, h.username)
-            return {"areas": areas, "lights": lights}
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Failed to query Hue Bridge: {exc}")
-
-    @app.post("/api/hue/sync-lights")
-    async def api_hue_sync_lights():
-        """Fetch all Entertainment Areas & CLIP v2 lights from the Bridge and merge into Hue config."""
-        h = engine.get_hue_config_snapshot()
-        if not h.bridge_ip or not h.username:
-            raise HTTPException(status_code=400, detail="Pair a Hue Bridge first")
-        try:
-            areas, lights = await list_hue_areas_and_lights(h.bridge_ip, h.username)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Failed to query Hue Bridge: {exc}")
-
-        area_obj = next((a for a in areas if a.get("id") == h.area_id), None) if h.area_id else None
-        merged = merge_hue_channels_with_bridge(
-            existing_channels=h.channels,
-            area_obj=area_obj,
-            all_lights=lights,
-            include_extra_lights=bool(h.include_extra_lights),
+    @app.get("/api/plugins/{plugin_id}/ui.js")
+    async def api_plugin_ui_script(plugin_id: str):
+        path = engine.plugins.get_ui_script_path(plugin_id)
+        if not path:
+            raise HTTPException(status_code=404, detail=f"Plugin UI for '{plugin_id}' is not enabled")
+        return FileResponse(
+            path,
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-store"},
         )
-        updates: Dict[str, Any] = {"channels": [c.model_dump() for c in merged]}
-        if area_obj is not None:
-            updates["area_name"] = area_obj.get("name") or h.area_name
-        saved = engine.update_hue_config(updates)
-        cfg_safe = saved.model_dump()
-        cfg_safe["paired"] = bool(saved.username and saved.client_key)
-        cfg_safe["client_key"] = "***" if saved.client_key else ""
-        cfg_safe["username"] = "***" if saved.username else ""
-        return {
-            "ok": True,
-            "areas": areas,
-            "lights": lights,
-            "ent_count": len(saved.entertainment_channels()),
-            "extra_count": len(saved.extra_channels()),
-            "config": cfg_safe,
-            "status": engine.hue.get_status(),
-        }
 
-    @app.post("/api/hue/config")
-    async def api_update_hue_config(req: HueConfigUpdate):
-        updates = req.model_dump(exclude_none=True)
-        saved = engine.update_hue_config(updates)
-        cfg_safe = saved.model_dump()
-        cfg_safe["paired"] = bool(saved.username and saved.client_key)
-        cfg_safe["client_key"] = "***" if saved.client_key else ""
-        cfg_safe["username"] = "***" if saved.username else ""
-        return {"ok": True, "config": cfg_safe, "status": engine.hue.get_status()}
-
-    @app.patch("/api/hue/channels/{channel_id}")
-    async def api_patch_hue_channel(channel_id: int, req: StripStatePatch, request: Request):
-        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
-        if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights, change privacy, or edit fade timing")
-            h_cur = engine.get_hue_config_snapshot()
-            ch_cur = next((c for c in h_cur.channels if c.channel_id == channel_id), None)
-            if ch_cur is not None and ch_cur.private:
-                raise HTTPException(status_code=403, detail="This light is private")
+    @app.post("/api/plugins/{plugin_id}/enable")
+    async def api_enable_plugin(plugin_id: str):
         try:
-            _hue_kwargs = dict(
-                channel_id=channel_id,
-                power=req.power,
-                brightness=req.brightness,
-                name=req.name,
-                effect=req.effect,
-                clear_effect=req.clear_effect,
-                transition=req.transition,
-                clear_transition=req.clear_transition,
-                private=req.private,
-                defer_save=req.live,
-            )
-            saved = (
-                engine.update_hue_channel(**_hue_kwargs)
-                if req.live
-                else await asyncio.to_thread(engine.update_hue_channel, **_hue_kwargs)
-            )
-            await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
-            ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
-            return {"ok": True, "channels": ch_list}
+            manifest = await asyncio.to_thread(engine.enable_plugin, plugin_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("plugins_changed", {"plugin_id": plugin_id, "enabled": True})
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "plugin": manifest, "plugins": engine.plugins.list_manifests(is_guest=False)}
 
-    # ------------------------------------------------------------------
-    # TP-Link Kasa / Tapo LAN Lights, Dimmers & Plugs (Non-Show)
-    # ------------------------------------------------------------------
-    def _kasa_payload(is_guest: bool = False) -> Dict[str, Any]:
-        k = engine.get_kasa_config_snapshot()
-        st = engine.kasa.get_status()
-        creds = engine.security.get_kasa_public_status()
-        cfg_safe = k.model_dump()
-        if is_guest:
-            cfg_safe["devices"] = [
-                {**d.model_dump(), "ip": ""}
-                for d in k.devices
-                if not d.private
-            ]
-            creds = {"username": "", "has_password": False, "has_credentials": False}
-            priv_ids = {d.id for d in k.devices if d.private}
-            st = dict(st)
-            st["devices"] = {did: v for did, v in (st.get("devices") or {}).items() if did not in priv_ids}
-        return {"config": cfg_safe, "status": st, "credentials": creds}
-
-    @app.get("/api/kasa/status")
-    async def get_kasa_status(request: Request):
-        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
-        return _kasa_payload(is_guest=is_guest)
-
-    @app.post("/api/kasa/discover")
-    async def api_kasa_discover():
-        user, pwd = engine.security.get_kasa_credentials()
+    @app.post("/api/plugins/{plugin_id}/disable")
+    async def api_disable_plugin(plugin_id: str):
         try:
-            found = await discover_kasa_devices(username=user, password=pwd, timeout=3.5)
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Kasa discovery failed: {exc}")
-        cur = engine.get_kasa_config_snapshot()
-        merged = merge_kasa_devices(cur.devices, found)
-        engine.update_kasa_config({"devices": [d.model_dump() for d in merged]})
-        payload = _kasa_payload(is_guest=False)
-        payload["ok"] = True
-        payload["discovered_count"] = len(found)
-        return payload
-
-    @app.post("/api/kasa/add-ip")
-    async def api_kasa_add_ip(req: KasaAddIpRequest):
-        ip = req.ip.strip()
-        if not ip:
-            raise HTTPException(status_code=400, detail="Kasa device IP is required")
-        user, pwd = engine.security.get_kasa_credentials()
-        try:
-            entries = await probe_single_kasa_device(ip, username=user, password=pwd)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not connect to Kasa device at {ip}: {exc}")
-        cur = engine.get_kasa_config_snapshot()
-        merged = merge_kasa_devices(cur.devices, entries)
-        engine.update_kasa_config({"devices": [d.model_dump() for d in merged]})
-        payload = _kasa_payload(is_guest=False)
-        payload["ok"] = True
-        payload["added_count"] = len(entries)
-        return payload
-
-    @app.post("/api/kasa/config")
-    async def api_update_kasa_config(req: KasaConfigUpdate):
-        if req.clear_credentials or req.username is not None or req.password is not None:
-            engine.security.set_kasa_credentials(
-                username=req.username,
-                password=req.password,
-                clear=bool(req.clear_credentials),
-            )
-            engine.kasa.notify_config_changed()
-        updates: Dict[str, Any] = {}
-        if req.enabled is not None:
-            updates["enabled"] = bool(req.enabled)
-        if req.devices is not None:
-            updates["devices"] = [d.model_dump() for d in req.devices]
-        if updates:
-            engine.update_kasa_config(updates)
-        payload = _kasa_payload(is_guest=False)
-        payload["ok"] = True
-        return payload
-
-    @app.patch("/api/kasa/devices/{device_id}")
-    async def api_patch_kasa_device(device_id: str, req: StripStatePatch, request: Request):
-        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
-        if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
-            k_cur = engine.get_kasa_config_snapshot()
-            d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
-            if d_cur is not None and d_cur.private:
-                raise HTTPException(status_code=403, detail="This light is private")
-        try:
-            _kasa_kwargs = dict(
-                device_id=device_id,
-                power=req.power,
-                brightness=req.brightness,
-                name=req.name,
-                effect=req.effect,
-                clear_effect=req.clear_effect,
-                transition=req.transition,
-                clear_transition=req.clear_transition,
-                private=req.private,
-                defer_save=req.live,
-            )
-            saved = (
-                engine.update_kasa_device(**_kasa_kwargs)
-                if req.live
-                else await asyncio.to_thread(engine.update_kasa_device, **_kasa_kwargs)
-            )
-            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
-            d_list = [
-                ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
-                for d in saved.devices
-                if (not is_guest) or (not d.private)
-            ]
-            return {"ok": True, "devices": d_list}
+            manifest = await asyncio.to_thread(engine.disable_plugin, plugin_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        await ws_hub.broadcast_event("plugins_changed", {"plugin_id": plugin_id, "enabled": False})
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "plugin": manifest, "plugins": engine.plugins.list_manifests(is_guest=False)}
 
-    @app.delete("/api/kasa/devices/{device_id}")
-    async def api_delete_kasa_device(device_id: str):
-        removed = engine.delete_kasa_device(device_id)
-        if not removed:
-            raise HTTPException(status_code=404, detail=f"Kasa device '{device_id}' not found")
-        payload = _kasa_payload(is_guest=False)
-        payload["ok"] = True
-        return payload
+    @app.delete("/api/plugins/{plugin_id}/data")
+    async def api_clear_plugin_data(plugin_id: str):
+        try:
+            manifest = await asyncio.to_thread(engine.clear_plugin_data, plugin_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        await ws_hub.broadcast_event("plugins_changed", {"plugin_id": plugin_id, "enabled": False})
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "plugin": manifest, "plugins": engine.plugins.list_manifests(is_guest=False)}
+
+    # Mount every same-repo plugin's APIRouter gated behind live enable status
+    engine.plugins.mount_routers(app, ws_hub)
 
     # ------------------------------------------------------------------
     # Per-light Effect Overrides, Light Groups, and Scenes
@@ -2061,7 +1814,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         saved = engine.set_master_power(req.power, guest_mode=is_guest)
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-        d = _redact_config_for_guest(saved) if is_guest else saved.model_dump()
+        d = _dump_config_for_role(saved, is_guest)
         return {"ok": True, "power": bool(req.power), "config": d}
 
     @app.post("/api/effects/reset-overrides")
@@ -2069,7 +1822,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         saved = engine.reset_all_effect_overrides(guest_mode=is_guest)
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-        d = _redact_config_for_guest(saved) if is_guest else saved.model_dump()
+        d = _dump_config_for_role(saved, is_guest)
         return {"ok": True, "config": d}
 
     @app.get("/api/groups")
@@ -2209,7 +1962,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         try:
             cfg = engine.activate_scene(scene_id, guest_mode=is_guest)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-            d = _redact_config_for_guest(cfg) if is_guest else cfg.model_dump()
+            d = _dump_config_for_role(cfg, is_guest)
             return {"ok": True, "config": d}
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
@@ -3557,6 +3310,20 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             except Exception as exc:
                 logger.debug("WS status publisher tick error: %s", exc)
 
+    def _is_ws_origin_allowed(ws: WebSocket) -> bool:
+        origin = (ws.headers.get("origin") or "").strip()
+        if not origin:
+            return True
+        host_hdr = (ws.headers.get("host") or "").strip()
+        if not host_hdr:
+            return False
+        try:
+            orig_host = (urlparse(origin).hostname or "").lower()
+            req_host = (urlparse(f"http://{host_hdr}").hostname or "").lower()
+            return bool(orig_host and req_host and orig_host == req_host)
+        except Exception:
+            return False
+
     def _get_ws_role(ws: WebSocket) -> Optional[str]:
         if not engine.security.is_ui_auth_enabled():
             return "admin"
@@ -3613,7 +3380,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         return_exceptions=True,
                     )
             await ws_hub.broadcast_event("state_changed", {"scope": "config"}, exclude=sender if live else None)
-            return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
+            return _dump_config_for_role(updated, is_guest)
 
         if msg_type == "controller.power":
             cid = str(payload.get("controller_id", ""))
@@ -3693,63 +3460,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"}, exclude=sender if req.live else None)
             return {"ok": True, "controller": _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()}
 
-        if msg_type == "hue.patch":
-            ch_id = int(payload.get("channel_id", 0))
-            req = StripStatePatch(**{k: v for k, v in payload.items() if k != "channel_id"})
-            if is_guest:
-                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                    raise PermissionError("Guest Mode cannot rename Hue lights, change privacy, or edit fade timing")
-                h_cur = engine.get_hue_config_snapshot()
-                ch_cur = next((c for c in h_cur.channels if c.channel_id == ch_id), None)
-                if ch_cur is not None and ch_cur.private:
-                    raise PermissionError("This light is private")
-            _kw = dict(
-                channel_id=ch_id,
-                power=req.power,
-                brightness=req.brightness,
-                name=req.name,
-                effect=req.effect,
-                clear_effect=req.clear_effect,
-                transition=req.transition,
-                clear_transition=req.clear_transition,
-                private=req.private,
-                defer_save=req.live,
-            )
-            saved = engine.update_hue_channel(**_kw) if req.live else await asyncio.to_thread(engine.update_hue_channel, **_kw)
-            await ws_hub.broadcast_event("state_changed", {"scope": "hue"}, exclude=sender if req.live else None)
-            ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
-            return {"ok": True, "channels": ch_list}
-
-        if msg_type == "kasa.patch":
-            did = str(payload.get("device_id", ""))
-            req = StripStatePatch(**{k: v for k, v in payload.items() if k != "device_id"})
-            if is_guest:
-                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                    raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
-                k_cur = engine.get_kasa_config_snapshot()
-                d_cur = next((d for d in k_cur.devices if d.id == did), None)
-                if d_cur is not None and d_cur.private:
-                    raise PermissionError("This light is private")
-            _kw = dict(
-                device_id=did,
-                power=req.power,
-                brightness=req.brightness,
-                name=req.name,
-                effect=req.effect,
-                clear_effect=req.clear_effect,
-                transition=req.transition,
-                clear_transition=req.clear_transition,
-                private=req.private,
-                defer_save=req.live,
-            )
-            saved = engine.update_kasa_device(**_kw) if req.live else await asyncio.to_thread(engine.update_kasa_device, **_kw)
-            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"}, exclude=sender if req.live else None)
-            d_list = [
-                ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
-                for d in saved.devices
-                if (not is_guest) or (not d.private)
-            ]
-            return {"ok": True, "devices": d_list}
+        if msg_type.endswith(".patch"):
+            pid = msg_type[:-6]
+            plugin = engine.plugins.get_active(pid)
+            if plugin is not None:
+                return await plugin.handle_ws_patch(payload, is_guest, ws_hub, sender)
+            if engine.plugins.get(pid) is not None:
+                if is_guest:
+                    raise PermissionError("This plugin is not enabled")
+                raise KeyError(f"Plugin '{pid}' is not enabled")
 
         if msg_type == "lights.master_power":
             pwr = bool(payload.get("power", False))
@@ -3758,7 +3477,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {
                 "ok": True,
                 "power": pwr,
-                "config": _redact_config_for_guest(saved) if is_guest else saved.model_dump(),
+                "config": _dump_config_for_role(saved, is_guest),
             }
 
         if msg_type == "group.state":
@@ -3789,12 +3508,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             sid = str(payload.get("scene_id", ""))
             cfg = engine.activate_scene(sid, guest_mode=is_guest)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-            return {"ok": True, "config": _redact_config_for_guest(cfg) if is_guest else cfg.model_dump()}
+            return {"ok": True, "config": _dump_config_for_role(cfg, is_guest)}
 
         if msg_type == "effects.reset":
             saved = engine.reset_all_effect_overrides(guest_mode=is_guest)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-            return {"ok": True, "config": _redact_config_for_guest(saved) if is_guest else saved.model_dump()}
+            return {"ok": True, "config": _dump_config_for_role(saved, is_guest)}
 
         if msg_type == "audio.mic_frame":
             engine.submit_live_audio_frame(payload)
@@ -3913,6 +3632,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
+        if not _is_ws_origin_allowed(ws):
+            await ws.close(code=4403, reason="Cross-origin WebSocket rejected")
+            return
         role = _get_ws_role(ws)
         if role is None:
             await ws.close(code=4401, reason="Authentication required")

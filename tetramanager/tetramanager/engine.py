@@ -37,8 +37,6 @@ from .effects import (
     render_sync_strobe_controller,
 )
 from .fseq import FseqReader
-from .hue_streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth_to_mirek
-from .kasa_manager import KasaManager, rgb_to_kasa_hsv, warmth_to_kelvin
 from .media_player import MpvMediaPlayer, detect_media_type
 from .models import (
     AUTO_STRIP_TYPE_GROUP_NAMES,
@@ -46,10 +44,6 @@ from .models import (
     ControllerConfig,
     CustomEffectDef,
     EffectOverride,
-    HueChannelConfig,
-    HueConfig,
-    KasaConfig,
-    KasaDeviceConfig,
     LightGroup,
     SceneGroupState,
     SceneItem,
@@ -60,6 +54,7 @@ from .models import (
     TransitionConfig,
 )
 from .custom_effects import render_custom_effect
+from .plugin_host import PluginHost, ShowLayoutLight
 from .security import SecurityManager, VALID_SEC_MODES
 from .sequencer_effects import ShaderStateBox
 from .sequencer_engine import SequencerManager
@@ -178,12 +173,22 @@ class ShowEngine:
         self._disk_wake = threading.Event()
         self._pending_disk_rev: int = 0
         self._pending_disk_payload: Optional[str] = None
+        self._pending_disk_dirty: bool = False
         self._pending_disk_due_mono: float = 0.0
         self._disk_thread: Optional[threading.Thread] = None
         self._cfg_rev: int = 0
         self._disk_rev_written: int = 0
-        self.config: AppConfig = self._load_config()
+        # Hot-path cache for _run_idle_step() (invalidated automatically when _cfg_rev advances)
+        self._idle_cfg_cache_rev: int = -1
+        self._idle_cfg_cache: Optional[Tuple[Any, ...]] = None
         self.security = SecurityManager(base_dir=base_dir)
+        self.plugins = PluginHost(self)
+        self.plugins.discover_builtin_plugins()
+        self.config: AppConfig = self._load_config()
+        plug_changed = self.plugins.boot_from_config(self.config)
+        auto_res = self._sync_auto_groups_unlocked(self.config)
+        if plug_changed or auto_res["changed"]:
+            self._save_config_obj(self.config)
         self.tls_router = TlsCertificateRouter(
             base_dir=base_dir,
             get_domain_config=self.security.get_domain_config,
@@ -201,11 +206,6 @@ class ShowEngine:
             video_output=self.config.hdmi_video_output,
             black_screen=self.config.hdmi_black_screen,
             audio_delay_ms=self.config.media_audio_delay_ms,
-        )
-        self.hue = HueEntertainmentStreamer(get_hue_config=self.get_hue_config_snapshot)
-        self.kasa = KasaManager(
-            get_kasa_config=self.get_kasa_config_snapshot,
-            get_credentials=self.security.get_kasa_credentials,
         )
         self.ddp_bridge = DdpBridgeReceiver(
             on_frame=self._on_bridge_frame,
@@ -235,15 +235,12 @@ class ShowEngine:
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
         self._idle_tick: int = 0
-        self._idle_last_hue_us: int = 0
-        self._idle_last_kasa_us: int = 0
         self._idle_shimmer_frame: int = 0
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
         self._fader = IncandescentFader()
         self._last_idle_fade_mono: float = 0.0
-        self._last_hue_fade_mono: float = 0.0
         self._last_active_eff: Dict[str, EffectOverride] = {}
         self._ctrl_blackout_tail: Dict[str, int] = {}
 
@@ -252,7 +249,10 @@ class ShowEngine:
         self._preview_overrides: Dict[str, Dict[str, Any]] = {}
 
         # Browser xLights-replica Sequencer & 3D Spatial Mapper hooks
-        self.sequencer = SequencerManager(base_dir=base_dir)
+        self.sequencer = SequencerManager(
+            base_dir=base_dir,
+            get_show_lights=self.get_plugin_show_layout_lights,
+        )
         self._preview_callback: Optional[Callable[[int, bytes, int, bool], None]] = None
         self._seq_live_output: bool = True
         self._seq_pos_ms: float = 0.0
@@ -508,8 +508,7 @@ class ShowEngine:
     def start(self) -> None:
         self.time_sync.start()
         self.controllers.start()
-        self.hue.start()
-        self.kasa.start()
+        self.plugins.start_enabled()
         self.tls_router.start_auto_renew()
         self.ddp_bridge.start()
         self.media.start()
@@ -538,8 +537,7 @@ class ShowEngine:
             self._disk_thread.join(timeout=3.0)
             self._disk_thread = None
         self.flush_pending_config_save()
-        self.hue.stop()
-        self.kasa.stop()
+        self.plugins.stop_all()
         self.tls_router.stop_auto_renew()
         self.controllers.stop()
         self.time_sync.stop()
@@ -563,7 +561,6 @@ class ShowEngine:
                     with open(cand, "r", encoding="utf-8") as f:
                         raw = json.load(f)
                     cfg = AppConfig(**raw)
-                    auto_res = self._sync_auto_groups_unlocked(cfg)
                     if cand == bak_path:
                         logger.warning(
                             "Primary %s was unreadable after power loss; restored from %s",
@@ -571,18 +568,22 @@ class ShowEngine:
                             bak_path,
                         )
                         self._save_config_obj(cfg)
-                    elif auto_res["changed"]:
-                        self._save_config_obj(cfg)
                     return cfg
                 except Exception as exc:
                     logger.warning("Failed to load %s (%s)", cand, exc)
         logger.warning("No valid settings file found; initializing defaults")
-        cfg = AppConfig(auto_groups_initialized=True)
+        cfg = AppConfig(auto_groups_initialized=True, plugins_initialized=True)
         self._save_config_obj(cfg)
         return cfg
 
-    def _next_config_payload_unlocked(self, cfg: AppConfig) -> Tuple[int, str]:
+    def _next_config_payload_unlocked(
+        self, cfg: AppConfig, defer_save: bool = False
+    ) -> Tuple[int, Optional[str]]:
         self._cfg_rev += 1
+        if defer_save and self._disk_thread is not None and self._disk_thread.is_alive():
+            # Skip expensive pretty-JSON serialization on every 60 Hz live drag tick;
+            # _disk_writer_loop serializes once when the 350 ms debounce settles.
+            return self._cfg_rev, None
         return self._cfg_rev, cfg.model_dump_json(indent=2)
 
     def _write_config_payload(self, rev: int, payload: str) -> None:
@@ -632,35 +633,53 @@ class ShowEngine:
                 pass
             self._disk_rev_written = rev
 
-    def _persist_config_payload(self, rev: int, payload: str, defer_save: bool = False) -> None:
+    def _persist_config_payload(
+        self, rev: int, payload: Optional[str], defer_save: bool = False
+    ) -> None:
         if not defer_save:
+            if payload is None:
+                with self._cfg_lock:
+                    rev = self._cfg_rev
+                    payload = self.config.model_dump_json(indent=2)
             self._write_config_payload(rev, payload)
             return
         with self._disk_pending_lock:
             if rev >= self._pending_disk_rev:
                 self._pending_disk_rev = rev
                 self._pending_disk_payload = payload
+                self._pending_disk_dirty = True
                 self._pending_disk_due_mono = time.monotonic() + 0.35
         if self._disk_thread is not None and self._disk_thread.is_alive():
             self._disk_wake.set()
         else:
             # Engine loop not started (e.g., direct unit tests): persist synchronously
+            if payload is None:
+                with self._cfg_lock:
+                    rev = self._cfg_rev
+                    payload = self.config.model_dump_json(indent=2)
             self._write_config_payload(rev, payload)
 
     def flush_pending_config_save(self) -> None:
         with self._disk_pending_lock:
             rev = self._pending_disk_rev
             payload = self._pending_disk_payload
+            dirty = self._pending_disk_dirty
             self._pending_disk_payload = None
+            self._pending_disk_dirty = False
             self._pending_disk_due_mono = 0.0
-        if payload is not None and rev > 0:
-            self._write_config_payload(rev, payload)
+        if not dirty or rev <= 0:
+            return
+        if payload is None:
+            with self._cfg_lock:
+                rev = self._cfg_rev
+                payload = self.config.model_dump_json(indent=2)
+        self._write_config_payload(rev, payload)
 
     def _disk_writer_loop(self) -> None:
         """Coalesces rapid live slider updates into durable power-cut-safe disk writes."""
         while not self._stop.is_set():
             with self._disk_pending_lock:
-                has_pending = self._pending_disk_payload is not None
+                has_pending = self._pending_disk_dirty
                 due = self._pending_disk_due_mono
             if not has_pending:
                 self._disk_wake.wait(timeout=1.0)
@@ -690,37 +709,27 @@ class ShowEngine:
         with self._cfg_lock:
             return [c.model_copy(deep=True) for c in self.config.controllers]
 
-    def get_hue_config_snapshot(self) -> HueConfig:
-        with self._cfg_lock:
-            return self.config.hue.model_copy(deep=True)
+    # ------------------------------------------------------------------
+    # Plugin Management & Zero-Overhead Plugin Dispatch Helpers
+    # ------------------------------------------------------------------
+    def enable_plugin(self, plugin_id: str) -> Dict[str, Any]:
+        return self.plugins.enable(plugin_id)
 
-    def update_hue_config(self, updates: dict) -> HueConfig:
-        with self._cfg_lock:
-            prev_by_lid = {c.light_id: c for c in self.config.hue.channels if c.light_id}
-            prev_by_ch = {c.channel_id: c for c in self.config.hue.channels}
-            merged = self.config.hue.model_dump()
-            for k, v in updates.items():
-                if k in merged and v is not None:
-                    merged[k] = v
-            new_hue = HueConfig(**merged)
-            # Preserve per-bulb effect overrides when areas/lights are refreshed without effect fields
-            for ch in new_hue.channels:
-                prev = prev_by_lid.get(ch.light_id) if ch.light_id else None
-                if prev is None:
-                    cand = prev_by_ch.get(ch.channel_id)
-                    if cand is not None and cand.in_entertainment == ch.in_entertainment:
-                        prev = cand
-                if ch.effect is None and prev is not None and prev.effect is not None:
-                    ch.effect = prev.effect.model_copy(deep=True)
-                if ch.transition is None and prev is not None and prev.transition is not None:
-                    ch.transition = prev.transition.model_copy(deep=True)
-            self.config.hue = new_hue
-            self._sync_auto_groups_unlocked(self.config)
-            self._save_config_obj(self.config)
-            saved = self.config.hue.model_copy(deep=True)
-        self.hue.notify_config_changed()
-        self._sync_extra_hue_static_snapshot()
-        return saved
+    def disable_plugin(self, plugin_id: str) -> Dict[str, Any]:
+        return self.plugins.disable(plugin_id)
+
+    def clear_plugin_data(self, plugin_id: str) -> Dict[str, Any]:
+        return self.plugins.clear_data(plugin_id)
+
+    def sync_plugin_static_snapshots(self) -> None:
+        for plugin in self.plugins.active_plugins:
+            plugin.sync_static_snapshot()
+
+    def get_plugin_show_layout_lights(self) -> List[ShowLayoutLight]:
+        out: List[ShowLayoutLight] = []
+        for plugin in self.plugins.show_plugins:
+            out.extend(plugin.get_show_layout_lights())
+        return out
 
     @staticmethod
     def _normalize_effect(effect: Optional[EffectOverride], clear_effect: bool = False) -> Optional[EffectOverride]:
@@ -738,118 +747,6 @@ class ShowEngine:
             return None
         return transition
 
-    def update_hue_channel(
-        self,
-        channel_id: int,
-        power: Optional[bool] = None,
-        brightness: Optional[int] = None,
-        name: Optional[str] = None,
-        effect: Optional[EffectOverride] = None,
-        clear_effect: bool = False,
-        transition: Optional[TransitionConfig] = None,
-        clear_transition: bool = False,
-        private: Optional[bool] = None,
-        defer_save: bool = False,
-    ) -> HueConfig:
-        with self._cfg_lock:
-            ch = next((c for c in self.config.hue.channels if c.channel_id == channel_id), None)
-            if ch is None:
-                raise KeyError(f"Hue channel {channel_id} not found")
-            if power is not None:
-                ch.power = bool(power)
-            if brightness is not None:
-                ch.brightness = max(0, min(255, int(brightness)))
-            if name is not None:
-                ch.name = str(name).strip() or ch.name
-            if clear_effect or effect is not None:
-                ch.effect = self._normalize_effect(effect, clear_effect)
-            if clear_transition or transition is not None:
-                ch.transition = self._normalize_transition(transition, clear_transition)
-            if private is not None:
-                ch.private = bool(private)
-            rev, payload = self._next_config_payload_unlocked(self.config)
-            saved = self.config.hue.model_copy(deep=True)
-        if defer_save or brightness is not None or clear_effect or effect is not None:
-            self._notify_interactive_control()
-        elif power is not None:
-            self._idle_wake.set()
-        self._sync_extra_hue_static_snapshot()
-        self._persist_config_payload(rev, payload, defer_save=defer_save)
-        return saved
-
-    def get_kasa_config_snapshot(self) -> KasaConfig:
-        with self._cfg_lock:
-            return self.config.kasa.model_copy(deep=True)
-
-    def update_kasa_config(self, updates: dict) -> KasaConfig:
-        with self._cfg_lock:
-            prev_by_id = {d.id: d for d in self.config.kasa.devices}
-            merged = self.config.kasa.model_dump()
-            for k, v in updates.items():
-                if k in merged and v is not None:
-                    merged[k] = v
-            new_kasa = KasaConfig(**merged)
-            for dev in new_kasa.devices:
-                prev = prev_by_id.get(dev.id)
-                if dev.effect is None and prev is not None and prev.effect is not None:
-                    dev.effect = prev.effect.model_copy(deep=True)
-                if dev.transition is None and prev is not None and prev.transition is not None:
-                    dev.transition = prev.transition.model_copy(deep=True)
-            self.config.kasa = new_kasa
-            self._sync_auto_groups_unlocked(self.config)
-            self._save_config_obj(self.config)
-            saved = self.config.kasa.model_copy(deep=True)
-        self.kasa.notify_config_changed()
-        self._sync_kasa_static_snapshot()
-        return saved
-
-    def update_kasa_device(
-        self,
-        device_id: str,
-        power: Optional[bool] = None,
-        brightness: Optional[int] = None,
-        name: Optional[str] = None,
-        effect: Optional[EffectOverride] = None,
-        clear_effect: bool = False,
-        transition: Optional[TransitionConfig] = None,
-        clear_transition: bool = False,
-        private: Optional[bool] = None,
-        defer_save: bool = False,
-    ) -> KasaConfig:
-        with self._cfg_lock:
-            dev = next((d for d in self.config.kasa.devices if d.id == device_id), None)
-            if dev is None:
-                raise KeyError(f"Kasa device '{device_id}' not found")
-            if power is not None:
-                dev.power = bool(power)
-            if brightness is not None:
-                dev.brightness = max(0, min(255, int(brightness)))
-            if name is not None:
-                dev.name = str(name).strip() or dev.name
-            if clear_effect or effect is not None:
-                dev.effect = self._normalize_effect(effect, clear_effect)
-            if clear_transition or transition is not None:
-                dev.transition = self._normalize_transition(transition, clear_transition)
-            if private is not None:
-                dev.private = bool(private)
-            rev, payload = self._next_config_payload_unlocked(self.config)
-            saved = self.config.kasa.model_copy(deep=True)
-        self._sync_kasa_static_snapshot()
-        self._persist_config_payload(rev, payload, defer_save=defer_save)
-        return saved
-
-    def delete_kasa_device(self, device_id: str) -> bool:
-        with self._cfg_lock:
-            before = len(self.config.kasa.devices)
-            self.config.kasa.devices = [d for d in self.config.kasa.devices if d.id != device_id]
-            changed = len(self.config.kasa.devices) != before
-            if changed:
-                self._sync_auto_groups_unlocked(self.config)
-                self._save_config_obj(self.config)
-        if changed:
-            self.kasa.notify_config_changed()
-        return changed
-
     def update_settings(self, updates: dict, defer_save: bool = False) -> AppConfig:
         with self._cfg_lock:
             merged = self.config.model_dump()
@@ -861,6 +758,9 @@ class ShowEngine:
                     "scenes",
                     "auto_groups_initialized",
                     "dismissed_auto_groups",
+                    "enabled_plugins",
+                    "plugins_initialized",
+                    "plugin_configs",
                 ):
                     if key in ("warm_white", "shimmer") and isinstance(val, dict):
                         merged[key].update(val)
@@ -880,15 +780,14 @@ class ShowEngine:
                 self._was_bridge_active = False
                 self._idle_fade_start_mono = 0.0
                 self._active_scene_id = ""
-            rev, payload = self._next_config_payload_unlocked(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = self.config.model_copy(deep=True)
         if defer_save or any(
             k in updates
             for k in ("global_brightness", "gamma", "idle_mode", "solid_color", "warm_white", "shimmer", "test_speed")
         ):
             self._notify_interactive_control()
-        self._sync_extra_hue_static_snapshot()
-        self._sync_kasa_static_snapshot()
+        self.sync_plugin_static_snapshots()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -941,9 +840,8 @@ class ShowEngine:
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
-    @staticmethod
-    def get_private_member_ids(cfg: AppConfig) -> set[str]:
-        """Return canonical IDs of every light (strip/zone/Hue) marked private directly or via parent."""
+    def get_private_member_ids(self, cfg: AppConfig) -> set[str]:
+        """Return canonical IDs of every light (strip/zone/plugin) marked private directly or via parent."""
         priv: set[str] = set()
         for ctrl in cfg.controllers:
             for si, s in enumerate(ctrl.strips):
@@ -956,12 +854,8 @@ class ShowEngine:
                 else:
                     if ctrl.private or s.private:
                         priv.add(f"strip:{ctrl.id}:{si}")
-        for ch in cfg.hue.channels:
-            if ch.private:
-                priv.add(f"hue:{ch.channel_id}")
-        for kd in cfg.kasa.devices:
-            if kd.private:
-                priv.add(f"kasa:{kd.id}")
+        for plugin in self.plugins.active_plugins:
+            priv.update(plugin.get_private_member_ids())
         return priv
 
     @staticmethod
@@ -1066,13 +960,13 @@ class ShowEngine:
                                     z.brightness = bri
                         else:
                             s.brightness = bri
-                    rev, payload = self._next_config_payload_unlocked(self.config)
+                    rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
                     saved = target.model_copy(deep=True)
                     self._notify_interactive_control()
                     self._persist_config_payload(rev, payload, defer_save=defer_save)
                     return saved
             target.brightness = bri
-            rev, payload = self._next_config_payload_unlocked(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
         self._notify_interactive_control()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
@@ -1115,7 +1009,7 @@ class ShowEngine:
                 zone.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 zone.private = bool(private)
-            rev, payload = self._next_config_payload_unlocked(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
@@ -1173,7 +1067,7 @@ class ShowEngine:
                         for z in strip.zones:
                             if not z.private:
                                 z.effect = norm_eff.model_copy(deep=True) if norm_eff else None
-                    rev, payload = self._next_config_payload_unlocked(self.config)
+                    rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
                     saved = target.model_copy(deep=True)
                     if defer_save or brightness is not None or clear_effect or effect is not None:
                         self._notify_interactive_control()
@@ -1193,7 +1087,7 @@ class ShowEngine:
                 strip.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 strip.private = bool(private)
-            rev, payload = self._next_config_payload_unlocked(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
@@ -1215,13 +1109,11 @@ class ShowEngine:
             return 0
         return 1
 
-    @staticmethod
-    def _compute_desired_auto_groups(cfg: AppConfig) -> List[Tuple[str, str, str, List[str]]]:
+    def _compute_desired_auto_groups(self, cfg: AppConfig) -> List[Tuple[str, str, str, List[str]]]:
         """Return canonical automatic light-type groups: [(auto_type, stable_id, default_name, members)].
 
-        Subtypes (e.g. per-strip-type, Hue Entertainment vs Extra, Kasa Dimmers vs Switches)
-        are only emitted when 2+ distinct subtypes exist within that light family so we never
-        clutter the UI with a redundant duplicate of the parent group.
+        Subtypes (e.g. per-strip-type, or plugin-specific subtypes) are only emitted when 2+
+        distinct subtypes exist within that light family so we never clutter the UI.
         """
         desired: List[Tuple[str, str, str, List[str]]] = []
 
@@ -1250,50 +1142,14 @@ class ShowEngine:
                     safe_slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in stype.lower())
                     desired.append((f"strip_type:{stype}", f"auto_strip_{safe_slug}", label, st_members))
 
-        # 2. Philips Hue Bulbs (plus Entertainment vs Extra Non-Show subtypes when both exist)
-        if cfg.hue.enabled and cfg.hue.channels:
-            hue_all = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels]
-            hue_ent = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels if ch.in_entertainment]
-            hue_extra = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels if not ch.in_entertainment]
-            desired.append(("hue_all", "auto_hue_all", "Hue Bulbs", hue_all))
-            if hue_ent and hue_extra:
-                desired.append(("hue_entertainment", "auto_hue_entertainment", "Hue Entertainment", hue_ent))
-                desired.append(("hue_extra", "auto_hue_extra", "Hue Extra Lights", hue_extra))
-
-        # 3. TP-Link Kasa Lights & Plugs (plus Color / Dimmer / Switch subtypes when 2+ exist)
-        if cfg.kasa.enabled and cfg.kasa.devices:
-            active_kasa = [d for d in cfg.kasa.devices if not d.unsupported_reason]
-            if active_kasa:
-                kasa_all = [f"kasa:{d.id}" for d in active_kasa]
-                kasa_color: List[str] = []
-                kasa_dimmer: List[str] = []
-                kasa_switch: List[str] = []
-                for d in active_kasa:
-                    mid = f"kasa:{d.id}"
-                    if d.supports_color:
-                        kasa_color.append(mid)
-                    elif d.supports_dimming or d.device_type in ("dimmer", "bulb"):
-                        kasa_dimmer.append(mid)
-                    else:
-                        kasa_switch.append(mid)
-                desired.append(("kasa_all", "auto_kasa_all", "Kasa Lights & Plugs", kasa_all))
-                subtypes = [
-                    item
-                    for item in (
-                        ("kasa_color", "auto_kasa_color", "Kasa Color Bulbs", kasa_color),
-                        ("kasa_dimmer", "auto_kasa_dimmer", "Kasa Dimmers", kasa_dimmer),
-                        ("kasa_switch", "auto_kasa_switch", "Kasa Switches & Plugs", kasa_switch),
-                    )
-                    if item[3]
-                ]
-                if len(subtypes) > 1:
-                    desired.extend(subtypes)
+        # 2. Enabled Light Provider Plugins (e.g. Philips Hue, TP-Link Kasa, etc.)
+        for plugin in self.plugins.active_plugins:
+            desired.extend(plugin.get_auto_group_specs())
 
         return desired
 
-    @classmethod
     def _sync_auto_groups_unlocked(
-        cls,
+        self,
         cfg: AppConfig,
         restore_dismissed: bool = False,
         restore_types: Optional[List[str]] = None,
@@ -1318,7 +1174,7 @@ class ShowEngine:
                     changed = True
 
         dismissed = set(cfg.dismissed_auto_groups)
-        desired = cls._compute_desired_auto_groups(cfg)
+        desired = self._compute_desired_auto_groups(cfg)
         desired_types = {at for at, _, _, _ in desired}
 
         manual_groups: List[LightGroup] = []
@@ -1544,36 +1400,24 @@ class ShowEngine:
         clear_member_effect: bool,
         blackout_targets: List[ControllerConfig],
         clear_member_transition: bool = False,
+        touched_plugins: Optional[set] = None,
     ) -> None:
         parts = member_id.split(":")
-        if len(parts) == 2 and parts[0] == "hue":
-            try:
-                ch_id = int(parts[1])
-            except ValueError:
-                return
-            ch = next((c for c in self.config.hue.channels if c.channel_id == ch_id), None)
-            if ch is not None:
-                if power is not None:
-                    ch.power = bool(power)
-                if brightness is not None:
-                    ch.brightness = max(0, min(255, int(brightness)))
-                if clear_member_effect:
-                    ch.effect = None
-                if clear_member_transition:
-                    ch.transition = None
-        elif len(parts) == 2 and parts[0] == "kasa":
-            did = parts[1]
-            kd = next((d for d in self.config.kasa.devices if d.id == did), None)
-            if kd is not None:
-                if power is not None:
-                    kd.power = bool(power)
-                if brightness is not None and kd.supports_dimming:
-                    kd.brightness = max(0, min(255, int(brightness)))
-                if clear_member_effect:
-                    kd.effect = None
-                if clear_member_transition:
-                    kd.transition = None
-        elif len(parts) == 3 and parts[0] == "strip":
+        prefix = parts[0] if parts else ""
+        plugin = self.plugins.get_by_prefix(prefix)
+        if plugin is not None:
+            applied = plugin.apply_member_state(
+                member_id=member_id,
+                power=power,
+                brightness=brightness,
+                clear_effect=clear_member_effect,
+                clear_transition=clear_member_transition,
+                persist=(touched_plugins is None),
+            )
+            if applied and touched_plugins is not None:
+                touched_plugins.add(plugin)
+            return
+        if len(parts) == 3 and parts[0] == "strip":
             cid = parts[1]
             try:
                 si = int(parts[2])
@@ -1667,6 +1511,7 @@ class ShowEngine:
             if power is not None or brightness is not None or apply_to_members:
                 clear_tr_mem = bool(apply_to_members and (clear_transition or transition is not None))
                 clear_eff_mem = bool(apply_to_members and (clear_effect or effect is not None))
+                touched_plugins: set = set()
                 for member_id in grp.members:
                     if guest_mode and member_id in priv_ids:
                         continue
@@ -1677,15 +1522,17 @@ class ShowEngine:
                         clear_member_effect=clear_eff_mem,
                         blackout_targets=blackout_targets,
                         clear_member_transition=clear_tr_mem,
+                        touched_plugins=touched_plugins,
                     )
-            rev, payload = self._next_config_payload_unlocked(self.config)
+                for p in touched_plugins:
+                    p.on_config_persisted()
+            rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = grp.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
             self._idle_wake.set()
-        self._sync_extra_hue_static_snapshot()
-        self._sync_kasa_static_snapshot()
+        self.sync_plugin_static_snapshots()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1707,14 +1554,8 @@ class ShowEngine:
                             if guest_mode and z.private:
                                 continue
                             z.effect = None
-            for ch in self.config.hue.channels:
-                if guest_mode and ch.private:
-                    continue
-                ch.effect = None
-            for kd in self.config.kasa.devices:
-                if guest_mode and kd.private:
-                    continue
-                kd.effect = None
+            for plugin in self.plugins.active_plugins:
+                plugin.reset_effect_overrides(guest_mode=guest_mode)
             for g in self.config.groups:
                 if guest_mode and g.private:
                     continue
@@ -1722,8 +1563,7 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
         self._idle_wake.set()
-        self._sync_extra_hue_static_snapshot()
-        self._sync_kasa_static_snapshot()
+        self.sync_plugin_static_snapshots()
         self._write_config_payload(rev, payload)
         return saved
 
@@ -1806,17 +1646,8 @@ class ShowEngine:
                             else:
                                 s.power = False
 
-            for ch in cfg.hue.channels:
-                if guest_mode and ch.private:
-                    continue
-                ch.power = target_on
-
-            for kd in cfg.kasa.devices:
-                if kd.unsupported_reason:
-                    continue
-                if guest_mode and kd.private:
-                    continue
-                kd.power = target_on
+            for plugin in self.plugins.active_plugins:
+                plugin.set_master_power(target_on, guest_mode=guest_mode)
 
             priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
             for g in cfg.groups:
@@ -1831,8 +1662,7 @@ class ShowEngine:
             saved = cfg.model_copy(deep=True)
 
         self._idle_wake.set()
-        self._sync_extra_hue_static_snapshot()
-        self._sync_kasa_static_snapshot()
+        self.sync_plugin_static_snapshots()
         self._write_config_payload(rev, payload)
         return saved
 
@@ -1873,18 +1703,8 @@ class ShowEngine:
                             brightness=int(s.brightness),
                             effect=s.effect.model_copy(deep=True) if s.effect else None,
                         )
-            for ch in cfg.hue.channels:
-                lights[f"hue:{ch.channel_id}"] = SceneLightState(
-                    power=bool(ch.power),
-                    brightness=int(ch.brightness),
-                    effect=ch.effect.model_copy(deep=True) if ch.effect else None,
-                )
-            for kd in cfg.kasa.devices:
-                lights[f"kasa:{kd.id}"] = SceneLightState(
-                    power=bool(kd.power),
-                    brightness=int(kd.brightness),
-                    effect=kd.effect.model_copy(deep=True) if kd.effect else None,
-                )
+            for plugin in self.plugins.active_plugins:
+                lights.update(plugin.capture_scene_lights())
 
             groups: Dict[str, SceneGroupState] = {}
             for g in cfg.groups:
@@ -2070,30 +1890,9 @@ class ShowEngine:
                     if was_enabled and not ctrl.enabled:
                         blackout_targets.append(ctrl.model_copy(deep=True))
 
-            # Restore Hue bulbs (preserve private bulbs when activated by Guest)
-            for ch in cfg.hue.channels:
-                if guest_mode and ch.private:
-                    continue
-                ls = sc.lights.get(f"hue:{ch.channel_id}")
-                if ls is not None:
-                    ch.power = bool(ls.power)
-                    ch.brightness = max(0, min(255, int(ls.brightness)))
-                    ch.effect = ls.effect.model_copy(deep=True) if ls.effect else None
-                else:
-                    ch.effect = None
-
-            # Restore Kasa devices (preserve private devices when activated by Guest)
-            for kd in cfg.kasa.devices:
-                if guest_mode and kd.private:
-                    continue
-                ls = sc.lights.get(f"kasa:{kd.id}")
-                if ls is not None:
-                    kd.power = bool(ls.power)
-                    if kd.supports_dimming:
-                        kd.brightness = max(0, min(255, int(ls.brightness)))
-                    kd.effect = ls.effect.model_copy(deep=True) if ls.effect else None
-                else:
-                    kd.effect = None
+            # Restore enabled plugin lights (preserve private lights when activated by Guest)
+            for plugin in self.plugins.active_plugins:
+                plugin.activate_scene_lights(sc.lights, guest_mode=guest_mode)
 
             self.ddp_bridge.clear_active()
             self._was_bridge_active = False
@@ -2103,8 +1902,7 @@ class ShowEngine:
             saved = cfg.model_copy(deep=True)
 
         self._idle_wake.set()
-        self._sync_extra_hue_static_snapshot()
-        self._sync_kasa_static_snapshot()
+        self.sync_plugin_static_snapshots()
         self._write_config_payload(rev, payload)
         return saved
 
@@ -2355,9 +2153,8 @@ class ShowEngine:
             self._mode = "show"
             self._command_seq += 1
         self._seq_wake.set()
-        hue_snap = self.get_hue_config_snapshot()
-        if hue_snap.enabled and hue_snap.area_id and hue_snap.entertainment_channels():
-            self.hue.prepare_entertainment()
+        for plugin in self.plugins.show_plugins:
+            plugin.prepare_show()
         return target
 
     def stop_show(self) -> None:
@@ -2505,8 +2302,7 @@ class ShowEngine:
             best_fps = cls._effect_required_fps(geff, base_fps)
         return best_fps
 
-    @staticmethod
-    def _count_custom_effects(cfg: AppConfig, exclude_private: bool = False) -> int:
+    def _count_custom_effects(self, cfg: AppConfig, exclude_private: bool = False) -> int:
         n = 0
         for ctrl in cfg.controllers:
             if exclude_private and ctrl.private:
@@ -2525,16 +2321,8 @@ class ShowEngine:
                 else:
                     if s.effect is not None and s.effect.mode and s.effect.mode != "global":
                         n += 1
-        for ch in cfg.hue.channels:
-            if exclude_private and ch.private:
-                continue
-            if ch.effect is not None and ch.effect.mode and ch.effect.mode != "global":
-                n += 1
-        for kd in cfg.kasa.devices:
-            if exclude_private and kd.private:
-                continue
-            if kd.effect is not None and kd.effect.mode and kd.effect.mode != "global":
-                n += 1
+        for plugin in self.plugins.active_plugins:
+            n += plugin.count_custom_effects(exclude_private=exclude_private)
         for g in cfg.groups:
             if exclude_private and g.private:
                 continue
@@ -3417,14 +3205,14 @@ class ShowEngine:
 
                 cfg = self.get_config()
                 max_safe_la = max(45, 46_000 // max(1, fps))
-                # Keep interactive Sequencer lookahead ultra-tight (<=65 ms, or Hue lead + 15 ms up to 90 ms)
-                # so pressing Pause freezes ESP32 + Hue with zero perceptible overshoot.
-                hue_needs = (
-                    max(65, min(90, int(cfg.hue.latency_offset_ms) + 15))
-                    if (cfg.hue.enabled and cfg.hue.entertainment_channels())
-                    else 65
+                # Keep interactive Sequencer lookahead ultra-tight (<=65 ms, or plugin show lead + 15 ms up to 90 ms)
+                # so pressing Pause freezes ESP32 + show plugins with zero perceptible overshoot.
+                plugin_lead = max(
+                    (p.get_show_lead_ms() for p in self.plugins.show_plugins if p.has_active_show_lights()),
+                    default=0,
                 )
-                la_ms = min(cfg.lookahead_ms, max_safe_la, hue_needs)
+                plugin_needs = max(65, min(90, plugin_lead + 15)) if plugin_lead > 0 else 65
+                la_ms = min(cfg.lookahead_ms, max_safe_la, plugin_needs)
                 render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
 
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, render_ms, cfg)
@@ -3472,21 +3260,49 @@ class ShowEngine:
 
         with self._cfg_lock:
             cfg = self.config
-            all_controllers = [c for c in cfg.controllers if c.ip]
-            global_eff = self._global_effect_from_cfg(cfg)
-            group_map = self._build_group_effect_map(cfg.groups)
-            group_tr_map = self._build_group_transition_map(cfg.groups)
-            global_on_ms = int(cfg.power_on_ms)
-            global_off_ms = int(cfg.power_off_ms)
-            hue_on_lead_ms = int(cfg.hue_turn_on_lead_ms)
-            fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
-            raw_global_brightness = cfg.global_brightness
-            raw_ww_brightness = cfg.warm_white.brightness
-            idle_mode_snap = cfg.idle_mode
-            cfg_lookahead_ms = cfg.lookahead_ms
-            gamma = cfg.gamma
-            hue_cfg = cfg.hue
-            kasa_cfg = cfg.kasa
+            if self._idle_cfg_cache_rev != self._cfg_rev or self._idle_cfg_cache is None:
+                all_controllers = tuple(c for c in cfg.controllers if c.ip)
+                global_eff = self._global_effect_from_cfg(cfg)
+                group_map = self._build_group_effect_map(cfg.groups)
+                group_tr_map = self._build_group_transition_map(cfg.groups)
+                global_on_ms = int(cfg.power_on_ms)
+                global_off_ms = int(cfg.power_off_ms)
+                fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
+                raw_global_brightness = cfg.global_brightness
+                raw_ww_brightness = cfg.warm_white.brightness
+                idle_mode_snap = cfg.idle_mode
+                cfg_lookahead_ms = cfg.lookahead_ms
+                gamma = cfg.gamma
+                self._idle_cfg_cache = (
+                    all_controllers,
+                    global_eff,
+                    group_map,
+                    group_tr_map,
+                    global_on_ms,
+                    global_off_ms,
+                    fps,
+                    raw_global_brightness,
+                    raw_ww_brightness,
+                    idle_mode_snap,
+                    cfg_lookahead_ms,
+                    gamma,
+                )
+                self._idle_cfg_cache_rev = self._cfg_rev
+            else:
+                (
+                    all_controllers,
+                    global_eff,
+                    group_map,
+                    group_tr_map,
+                    global_on_ms,
+                    global_off_ms,
+                    fps,
+                    raw_global_brightness,
+                    raw_ww_brightness,
+                    idle_mode_snap,
+                    cfg_lookahead_ms,
+                    gamma,
+                ) = self._idle_cfg_cache
 
         now_mono = time.monotonic()
         dt_sec = (
@@ -3542,12 +3358,12 @@ class ShowEngine:
         # never wait behind 250 ms of queued frames (while precision sync tests keep full lookahead).
         max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
         if not is_sync_test:
-            hue_lead = (
-                int(hue_cfg.latency_offset_ms)
-                if (hue_cfg.enabled and hue_cfg.entertainment_channels())
-                else 0
-            )
-            ambient_la_cap = max(55, min(90, hue_lead + 15))
+            plugin_lead = 0
+            for _sp in self.plugins.show_plugins:
+                _pl = _sp.get_show_lead_ms()
+                if _pl > plugin_lead:
+                    plugin_lead = _pl
+            ambient_la_cap = max(55, min(90, plugin_lead + 15))
             lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms, ambient_la_cap)
         else:
             lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms)
@@ -3696,45 +3512,21 @@ class ShowEngine:
                     pace_window_sec=0.002,
                 )
 
-        # Stream synchronized Hue Entertainment frame (or native CLIP v2 static idle) if enabled.
-        # In interactive drag mode, immediately flush DTLS at up to 50 Hz (19.5 ms min gap) and
-        # always push native static target updates without delay.
-        hue_due = (
-            (self.hue.mode == "native_idle" or (target_us - self._idle_last_hue_us) >= 19_500)
-            if interactive
-            else (fps <= 100 or (target_us - self._idle_last_hue_us) >= 9_500)
-        )
-        if hue_cfg.enabled and hue_cfg.channels and hue_due:
-            self._idle_last_hue_us = target_us
-            self._submit_hue_idle_frame(
-                hue_cfg=hue_cfg,
+        # Zero-overhead dispatch to enabled light provider plugins (empty tuple when none enabled)
+        for plugin in self.plugins.active_plugins:
+            plugin.on_idle_tick(
+                cfg=cfg,
                 t_sec=t_sec,
                 target_us=target_us,
+                fps=fps,
+                interactive=interactive,
                 global_eff=global_eff,
                 group_map=group_map,
+                group_tr_map=group_tr_map,
                 global_brightness=global_brightness,
                 raw_global_brightness=raw_global_brightness,
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
-                flush_immediate=interactive,
-                group_tr_map=group_tr_map,
-                global_on_ms=global_on_ms,
-                global_off_ms=global_off_ms,
-                hue_on_lead_ms=hue_on_lead_ms,
-            )
-
-        # Gentle LAN control for TP-Link Kasa devices (throttled to <= 10 Hz here; worker enforces safe <= 1.25 Hz for animations)
-        if kasa_cfg.enabled and kasa_cfg.devices and (target_us - self._idle_last_kasa_us) >= 95_000:
-            self._idle_last_kasa_us = target_us
-            self._submit_kasa_idle_frame(
-                kasa_cfg=kasa_cfg,
-                t_sec=t_sec,
-                global_eff=global_eff,
-                group_map=group_map,
-                global_brightness=global_brightness,
-                raw_global_brightness=raw_global_brightness,
-                gamma=gamma,
-                group_tr_map=group_tr_map,
                 global_on_ms=global_on_ms,
                 global_off_ms=global_off_ms,
             )
@@ -3769,9 +3561,8 @@ class ShowEngine:
     def _run_show_session(self, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)
         logger.info("Starting show '%s' (%s)", show.name, show.fseq_file)
-        hue_snap = self.get_hue_config_snapshot()
-        if hue_snap.enabled and hue_snap.area_id and hue_snap.entertainment_channels():
-            self.hue.prepare_entertainment()
+        for plugin in self.plugins.show_plugins:
+            plugin.prepare_show()
 
         try:
             reader = FseqReader(fseq_path)
@@ -3864,7 +3655,6 @@ class ShowEngine:
                 with self._cfg_lock:
                     cfg = self.config
                     controllers = [c for c in cfg.controllers if c.ip]
-                    hue_cfg = cfg.hue
                     global_brightness = cfg.global_brightness
                     gamma = cfg.gamma
                     lookahead_ms = cfg.lookahead_ms
@@ -3969,9 +3759,8 @@ class ShowEngine:
                         gamma=gamma,
                         pace_window_sec=step_sec * 0.45,
                     )
-                if hue_cfg.enabled and hue_cfg.entertainment_channels():
-                    self._submit_hue_fseq_frame(
-                        hue_cfg=hue_cfg,
+                for plugin in self.plugins.show_plugins:
+                    plugin.on_fseq_frame(
                         raw_frame=raw_frame,
                         target_us=frame_target_pi_us,
                         global_brightness=smooth_show_bri,
@@ -4054,13 +3843,11 @@ class ShowEngine:
         with self._cfg_lock:
             cfg = self.config
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
-            hue_cfg = cfg.hue
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
 
-        ent_hue = hue_cfg.entertainment_channels() if hue_cfg.enabled else []
-        if ent_hue and hue_cfg.area_id:
-            self.hue.prepare_entertainment()
+        for plugin in self.plugins.show_plugins:
+            plugin.prepare_show()
 
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
@@ -4080,9 +3867,8 @@ class ShowEngine:
                     immediate=immediate,
                 )
 
-        if ent_hue:
-            self._submit_hue_fseq_frame(
-                hue_cfg=hue_cfg,
+        for plugin in self.plugins.show_plugins:
+            plugin.on_fseq_frame(
                 raw_frame=raw_frame,
                 target_us=target_us,
                 global_brightness=global_brightness,
@@ -4091,14 +3877,7 @@ class ShowEngine:
             )
 
     def _freeze_sequencer_frame(self, raw_frame: bytes) -> None:
-        """Freeze ESP32 TetraNodes and Hue Entertainment bulbs onto `raw_frame` in <5 ms.
-
-        1. Fires an immediate non-timestamped DDP frame (ESP32 #1 priority latch; also stops
-           node-side frame interpolation) and flushes Hue's DTLS queue with zero smoothing.
-        2. Overwrites any still-future timestamped slots previously queued in ESP32 jitter
-           buffers with the exact same frozen frame (in-place targetMs match in ddp_receiver.h)
-           so zero previously buffered frames animate past the pause point!
-        """
+        """Freeze ESP32 TetraNodes and real-time show plugins onto `raw_frame` in <5 ms."""
         with self._state_lock:
             sent_targets = list(self._seq_sent_targets)
             self._seq_sent_targets.clear()
@@ -4106,13 +3885,11 @@ class ShowEngine:
         with self._cfg_lock:
             cfg = self.config
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
-            hue_cfg = cfg.hue
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
 
-        ent_hue = hue_cfg.entertainment_channels() if hue_cfg.enabled else []
-        if ent_hue and hue_cfg.area_id:
-            self.hue.prepare_entertainment()
+        for plugin in self.plugins.show_plugins:
+            plugin.prepare_show()
 
         ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
         for ctrl in controllers:
@@ -4123,7 +3900,7 @@ class ShowEngine:
         now_us = master_clock_us()
         now_ms = (now_us // 1000) & 0xFFFFFFFF
 
-        # 1. Instant latch on ESP32s (immediate DDP) + instant flush on Hue DTLS
+        # 1. Instant latch on ESP32s (immediate DDP) + instant flush on show plugins
         if ctrl_frames:
             with self._tx_lock:
                 self.streamer.send_paced_frames(
@@ -4135,9 +3912,8 @@ class ShowEngine:
                     immediate=True,
                 )
 
-        if ent_hue:
-            self._submit_hue_fseq_frame(
-                hue_cfg=hue_cfg,
+        for plugin in self.plugins.show_plugins:
+            plugin.on_fseq_frame(
                 raw_frame=raw_frame,
                 target_us=now_us,
                 global_brightness=global_brightness,
@@ -4170,7 +3946,7 @@ class ShowEngine:
                         )
 
     def _on_bridge_frame(self, raw_frame: bytes, _source_ip: str) -> None:
-        """Forward a live xLights DDP frame to all ESP32 TetraNodes and Entertainment Hue bulbs."""
+        """Forward a live xLights DDP frame to all ESP32 TetraNodes and show-capable plugins."""
         with self._state_lock:
             if self._mode == "show":
                 return
@@ -4178,19 +3954,19 @@ class ShowEngine:
         with self._cfg_lock:
             cfg = self.config
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
-            hue_cfg = cfg.hue
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
             lookahead_ms = cfg.lookahead_ms
 
-        ent_hue = hue_cfg.entertainment_channels() if hue_cfg.enabled else []
+        max_plugin_lead = 0
+        for plugin in self.plugins.show_plugins:
+            if plugin.has_active_show_lights():
+                plugin.prepare_show()
+                lead = plugin.get_show_lead_ms()
+                if lead > max_plugin_lead:
+                    max_plugin_lead = lead
 
-        # Keep live preview snappy (~80-100ms) while still leaving enough headroom
-        # for synchronized ESP32 jitter buffering + Hue pre-fire sync lead!
-        if ent_hue and hue_cfg.area_id:
-            self.hue.prepare_entertainment()
-        hue_lead = hue_cfg.latency_offset_ms if ent_hue else 0
-        bridge_lead_ms = min(lookahead_ms, max(80, hue_lead + 20))
+        bridge_lead_ms = min(lookahead_ms, max(80, max_plugin_lead + 20))
         target_us = master_clock_us() + bridge_lead_ms * 1000
         target_ms = (target_us // 1000) & 0xFFFFFFFF
 
@@ -4210,793 +3986,13 @@ class ShowEngine:
                     pace_window_sec=0.004,
                 )
 
-        if ent_hue:
-            self._submit_hue_fseq_frame(
-                hue_cfg=hue_cfg,
+        for plugin in self.plugins.show_plugins:
+            plugin.on_fseq_frame(
                 raw_frame=raw_frame,
                 target_us=target_us,
                 global_brightness=global_brightness,
                 gamma=gamma,
             )
-
-    @staticmethod
-    def _compute_hue_static_native_target(
-        ch: HueChannelConfig,
-        eff: EffectOverride,
-        native_gb: int,
-        lut: bytes,
-    ) -> Dict[str, Any]:
-        """Compute native CLIP v2 target dict for one Hue light in a static mode (off/solid/white)."""
-        is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
-        if not is_on:
-            return {"on": False}
-        if eff.mode == "warm_white_shimmer":
-            mirek = warmth_to_mirek(eff.warm_white.warmth)
-            eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (ch.brightness / 255.0)
-            if eff_bri <= 0.002:
-                return {"on": False}
-            return {
-                "on": True,
-                "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-                "mirek": mirek,
-            }
-        # Default / solid color
-        sc = eff.solid_color or [255, 190, 100]
-        r0 = max(0, min(255, sc[0] if len(sc) > 0 else 255))
-        g0 = max(0, min(255, sc[1] if len(sc) > 1 else 190))
-        b0 = max(0, min(255, sc[2] if len(sc) > 2 else 100))
-        x, y, bri = rgbcct_to_hue_xy_bri(lut[r0], lut[g0], lut[b0], 0.0, 0.0)
-        pure_white = (r0 == g0 == b0 and r0 > 0)
-        eff_bri = bri * (ch.brightness / 255.0)
-        if eff_bri <= 0.002:
-            return {"on": False}
-        if pure_white:
-            return {
-                "on": True,
-                "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-                "mirek": 153,
-            }
-        return {
-            "on": True,
-            "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-            "xy": (x, y),
-        }
-
-    def _sync_extra_hue_static_snapshot(self) -> None:
-        """Push an immediate CLIP v2 snapshot for Hue lights (batched Entertainment + Extra when idle).
-
-        - When idle and all active Entertainment bulbs are static, submits Entertainment + Extra
-          targets together via `submit_native_batch` so the Hue Bridge fires ONE synchronized
-          `grouped_light` Zigbee multicast across all matching bulbs immediately!
-        - While a `.fseq` / Sequencer show or animated DTLS effect is running on Entertainment
-          bulbs, pushes only Extra lights so they stay responsive without touching DTLS streaming.
-        """
-        with self._state_lock:
-            in_show = self._mode in ("show", "sequencer")
-        with self._cfg_lock:
-            cfg = self.config
-            hue_cfg = cfg.hue
-            if not hue_cfg.enabled:
-                return
-            ent_channels = hue_cfg.entertainment_channels()
-            extra_channels = hue_cfg.extra_channels()
-            if not ent_channels and not extra_channels:
-                return
-            global_eff = self._global_effect_from_cfg(cfg)
-            group_map = self._build_group_effect_map(cfg.groups)
-            group_tr_map = self._build_group_transition_map(cfg.groups)
-            global_on_ms = int(cfg.power_on_ms)
-            global_off_ms = int(cfg.power_off_ms)
-            hue_on_lead_ms = int(cfg.hue_turn_on_lead_ms)
-            native_gb = cfg.global_brightness
-            gamma = cfg.gamma
-
-        lut = build_brightness_gamma_lut(native_gb, gamma)
-
-        extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
-        extra_transitions: Dict[int, Tuple[int, int]] = {}
-        if extra_channels:
-            extra_targets = {}
-            for ch in extra_channels:
-                tid = f"hue:{ch.channel_id}"
-                extra_transitions[ch.channel_id] = self._resolve_transition(
-                    ch.transition, tid, group_tr_map, global_on_ms, global_off_ms
-                )
-                eff = self._resolve_effect(ch.effect, tid, group_map, global_eff)
-                if eff.mode in ("off", "solid", "warm_white_shimmer") or not ch.power or ch.brightness <= 0 or native_gb <= 0:
-                    extra_targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-                else:
-                    eff_bri = (native_gb / 255.0) * (ch.brightness / 255.0)
-                    extra_targets[ch.channel_id] = {
-                        "on": True,
-                        "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-                        "mirek": warmth_to_mirek(eff.warm_white.warmth),
-                    }
-
-        ent_targets: Optional[Dict[int, Dict[str, Any]]] = None
-        ent_transitions: Dict[int, Tuple[int, int]] = {}
-        if (not in_show) and hue_cfg.native_static_idle and hue_cfg.area_id and ent_channels:
-            ent_effs = [
-                self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-                for ch in ent_channels
-            ]
-            if all(
-                (not ch.power) or eff.mode in ("off", "solid", "warm_white_shimmer")
-                for ch, eff in zip(ent_channels, ent_effs)
-            ):
-                ent_targets = {}
-                for ch, eff in zip(ent_channels, ent_effs):
-                    ent_targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-                    ent_transitions[ch.channel_id] = self._resolve_transition(
-                        ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
-                    )
-
-        if ent_targets is not None or extra_targets is not None:
-            self.hue.submit_native_batch(
-                ent_targets=ent_targets,
-                extra_targets=extra_targets,
-                ent_transitions=ent_transitions if ent_targets is not None else None,
-                extra_transitions=extra_transitions if extra_targets is not None else None,
-                turn_on_lead_ms=hue_on_lead_ms,
-            )
-
-    @staticmethod
-    def _compute_kasa_static_target(
-        dev: KasaDeviceConfig,
-        eff: EffectOverride,
-        native_gb: int,
-    ) -> Dict[str, Any]:
-        """Compute static LAN target for one Kasa plug, dimmer, or color/CT bulb."""
-        is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
-        if not is_on:
-            return {"on": False}
-        if not dev.supports_dimming:
-            # Plain relay plug or wall switch (HS103, HS200): cleanly ON, never dimmed/chattered
-            return {"on": True}
-        if dev.brightness <= 0:
-            return {"on": False}
-
-        if eff.mode == "warm_white_shimmer":
-            eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
-            if eff_bri <= 0.005:
-                return {"on": False}
-            out: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
-            if dev.supports_ct:
-                out["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
-            return out
-
-        # Solid color or static fallback
-        sc = eff.solid_color or [255, 190, 100]
-        r0 = max(0, min(255, sc[0] if len(sc) > 0 else 255))
-        g0 = max(0, min(255, sc[1] if len(sc) > 1 else 190))
-        b0 = max(0, min(255, sc[2] if len(sc) > 2 else 100))
-        h, s, v = rgb_to_kasa_hsv(r0, g0, b0)
-        eff_bri = (v / 100.0) * (native_gb / 255.0) * (dev.brightness / 255.0)
-        if eff_bri <= 0.005:
-            return {"on": False}
-        out = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
-        if dev.supports_color and not (r0 == g0 == b0 and r0 > 0):
-            out["hsv"] = (h, s)
-        elif dev.supports_ct:
-            out["kelvin"] = dev.max_kelvin if (r0 == g0 == b0) else warmth_to_kelvin(0.55, dev.min_kelvin, dev.max_kelvin)
-        return out
-
-    def _sync_kasa_static_snapshot(self) -> None:
-        """Push an immediate LAN snapshot for Kasa devices (responsive even while a show plays)."""
-        with self._cfg_lock:
-            cfg = self.config
-            kasa_cfg = cfg.kasa
-            active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
-            if not kasa_cfg.enabled or not active_devs:
-                return
-            global_eff = self._global_effect_from_cfg(cfg)
-            group_map = self._build_group_effect_map(cfg.groups)
-            group_tr_map = self._build_group_transition_map(cfg.groups)
-            global_on_ms = int(cfg.power_on_ms)
-            global_off_ms = int(cfg.power_off_ms)
-            native_gb = cfg.global_brightness
-
-        targets: Dict[str, Dict[str, Any]] = {}
-        transitions: Dict[str, Tuple[int, int]] = {}
-        for dev in active_devs:
-            tid = f"kasa:{dev.id}"
-            transitions[dev.id] = self._resolve_transition(
-                dev.transition, tid, group_tr_map, global_on_ms, global_off_ms
-            )
-            eff = self._resolve_effect(dev.effect, tid, group_map, global_eff)
-            if (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not dev.power or native_gb <= 0:
-                targets[dev.id] = self._compute_kasa_static_target(dev, eff, native_gb)
-            else:
-                eff_bri = (native_gb / 255.0) * (dev.brightness / 255.0)
-                if eff_bri <= 0.005:
-                    targets[dev.id] = {"on": False}
-                else:
-                    t: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
-                    if dev.supports_ct:
-                        t["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
-                    targets[dev.id] = t
-        self.kasa.submit_targets(targets, transitions=transitions)
-
-    def _submit_kasa_idle_frame(
-        self,
-        kasa_cfg: KasaConfig,
-        t_sec: float,
-        global_eff: EffectOverride,
-        group_map: Dict[str, EffectOverride],
-        global_brightness: int,
-        raw_global_brightness: int,
-        gamma: float,
-        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
-        global_on_ms: int = 420,
-        global_off_ms: int = 550,
-    ) -> None:
-        """Drive Kasa LAN plugs, dimmers & bulbs (strictly non-show; relays never chatter)."""
-        active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
-        if not active_devs:
-            return
-        native_gb = raw_global_brightness
-        targets: Dict[str, Dict[str, Any]] = {}
-        animated_items: List[Tuple[int, KasaDeviceConfig, EffectOverride]] = []
-
-        for idx, dev in enumerate(active_devs):
-            eff = self._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
-            is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
-            # Plain relay switches/plugs NEVER animate (prevents mechanical relay chatter!)
-            if (not is_on) or (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer"):
-                targets[dev.id] = self._compute_kasa_static_target(dev, eff, native_gb)
-            else:
-                animated_items.append((idx, dev, eff))
-
-        animated_ids: set[str] = set()
-        if animated_items:
-            n_anim = len(animated_items)
-            anim_devs = [item[1] for item in animated_items]
-            vctrl = ControllerConfig(
-                id="kasa-virtual",
-                name="Kasa",
-                ip="127.0.0.1",
-                fseq_start_channel=5001,
-                strips=[StripConfig(pin=16, count=n_anim, strip_type="fw1906", color_order="RGB", start_channel=0)],
-            )
-            anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
-            rendered: Dict[int, List[Tuple[float, float, float, float, float]]] = {}
-            unique_effs = {id(item[2]): item[2] for item in animated_items}
-
-            for eid, eff in unique_effs.items():
-                if eff.mode == "shimmer":
-                    fake_hue = [
-                        HueChannelConfig(channel_id=i, name=d.name, power=True, brightness=255)
-                        for i, d in enumerate(anim_devs)
-                    ]
-                    raw_f = self.rich_shimmer_effect.render_hue_channels(
-                        fake_hue, 5001, t_sec, eff.shimmer, global_brightness=global_brightness
-                    )
-                    rendered[eid] = [
-                        (row[1] * (d.brightness / 255.0), row[2] * (d.brightness / 255.0),
-                         row[3] * (d.brightness / 255.0), row[4] * (d.brightness / 255.0), row[5] * (d.brightness / 255.0))
-                        for row, d in zip(raw_f, anim_devs)
-                    ]
-                    continue
-
-                if eff.mode == "custom_effect":
-                    rgb_m = self._render_custom_effect_rgb_samples(
-                        eff, [f"kasa:{d.id}" for d in anim_devs], t_sec, fps=20
-                    )
-                    scale_g = global_brightness / 255.0
-                    rendered[eid] = [
-                        (
-                            float(rgb_m[i, 0]) * scale_g * (d.brightness / 255.0),
-                            float(rgb_m[i, 1]) * scale_g * (d.brightness / 255.0),
-                            float(rgb_m[i, 2]) * scale_g * (d.brightness / 255.0),
-                            0.0,
-                            0.0,
-                        )
-                        for i, d in enumerate(anim_devs)
-                    ]
-                    continue
-
-                if eff.mode == "rainbow":
-                    raw = render_rainbow_controller(vctrl, t_sec)
-                elif eff.mode == "fast_chase":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                    raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                elif eff.mode == "sync_strobe":
-                    raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
-                elif eff.mode == "chase_strobe":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                    raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                else:
-                    raw = render_solid_controller(vctrl, eff.solid_color)
-
-                scaled = raw.translate(anim_lut)
-                rows: List[Tuple[float, float, float, float, float]] = []
-                for a_idx, d in enumerate(anim_devs):
-                    cb = d.brightness / 255.0
-                    off = a_idx * 5
-                    rows.append((
-                        scaled[off] * cb, scaled[off + 1] * cb, scaled[off + 2] * cb,
-                        scaled[off + 3] * cb, scaled[off + 4] * cb,
-                    ))
-                rendered[eid] = rows
-
-            for a_idx, (_, dev, eff) in enumerate(animated_items):
-                animated_ids.add(dev.id)
-                table = rendered.get(id(eff))
-                if table is None:
-                    targets[dev.id] = {"on": False}
-                    continue
-                r, g, b, ww, cw = table[a_idx]
-                r_tot = min(255.0, r + ww * 1.0 + cw * 0.85)
-                g_tot = min(255.0, g + ww * 0.78 + cw * 0.92)
-                b_tot = min(255.0, b + ww * 0.42 + cw * 1.0)
-                h, s, v = rgb_to_kasa_hsv(r_tot, g_tot, b_tot)
-                if v <= 1:
-                    targets[dev.id] = {"on": False}
-                else:
-                    t_item: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, v))}
-                    if dev.supports_color:
-                        t_item["hsv"] = (h, s)
-                    targets[dev.id] = t_item
-
-        transitions = {
-            dev.id: self._resolve_transition(
-                dev.transition, f"kasa:{dev.id}", group_tr_map, global_on_ms, global_off_ms
-            )
-            for dev in active_devs
-        }
-        self.kasa.submit_targets(targets, animated_ids=animated_ids, transitions=transitions)
-
-    def _compute_extra_hue_idle_targets(
-        self,
-        hue_cfg: HueConfig,
-        extra_channels: List[HueChannelConfig],
-        t_sec: float,
-        global_eff: EffectOverride,
-        group_map: Dict[str, EffectOverride],
-        global_brightness: int,
-        raw_global_brightness: int,
-        gamma: float,
-    ) -> Tuple[Dict[int, Dict[str, Any]], set[int]]:
-        """Compute native CLIP v2 targets for extra Hue lights outside the Entertainment Area."""
-        if not extra_channels:
-            return ({}, set())
-        native_gb = raw_global_brightness
-        static_lut = build_brightness_gamma_lut(native_gb, gamma)
-
-        bulb_effs: List[EffectOverride] = [
-            self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-            for ch in extra_channels
-        ]
-        targets: Dict[int, Dict[str, Any]] = {}
-        animated_items: List[Tuple[int, HueChannelConfig, EffectOverride]] = []
-
-        for idx, (ch, eff) in enumerate(zip(extra_channels, bulb_effs)):
-            is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
-            if (not is_on) or eff.mode in ("off", "solid", "warm_white_shimmer"):
-                targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, static_lut)
-            else:
-                animated_items.append((idx, ch, eff))
-
-        animated_ids: set[int] = set()
-        if animated_items:
-            n_anim = len(animated_items)
-            anim_chs = [item[1] for item in animated_items]
-            full_anim = [c.model_copy(update={"power": True, "brightness": 255}) for c in anim_chs]
-            vctrl = ControllerConfig(
-                id="hue-extra-virtual",
-                name="Hue Extra",
-                ip="127.0.0.1",
-                fseq_start_channel=hue_cfg.fseq_start_channel + 100,
-                strips=[StripConfig(pin=16, count=n_anim, strip_type="fw1906", color_order="RGB", start_channel=0)],
-            )
-            anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
-            rendered: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
-            unique_anim_effs = {id(item[2]): item[2] for item in animated_items}
-
-            for eid, eff in unique_anim_effs.items():
-                if eff.mode == "shimmer":
-                    raw_f = self.rich_shimmer_effect.render_hue_channels(
-                        full_anim,
-                        hue_cfg.fseq_start_channel + 100,
-                        t_sec,
-                        eff.shimmer,
-                        global_brightness=global_brightness,
-                    )
-                    rendered[eid] = [
-                        (row[0], row[1] * (c.brightness / 255.0), row[2] * (c.brightness / 255.0),
-                         row[3] * (c.brightness / 255.0), row[4] * (c.brightness / 255.0), row[5] * (c.brightness / 255.0))
-                        for row, c in zip(raw_f, anim_chs)
-                    ]
-                    continue
-
-                if eff.mode == "custom_effect":
-                    rgb_m = self._render_custom_effect_rgb_samples(
-                        eff, [f"hue:{c.channel_id}" for c in anim_chs], t_sec, fps=20
-                    )
-                    scale_g = global_brightness / 255.0
-                    rendered[eid] = [
-                        (
-                            c.channel_id,
-                            float(rgb_m[i, 0]) * scale_g * (c.brightness / 255.0),
-                            float(rgb_m[i, 1]) * scale_g * (c.brightness / 255.0),
-                            float(rgb_m[i, 2]) * scale_g * (c.brightness / 255.0),
-                            0.0,
-                            0.0,
-                        )
-                        for i, c in enumerate(anim_chs)
-                    ]
-                    continue
-
-                if eff.mode == "fast_chase":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                    raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                elif eff.mode == "sync_strobe":
-                    raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
-                elif eff.mode == "chase_strobe":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                    raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                elif eff.mode == "rainbow":
-                    raw = render_rainbow_controller(vctrl, t_sec)
-                else:
-                    raw = render_solid_controller(vctrl, eff.solid_color)
-
-                scaled = raw.translate(anim_lut)
-                rows: List[Tuple[int, float, float, float, float, float]] = []
-                for a_idx, c in enumerate(anim_chs):
-                    cb = c.brightness / 255.0
-                    off = a_idx * 5
-                    rows.append((
-                        c.channel_id,
-                        scaled[off] * cb,
-                        scaled[off + 1] * cb,
-                        scaled[off + 2] * cb,
-                        scaled[off + 3] * cb,
-                        scaled[off + 4] * cb,
-                    ))
-                rendered[eid] = rows
-
-            for a_idx, (_, ch, eff) in enumerate(animated_items):
-                animated_ids.add(ch.channel_id)
-                table = rendered.get(id(eff))
-                if table is None:
-                    targets[ch.channel_id] = {"on": False}
-                    continue
-                _, r, g, b, ww, cw = table[a_idx]
-                x, y, bri = rgbcct_to_hue_xy_bri(r, g, b, ww, cw)
-                if bri <= 0.002:
-                    targets[ch.channel_id] = {"on": False}
-                else:
-                    targets[ch.channel_id] = {
-                        "on": True,
-                        "brightness": max(1.0, min(100.0, bri * 100.0)),
-                        "xy": (x, y),
-                    }
-
-        return (targets, animated_ids)
-
-    def _submit_hue_idle_frame(
-        self,
-        hue_cfg: HueConfig,
-        t_sec: float,
-        target_us: int,
-        global_eff: EffectOverride,
-        group_map: Dict[str, EffectOverride],
-        global_brightness: int,
-        gamma: float,
-        is_fading: bool = False,
-        raw_global_brightness: Optional[int] = None,
-        flush_immediate: bool = False,
-        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
-        global_on_ms: int = 420,
-        global_off_ms: int = 550,
-        hue_on_lead_ms: int = 80,
-    ) -> None:
-        native_gb = raw_global_brightness if raw_global_brightness is not None else global_brightness
-
-        # 1. Compute extra Hue light targets (outside Entertainment Area: ALWAYS native CLIP v2)
-        extra_channels = hue_cfg.extra_channels()
-        extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
-        extra_animated: set[int] = set()
-        extra_transitions: Dict[int, Tuple[int, int]] = {}
-        if extra_channels:
-            extra_targets, extra_animated = self._compute_extra_hue_idle_targets(
-                hue_cfg=hue_cfg,
-                extra_channels=extra_channels,
-                t_sec=t_sec,
-                global_eff=global_eff,
-                group_map=group_map,
-                global_brightness=global_brightness,
-                raw_global_brightness=native_gb,
-                gamma=gamma,
-            )
-            for ch in extra_channels:
-                extra_transitions[ch.channel_id] = self._resolve_transition(
-                    ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
-                )
-
-        # 2. Entertainment Area bulbs: native CLIP v2 during static idle, 50 Hz DTLS for effects
-        channels = hue_cfg.entertainment_channels()
-        n = len(channels)
-        if n <= 0:
-            if extra_targets is not None:
-                self.hue.submit_extra_native(
-                    extra_targets,
-                    animated_channels=extra_animated,
-                    transitions=extra_transitions,
-                    turn_on_lead_ms=hue_on_lead_ms,
-                )
-            return
-
-        now_mono = time.monotonic()
-        hue_dt = (
-            min(0.15, max(0.0, now_mono - self._last_hue_fade_mono))
-            if self._last_hue_fade_mono > 0.0
-            else 0.025
-        )
-        self._last_hue_fade_mono = now_mono
-
-        # Resolve per-bulb effect & transition (individual override -> group override -> global)
-        bulb_effs: List[EffectOverride] = [
-            self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-            for ch in channels
-        ]
-        ent_transitions: Dict[int, Tuple[int, int]] = {
-            ch.channel_id: self._resolve_transition(
-                ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
-            )
-            for ch in channels
-        }
-
-        def _is_static_eff(eff: EffectOverride) -> bool:
-            return eff.mode in ("off", "solid", "warm_white_shimmer")
-
-        # Unified native CLIP v2 full-brightness mode whenever EVERY active Entertainment Hue bulb is static!
-        # Submits Entertainment + Extra targets atomically so Bridge multicasts all bulbs in lockstep!
-        if hue_cfg.native_static_idle and (not is_fading) and all(
-            (not ch.power) or _is_static_eff(eff) for ch, eff in zip(channels, bulb_effs)
-        ):
-            lut = build_brightness_gamma_lut(native_gb, gamma)
-            targets: Dict[int, Dict[str, Any]] = {}
-            for ch, eff in zip(channels, bulb_effs):
-                tid = f"hue:{ch.channel_id}"
-                is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
-                self._fader.sync_power(f"pwr:{tid}", is_on)
-                self._fader.sync_slider(f"bri:{tid}", float(ch.brightness))
-                if eff.mode != "off":
-                    self._last_active_eff[tid] = eff
-                targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-            self.hue.submit_native_batch(
-                ent_targets=targets,
-                extra_targets=extra_targets,
-                extra_animated=extra_animated if extra_targets is not None else None,
-                ent_transitions=ent_transitions,
-                extra_transitions=extra_transitions if extra_targets is not None else None,
-                turn_on_lead_ms=hue_on_lead_ms,
-            )
-            return
-
-        # Entertainment is entering/running DTLS -> hand extra lights to the independent extra worker
-        if extra_targets is not None:
-            self.hue.submit_extra_native(
-                extra_targets,
-                animated_channels=extra_animated,
-                transitions=extra_transitions,
-                turn_on_lead_ms=hue_on_lead_ms,
-            )
-
-        # Entertainment DTLS path: apply matching per-bulb incandescent On/Off & snappy slider envelopes!
-        bulb_scales: List[float] = []
-        render_effs: List[EffectOverride] = []
-        unique_effs: Dict[int, EffectOverride] = {}
-        for ch, eff in zip(channels, bulb_effs):
-            tid = f"hue:{ch.channel_id}"
-            is_on = bool(ch.power and eff.mode != "off")
-            if eff.mode != "off":
-                self._last_active_eff[tid] = eff
-            on_ms, off_ms = ent_transitions[ch.channel_id]
-            pwr_gain = self._fader.step_power(
-                f"pwr:{tid}", is_on, hue_dt, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
-            )
-            smooth_bri = self._fader.step_slider(f"bri:{tid}", float(ch.brightness), hue_dt)
-            scale_f = max(0.0, min(1.0, pwr_gain * (smooth_bri / 255.0)))
-            bulb_scales.append(scale_f)
-            r_eff = (
-                self._last_active_eff[tid]
-                if (eff.mode == "off" and scale_f > 0.001 and tid in self._last_active_eff)
-                else eff
-            )
-            render_effs.append(r_eff)
-            if scale_f > 0.001:
-                unique_effs[id(r_eff)] = r_eff
-
-        if not unique_effs:
-            zeros = [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels]
-            if flush_immediate:
-                self.hue.flush_and_hold(zeros)
-            else:
-                self.hue.submit_frame(target_us, zeros)
-            return
-
-        full_channels = [ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels]
-
-        # Fast path: every active/fading bulb shares the same Shimmer effect -> pure 16-bit float output
-        if len(unique_effs) == 1:
-            sole_eff = next(iter(unique_effs.values()))
-            if sole_eff.mode == "shimmer":
-                raw_f = self.rich_shimmer_effect.render_hue_channels(
-                    full_channels,
-                    hue_cfg.fseq_start_channel,
-                    t_sec,
-                    sole_eff.shimmer,
-                    global_brightness=global_brightness,
-                )
-                out_f = [
-                    (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
-                    for row, s in zip(raw_f, bulb_scales)
-                ]
-                if flush_immediate:
-                    self.hue.flush_and_hold(out_f)
-                else:
-                    self.hue.submit_frame(target_us, out_f)
-                return
-
-        vctrl = ControllerConfig(
-            id="hue-virtual",
-            name="Hue",
-            ip="127.0.0.1",
-            fseq_start_channel=hue_cfg.fseq_start_channel,
-            strips=[StripConfig(pin=16, count=n, strip_type="fw1906", color_order="RGB", start_channel=0)],
-        )
-        lut = build_brightness_gamma_lut(global_brightness, gamma)
-        rendered_tables: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
-
-        for eid, eff in unique_effs.items():
-            if eff.mode == "shimmer":
-                raw_f = self.rich_shimmer_effect.render_hue_channels(
-                    full_channels,
-                    hue_cfg.fseq_start_channel,
-                    t_sec,
-                    eff.shimmer,
-                    global_brightness=global_brightness,
-                )
-                rendered_tables[eid] = [
-                    (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
-                    for row, s in zip(raw_f, bulb_scales)
-                ]
-                continue
-
-            if eff.mode == "custom_effect":
-                rgb_m = self._render_custom_effect_rgb_samples(
-                    eff, [f"hue:{ch.channel_id}" for ch in channels], t_sec, fps=50
-                )
-                scale_g = global_brightness / 255.0
-                rendered_tables[eid] = [
-                    (
-                        ch.channel_id,
-                        float(rgb_m[i, 0]) * scale_g * s,
-                        float(rgb_m[i, 1]) * scale_g * s,
-                        float(rgb_m[i, 2]) * scale_g * s,
-                        0.0,
-                        0.0,
-                    )
-                    for i, (ch, s) in enumerate(zip(channels, bulb_scales))
-                ]
-                continue
-
-            if eff.mode == "warm_white_shimmer":
-                raw = self.shimmer_effect.render_controller(vctrl, t_sec, eff.warm_white, gamma)
-            elif eff.mode == "fast_chase":
-                chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                raw = render_fast_chase_controller(
-                    vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
-                )
-            elif eff.mode == "sync_strobe":
-                raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
-            elif eff.mode == "chase_strobe":
-                chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-                raw = render_chase_strobe_controller(
-                    vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
-                )
-            elif eff.mode == "solid":
-                raw = render_solid_controller(vctrl, eff.solid_color)
-            elif eff.mode == "rainbow":
-                raw = render_rainbow_controller(vctrl, t_sec)
-            else:
-                raw = bytes(n * 5)
-
-            scaled = raw.translate(lut)
-            rows: List[Tuple[int, float, float, float, float, float]] = []
-            for idx, ch in enumerate(channels):
-                cb = bulb_scales[idx]
-                if cb <= 0.001:
-                    rows.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
-                else:
-                    off = idx * 5
-                    rows.append((
-                        ch.channel_id,
-                        scaled[off] * cb,
-                        scaled[off + 1] * cb,
-                        scaled[off + 2] * cb,
-                        scaled[off + 3] * cb,
-                        scaled[off + 4] * cb,
-                    ))
-            rendered_tables[eid] = rows
-
-        out: List[Tuple[int, float, float, float, float, float]] = []
-        for idx, (ch, eff) in enumerate(zip(channels, render_effs)):
-            if bulb_scales[idx] <= 0.001:
-                out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
-            else:
-                table = rendered_tables.get(id(eff))
-                out.append(table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
-        if flush_immediate:
-            self.hue.flush_and_hold(out)
-        else:
-            self.hue.submit_frame(target_us, out)
-
-    def _submit_hue_fseq_frame(
-        self,
-        hue_cfg: HueConfig,
-        raw_frame: bytes,
-        target_us: int,
-        global_brightness: int,
-        gamma: float,
-        flush_immediate: bool = False,
-    ) -> None:
-        # Strictly sequence Entertainment Area bulbs ONLY; extra Bridge lights are never sequenced.
-        ent_channels = hue_cfg.entertainment_channels()
-        if not ent_channels:
-            return
-        lut = build_brightness_gamma_lut(global_brightness, gamma)
-        raw_len = len(raw_frame)
-        fseq_bpp = hue_cfg.fseq_channels_per_bulb()
-        auto_w = hue_cfg.fseq_mode == "rgb_auto_white"
-        native_cct = hue_cfg.fseq_mode == "native"
-        out: List[Tuple[int, int, int, int, int, int]] = []
-        for idx, ch in enumerate(ent_channels):
-            if not ch.power or ch.brightness <= 0:
-                out.append((ch.channel_id, 0, 0, 0, 0, 0))
-                continue
-            start_1b = (
-                ch.fseq_start_channel
-                if ch.fseq_start_channel > 0
-                else (hue_cfg.fseq_start_channel + idx * fseq_bpp)
-            )
-            off = max(0, start_1b - 1)
-            if native_cct and off + 4 < raw_len:
-                r  = (lut[raw_frame[off]]     * ch.brightness) // 255
-                g  = (lut[raw_frame[off + 1]] * ch.brightness) // 255
-                b  = (lut[raw_frame[off + 2]] * ch.brightness) // 255
-                ww = (lut[raw_frame[off + 3]] * ch.brightness) // 255
-                cw = (lut[raw_frame[off + 4]] * ch.brightness) // 255
-                out.append((ch.channel_id, r, g, b, ww, cw))
-            elif (not native_cct) and off + 2 < raw_len:
-                r0 = raw_frame[off]
-                g0 = raw_frame[off + 1]
-                b0 = raw_frame[off + 2]
-                if auto_w:
-                    # Same white extraction interpolation as FW1906 RGBCCT strips
-                    w0 = r0 if r0 < g0 else g0
-                    if b0 < w0:
-                        w0 = b0
-                    r  = (lut[r0 - w0]          * ch.brightness) // 255
-                    g  = (lut[g0 - w0]          * ch.brightness) // 255
-                    b  = (lut[b0 - w0]          * ch.brightness) // 255
-                    ww = (lut[w0]               * ch.brightness) // 255
-                    cw = (lut[int(w0 * 0.65)]   * ch.brightness) // 255
-                else:
-                    r  = (lut[r0] * ch.brightness) // 255
-                    g  = (lut[g0] * ch.brightness) // 255
-                    b  = (lut[b0] * ch.brightness) // 255
-                    ww = 0
-                    cw = 0
-                out.append((ch.channel_id, r, g, b, ww, cw))
-            else:
-                out.append((ch.channel_id, 0, 0, 0, 0, 0))
-        if flush_immediate:
-            self.hue.flush_and_hold(out)
-        else:
-            self.hue.submit_frame(target_us, out)
 
     _STRIP_LUT_CACHE: Dict[int, bytes] = {}
 

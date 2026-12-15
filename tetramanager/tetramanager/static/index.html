@@ -48,7 +48,6 @@
     <button class="tab" data-tab="sequencer">Sequencer <span class="tab-badge-new">Studio</span></button>
     <button class="tab" data-tab="mapper">3D Map</button>
     <button class="tab" data-tab="shows">Shows &amp; Media</button>
-    <button class="tab" data-tab="nodes">Nodes &amp; Strips</button>
     <button class="tab" data-tab="settings">Settings</button>
   </nav>
 
@@ -266,159 +265,7 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 2: NODES -> GPIOs -> STRIPS ==================== -->
-    <section id="tab-nodes" class="tab-panel">
-      <div class="section-head">
-        <div>
-          <h2>Nodes &amp; Strips</h2>
-          <p class="muted">Configure each ESP32 TetraNode, its physical GPIO outputs, and optional logical strips within each GPIO.</p>
-        </div>
-        <div class="btn-row">
-          <button id="btnOpenUsbWizard" type="button" class="btn btn-sm">USB Node Setup</button>
-          <button id="btnQuickPairFleet" type="button" class="btn btn-sm">Pair &amp; Lock Fleet</button>
-          <label class="btn btn-sm">
-            Fleet OTA (.bin)
-            <input id="otaAllInput" type="file" accept=".bin" hidden />
-          </label>
-          <label class="btn btn-sm" title="Import xlights_networks.xml controller IP &amp; channel assignments">
-            Import Networks XML
-            <input id="importXmlInput" type="file" accept=".xml" hidden />
-          </label>
-          <button type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" onclick="window.openXlightsImportModal && window.openXlightsImportModal('models')">Import xLights Models</button>
-          <button id="btnAddController" class="btn btn-primary btn-sm">+ Add Node</button>
-        </div>
-        <input id="otaSingleInput" type="file" accept=".bin" hidden />
-      </div>
-
-      <div id="nodesTree" class="nodes-tree"></div>
-
-      <!-- Philips Hue Bridge (Entertainment API v2) -->
-      <div class="card" style="margin-top:18px;">
-        <div class="node-head">
-          <div>
-            <div class="node-title-row">
-              <span id="hueStatusDot" class="status-dot off"></span>
-              <span>Philips Hue Bridge</span>
-              <span id="hueStatusBadge" class="badge">NOT PAIRED</span>
-            </div>
-            <div id="hueStatusSub" class="muted" style="margin-top:2px;">
-              Entertainment Area bulbs stream via DTLS-UDP 2100 in shows &amp; effects; extra Hue lights outside the Entertainment Area are controlled via native CLIP v2 (Home, Groups &amp; Scenes only — never sequenced in shows).
-            </div>
-          </div>
-          <label class="power-switch" title="Enable Philips Hue Bridge control">
-            <input id="hueEnabledToggle" type="checkbox" />
-            <span class="power-slider"></span>
-          </label>
-        </div>
-
-        <div class="form-grid-3" style="margin-top:14px;">
-          <label>
-            <span>Hue Bridge IP</span>
-            <input id="hueBridgeIp" type="text" placeholder="192.168.0.x" />
-          </label>
-          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-            <button type="button" id="btnHueDiscover" class="btn btn-sm">Discover</button>
-            <button type="button" id="btnHuePair" class="btn btn-primary btn-sm">Press Link Button &amp; Pair</button>
-          </div>
-        </div>
-
-        <div id="huePairedPanel" class="hidden" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
-          <div class="form-grid-3">
-            <label>
-              <span>Entertainment Area (Shows &amp; Sequencer)</span>
-              <select id="hueAreaSelect"></select>
-            </label>
-            <label>
-              <span>xLights Start Channel</span>
-              <input id="hueStartCh" type="number" min="1" value="2601" />
-            </label>
-            <label>
-              <span>xLights Channel Mode (WW/CW)</span>
-              <select id="hueFseqMode">
-                <option value="rgb_auto_white">3-ch RGB → Auto White (WW+CW)</option>
-                <option value="rgb_only">3-ch RGB Only</option>
-                <option value="native">5-ch RGBCCT Native (R,G,B,WW,CW)</option>
-              </select>
-            </label>
-            <label>
-              <span>Pre-Fire Sync Lead (ms)</span>
-              <input id="hueLatencyMs" type="number" min="0" max="300" value="40" />
-            </label>
-            <label>
-              <span>Max Hue Stream Rate (Hz)</span>
-              <input id="hueMaxFps" type="number" min="5" max="50" value="50" />
-            </label>
-            <label>
-              <span>Smoothing (ms · 0=off, snaps on strobes)</span>
-              <input id="hueSmoothingMs" type="number" min="0" max="200" value="35" />
-            </label>
-            <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
-              <input id="hueNativeStaticIdle" type="checkbox" checked style="width:auto;" />
-              <span>Native full-brightness mode during static idle</span>
-            </label>
-            <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
-              <input id="hueIncludeExtraLights" type="checkbox" checked style="width:auto;" />
-              <span>Include extra Hue lights outside Entertainment Area <span class="muted">(non-show)</span></span>
-            </label>
-            <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-              <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Sync All Hue Lights</button>
-              <button type="button" id="btnHueSave" class="btn btn-primary btn-sm">Save Hue Config</button>
-            </div>
-          </div>
-          <div id="hueChannelsList" class="strip-leaf-list" style="margin-top:12px;"></div>
-        </div>
-      </div>
-
-      <!-- TP-Link Kasa / Tapo LAN Lights, Dimmers & Plugs (Non-Show) -->
-      <div class="card" style="margin-top:18px;">
-        <div class="node-head">
-          <div>
-            <div class="node-title-row">
-              <span id="kasaStatusDot" class="status-dot off"></span>
-              <span>TP-Link Kasa Lights &amp; Plugs</span>
-              <span id="kasaStatusBadge" class="badge">NOT SCANNED</span>
-            </div>
-            <div id="kasaStatusSub" class="muted" style="margin-top:2px;">
-              Controls Kasa dimmers, smart plugs, switches &amp; bulbs over LAN (Home, Groups &amp; Scenes only — excluded from shows &amp; Sequencer since Kasa Wi-Fi polling is ~2–5 Hz vs Hue's 50 Hz stream).
-            </div>
-          </div>
-          <label class="power-switch" title="Enable TP-Link Kasa LAN control">
-            <input id="kasaEnabledToggle" type="checkbox" checked />
-            <span class="power-slider"></span>
-          </label>
-        </div>
-
-        <div class="form-grid-3" style="margin-top:14px;">
-          <label>
-            <span>TP-Link Email <small class="muted">(optional · KLAP/newer switches)</small></span>
-            <input id="kasaUsername" type="email" placeholder="Only needed for KLAP/HS220+" autocomplete="off" />
-          </label>
-          <label>
-            <span>TP-Link Password <small id="kasaCredStatus" class="muted"></small></span>
-            <input id="kasaPassword" type="password" placeholder="Stored in 0600 secrets only" autocomplete="new-password" />
-          </label>
-          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-            <button type="button" id="btnKasaSaveCreds" class="btn btn-sm">Save Login</button>
-            <button type="button" id="btnKasaClearCreds" class="btn btn-sm btn-danger">Clear</button>
-          </div>
-        </div>
-
-        <div class="form-grid-3" style="margin-top:10px;">
-          <label>
-            <span>Add Kasa Device by IP <small class="muted">(optional)</small></span>
-            <input id="kasaAddIp" type="text" placeholder="192.168.0.x" />
-          </label>
-          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-            <button type="button" id="btnKasaAddIp" class="btn btn-sm">+ Add IP</button>
-            <button type="button" id="btnKasaDiscover" class="btn btn-primary btn-sm">Discover &amp; Sync Kasa</button>
-          </div>
-        </div>
-
-        <div id="kasaDevicesList" class="strip-leaf-list" style="margin-top:12px;"></div>
-      </div>
-    </section>
-
-    <!-- ==================== TAB 3: SHOWS & MEDIA ==================== -->
+    <!-- ==================== TAB 2: SHOWS & MEDIA ==================== -->
     <section id="tab-shows" class="tab-panel">
       <div class="card">
         <div class="card-head">
@@ -454,131 +301,206 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 4: SETTINGS ==================== -->
+    <!-- ==================== TAB: SETTINGS (SIDEBAR SUB-TABS) ==================== -->
     <section id="tab-settings" class="tab-panel">
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head">
-            <h2>Streaming &amp; Color</h2>
-            <span id="statsInline" class="muted">0 frames</span>
-          </div>
-          <div class="form-grid">
-            <label>
-              <span>Lookahead Jitter Buffer (<strong id="lookaheadVal">250</strong> ms)</span>
-              <input id="lookaheadSlider" type="range" min="50" max="500" step="10" value="250" />
-            </label>
-            <label>
-              <span>Gamma Correction (<strong id="gammaVal">2.2</strong>)</span>
-              <input id="gammaSlider" type="range" min="1.0" max="2.8" step="0.1" value="2.2" />
-            </label>
-            <label>
-              <span>White Base Level (<strong id="wwBriVal">255</strong>)</span>
-              <input id="wwBriSlider" type="range" min="0" max="255" value="255" />
-            </label>
-            <label>
-              <span>Default Ambient Framerate (<strong id="settingsFpsVal">40</strong> Hz)</span>
-              <input id="settingsFpsSlider" type="range" min="10" max="200" step="5" value="40" />
-            </label>
-            <label>
-              <span>xLights Bridge Return Delay (<strong id="bridgeTimeoutVal">30</strong> s)</span>
-              <input id="bridgeTimeoutSlider" type="range" min="5" max="300" step="5" value="30" />
-            </label>
-            <label class="checkbox-row" style="margin-top:4px;">
-              <input id="nodeFrameInterpToggle" type="checkbox" checked />
-              <span>On-node sub-frame interpolation (smoothly upsample between streamed frames on faster nodes)</span>
-            </label>
-          </div>
-          <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
-            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
-              <strong style="font-size:0.9rem;">On / Off Fade Timing (All Lights)</strong>
-              <div class="btn-row" style="gap:4px;">
-                <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(0, 0)">Instant</button>
-                <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(220, 320)">Snappy</button>
-                <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(420, 550)">Match</button>
-                <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(1200, 1800)">Cinema</button>
+      <div class="settings-shell">
+        <aside class="settings-sidebar" aria-label="Settings sections">
+          <div class="settings-sidebar-label">Configuration</div>
+          <button type="button" class="settings-nav-btn active" data-settings-pane="global">Global Settings</button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="nodes">Node Settings</button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="plugins">
+            <span>Plugins</span>
+            <span id="sidebarPluginsBadge" class="badge" style="font-size:0.66rem; padding:1px 6px;">0</span>
+          </button>
+          <div id="settingsSidebarPluginLinks" class="settings-nav-plugin-list"></div>
+          <button type="button" class="settings-nav-btn" data-settings-pane="autogroups">Auto Groups</button>
+
+          <div class="settings-sidebar-label" style="margin-top:6px;">System &amp; AI</div>
+          <button type="button" class="settings-nav-btn" data-settings-pane="security">Security &amp; Auth</button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="domain">Custom Domain</button>
+          <button type="button" class="settings-nav-btn" data-settings-pane="ai">AI &amp; Local Models</button>
+        </aside>
+
+        <div class="settings-content">
+          <!-- SUB-TAB: GLOBAL SETTINGS -->
+          <div id="settings-pane-global" class="settings-pane active">
+            <div class="section-head" style="margin-bottom:12px;">
+              <div>
+                <h2>Global Settings</h2>
+                <p class="muted" style="margin-top:2px;">Room-wide streaming cadence, gamma, fade timings, and HDMI/audio playback defaults.</p>
               </div>
             </div>
-            <div class="form-grid">
-              <label>
-                <span>Turn-On Fade (<strong id="powerOnMsVal">420 ms</strong>)</span>
-                <input id="powerOnMsSlider" type="range" min="0" max="5000" step="10" value="420" />
-              </label>
-              <label>
-                <span>Turn-Off Fade (<strong id="powerOffMsVal">550 ms</strong>)</span>
-                <input id="powerOffMsSlider" type="range" min="0" max="5000" step="10" value="550" />
-              </label>
-              <label title="Compensates Philips Hue Bridge + Zigbee ignition wakeup delay so Hue bulbs finish turning ON at the exact same moment as ESP32 LED strips.">
-                <span>Hue Turn-On Sync Lead (<strong id="hueTurnOnLeadVal">80 ms</strong>)</span>
-                <input id="hueTurnOnLeadSlider" type="range" min="0" max="250" step="5" value="80" />
-              </label>
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-head">
+                  <h2>Streaming &amp; Color</h2>
+                  <span id="statsInline" class="muted">0 frames</span>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>Lookahead Jitter Buffer (<strong id="lookaheadVal">250</strong> ms)</span>
+                    <input id="lookaheadSlider" type="range" min="50" max="500" step="10" value="250" />
+                  </label>
+                  <label>
+                    <span>Gamma Correction (<strong id="gammaVal">2.2</strong>)</span>
+                    <input id="gammaSlider" type="range" min="1.0" max="2.8" step="0.1" value="2.2" />
+                  </label>
+                  <label>
+                    <span>White Base Level (<strong id="wwBriVal">255</strong>)</span>
+                    <input id="wwBriSlider" type="range" min="0" max="255" value="255" />
+                  </label>
+                  <label>
+                    <span>Default Ambient Framerate (<strong id="settingsFpsVal">40</strong> Hz)</span>
+                    <input id="settingsFpsSlider" type="range" min="10" max="200" step="5" value="40" />
+                  </label>
+                  <label>
+                    <span>xLights Bridge Return Delay (<strong id="bridgeTimeoutVal">30</strong> s)</span>
+                    <input id="bridgeTimeoutSlider" type="range" min="5" max="300" step="5" value="30" />
+                  </label>
+                  <label class="checkbox-row" style="margin-top:4px;">
+                    <input id="nodeFrameInterpToggle" type="checkbox" checked />
+                    <span>On-node sub-frame interpolation (smoothly upsample between streamed frames on faster nodes)</span>
+                  </label>
+                </div>
+                <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+                  <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                    <strong style="font-size:0.9rem;">On / Off Fade Timing (All Lights)</strong>
+                    <div class="btn-row" style="gap:4px;">
+                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(0, 0)">Instant</button>
+                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(220, 320)">Snappy</button>
+                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(420, 550)">Match</button>
+                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(1200, 1800)">Cinema</button>
+                    </div>
+                  </div>
+                  <div id="globalFadeSettingsGrid" class="form-grid">
+                    <label>
+                      <span>Turn-On Fade (<strong id="powerOnMsVal">420 ms</strong>)</span>
+                      <input id="powerOnMsSlider" type="range" min="0" max="5000" step="10" value="420" />
+                    </label>
+                    <label>
+                      <span>Turn-Off Fade (<strong id="powerOffMsVal">550 ms</strong>)</span>
+                      <input id="powerOffMsSlider" type="range" min="0" max="5000" step="10" value="550" />
+                    </label>
+                  </div>
+                  <div id="pluginFadeSettingsSlot" class="form-grid" style="margin-top:8px;"></div>
+                  <div class="muted" style="font-size:0.76rem; margin-top:4px;">
+                    Default for all lights (individual lights &amp; groups can override in their Effect popup).
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h2>Audio &amp; HDMI Video (mpv)</h2>
+                  <span id="mpvBadge" class="badge">mpv: checking</span>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>Global Lights &harr; Media Offset (<strong id="avOffsetVal">0</strong> ms)</span>
+                    <input id="avOffsetSlider" type="range" min="-500" max="500" step="5" value="0" />
+                  </label>
+                  <label>
+                    <span>TV Audio &harr; Video Delay (<strong id="mediaAudioDelayVal">0 ms</strong> &middot; &larr; audio earlier / later &rarr;)</span>
+                    <input id="mediaAudioDelaySlider" type="range" min="-1000" max="1000" step="5" value="0" />
+                  </label>
+                  <label>
+                    <span>Audio / HDMI Volume (<strong id="volumeVal">85</strong>%)</span>
+                    <input id="volumeSlider" type="range" min="0" max="100" value="85" />
+                  </label>
+                  <label>
+                    <span>HDMI Video Output</span>
+                    <select id="hdmiVoSelect">
+                      <option value="auto">Auto (DRM on Pi Lite / GPU on Desktop)</option>
+                      <option value="drm">DRM/KMS Direct HDMI (Headless Pi)</option>
+                      <option value="gpu">GPU (Desktop / X11 / Wayland)</option>
+                    </select>
+                  </label>
+                  <label class="checkbox-row" style="margin-top:4px;">
+                    <input id="hdmiBlackScreenToggle" type="checkbox" checked />
+                    <span>Keep HDMI screen pure black when no video is playing</span>
+                  </label>
+                </div>
+              </div>
             </div>
-            <div class="muted" style="font-size:0.76rem; margin-top:4px;">
-              Default for all lights (individual lights &amp; groups can override in their Effect popup).
+          </div>
+
+          <!-- SUB-TAB: NODE SETTINGS (ESP32 TETRANODES + INDIVIDUAL PLUGIN LIGHT NODES) -->
+          <div id="settings-pane-nodes" class="settings-pane">
+            <div class="section-head" style="margin-bottom:12px;">
+              <div>
+                <h2>Node Settings</h2>
+                <p class="muted" style="margin-top:2px;">Configure ESP32 TetraNodes, GPIO strips/zones, and individual plugin light nodes (e.g. Philips Hue bulbs &amp; TP-Link Kasa devices).</p>
+              </div>
+              <div class="btn-row">
+                <button id="btnOpenUsbWizard" type="button" class="btn btn-sm">USB Node Setup</button>
+                <button id="btnQuickPairFleet" type="button" class="btn btn-sm">Pair &amp; Lock Fleet</button>
+                <label class="btn btn-sm">
+                  Fleet OTA (.bin)
+                  <input id="otaAllInput" type="file" accept=".bin" hidden />
+                </label>
+                <label class="btn btn-sm" title="Import xlights_networks.xml controller IP &amp; channel assignments">
+                  Import Networks XML
+                  <input id="importXmlInput" type="file" accept=".xml" hidden />
+                </label>
+                <button type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" onclick="window.openXlightsImportModal && window.openXlightsImportModal('models')">Import xLights Models</button>
+                <button id="btnAddController" class="btn btn-primary btn-sm">+ Add Node</button>
+              </div>
+              <input id="otaSingleInput" type="file" accept=".bin" hidden />
+            </div>
+
+            <div id="nodesTree" class="nodes-tree"></div>
+            <div id="pluginLightNodesWrap"></div>
+          </div>
+
+          <!-- SUB-TAB: PLUGIN MANAGER -->
+          <div id="settings-pane-plugins" class="settings-pane">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Plugin Manager</h2>
+                  <div class="muted" style="margin-top:2px;">
+                    Enable or disable optional light-provider plugins anytime after initial setup with zero restart. Disabled plugins use zero background threads, sockets, or UI clutter while preserving saved bridge/device configurations.
+                  </div>
+                </div>
+                <span id="pluginsMgrBadge" class="badge">CHECKING</span>
+              </div>
+              <div id="pluginsManagerGrid" class="plugin-manager-grid"></div>
             </div>
           </div>
-        </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Audio &amp; HDMI Video (mpv)</h2>
-            <span id="mpvBadge" class="badge">mpv: checking</span>
-          </div>
-          <div class="form-grid">
-            <label>
-              <span>Global Lights &harr; Media Offset (<strong id="avOffsetVal">0</strong> ms)</span>
-              <input id="avOffsetSlider" type="range" min="-500" max="500" step="5" value="0" />
-            </label>
-            <label>
-              <span>TV Audio &harr; Video Delay (<strong id="mediaAudioDelayVal">0 ms</strong> · &larr; audio earlier / later &rarr;)</span>
-              <input id="mediaAudioDelaySlider" type="range" min="-1000" max="1000" step="5" value="0" />
-            </label>
-            <label>
-              <span>Audio / HDMI Volume (<strong id="volumeVal">85</strong>%)</span>
-              <input id="volumeSlider" type="range" min="0" max="100" value="85" />
-            </label>
-            <label>
-              <span>HDMI Video Output</span>
-              <select id="hdmiVoSelect">
-                <option value="auto">Auto (DRM on Pi Lite / GPU on Desktop)</option>
-                <option value="drm">DRM/KMS Direct HDMI (Headless Pi)</option>
-                <option value="gpu">GPU (Desktop / X11 / Wayland)</option>
-              </select>
-            </label>
-            <label class="checkbox-row" style="margin-top:4px;">
-              <input id="hdmiBlackScreenToggle" type="checkbox" checked />
-              <span>Keep HDMI screen pure black when no video is playing</span>
-            </label>
-          </div>
-        </div>
-      </div>
+          <!-- DYNAMIC PLUGIN SETTINGS PANES MOUNTED HERE WHEN ENABLED -->
+          <div id="settingsDynamicPluginPanes"></div>
 
-      <!-- ==================== AUTOMATIC LIGHT-TYPE GROUPS ==================== -->
-      <div class="card" style="margin-top:16px;">
-        <div class="card-head">
-          <div>
-            <h2>Automatic Light-Type Groups</h2>
-            <div id="autoGroupsSummaryText" class="muted" style="margin-top:2px;">
-              Auto-creates Home groups by light type (LED Strips, Strip Types, Hue Bulbs, Kasa Lights &amp; Plugs) and stays synced as lights change. Delete any you don&rsquo;t need or regenerate them anytime.
+          <!-- SUB-TAB: AUTOMATIC LIGHT-TYPE GROUPS -->
+          <div id="settings-pane-autogroups" class="settings-pane">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Automatic Light-Type Groups</h2>
+                  <div id="autoGroupsSummaryText" class="muted" style="margin-top:2px;">
+                    Auto-creates Home groups by light type (LED Strips, Strip Types, and enabled plugin light types) and stays synced as lights change. Delete any you don&rsquo;t need or regenerate them anytime.
+                  </div>
+                </div>
+                <span id="autoGroupsBadge" class="badge">CHECKING</span>
+              </div>
+
+              <div class="btn-row" style="margin-bottom:12px;">
+                <button type="button" id="btnRegenAutoGroups" class="btn btn-primary btn-sm">Regenerate Auto Groups</button>
+                <button type="button" id="btnDeleteAllAutoGroups" class="btn btn-danger btn-sm">Delete All Auto Groups</button>
+              </div>
+
+              <div id="autoGroupsActiveList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+
+              <div id="autoGroupsDismissedWrap" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+                <div class="muted" style="font-size:0.78rem; margin-bottom:6px;">Deleted automatic groups (stay removed until restored or regenerated):</div>
+                <div id="autoGroupsDismissedList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+              </div>
             </div>
           </div>
-          <span id="autoGroupsBadge" class="badge">CHECKING</span>
-        </div>
 
-        <div class="btn-row" style="margin-bottom:12px;">
-          <button type="button" id="btnRegenAutoGroups" class="btn btn-primary btn-sm">Regenerate Auto Groups</button>
-          <button type="button" id="btnDeleteAllAutoGroups" class="btn btn-danger btn-sm">Delete All Auto Groups</button>
-        </div>
-
-        <div id="autoGroupsActiveList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
-
-        <div id="autoGroupsDismissedWrap" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-          <div class="muted" style="font-size:0.78rem; margin-bottom:6px;">Deleted automatic groups (stay removed until restored or regenerated):</div>
-          <div id="autoGroupsDismissedList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
-        </div>
-      </div>
-
-      <!-- ==================== SECURITY & HARDWARE ENCRYPTION ==================== -->
-      <div class="grid-2" style="margin-top:16px;">
+          <!-- SUB-TAB: SECURITY & AUTH -->
+          <div id="settings-pane-security" class="settings-pane">
+            <div class="grid-2">
         <div class="card">
           <div class="card-head">
             <div>
@@ -702,9 +624,11 @@
           </div>
         </div>
       </div>
+          </div>
 
-      <!-- ==================== CUSTOM DOMAIN & TRUSTED HTTPS (LET'S ENCRYPT) ==================== -->
-      <div class="card" style="margin-top:16px;">
+          <!-- SUB-TAB: CUSTOM DOMAIN & TRUSTED HTTPS -->
+          <div id="settings-pane-domain" class="settings-pane">
+      <div class="card">
         <div class="card-head">
           <div>
             <h2>Custom Domain &amp; Trusted HTTPS (Let&rsquo;s Encrypt)</h2>
@@ -837,9 +761,11 @@
         <!-- DNS & Port 443 Quick Guide -->
         <div id="domQuickGuide" class="sec-hw-note" style="margin-top:12px;"></div>
       </div>
+          </div>
 
-      <!-- ==================== AI ENGINE, LOCAL PI 5 OLLAMA & ANTIGRAVITY ==================== -->
-      <div class="card" style="margin-top:16px;">
+          <!-- SUB-TAB: AI ENGINE, LOCAL PI 5 OLLAMA & ANTIGRAVITY -->
+          <div id="settings-pane-ai" class="settings-pane">
+      <div class="card">
         <div class="card-head">
           <div>
             <h2>AI Effect Engine · Local Pi 5 Models &amp; Antigravity</h2>
@@ -963,6 +889,9 @@
             <div class="prog-bar-track"><div id="ollamaPullBar" class="prog-bar-fill" style="width:0%;"></div></div>
           </div>
           <div id="ollamaPresetsGrid" class="grid-2" style="gap:8px;"></div>
+        </div>
+      </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1717,7 +1646,7 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-sm" onclick="groupSelectHelper('all')">All</button>
                 <button type="button" class="btn btn-sm" onclick="groupSelectHelper('strips')">All Strips</button>
-                <button type="button" class="btn btn-sm" onclick="groupSelectHelper('hue')">All Hue</button>
+                <span id="groupPluginQuickBtns" style="display:inline-flex; gap:6px; flex-wrap:wrap;"></span>
                 <button type="button" class="btn btn-sm btn-subtle" onclick="groupSelectHelper('none')">Clear</button>
               </div>
             </div>

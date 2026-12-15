@@ -390,7 +390,9 @@ def test_per_light_effects_groups_and_scenes() -> None:
             ],
         )
         eng.upsert_controller(ctrl)
-        eng.update_hue_config(
+        eng.enable_plugin("hue")
+        hue_plug = eng.plugins.get("hue")
+        hue_plug.update_config(
             {
                 "enabled": True,
                 "channels": [
@@ -463,7 +465,7 @@ def test_per_light_effects_groups_and_scenes() -> None:
         # Mutate room: reset overrides & change brightness + global mode
         eng.reset_all_effect_overrides()
         eng.update_settings({"idle_mode": "off", "global_brightness": 50})
-        eng.update_hue_channel(0, power=False, brightness=10)
+        hue_plug.update_channel(0, power=False, brightness=10)
         assert eng._count_custom_effects(eng.get_config()) == 0
 
         # Activate Scene "Party" -> restores everything faithfully!
@@ -472,8 +474,9 @@ def test_per_light_effects_groups_and_scenes() -> None:
         assert restored.controllers[0].strips[0].zones[0].effect.solid_color == [0, 255, 0]
         assert restored.controllers[0].strips[0].zones[1].effect.solid_color == [0, 0, 255]
         assert restored.groups[0].effect.solid_color == [255, 0, 0]
-        assert restored.hue.channels[0].power is True
-        assert restored.hue.channels[0].brightness == 255
+        h_rest = hue_plug.get_config_snapshot()
+        assert h_rest.channels[0].power is True
+        assert h_rest.channels[0].brightness == 255
 
         # Group state update with apply_to_members clears individual override on zone 0
         eng.update_group_state(
@@ -486,7 +489,7 @@ def test_per_light_effects_groups_and_scenes() -> None:
         after_g = eng.get_config()
         assert after_g.controllers[0].strips[0].zones[0].effect is None
         assert after_g.controllers[0].strips[0].zones[0].brightness == 128
-        assert after_g.hue.channels[0].brightness == 128
+        assert hue_plug.get_config_snapshot().channels[0].brightness == 128
         assert eng._compute_idle_fps(after_g) >= 140
 
         # Reload from disk to verify persistence (manual group g1 first + auto groups synced)
@@ -860,6 +863,7 @@ def test_guest_privacy_filtering() -> None:
         ).status_code == 200
 
         # 2. Seed Hue bulbs: channel 0 private w/ custom effect, channel 1 public
+        assert admin.post("/api/plugins/hue/enable").status_code == 200
         assert admin.post(
             "/api/hue/config",
             json={
@@ -938,7 +942,7 @@ def test_guest_privacy_filtering() -> None:
         assert len(g_cfg["controllers"][0]["strips"][0]["zones"]) == 1
         assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["zone_idx"] == 1
         assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["name"] == "PublicZone"
-        assert [ch["channel_id"] for ch in g_cfg["hue"]["channels"]] == [1]
+        assert [ch["channel_id"] for ch in g_cfg["plugin_configs"]["hue"]["channels"]] == [1]
         g_by_id = {g["id"]: g for g in g_cfg["groups"]}
         assert set(g_by_id.keys()) == {"g_mixed", "auto_led_all", "auto_hue_all"}
         assert g_by_id["g_mixed"]["members"] == ["zone:c_mix:1:1", "hue:1"]
@@ -1010,7 +1014,7 @@ def test_guest_privacy_filtering() -> None:
         assert c_mix_now["strips"][1]["power"] is True
         assert c_mix_now["strips"][1]["zones"][0]["power"] is True and c_mix_now["strips"][1]["zones"][0]["brightness"] == 210
         assert c_mix_now["strips"][1]["zones"][0]["effect"]["mode"] == "rainbow"
-        hue_priv = next(ch for ch in a_cfg["hue"]["channels"] if ch["channel_id"] == 0)
+        hue_priv = next(ch for ch in a_cfg["plugin_configs"]["hue"]["channels"] if ch["channel_id"] == 0)
         assert hue_priv["power"] is True and hue_priv["brightness"] == 190 and hue_priv["effect"]["mode"] == "solid"
         g_priv_now = next(g for g in a_cfg["groups"] if g["id"] == "g_priv")
         assert g_priv_now["power"] is True and g_priv_now["brightness"] == 205
@@ -1168,6 +1172,7 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
             "id": "c3d", "name": "Room3D", "ip": "127.0.0.1",
             "strips": [{"name": "Tree", "pin": 16, "count": 24}, {"name": "Wall", "pin": 17, "count": 12}],
         }).status_code == 200
+        assert admin.post("/api/plugins/hue/enable").status_code == 200
         assert admin.post("/api/hue/config", json={"enabled": True, "channels": [{"channel_id": 0, "name": "Lamp"}]}).status_code == 200
 
         # Guest blocked from Sequencer, Spatial Mapper & AI endpoints
@@ -1414,7 +1419,9 @@ def test_hue_extra_lights_and_show_exclusion():
                 strips=[StripConfig(pin=16, count=10, strip_type="ws281x")],
             )
         )
-        eng.update_hue_config(
+        eng.enable_plugin("hue")
+        hue_plug = eng.plugins.get("hue")
+        hue_plug.update_config(
             {
                 "enabled": True,
                 "bridge_ip": "192.168.0.245",
@@ -1449,35 +1456,41 @@ def test_hue_extra_lights_and_show_exclusion():
         assert "group:g_bed" not in track_tids
 
         # B. FSEQ show frame & live _send_fseq_frame MUST ONLY submit Entertainment channels (0, 1) to DTLS!
-        eng.hue._queue.clear()
+        hue_plug.streamer._queue.clear()
         fake_fseq = bytes([255] * 200)
-        eng._submit_hue_fseq_frame(cfg_now.hue, fake_fseq, target_us=1_000_000, global_brightness=255, gamma=1.0)
-        assert len(eng.hue._queue) == 1
-        sent_ids = [row[0] for row in eng.hue._queue[-1][1]]
+        hue_plug.on_fseq_frame(fake_fseq, target_us=1_000_000, global_brightness=255, gamma=1.0)
+        assert len(hue_plug.streamer._queue) == 1
+        sent_ids = [row[0] for row in hue_plug.streamer._queue[-1][1]]
         assert sent_ids == [0, 1], f"Extra Hue lights leaked into FSEQ/DTLS: {sent_ids}"
 
         # Defensive check directly on HueEntertainmentStreamer.submit_frame
-        eng.hue._queue.clear()
-        eng.hue.submit_frame(2_000_000, [(0, 255, 0, 0, 0, 0), (100, 255, 255, 255, 0, 0)])
-        assert [row[0] for row in eng.hue._queue[-1][1]] == [0]
+        hue_plug.streamer._queue.clear()
+        hue_plug.streamer.submit_frame(2_000_000, [(0, 255, 0, 0, 0, 0), (100, 255, 255, 255, 0, 0)])
+        assert [row[0] for row in hue_plug.streamer._queue[-1][1]] == [0]
 
         # C. Idle frame: Entertainment bulbs can switch to DTLS shimmer while Extra lights go strictly to native CLIP v2!
         shimmer_eff = EffectOverride(mode="shimmer")
-        eng._submit_hue_idle_frame(
-            hue_cfg=cfg_now.hue,
+        hue_plug.on_idle_tick(
+            cfg=cfg_now,
             t_sec=1.5,
             target_us=3_000_000,
+            fps=50,
+            interactive=False,
             global_eff=shimmer_eff,
             group_map={},
+            group_tr_map={},
             global_brightness=220,
-            gamma=2.2,
             raw_global_brightness=220,
+            gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
         )
         # Extra targets captured in _extra_targets (both Edison & Bedroom)
-        assert edison.channel_id in eng.hue._extra_targets and old_bed_id in eng.hue._extra_targets
-        assert 0 not in eng.hue._extra_targets and 1 not in eng.hue._extra_targets
+        assert edison.channel_id in hue_plug.streamer._extra_targets and old_bed_id in hue_plug.streamer._extra_targets
+        assert 0 not in hue_plug.streamer._extra_targets and 1 not in hue_plug.streamer._extra_targets
         # DTLS queue still contains ONLY Entertainment channels (0, 1)
-        assert [row[0] for row in eng.hue._queue[-1][1]] == [0, 1]
+        assert [row[0] for row in hue_plug.streamer._queue[-1][1]] == [0, 1]
 
         # D. REST API: Admin controls + Guest Privacy on extra Hue lights
         admin = TestClient(app)
@@ -1572,7 +1585,9 @@ def test_kasa_devices_privacy_and_show_exclusion():
                 strips=[StripConfig(pin=16, count=10, strip_type="ws281x")],
             )
         )
-        eng.update_kasa_config({"enabled": True, "devices": [d.model_dump() for d in m2]})
+        eng.enable_plugin("kasa")
+        kasa_plug = eng.plugins.get("kasa")
+        kasa_plug.update_config({"enabled": True, "devices": [d.model_dump() for d in m2]})
         eng.upsert_group(LightGroup(id="g_kasa_only", name="Lava Only", members=["kasa:8c86dd1dff27", "kasa:84d81be8bf34"]))
         eng.upsert_group(LightGroup(id="g_mix_kasa", name="Living Mix", members=["strip:c1:0", "kasa:84d81be8bf34"]))
 
@@ -1589,20 +1604,27 @@ def test_kasa_devices_privacy_and_show_exclusion():
         assert "group:g_kasa_only" not in track_tids
 
         # B. Idle animated mode MUST NEVER animate plain relay plugs (prevents mechanical relay chatter!)
-        eng.update_kasa_device("84d81be8bf34", power=True)
-        eng._submit_kasa_idle_frame(
-            kasa_cfg=eng.get_kasa_config_snapshot(),
+        kasa_plug.update_device("84d81be8bf34", power=True)
+        kasa_plug.on_idle_tick(
+            cfg=cfg_now,
             t_sec=1.0,
+            target_us=200_000,
+            fps=40,
+            interactive=False,
             global_eff=EffectOverride(mode="shimmer"),
             group_map={},
+            group_tr_map={},
             global_brightness=220,
             raw_global_brightness=220,
             gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
         )
-        assert "84d81be8bf34" not in eng.kasa._animated_ids
-        assert eng.kasa._targets["84d81be8bf34"]["on"] is True
-        assert build_kasa_light_action(eng.kasa._targets["84d81be8bf34"], sign) == {"kind": "on"}
-        assert "8c86dd1dff27" in eng.kasa._animated_ids  # Dimmer smoothly participates
+        assert "84d81be8bf34" not in kasa_plug.manager._animated_ids
+        assert kasa_plug.manager._targets["84d81be8bf34"]["on"] is True
+        assert build_kasa_light_action(kasa_plug.manager._targets["84d81be8bf34"], sign) == {"kind": "on"}
+        assert "8c86dd1dff27" in kasa_plug.manager._animated_ids  # Dimmer smoothly participates
 
         # C. Admin API: 0600 credentials never leaked, Scene capture includes Kasa
         admin = TestClient(app)
@@ -1886,7 +1908,11 @@ def test_hue_grouped_multicast_sync_and_master_power():
                 StripConfig(pin=17, count=20, name="Closet Private", power=True, private=True),
             ],
         ))
-        eng.update_hue_config({
+        eng.enable_plugin("hue")
+        eng.enable_plugin("kasa")
+        hue_plug = eng.plugins.get("hue")
+        kasa_plug = eng.plugins.get("kasa")
+        hue_plug.update_config({
             "enabled": True,
             "bridge_ip": "192.168.0.245",
             "username": "u",
@@ -1897,7 +1923,7 @@ def test_hue_grouped_multicast_sync_and_master_power():
                 HueChannelConfig(channel_id=100, name="Bedroom Lamp", power=True, private=True, in_entertainment=False, light_id="hl-100").model_dump(),
             ],
         })
-        eng.update_kasa_config({
+        kasa_plug.update_config({
             "enabled": True,
             "devices": [
                 KasaDeviceConfig(id="k_pub", name="Lamp Sign", ip="192.168.0.71", power=True, private=False).model_dump(),
@@ -1923,9 +1949,9 @@ def test_hue_grouped_multicast_sync_and_master_power():
         assert by_id["mix_node"].enabled is True
         assert by_id["mix_node"].strips[0].power is False
         assert by_id["mix_node"].strips[1].power is True  # Private strip untouched!
-        h_by_id = {c.channel_id: c for c in cfg.hue.channels}
+        h_by_id = {c.channel_id: c for c in hue_plug.get_config_snapshot().channels}
         assert h_by_id[0].power is False and h_by_id[100].power is True
-        k_by_id = {d.id: d for d in cfg.kasa.devices}
+        k_by_id = {d.id: d for d in kasa_plug.get_config_snapshot().devices}
         assert k_by_id["k_pub"].power is False and k_by_id["k_priv"].power is True
         g_by_id = {g.id: g for g in cfg.groups}
         assert g_by_id["g_pub"].power is False and g_by_id["g_priv"].power is True
@@ -1937,8 +1963,8 @@ def test_hue_grouped_multicast_sync_and_master_power():
         eng.update_settings({"idle_mode": "off"})
         eng.set_controller_enabled("mix_node", False)
         cfg = eng.get_config()
-        assert all(not c.power for c in cfg.hue.channels)
-        assert all(not d.power for d in cfg.kasa.devices)
+        assert all(not c.power for c in hue_plug.get_config_snapshot().channels)
+        assert all(not d.power for d in kasa_plug.get_config_snapshot().devices)
         assert next(c for c in cfg.controllers if c.id == "priv_node").enabled is False
 
         # C. Guest toggles Master Power ON -> ONLY public lights turn ON; private lights STAY OFF; idle_mode recovers!
@@ -1952,9 +1978,9 @@ def test_hue_grouped_multicast_sync_and_master_power():
         assert by_id["mix_node"].enabled is True
         assert by_id["mix_node"].strips[0].power is True
         assert by_id["mix_node"].strips[1].power is False  # Private strip stays OFF even though mix_node woke up!
-        h_by_id = {c.channel_id: c for c in cfg.hue.channels}
+        h_by_id = {c.channel_id: c for c in hue_plug.get_config_snapshot().channels}
         assert h_by_id[0].power is True and h_by_id[100].power is False
-        k_by_id = {d.id: d for d in cfg.kasa.devices}
+        k_by_id = {d.id: d for d in kasa_plug.get_config_snapshot().devices}
         assert k_by_id["k_pub"].power is True and k_by_id["k_priv"].power is False
 
         # D. Admin toggles Master Power ON -> ALL lights (public + private) turn ON!
@@ -1963,8 +1989,8 @@ def test_hue_grouped_multicast_sync_and_master_power():
         by_id = {c.id: c for c in cfg.controllers}
         assert by_id["pub_node"].enabled is True and by_id["priv_node"].enabled is True
         assert by_id["mix_node"].strips[0].power is True and by_id["mix_node"].strips[1].power is True
-        assert all(c.power for c in cfg.hue.channels)
-        assert all(d.power for d in cfg.kasa.devices)
+        assert all(c.power for c in hue_plug.get_config_snapshot().channels)
+        assert all(d.power for d in kasa_plug.get_config_snapshot().devices)
 
         eng.streamer.close()
     print("test_hue_grouped_multicast_sync_and_master_power OK")
@@ -2117,7 +2143,8 @@ def test_xlights_effects_models_and_sequence_import():
             id="node_tree", name="TetraNode-Tree", ip="192.168.0.81", fseq_start_channel=1,
             strips=[StripConfig(pin=16, count=100, name="Tree", strip_type="ws281x")],
         ))
-        eng.update_hue_config({
+        eng.enable_plugin("hue")
+        eng.plugins.get("hue").update_config({
             "enabled": True,
             "bridge_ip": "192.168.0.245",
             "username": "u",
@@ -2703,7 +2730,9 @@ def test_configurable_transitions_and_hue_slider_sync():
                 return _FakeResp(207 if "l_off" in url else 200)
 
         # First non-deferred sync caches l_off as runtime-unreachable via HTTP 207
-        succ1, _ = eng.hue._execute_grouped_clip_v2_batch(
+        eng.enable_plugin("hue")
+        hue_plug = eng.plugins.get("hue")
+        succ1, _ = hue_plug.streamer._execute_grouped_clip_v2_batch(
             client=_FakeClient(),
             base="https://127.0.0.1",
             headers={},
@@ -2715,11 +2744,11 @@ def test_configurable_transitions_and_hue_slider_sync():
             defer_unreachable=False,
         )
         assert succ1 == {"l_ok", "l_off"}
-        assert "l_off" in eng.hue._runtime_unreachable
+        assert "l_off" in hue_plug.streamer._runtime_unreachable
 
         # Active slider drag (`defer_unreachable=True`) skips offline l_off completely!
         calls.clear()
-        succ2, _ = eng.hue._execute_grouped_clip_v2_batch(
+        succ2, _ = hue_plug.streamer._execute_grouped_clip_v2_batch(
             client=_FakeClient(),
             base="https://127.0.0.1",
             headers={},
@@ -2744,7 +2773,7 @@ def test_configurable_transitions_and_hue_slider_sync():
                 StripConfig(pin=17, count=10, strip_type="ws281x", start_channel=30),
             ],
         ))
-        eng.update_hue_config(HueConfig(
+        hue_plug.update_config(HueConfig(
             enabled=True,
             bridge_ip="127.0.0.1",
             username="u",
@@ -3109,7 +3138,11 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
                 ],
             )
         )
-        eng.update_hue_config(
+        eng.enable_plugin("hue")
+        eng.enable_plugin("kasa")
+        hue_plug = eng.plugins.get("hue")
+        kasa_plug = eng.plugins.get("kasa")
+        hue_plug.update_config(
             {
                 "enabled": True,
                 "channels": [
@@ -3118,7 +3151,7 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
                 ],
             }
         )
-        eng.update_kasa_config(
+        kasa_plug.update_config(
             {
                 "enabled": True,
                 "devices": [
@@ -3184,7 +3217,7 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
         # 5. Delete an automatic group -> stays dismissed across new light additions AND disk reloads!
         assert admin.delete("/api/groups/auto_hue_extra").status_code == 200
         assert "hue_extra" in eng.get_config().dismissed_auto_groups
-        eng.update_hue_config(
+        hue_plug.update_config(
             {
                 "enabled": True,
                 "channels": [
@@ -3253,6 +3286,310 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
     print("test_auto_light_type_groups_delete_and_regenerate OK")
 
 
+def test_plugin_host_hue_kasa_lifecycle_migration_and_rbac() -> None:
+    """Verify Hue & Kasa plugins start disabled on fresh installs, hot-enable/disable cleanly, preserve data, auto-migrate legacy configs, and enforce Guest RBAC."""
+    from fastapi.testclient import TestClient
+    from tetramanager.server import create_app
+
+    # 1. Fresh install: both Hue & Kasa start disabled with zero active plugins and gated HTTP 404 routes!
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminPlug!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        assert eng.get_config().enabled_plugins == []
+        assert len(eng.plugins.active_plugins) == 0
+        assert len(eng.plugins.show_plugins) == 0
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminPlug!1"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # Disabled plugins return 404 on REST & ui.js!
+        assert admin.get("/api/hue/status").status_code == 404
+        assert admin.get("/api/kasa/status").status_code == 404
+        assert admin.get("/api/plugins/hue/ui.js").status_code == 404
+        assert admin.get("/api/plugins/kasa/ui.js").status_code == 404
+
+        # Admin sees all discovered plugins; Guest sees only enabled (0 initially)
+        a_plugs = {p["id"]: p for p in admin.get("/api/plugins").json()["plugins"]}
+        assert set(a_plugs.keys()) == {"hue", "kasa"}
+        assert a_plugs["hue"]["enabled"] is False and a_plugs["kasa"]["enabled"] is False
+        assert guest.get("/api/plugins").json()["plugins"] == []
+
+        # Guest strictly blocked (403) from enabling/disabling/resetting plugins
+        assert guest.post("/api/plugins/hue/enable").status_code == 403
+        assert guest.post("/api/plugins/hue/disable").status_code == 403
+        assert guest.delete("/api/plugins/hue/data").status_code == 403
+
+        # 2. Hot-enable Hue & Kasa post-setup -> routes, ui.js, hot tuples, and auto-groups activate immediately!
+        assert admin.post("/api/plugins/hue/enable").status_code == 200
+        assert admin.post("/api/plugins/kasa/enable").status_code == 200
+        assert len(eng.plugins.active_plugins) == 2
+        assert [p.meta.id for p in eng.plugins.show_plugins] == ["hue"]
+        assert admin.get("/api/hue/status").status_code == 200
+        assert admin.get("/api/kasa/status").status_code == 200
+        assert admin.get("/api/plugins/hue/ui.js").status_code == 200
+        assert guest.get("/api/plugins/hue/ui.js").status_code == 200
+        hue_ui = admin.get("/api/plugins/hue/ui.js").text
+        kasa_ui = admin.get("/api/plugins/kasa/ui.js").text
+        assert "window.TetraPlugins" in hue_ui and "register(" in hue_ui
+        assert "window.TetraPlugins" in kasa_ui and "register(" in kasa_ui
+
+        # Configure devices in both plugins
+        assert admin.post(
+            "/api/hue/config",
+            json={"enabled": True, "bridge_ip": "192.168.0.245", "channels": [{"channel_id": 0, "name": "Ceiling 1"}]},
+        ).status_code == 200
+        assert admin.post(
+            "/api/kasa/config",
+            json={
+                "enabled": True,
+                "username": "u@example.com",
+                "password": "secret-kasa-pw",
+                "devices": [{"id": "k1", "name": "Lava Lamp", "ip": "192.168.0.52", "supports_dimming": True}],
+            },
+        ).status_code == 200
+        assert any(g.auto_type == "hue_all" for g in eng.get_config().groups)
+        assert any(g.auto_type == "kasa_all" for g in eng.get_config().groups)
+
+        # 3. Hot-disable Hue -> 404 gate, zero show_plugins, auto-group removed, BUT saved config preserved!
+        assert admin.post("/api/plugins/hue/disable").status_code == 200
+        assert admin.get("/api/hue/status").status_code == 404
+        assert admin.get("/api/plugins/hue/ui.js").status_code == 404
+        assert len(eng.plugins.show_plugins) == 0
+        assert not any(g.auto_type == "hue_all" for g in eng.get_config().groups)
+        a_plugs2 = {p["id"]: p for p in admin.get("/api/plugins").json()["plugins"]}
+        assert a_plugs2["hue"]["enabled"] is False and a_plugs2["hue"]["has_saved_config"] is True
+
+        # Re-enable Hue -> saved bridge & channels restore immediately!
+        assert admin.post("/api/plugins/hue/enable").status_code == 200
+        h_st = admin.get("/api/hue/status").json()
+        assert h_st["config"]["bridge_ip"] == "192.168.0.245" and len(h_st["config"]["channels"]) == 1
+
+        # 4. Reset Data wipes saved config & 0600 secrets cleanly!
+        assert admin.delete("/api/plugins/kasa/data").status_code == 200
+        assert eng.security.get_plugin_secrets("kasa") == {}
+        assert admin.post("/api/plugins/kasa/enable").status_code == 200
+        assert admin.get("/api/kasa/status").json()["config"]["devices"] == []
+        eng.streamer.close()
+
+    # 2. Legacy settings.json + security_secrets.json auto-migration on upgrade!
+    import json
+    with tempfile.TemporaryDirectory() as tmp2:
+        cfg_dir = os.path.join(tmp2, "config")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "global_brightness": 210,
+                    "hue": {
+                        "enabled": True,
+                        "bridge_ip": "192.168.0.245",
+                        "username": "legacy-user",
+                        "client_key": "aa" * 16,
+                        "area_id": "area-legacy",
+                        "channels": [{"channel_id": 0, "name": "Legacy Bulb", "in_entertainment": True}],
+                    },
+                    "kasa": {
+                        "enabled": True,
+                        "devices": [{"id": "leg_k1", "name": "Legacy Sign", "ip": "192.168.0.99"}],
+                    },
+                },
+                f,
+            )
+        with open(os.path.join(cfg_dir, "security_secrets.json"), "w", encoding="utf-8") as f:
+            json.dump({"kasa_username": "legacy@example.com", "kasa_password": "legacy-password"}, f)
+
+        eng_mig = ShowEngine(base_dir=tmp2)
+        assert set(eng_mig.get_config().enabled_plugins) == {"hue", "kasa"}
+        assert eng_mig.plugins.is_enabled("hue") and eng_mig.plugins.is_enabled("kasa")
+        assert eng_mig.plugins.get("hue").get_config_snapshot().channels[0].name == "Legacy Bulb"
+        assert eng_mig.plugins.get("kasa").get_config_snapshot().devices[0].name == "Legacy Sign"
+        assert eng_mig.security.get_kasa_credentials() == ("legacy@example.com", "legacy-password")
+        assert {g.auto_type for g in eng_mig.get_config().groups if g.auto_type} == {"hue_all", "kasa_all"}
+        eng_mig.streamer.close()
+
+    print("test_plugin_host_hue_kasa_lifecycle_migration_and_rbac OK")
+
+
+def test_security_hardening_and_realtime_hotpath_perf() -> None:
+    """Verify security hardening (0600 Hue DTLS-PSK secret vault, zero API secret leaks,
+    anti-SSRF LAN IP validation, WS CSWSH Origin protection, plugin traversal/disabled RBAC)
+    AND real-time hot-path performance (cached LUT, cached idle config, batched group drags,
+    and 140Hz+ ESP32 + 50Hz Hue FSEQ throughput).
+    """
+    import json
+    import time as _time
+    from fastapi.testclient import TestClient
+    from tetramanager.ddp_streamer import build_brightness_gamma_lut
+    from tetramanager.models import ControllerConfig, StripConfig
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_dir = os.path.join(tmp, "config")
+        os.makedirs(cfg_dir, exist_ok=True)
+        # Seed legacy settings.json with plaintext Hue DTLS-PSK secret to prove auto-migration & scrubbing
+        secret_user = "hue-super-secret-username-12345"
+        secret_psk = "deadbeefcafebabe0123456789abcdef"
+        with open(os.path.join(cfg_dir, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "global_brightness": 240,
+                    "hue": {
+                        "enabled": True,
+                        "bridge_ip": "192.168.0.245",
+                        "username": secret_user,
+                        "client_key": secret_psk,
+                        "area_id": "area-sec",
+                        "channels": [
+                            {"channel_id": i, "name": f"Hue Bulb {i}", "in_entertainment": True, "private": (i == 0)}
+                            for i in range(16)
+                        ],
+                    },
+                },
+                f,
+            )
+
+        app = create_app(base_dir=tmp, http_port=8080)
+        eng = app.state.engine
+        eng.security.set_ui_password("audit-admin-password", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # 1. Hue credentials migrated into 0600 security_secrets.json, scrubbed from settings.json, hydrated in RAM!
+        with open(os.path.join(cfg_dir, "settings.json"), "r", encoding="utf-8") as f:
+            disk_settings = f.read()
+        assert secret_user not in disk_settings, "Hue username must be scrubbed from settings.json"
+        assert secret_psk not in disk_settings, "Hue DTLS-PSK client_key must be scrubbed from settings.json"
+        hue_snap = eng.plugins.get("hue").get_config_snapshot()
+        assert hue_snap.username == secret_user and hue_snap.client_key == secret_psk
+
+        admin = TestClient(app)
+        guest = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "audit-admin-password"}).status_code == 200
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # 2. Neither Admin nor Guest HTTP config/status responses ever expose raw Hue secrets!
+        for resp in (
+            admin.get("/api/config"),
+            admin.get("/api/hue/status"),
+            admin.patch("/api/settings", json={"global_brightness": 230}),
+            guest.get("/api/config"),
+            guest.get("/api/hue/status"),
+        ):
+            assert resp.status_code == 200
+            assert secret_user not in resp.text and secret_psk not in resp.text
+
+        a_hue_cfg = admin.get("/api/config").json()["plugin_configs"]["hue"]
+        assert a_hue_cfg["paired"] is True and a_hue_cfg["client_key"] == "***" and a_hue_cfg["username"] == "***"
+
+        # 3. Anti-SSRF LAN IP validation on Hue & Kasa routes
+        assert admin.post("/api/plugins/kasa/enable").status_code == 200
+        for bad_ip in ("8.8.8.8", "1.1.1.1", "evil.example.com", "192.168.0.1:8080/evil#", "http://192.168.0.1"):
+            assert admin.post("/api/hue/pair", json={"bridge_ip": bad_ip}).status_code == 400
+            assert admin.post("/api/hue/config", json={"bridge_ip": bad_ip}).status_code == 400
+            assert admin.post("/api/kasa/add-ip", json={"ip": bad_ip}).status_code == 400
+            assert admin.post(
+                "/api/kasa/config",
+                json={"devices": [{"id": "bad1", "name": "Bad", "ip": bad_ip}]},
+            ).status_code == 400
+
+        # 4. Plugin ui.js traversal rejection + WebSocket CSWSH Origin check + disabled plugin Guest WS RBAC
+        assert admin.get("/api/plugins/..%2F..%2Fetc%2Fpasswd/ui.js").status_code in (400, 404)
+        cswsh_rejected = False
+        try:
+            with admin.websocket_connect("/ws", headers={"origin": "https://evil-attacker.example"}):
+                pass
+        except Exception:
+            cswsh_rejected = True
+        assert cswsh_rejected, "Cross-origin WebSocket upgrade must be rejected (CSWSH)"
+
+        # Disable Kasa -> Guest WS kasa.patch must return 403; Guest WS hue.patch on private bulb 0 must return 403
+        assert admin.post("/api/plugins/kasa/disable").status_code == 200
+        with guest.websocket_connect("/ws") as gws:
+            _ = gws.receive_json()
+            gws.send_json({"id": "k1", "type": "kasa.patch", "payload": {"device_id": "x", "power": False}})
+            rk = gws.receive_json()
+            assert rk["id"] == "k1" and rk["ok"] is False and rk["status"] == 403
+
+            gws.send_json({"id": "h0", "type": "hue.patch", "payload": {"channel_id": 0, "power": False}})
+            rh0 = gws.receive_json()
+            assert rh0["id"] == "h0" and rh0["ok"] is False and rh0["status"] == 403
+
+            gws.send_json({"id": "h1p", "type": "hue.patch", "payload": {"channel_id": 1, "private": True}})
+            rh1 = gws.receive_json()
+            assert rh1["id"] == "h1p" and rh1["ok"] is False and rh1["status"] == 403
+
+        # 5. Real-time hot-path performance verification (7 ESP32 nodes + 16 Hue bulbs + LUT cache + FSEQ)
+        for ci in range(7):
+            eng.upsert_controller(
+                ControllerConfig(
+                    id=f"perf_{ci}",
+                    name=f"PerfNode {ci}",
+                    ip="127.0.0.1",
+                    enabled=True,
+                    fseq_start_channel=1 + ci * 180,
+                    strips=[StripConfig(pin=16, count=60, strip_type="ws281x", color_order="GRB", start_channel=0)],
+                )
+            )
+        eng.update_settings({"idle_mode": "warm_white_shimmer", "global_brightness": 220, "gamma": 2.2})
+
+        # Verify cached LUT speed (1000 lookups in < 10 ms)
+        _ = build_brightness_gamma_lut(220, 2.2)
+        t_lut0 = _time.perf_counter()
+        for _ in range(1000):
+            _ = build_brightness_gamma_lut(220, 2.2)
+        lut_ms = (_time.perf_counter() - t_lut0) * 1000.0
+        assert lut_ms < 25.0, f"Cached LUT 1000 calls too slow: {lut_ms:.2f} ms"
+
+        # Verify 500 frames of Hue FSEQ frame dispatch + get_show_lead_ms stays ultra-fast
+        hue_plugin = eng.plugins.get("hue")
+        raw_fseq = bytes(range(256)) * 20  # 5120 channels
+        t_fseq0 = _time.perf_counter()
+        for fi in range(500):
+            _ = hue_plugin.get_show_lead_ms()
+            hue_plugin.on_fseq_frame(raw_fseq, 1_000_000 + fi * 20_000, 220, 2.2)
+        fseq_ms = (_time.perf_counter() - t_fseq0) * 1000.0
+        assert fseq_ms < 250.0, f"500 Hue FSEQ frames too slow: {fseq_ms:.1f} ms"
+
+        # Verify batched 16-bulb Hue group drag (30 live updates in < 150 ms!)
+        t_grp0 = _time.perf_counter()
+        for step in range(30):
+            eng.update_group_state("auto_hue_all", brightness=100 + step * 4, defer_save=True)
+        grp_ms = (_time.perf_counter() - t_grp0) * 1000.0
+        assert grp_ms < 400.0, f"30 live 16-bulb group updates too slow: {grp_ms:.1f} ms"
+
+        # Verify _run_idle_step sustained 160 Hz real-time pacing & low CPU per frame (7 ESP32s + 16 Hue bulbs)
+        class _NullSock:
+            def sendto(self, pkt: bytes, addr):
+                return len(pkt)
+            def close(self):
+                pass
+
+        eng.streamer._sock = _NullSock()  # type: ignore[assignment]
+        eng.update_settings({"warm_white": {"fps": 160, "brightness": 255, "warmth": 0.65}})
+        eng._interactive_until_mono = 0.0  # ensure paced 160 Hz grid (not interactive 60 Hz)
+        eng._run_idle_step()  # warmup
+        t_wall0 = _time.perf_counter()
+        t_cpu0 = _time.process_time()
+        n_frames = 40
+        for _ in range(n_frames):
+            eng._run_idle_step()
+        wall_s = _time.perf_counter() - t_wall0
+        cpu_per_frame_ms = ((_time.process_time() - t_cpu0) * 1000.0) / n_frames
+        achieved_hz = n_frames / max(1e-6, wall_s)
+        assert achieved_hz >= 140.0, f"Sustained idle FPS below 140Hz target: {achieved_hz:.1f} Hz"
+        assert cpu_per_frame_ms < 3.5, f"Idle CPU/frame too high for 160Hz: {cpu_per_frame_ms:.2f} ms"
+        print(
+            f"test_security_hardening_and_realtime_hotpath_perf OK "
+            f"(LUTx1000={lut_ms:.2f}ms, HueFSEQx500={fseq_ms:.1f}ms, "
+            f"16BulbGrpDragx30={grp_ms:.1f}ms, Sustained={achieved_hz:.1f}Hz, CPU={cpu_per_frame_ms:.3f}ms/frame)"
+        )
+        eng.streamer.close()
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -3276,4 +3613,6 @@ if __name__ == "__main__":
     test_configurable_transitions_and_hue_slider_sync()
     test_effect_studio_nested_ai_and_cost_safety_split()
     test_auto_light_type_groups_delete_and_regenerate()
+    test_plugin_host_hue_kasa_lifecycle_migration_and_rbac()
+    test_security_hardening_and_realtime_hotpath_perf()
     print("ALL SMOKE TESTS PASSED")

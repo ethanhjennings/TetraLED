@@ -51,6 +51,7 @@ from .models import (
     XlightsParamMapping,
     XlightsSubModelDef,
 )
+from .plugin_host import extract_show_layout_lights_from_config
 from .sequencer_effects import EFFECT_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -1778,12 +1779,9 @@ def auto_match_target_id(
                 if c_ch == start_channel and f"strip:{ctrl.id}:{si}" in layout_targets:
                     return (f"strip:{ctrl.id}:{si}", "start_channel")
                 c_ch += s.count * s.fseq_channels_per_led()
-        if cfg.hue.enabled:
-            h_bpp = cfg.hue.fseq_channels_per_bulb()
-            for hi, ch in enumerate(cfg.hue.entertainment_channels()):
-                ch_sc = ch.fseq_start_channel if ch.fseq_start_channel > 0 else (cfg.hue.fseq_start_channel + hi * h_bpp)
-                if ch_sc == start_channel and f"hue:{ch.channel_id}" in layout_targets:
-                    return (f"hue:{ch.channel_id}", "start_channel")
+        for pl in extract_show_layout_lights_from_config(cfg):
+            if pl.fseq_start_channel == start_channel and pl.id in layout_targets:
+                return (pl.id, "start_channel")
 
     # 5. Token Jaccard similarity (>= 0.65)
     toks = _name_tokens(model_name)

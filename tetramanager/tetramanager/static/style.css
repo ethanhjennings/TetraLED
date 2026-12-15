@@ -1949,3 +1949,135 @@ body.guest-mode .scene-edit-btn {
     grid-template-columns: 1fr !important;
   }
 }
+
+/* ==================== SETTINGS SIDEBAR & PLUGIN MANAGER ==================== */
+.settings-shell {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.settings-sidebar {
+  position: sticky;
+  top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+.settings-sidebar-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: 6px 10px 4px;
+}
+.settings-nav-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-soft, var(--muted));
+  font-size: 0.86rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.settings-nav-btn:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text);
+}
+.settings-nav-btn.active {
+  background: rgba(56, 228, 255, 0.12);
+  border-color: rgba(56, 228, 255, 0.35);
+  color: var(--cyan);
+  font-weight: 600;
+}
+.settings-nav-btn.is-plugin-sub {
+  padding-left: 22px;
+  font-size: 0.82rem;
+}
+.settings-nav-plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.settings-content {
+  min-width: 0;
+}
+.settings-pane {
+  display: none;
+}
+.settings-pane.active {
+  display: block;
+}
+.plugin-manager-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.plugin-mgr-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 16px;
+  border-radius: 12px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  transition: border-color 0.16s;
+}
+.plugin-mgr-card.is-enabled {
+  border-color: rgba(56, 228, 255, 0.38);
+}
+.plugin-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.plugin-cap-chip {
+  font-size: 0.7rem;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+@media (max-width: 880px) {
+  .settings-shell {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .settings-sidebar {
+    position: static;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 6px;
+    gap: 6px;
+  }
+  .settings-sidebar-label {
+    display: none;
+  }
+  .settings-nav-btn {
+    width: auto;
+    white-space: nowrap;
+    padding: 7px 12px;
+  }
+  .settings-nav-btn.is-plugin-sub {
+    padding-left: 12px;
+  }
+  .settings-nav-plugin-list {
+    flex-direction: row;
+    gap: 6px;
+  }
+}

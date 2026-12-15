@@ -24,10 +24,6 @@ const ZONE_COLORS = [
 let appConfig = null;
 let filesCache = { fseq: [], media: [] };
 let controllersCache = [];
-let hueState = null;
-let hueAreasCache = [];
-let hueLightsCache = [];
-let kasaState = null;
 let editingStrips = [];
 let editorPreview = { active: false, ctrlId: "", stripIdx: -1, zoneIdx: -1 };
 let previewTimer = null;
@@ -108,7 +104,8 @@ function esc(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function pct(val255) {
@@ -380,7 +377,53 @@ function scheduleSettingsPatch(patch, isLive = false) {
   );
 }
 
-// ---------------- Navigation Tabs ----------------
+// ---------------- Navigation Tabs & Settings Sidebar Sub-Tabs ----------------
+let activeSettingsPane = "global";
+
+window.openSettingsSubtab = function (paneKey) {
+  const key = paneKey || "global";
+  activeSettingsPane = key;
+  const settingsTabBtn = document.querySelector('.tab[data-tab="settings"]');
+  const settingsPanel = document.getElementById("tab-settings");
+  if (settingsTabBtn && settingsPanel && !settingsPanel.classList.contains("active")) {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    settingsTabBtn.classList.add("active");
+    settingsPanel.classList.add("active");
+    document.body.classList.remove("studio-wide-mode");
+  }
+  document.querySelectorAll(".settings-nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.settingsPane === key);
+  });
+  document.querySelectorAll("#tab-settings .settings-pane").forEach((p) => {
+    p.classList.toggle("active", p.dataset.settingsPane === key || p.id === "settings-pane-" + key);
+  });
+
+  if (key === "nodes") {
+    loadControllers();
+    window.TetraPlugins?.loadAllStates();
+  } else if (key === "plugins") {
+    window.TetraPlugins?.syncWithServer();
+  } else if (key === "autogroups") {
+    loadAutoGroupsStatus();
+  } else if (key === "security") {
+    loadSecurityStatus();
+  } else if (key === "domain") {
+    loadDomainStatus();
+  } else if (key === "ai") {
+    loadAiConfig();
+  } else if (key.startsWith("plugin:")) {
+    const pid = key.slice(7);
+    window.TetraPlugins?.loadPluginState(pid);
+  }
+};
+
+document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    window.openSettingsSubtab(btn.dataset.settingsPane || "global");
+  });
+});
+
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
@@ -390,21 +433,295 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.getElementById("tab-" + tab)?.classList.add("active");
     document.body.classList.toggle("studio-wide-mode", tab === "sequencer" || tab === "mapper");
 
-    if (tab === "nodes" || tab === "home") {
+    if (tab === "home") {
       loadControllers();
-      loadHueStatus();
-      loadKasaStatus();
+      window.TetraPlugins?.loadAllStates();
     }
     if (tab === "shows") loadFiles();
     if (tab === "settings") {
-      loadSecurityStatus();
-      loadDomainStatus();
-      loadAiConfig();
+      window.openSettingsSubtab(activeSettingsPane || "global");
     }
     if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
     if (typeof window.onMapperTabChange === "function") window.onMapperTabChange(tab === "mapper");
   });
 });
+
+// ---------------- Dynamic Light-Provider Plugin Host (TetraPlugins) ----------------
+(function initPluginHostRegistry() {
+  const registered = new Map();
+  const loadedScripts = new Set();
+  let manifestsCache = [];
+
+  function loadScriptOnce(pluginId, url) {
+    if (registered.has(pluginId) || loadedScripts.has(pluginId)) return Promise.resolve();
+    loadedScripts.add(pluginId);
+    return new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = `${url}${url.includes("?") ? "&" : "?"}v=${Date.now()}`;
+      s.async = false;
+      s.onload = () => resolve();
+      s.onerror = () => {
+        loadedScripts.delete(pluginId);
+        resolve();
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  function refreshHomeViews() {
+    renderHomeGroups();
+    renderHomeStrips();
+    updateOverridesBar();
+  }
+
+  function renderSidebarAndDynamicPanes() {
+    const linksEl = document.getElementById("settingsSidebarPluginLinks");
+    const panesEl = document.getElementById("settingsDynamicPluginPanes");
+    const nodesWrap = document.getElementById("pluginLightNodesWrap");
+    const fadeSlot = document.getElementById("pluginFadeSettingsSlot");
+    const sideBadge = document.getElementById("sidebarPluginsBadge");
+    const enabledManifests = manifestsCache.filter((m) => m.enabled);
+
+    if (sideBadge) {
+      sideBadge.textContent = String(enabledManifests.length);
+      sideBadge.className = enabledManifests.length ? "badge badge-ok" : "badge";
+    }
+
+    if (linksEl) {
+      linksEl.innerHTML = enabledManifests
+        .map((m) => {
+          const paneKey = `plugin:${m.id}`;
+          const isAct = activeSettingsPane === paneKey;
+          const shortName = (m.name || m.id).replace(/\s+Bridge$|\s+Lights\s*&\s*Plugs$/i, "");
+          return `<button type="button" class="settings-nav-btn is-plugin-sub ${isAct ? "active" : ""}" data-settings-pane="${esc(paneKey)}" onclick="openSettingsSubtab(this.dataset.settingsPane)"><span>&rdsh; ${esc(shortName)}</span></button>`;
+        })
+        .join("");
+    }
+
+    const enabledIds = new Set(enabledManifests.map((m) => m.id));
+    if (panesEl) {
+      Array.from(panesEl.children).forEach((child) => {
+        const pid = child.dataset?.pluginPaneId;
+        if (pid && !enabledIds.has(pid)) child.remove();
+      });
+    }
+    for (const m of enabledManifests) {
+      const mod = registered.get(m.id);
+      if (!mod) continue;
+      if (panesEl && typeof mod.renderSettingsPane === "function") {
+        let pane = panesEl.querySelector(`[data-plugin-pane-id="${m.id}"]`);
+        if (!pane) {
+          pane = document.createElement("div");
+          pane.className = "settings-pane";
+          pane.dataset.pluginPaneId = m.id;
+          pane.dataset.settingsPane = `plugin:${m.id}`;
+          panesEl.appendChild(pane);
+        }
+        pane.classList.toggle("active", activeSettingsPane === `plugin:${m.id}`);
+        mod.renderSettingsPane(pane);
+      }
+      if (nodesWrap && typeof mod.renderNodeCards === "function") {
+        mod.renderNodeCards(nodesWrap);
+      }
+      if (fadeSlot && typeof mod.renderFadeSettings === "function") {
+        mod.renderFadeSettings(fadeSlot);
+      }
+    }
+
+    if (activeSettingsPane.startsWith("plugin:") && !enabledIds.has(activeSettingsPane.slice(7))) {
+      window.openSettingsSubtab("plugins");
+    }
+  }
+
+  function renderPluginManagerCard() {
+    const grid = document.getElementById("pluginsManagerGrid");
+    const badge = document.getElementById("pluginsMgrBadge");
+    if (!grid) return;
+    const enabledCount = manifestsCache.filter((m) => m.enabled).length;
+    if (badge) {
+      badge.textContent = `${enabledCount}/${manifestsCache.length} ENABLED`;
+      badge.className = enabledCount ? "badge badge-ok" : "badge";
+    }
+    if (!manifestsCache.length) {
+      grid.innerHTML = `<div class="muted">No plugins discovered.</div>`;
+      return;
+    }
+    grid.innerHTML = manifestsCache
+      .map((m) => {
+        const stBadge = !m.available
+          ? `<span class="badge badge-warn">UNAVAILABLE</span>`
+          : m.enabled
+          ? `<span class="badge badge-ok">ENABLED</span>`
+          : `<span class="badge">DISABLED</span>`;
+        const caps = (m.capabilities || [])
+          .map((c) => `<span class="plugin-cap-chip">${esc(c)}</span>`)
+          .join("");
+        const unavailNote = !m.available && m.unavailable_reason
+          ? `<div class="muted" style="font-size:0.76rem; color:var(--warn, #f5b95b);">${esc(m.unavailable_reason)}</div>`
+          : "";
+        const savedNote = !m.enabled && m.has_saved_config
+          ? `<span class="muted" style="font-size:0.74rem;">Saved config preserved</span>`
+          : "";
+        return `
+          <div class="plugin-mgr-card ${m.enabled ? "is-enabled" : ""}">
+            <div class="node-head" style="align-items:flex-start;">
+              <div style="min-width:0;">
+                <div class="node-title-row">
+                  <span class="status-dot ${m.enabled ? "on" : "off"}"></span>
+                  <span>${esc(m.name)}</span>
+                  ${stBadge}
+                </div>
+                <div class="muted" style="font-size:0.78rem; margin-top:4px; line-height:1.45;">${esc(m.description || "")}</div>
+              </div>
+              <label class="power-switch" title="${m.enabled ? "Disable plugin" : "Enable plugin"}">
+                <input type="checkbox" ${m.enabled ? "checked" : ""} ${!m.available ? "disabled" : ""} data-pid="${esc(m.id)}" onchange="window.togglePluginEnabled(this.dataset.pid, this.checked)" />
+                <span class="power-slider"></span>
+              </label>
+            </div>
+            <div class="plugin-cap-row">${caps}</div>
+            ${unavailNote}
+            <div class="btn-row" style="margin-top:auto; padding-top:4px; justify-content:space-between; align-items:center;">
+              <div>${savedNote}</div>
+              <div class="btn-row">
+                ${m.enabled ? `<button type="button" class="btn btn-sm btn-primary" data-pid="${esc(m.id)}" onclick="openSettingsSubtab('plugin:' + this.dataset.pid)">Configure &rarr;</button>` : ""}
+                ${m.has_saved_config ? `<button type="button" class="btn btn-sm btn-danger" data-pid="${esc(m.id)}" data-pname="${esc(m.name)}" onclick="window.clearPluginSavedData(this.dataset.pid, this.dataset.pname)">Reset Data</button>` : ""}
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  window.togglePluginEnabled = async function (pluginId, enable) {
+    try {
+      const endpoint = enable
+        ? `/api/plugins/${encodeURIComponent(pluginId)}/enable`
+        : `/api/plugins/${encodeURIComponent(pluginId)}/disable`;
+      await api(endpoint, { method: "POST" });
+      await window.TetraPlugins.syncWithServer();
+      await loadConfig();
+      if (authRole !== "guest") loadAutoGroupsStatus();
+      toast(enable ? `Enabled ${pluginId} plugin` : `Disabled ${pluginId} plugin (saved config kept)`);
+    } catch (e) {
+      toast("Plugin toggle failed: " + e.message);
+      await window.TetraPlugins.syncWithServer();
+    }
+  };
+
+  window.clearPluginSavedData = async function (pluginId, name) {
+    if (!window.confirm(`Reset all saved settings, paired bridges/devices, and credentials for "${name}"?`)) return;
+    try {
+      await api(`/api/plugins/${encodeURIComponent(pluginId)}/data`, { method: "DELETE" });
+      await window.TetraPlugins.syncWithServer();
+      await loadConfig();
+      if (authRole !== "guest") loadAutoGroupsStatus();
+      toast(`Cleared saved data for ${name}`);
+    } catch (e) {
+      toast("Reset plugin data failed: " + e.message);
+    }
+  };
+
+  window.TetraPlugins = {
+    api,
+    esc,
+    pct,
+    toast,
+    liveDispatch,
+    setSliderIfIdle,
+    scheduleSettingsPatch,
+    getAppConfig: () => appConfig,
+    getAuthRole: () => authRole,
+    markLightTilePowerUi: (id, p) => _markLightTilePowerUi(id, p),
+    renderHomeGroups: () => renderHomeGroups(),
+    syncMasterPowerToggle: (f) => syncMasterPowerToggle(f),
+    refreshHomeViews,
+    register(mod) {
+      if (!mod || !mod.id) return;
+      registered.set(mod.id, mod);
+    },
+    get(id) {
+      return registered.get(id) || null;
+    },
+    getEnabledModules() {
+      const enabledSet = new Set(manifestsCache.filter((m) => m.enabled).map((m) => m.id));
+      const out = [];
+      for (const m of manifestsCache) {
+        if (enabledSet.has(m.id) && registered.has(m.id)) out.push(registered.get(m.id));
+      }
+      return out;
+    },
+    async syncWithServer() {
+      try {
+        const res = await api("/api/plugins");
+        manifestsCache = res.plugins || [];
+      } catch (_) {
+        return;
+      }
+      const enabledIds = new Set(manifestsCache.filter((m) => m.enabled).map((m) => m.id));
+      for (const [pid, mod] of registered.entries()) {
+        if (!enabledIds.has(pid)) {
+          try {
+            mod.unmount?.();
+          } catch (_) {}
+        }
+      }
+      await Promise.all(
+        manifestsCache
+          .filter((m) => m.enabled && m.ui_url)
+          .map((m) => loadScriptOnce(m.id, m.ui_url))
+      );
+      renderSidebarAndDynamicPanes();
+      if (authRole !== "guest") renderPluginManagerCard();
+      await this.loadAllStates();
+      refreshHomeViews();
+    },
+    async loadAllStates() {
+      const mods = this.getEnabledModules();
+      await Promise.all(mods.map((m) => (typeof m.loadState === "function" ? m.loadState() : Promise.resolve())));
+      renderSidebarAndDynamicPanes();
+      refreshHomeViews();
+    },
+    async loadPluginState(pluginId) {
+      const mod = registered.get(pluginId);
+      if (mod && typeof mod.loadState === "function") {
+        await mod.loadState();
+        refreshHomeViews();
+      }
+    },
+    handleWsScopes(scopes) {
+      const all = scopes.has("all");
+      for (const mod of this.getEnabledModules()) {
+        const match = all || (mod.wsScopes || []).some((s) => scopes.has(s));
+        if (match && typeof mod.loadState === "function") {
+          mod.loadState().then(() => refreshHomeViews());
+        }
+      }
+    },
+    notifyConfigSynced() {
+      for (const mod of this.getEnabledModules()) {
+        try {
+          mod.onConfigSynced?.();
+        } catch (_) {}
+      }
+    },
+    setAllPowerLocal(desired) {
+      for (const mod of this.getEnabledModules()) {
+        try {
+          mod.setAllPowerLocal?.(desired);
+        } catch (_) {}
+      }
+    },
+    getAllPluginHomeLights() {
+      const out = [];
+      for (const mod of this.getEnabledModules()) {
+        if (typeof mod.getHomeLights === "function") {
+          out.push(...mod.getHomeLights());
+        }
+      }
+      return out;
+    },
+  };
+})();
 
 // ---------------- Config & Settings ----------------
 async function loadConfig() {
@@ -464,10 +781,9 @@ function syncControlsFromConfig() {
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
   const pOn = appConfig.power_on_ms ?? 420;
   const pOff = appConfig.power_off_ms ?? 550;
-  const hLead = appConfig.hue_turn_on_lead_ms ?? 80;
   setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
   setSliderIfIdle(document.getElementById("powerOffMsSlider"), pOff, document.getElementById("powerOffMsVal"), fmtFadeMs(pOff));
-  setSliderIfIdle(document.getElementById("hueTurnOnLeadSlider"), hLead, document.getElementById("hueTurnOnLeadVal"), `${hLead} ms`);
+  window.TetraPlugins?.notifyConfigSynced();
 
   const ww = appConfig.warm_white;
   setSliderIfIdle(
@@ -803,7 +1119,6 @@ function fmtFadeShort(tr) {
 }
 bindSlider("powerOnMsSlider", "powerOnMsVal", (v) => fmtFadeMs(v), (v) => ({ power_on_ms: Math.round(+v) }));
 bindSlider("powerOffMsSlider", "powerOffMsVal", (v) => fmtFadeMs(v), (v) => ({ power_off_ms: Math.round(+v) }));
-bindSlider("hueTurnOnLeadSlider", "hueTurnOnLeadVal", (v) => Math.round(+v) + " ms", (v) => ({ hue_turn_on_lead_ms: Math.round(+v) }));
 window.applyGlobalFadePreset = function (onMs, offMs) {
   const sOn = document.getElementById("powerOnMsSlider");
   const sOff = document.getElementById("powerOffMsSlider");
@@ -955,14 +1270,7 @@ function applyOptimisticMasterPowerCaches(targetPower) {
       }
     }
   }
-  if (hueState && hueState.config && Array.isArray(hueState.config.channels)) {
-    for (const ch of hueState.config.channels) ch.power = desired;
-  }
-  if (kasaState && kasaState.config && Array.isArray(kasaState.config.devices)) {
-    for (const kd of kasaState.config.devices) {
-      if (!kd.unsupported_reason) kd.power = desired;
-    }
-  }
+  window.TetraPlugins?.setAllPowerLocal(desired);
   if (appConfig && Array.isArray(appConfig.groups)) {
     for (const g of appConfig.groups) g.power = desired;
   }
@@ -994,13 +1302,13 @@ async function setMasterPower(targetPower) {
     }
     const remainingMs = Math.max(0, _masterAnimUntil - performance.now());
     if (remainingMs > 0) await new Promise((r) => setTimeout(r, remainingMs));
-    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadControllers(), window.TetraPlugins?.loadAllStates()]);
     renderHomeScenes();
     syncMasterPowerToggle(true);
   } catch (e) {
     toast("Master toggle failed: " + e.message);
     _masterAnimUntil = 0;
-    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
     syncMasterPowerToggle(true);
   }
 }
@@ -1387,66 +1695,8 @@ function getAllHomeLights() {
     });
   }
 
-  if (hueState && hueState.config && hueState.config.enabled && (hueState.config.channels || []).length) {
-    const entOnline = !!(hueState.status && hueState.status.connected);
-    const extraOnline = !!(hueState.status && (hueState.status.extra_connected || hueState.status.connected));
-    const areaLabel = hueState.config.area_name || "Hue";
-    for (const ch of hueState.config.channels) {
-      const isEnt = ch.in_entertainment !== false;
-      const ownPrivate = !!ch.private;
-      const roomLabel = ch.room_name ? `Hue · ${ch.room_name}` : "Hue · Extra";
-      const parentLabel = isEnt ? `Hue · ${areaLabel}` : `${roomLabel} · Non-Show`;
-      lights.push({
-        id: `hue:${ch.channel_id}`,
-        kind: "hue",
-        name: ch.name,
-        parent: parentLabel,
-        parentHint: parentLabel,
-        online: isEnt ? entOnline : extraOnline,
-        isSingle: false,
-        power: ch.power !== false,
-        brightness: ch.brightness ?? 255,
-        effect: ch.effect || null,
-        transition: ch.transition || null,
-        ownPrivate,
-        parentPrivate: false,
-        isPrivate: ownPrivate,
-        channelId: ch.channel_id,
-        inEntertainment: isEnt,
-      });
-    }
-  }
-
-  if (kasaState && kasaState.config && kasaState.config.enabled && (kasaState.config.devices || []).length) {
-    const devStatusMap = (kasaState.status && kasaState.status.devices) || {};
-    for (const kd of kasaState.config.devices) {
-      if (kd.unsupported_reason) continue;
-      const ownPrivate = !!kd.private;
-      const st = devStatusMap[kd.id];
-      const online = st ? !!st.online : true;
-      const capLbl = kd.supports_color ? "Color Bulb" : kd.supports_dimming ? "Dimmer" : "Plug/Switch";
-      const parentLabel = `Kasa · ${kd.model || capLbl} · Non-Show`;
-      lights.push({
-        id: `kasa:${kd.id}`,
-        kind: "kasa",
-        name: kd.name,
-        parent: parentLabel,
-        parentHint: parentLabel,
-        online,
-        isSingle: false,
-        power: !!kd.power,
-        brightness: kd.brightness ?? 255,
-        effect: kd.effect || null,
-        transition: kd.transition || null,
-        ownPrivate,
-        parentPrivate: false,
-        isPrivate: ownPrivate,
-        kasaId: kd.id,
-        supportsDimming: !!kd.supports_dimming,
-        supportsColor: !!kd.supports_color,
-        supportsCt: !!kd.supports_ct,
-      });
-    }
+  if (window.TetraPlugins) {
+    lights.push(...window.TetraPlugins.getAllPluginHomeLights());
   }
   return lights;
 }
@@ -1497,7 +1747,7 @@ document.getElementById("btnResetOverrides")?.addEventListener("click", async ()
     const res = await api("/api/effects/reset-overrides", { method: "POST" });
     if (res.config) appConfig = res.config;
     activeSceneId = "";
-    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadControllers(), window.TetraPlugins?.loadAllStates()]);
     renderHomeScenes();
     toast("All lights & groups reset to Global mode");
   } catch (e) {
@@ -1658,7 +1908,7 @@ window.activateScene = async function (sceneId) {
     activeSceneId = sceneId;
     syncControlsFromConfig();
     renderHomeScenes();
-    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadControllers(), window.TetraPlugins?.loadAllStates()]);
     const sc = (appConfig.scenes || []).find((s) => s.id === sceneId);
     toast(`Scene "${sc ? sc.name : sceneId}" active`);
     pollStatus();
@@ -1774,12 +2024,21 @@ let groupDraftMembers = new Set();
 function renderGroupMembersPicker() {
   const wrap = document.getElementById("groupMembersPicker");
   const countEl = document.getElementById("groupSelCount");
+  const quickEl = document.getElementById("groupPluginQuickBtns");
   if (!wrap) return;
   const lights = getAllHomeLights();
-  const strips = lights.filter((l) => l.kind !== "hue" && l.kind !== "kasa");
-  const hues = lights.filter((l) => l.kind === "hue");
-  const kasas = lights.filter((l) => l.kind === "kasa");
+  const strips = lights.filter((l) => !l.pluginId);
+  const pluginMods = window.TetraPlugins ? window.TetraPlugins.getEnabledModules() : [];
   if (countEl) countEl.textContent = String(groupDraftMembers.size);
+  if (quickEl) {
+    quickEl.innerHTML = pluginMods
+      .filter((m) => m.quickSelectLabel)
+      .map(
+        (m) =>
+          `<button type="button" class="btn btn-sm" onclick="groupSelectHelper('plugin:${esc(m.id)}')">${esc(m.quickSelectLabel)}</button>`
+      )
+      .join("");
+  }
 
   const renderSection = (title, items) => {
     if (!items.length) return "";
@@ -1804,11 +2063,12 @@ function renderGroupMembersPicker() {
       </div>`;
   };
 
-  wrap.innerHTML =
-    renderSection("LED Strips & Zones", strips) +
-      renderSection("Philips Hue Bulbs", hues) +
-      renderSection("TP-Link Kasa Lights & Plugs", kasas) ||
-    `<div class="muted">No lights configured yet.</div>`;
+  let html = renderSection("LED Strips & Zones", strips);
+  for (const mod of pluginMods) {
+    const pLights = lights.filter((l) => l.pluginId === mod.id);
+    html += renderSection(mod.pickerTitle || mod.name || mod.id, pLights);
+  }
+  wrap.innerHTML = html || `<div class="muted">No lights configured yet.</div>`;
 }
 
 window.toggleGroupMember = function (id, checked) {
@@ -1825,11 +2085,12 @@ window.groupSelectHelper = function (mode) {
     groupDraftMembers = new Set(lights.map((l) => l.id));
   } else if (mode === "strips") {
     for (const l of lights) {
-      if (l.kind !== "hue" && l.kind !== "kasa") groupDraftMembers.add(l.id);
+      if (!l.pluginId) groupDraftMembers.add(l.id);
     }
-  } else if (mode === "hue") {
+  } else if (mode.startsWith("plugin:")) {
+    const pid = mode.slice(7);
     for (const l of lights) {
-      if (l.kind === "hue") groupDraftMembers.add(l.id);
+      if (l.pluginId === pid) groupDraftMembers.add(l.id);
     }
   }
   renderGroupMembersPicker();
@@ -2050,11 +2311,11 @@ window.homeToggleGroup = async function (groupId, power) {
       body: JSON.stringify({ power: desired }),
     });
     activeSceneId = "";
-    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
     syncMasterPowerToggle(true);
   } catch (err) {
     toast("Group toggle failed: " + err.message);
-    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
   }
 };
 
@@ -2064,15 +2325,7 @@ function _applyGroupBrightnessOptimistic(groupId, brightness) {
   grp.brightness = brightness;
   const grid = document.getElementById("homeStripsGrid");
   for (const mid of grp.members || []) {
-    if (mid.startsWith("hue:")) {
-      const chId = +mid.slice(4);
-      const ch = hueState?.config?.channels?.find((c) => c.channel_id === chId);
-      if (ch) ch.brightness = brightness;
-    } else if (mid.startsWith("kasa:")) {
-      const kid = mid.slice(5);
-      const kd = kasaState?.config?.devices?.find((d) => d.id === kid);
-      if (kd && kd.supports_dimming) kd.brightness = brightness;
-    } else if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
+    if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
       const parts = mid.split(":");
       const item = controllersCache.find((x) => x.config.id === parts[1]);
       const st = item?.config?.strips?.[+parts[2]];
@@ -2138,27 +2391,28 @@ window.clearGroupEffect = async function (groupId) {
   }
 };
 
-window.clearLightEffect = async function (kind, ctrlId, stripIdx, zoneIdx, channelId) {
+window.clearLightEffect = async function (lightId) {
   try {
-    let url = "";
-    if (kind === "hue") {
-      url = `/api/hue/channels/${channelId}`;
-    } else if (kind === "kasa") {
-      url = `/api/kasa/devices/${encodeURIComponent(ctrlId)}`;
-    } else if (kind === "zone") {
-      url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
+    const light = getAllHomeLights().find((l) => l.id === lightId);
+    if (!light) return;
+    if (light.pluginId) {
+      const mod = window.TetraPlugins?.get(light.pluginId);
+      if (mod && typeof mod.patchLight === "function") {
+        await mod.patchLight(light, { clear_effect: true }, false);
+      }
     } else {
-      url = `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+      const url =
+        light.kind === "zone"
+          ? `/api/controllers/${light.ctrlId}/strips/${light.stripIdx}/zones/${light.zoneIdx}`
+          : `/api/controllers/${light.ctrlId}/strips/${light.stripIdx}`;
+      await api(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_effect: true }),
+      });
+      await loadControllers();
     }
-    await api(url, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_effect: true }),
-    });
     activeSceneId = "";
-    if (kind === "hue") await loadHueStatus();
-    else if (kind === "kasa") await loadKasaStatus();
-    else await loadControllers();
     renderHomeScenes();
     toast("Light reset to inherit effect");
   } catch (err) {
@@ -2341,22 +2595,13 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
             body: JSON.stringify({ ...baseBody, apply_to_members: applyMembers }),
           });
           if (!isLive) {
-            await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+            await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
           }
-        } else if (t.kind === "hue") {
-          await api(`/api/hue/channels/${t.channelId}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(baseBody),
-          });
-          if (!isLive) await loadHueStatus();
-        } else if (t.kind === "kasa") {
-          await api(`/api/kasa/devices/${encodeURIComponent(t.kasaId)}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(baseBody),
-          });
-          if (!isLive) await loadKasaStatus();
+        } else if (t.pluginId) {
+          const mod = window.TetraPlugins?.get(t.pluginId);
+          if (mod && typeof mod.patchLight === "function") {
+            await mod.patchLight(t, baseBody, isLive);
+          }
         } else if (t.kind === "zone") {
           await api(`/api/controllers/${t.ctrlId}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
             method: "PATCH",
@@ -2392,6 +2637,7 @@ window.openLightEffectEditor = function (targetId) {
   const inhOff = grpTr?.transition?.off_ms ?? gOff;
   effModalTarget = {
     kind: light.kind,
+    pluginId: light.pluginId || "",
     id: light.id,
     ctrlId: light.ctrlId,
     stripIdx: light.stripIdx,
@@ -2604,30 +2850,33 @@ function countLogicalStrips(ctrl) {
 const LOCK_SVG_CLOSED = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 const LOCK_SVG_OPEN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.4-2"/></svg>`;
 
-window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, channelId, nextVal, parentPrivate) {
+window.toggleLightPrivate = async function (lightId) {
+  const light = getAllHomeLights().find((l) => l.id === lightId);
+  if (!light) return;
+  const nextVal = !light.ownPrivate;
+  const parentPrivate = !!light.parentPrivate;
   if (parentPrivate && nextVal) {
-    toast("Already hidden from Guests because parent node/GPIO is Private (edit in Nodes & Strips)");
+    toast("Already hidden from Guests because parent node/GPIO is Private (edit in Settings → Node Settings)");
     return;
   }
   try {
-    let url = "";
-    if (kind === "hue") {
-      url = `/api/hue/channels/${channelId}`;
-    } else if (kind === "kasa") {
-      url = `/api/kasa/devices/${encodeURIComponent(ctrlId)}`;
-    } else if (kind === "zone") {
-      url = `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`;
+    if (light.pluginId) {
+      const mod = window.TetraPlugins?.get(light.pluginId);
+      if (mod && typeof mod.patchLight === "function") {
+        await mod.patchLight(light, { private: nextVal }, false);
+      }
     } else {
-      url = `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+      const url =
+        light.kind === "zone"
+          ? `/api/controllers/${light.ctrlId}/strips/${light.stripIdx}/zones/${light.zoneIdx}`
+          : `/api/controllers/${light.ctrlId}/strips/${light.stripIdx}`;
+      await api(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private: nextVal }),
+      });
+      await loadControllers();
     }
-    await api(url, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ private: nextVal }),
-    });
-    if (kind === "hue") await loadHueStatus();
-    else if (kind === "kasa") await loadKasaStatus();
-    else await loadControllers();
     if (parentPrivate && !nextVal) {
       toast("Light un-marked, but parent node/GPIO is still Private");
     } else {
@@ -2639,18 +2888,16 @@ window.toggleLightPrivate = async function (kind, ctrlId, stripIdx, zoneIdx, cha
 };
 
 function renderLightEffectRow(light) {
-  const idArg = light.kind === "kasa" ? (light.kasaId || "") : (light.ctrlId || "");
   const isPriv = !!light.isPrivate;
   const isInherited = !!light.parentPrivate && !light.ownPrivate;
   const privTitle = isInherited
-    ? "Private (inherited from parent node/GPIO — edit in Nodes & Strips)"
+    ? "Private (inherited from parent node/GPIO — edit in Settings → Node Settings)"
     : isPriv
     ? "Private — hidden from Guest Mode (click to make visible)"
     : "Visible to Guests (click to mark Private)";
-  const privBtn = `<button type="button" class="tile-private-btn admin-only ${isPriv ? "is-private" : ""} ${isInherited ? "is-inherited" : ""}" title="${esc(privTitle)}" onclick="toggleLightPrivate('${light.kind}', '${esc(idArg)}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1}, ${light.ownPrivate ? "false" : "true"}, ${light.parentPrivate ? "true" : "false"})">${isPriv ? LOCK_SVG_CLOSED : LOCK_SVG_OPEN}</button>`;
+  const privBtn = `<button type="button" class="tile-private-btn admin-only ${isPriv ? "is-private" : ""} ${isInherited ? "is-inherited" : ""}" title="${esc(privTitle)}" data-lid="${esc(light.id)}" onclick="toggleLightPrivate(this.dataset.lid)">${isPriv ? LOCK_SVG_CLOSED : LOCK_SVG_OPEN}</button>`;
 
-  // Plain on/off Kasa plugs/switches don't run lighting effects; show clean relay label + privacy lock
-  if (light.kind === "kasa" && !light.supportsDimming) {
+  if (light.pluginId && light.supportsDimming === false) {
     return `
       <div class="tile-effect-row">
         <span class="muted" style="font-size:0.74rem; flex:1;">On/Off Switch · Non-Show</span>
@@ -2675,7 +2922,7 @@ function renderLightEffectRow(light) {
   }
 
   const clearBtn = ownCustom
-    ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(idArg)}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
+    ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" data-lid="${esc(light.id)}" onclick="clearLightEffect(this.dataset.lid)">&times;</button>`
     : "";
   const fadeLbl = hasCustomTransition(light.transition) ? fmtFadeShort(light.transition) : "";
   const fadeTag = fadeLbl
@@ -2751,7 +2998,14 @@ function renderHomeStrips() {
     const privBadge = l.isPrivate
       ? `<span class="badge badge-private admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
       : "";
-    if (l.kind === "hue") {
+    if (l.pluginId) {
+      const briRow =
+        l.supportsDimming !== false
+          ? `<div class="strip-tile-bri">
+              <input type="range" min="0" max="255" value="${l.brightness}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+              <strong id="pbri-${esc(l.id)}">${pct(l.brightness)}</strong>
+            </div>`
+          : "";
       return `
         <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
           <div class="strip-tile-head">
@@ -2764,37 +3018,7 @@ function renderHomeStrips() {
               <div class="strip-tile-parent">${esc(l.parentHint)}</div>
             </div>
             <label class="power-switch">
-              <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleHue(${l.channelId}, this.checked)" />
-              <span class="power-slider"></span>
-            </label>
-          </div>
-          <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriHue(${l.channelId}, +this.value, false)" onchange="homeBriHue(${l.channelId}, +this.value, true)" />
-            <strong id="huebri-${l.channelId}">${pct(l.brightness)}</strong>
-          </div>
-          ${effRow}
-        </div>`;
-    }
-    if (l.kind === "kasa") {
-      const briRow = l.supportsDimming
-        ? `<div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriKasa('${esc(l.kasaId)}', +this.value, false)" onchange="homeBriKasa('${esc(l.kasaId)}', +this.value, true)" />
-            <strong id="kasabri-${esc(l.kasaId)}">${pct(l.brightness)}</strong>
-          </div>`
-        : "";
-      return `
-        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
-          <div class="strip-tile-head">
-            <div style="min-width:0;">
-              <div class="strip-tile-name">
-                <span class="status-dot ${l.online ? "on" : "off"}"></span>
-                <span class="txt">${esc(l.name)}</span>
-                ${privBadge}
-              </div>
-              <div class="strip-tile-parent">${esc(l.parentHint)}</div>
-            </div>
-            <label class="power-switch">
-              <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleKasa('${esc(l.kasaId)}', this.checked)" />
+              <input type="checkbox" ${l.power ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
               <span class="power-slider"></span>
             </label>
           </div>
@@ -2829,7 +3053,7 @@ function renderHomeStrips() {
 
   grid.innerHTML = tiles.length
     ? tiles.join("")
-    : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
+    : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Settings &rarr; Node Settings</strong>.</div>`;
   syncMasterPowerToggle();
 }
 
@@ -2845,102 +3069,20 @@ function _markLightTilePowerUi(lightId, power) {
   }
 }
 
-window.homeToggleHue = async function (channelId, power) {
-  const desired = !!power;
-  if (hueState && hueState.config && Array.isArray(hueState.config.channels)) {
-    const ch = hueState.config.channels.find((x) => x.channel_id === channelId);
-    if (ch) ch.power = desired;
-  }
-  _markLightTilePowerUi(`hue:${channelId}`, desired);
-  renderHomeGroups();
-  syncMasterPowerToggle(true);
-  try {
-    await api(`/api/hue/channels/${channelId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power: desired }),
-    });
-    await loadHueStatus();
-  } catch (e) {
-    toast("Hue toggle failed: " + e.message);
-    await loadHueStatus();
+window.homeTogglePluginLight = async function (pluginId, lightId, power) {
+  const mod = window.TetraPlugins?.get(pluginId);
+  const light = getAllHomeLights().find((l) => l.id === lightId);
+  if (mod && light && typeof mod.toggleLight === "function") {
+    await mod.toggleLight(light, !!power);
   }
 };
 
-window.homeBriHue = function (channelId, brightness, isFinal = false) {
-  const lblId = `huebri-${channelId}`;
-  const lbl = document.getElementById(lblId);
-  if (lbl) lbl.textContent = pct(brightness);
-  if (hueState?.config?.channels) {
-    const ch = hueState.config.channels.find((x) => x.channel_id === channelId);
-    if (ch) ch.brightness = brightness;
+window.homeBriPluginLight = function (pluginId, lightId, brightness, isFinal = false) {
+  const mod = window.TetraPlugins?.get(pluginId);
+  const light = getAllHomeLights().find((l) => l.id === lightId);
+  if (mod && light && typeof mod.setLightBrightness === "function") {
+    mod.setLightBrightness(light, brightness, !!isFinal);
   }
-  const inDtls = hueState?.status?.mode === "entertainment";
-  const intervalMs = window.TetraWS && window.TetraWS.connected ? (inDtls ? 18 : 45) : 70;
-  liveDispatch(
-    lblId,
-    brightness,
-    async (bri, isLive) => {
-      try {
-        await api(`/api/hue/channels/${channelId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
-        });
-      } catch (e) {
-        toast("Hue brightness failed: " + e.message);
-      }
-    },
-    { final: !!isFinal, intervalMs }
-  );
-};
-
-window.homeToggleKasa = async function (deviceId, power) {
-  const desired = !!power;
-  if (kasaState && kasaState.config && Array.isArray(kasaState.config.devices)) {
-    const kd = kasaState.config.devices.find((x) => x.id === deviceId);
-    if (kd) kd.power = desired;
-  }
-  _markLightTilePowerUi(`kasa:${deviceId}`, desired);
-  renderHomeGroups();
-  syncMasterPowerToggle(true);
-  try {
-    await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power: desired }),
-    });
-    await loadKasaStatus();
-  } catch (e) {
-    toast("Kasa toggle failed: " + e.message);
-    await loadKasaStatus();
-  }
-};
-
-window.homeBriKasa = function (deviceId, brightness, isFinal = false) {
-  const lblId = `kasabri-${deviceId}`;
-  const lbl = document.getElementById(lblId);
-  if (lbl) lbl.textContent = pct(brightness);
-  if (kasaState?.config?.devices) {
-    const kd = kasaState.config.devices.find((x) => x.id === deviceId);
-    if (kd) kd.brightness = brightness;
-  }
-  liveDispatch(
-    lblId,
-    brightness,
-    async (bri, isLive) => {
-      try {
-        await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
-        });
-      } catch (e) {
-        toast("Kasa brightness failed: " + e.message);
-      }
-    },
-    { final: !!isFinal, intervalMs: 80 }
-  );
 };
 
 // Smart strip power toggle: never gets stuck behind a disabled parent node
@@ -4334,504 +4476,6 @@ async function handleUpload(inputEl, endpoint) {
 document.getElementById("uploadFseqInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/fseq"));
 document.getElementById("uploadMediaInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/media"));
 
-// ---------------- PHILIPS HUE ENTERTAINMENT API ----------------
-async function loadHueStatus() {
-  try {
-    hueState = await api("/api/hue/status");
-    renderHueCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-  } catch {
-    // Ignore transient errors
-  }
-}
-
-function renderHueCard() {
-  if (!hueState) return;
-  const c = hueState.config || {};
-  const st = hueState.status || {};
-  const dot = document.getElementById("hueStatusDot");
-  const badge = document.getElementById("hueStatusBadge");
-  const sub = document.getElementById("hueStatusSub");
-  const toggle = document.getElementById("hueEnabledToggle");
-  const ipEl = document.getElementById("hueBridgeIp");
-  const panel = document.getElementById("huePairedPanel");
-
-  toggle.checked = !!c.enabled;
-  if (!ipEl.matches(":focus") && c.bridge_ip) ipEl.value = c.bridge_ip;
-
-  const chsAll = c.channels || [];
-  const entChs = chsAll.filter((ch) => ch.in_entertainment !== false);
-  const extraChs = chsAll.filter((ch) => ch.in_entertainment === false);
-  const extraSummary = extraChs.length ? ` + ${extraChs.length} extra CLIP v2 light(s)` : "";
-
-  if (st.connected && st.mode === "native_only") {
-    dot.className = "status-dot on";
-    badge.className = "badge badge-ok";
-    badge.textContent = "NATIVE CLIP v2 · Extra Only";
-    sub.textContent = `${extraChs.length} extra Hue light(s) via native CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Excluded from shows & Sequencer`;
-  } else if (st.connected && st.mode === "native_idle") {
-    dot.className = "status-dot on";
-    badge.className = "badge badge-ok";
-    badge.textContent = "NATIVE IDLE · Full Brightness";
-    sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · Native Hue CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches show bulbs to ${c.max_fps || 50} Hz DTLS`;
-  } else if (st.connected) {
-    dot.className = "status-dot on";
-    badge.className = "badge badge-ok";
-    badge.textContent = `STREAMING · ${c.max_fps || 50} Hz`;
-    sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · ${st.packets_sent.toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
-  } else if (c.paired) {
-    dot.className = "status-dot off";
-    badge.className = c.enabled ? "badge badge-warn" : "badge";
-    badge.textContent = c.enabled ? "CONNECTING" : "PAIRED";
-    sub.textContent = st.last_error
-      ? `Error: ${st.last_error}`
-      : `Paired with ${c.bridge_ip}. Click Sync All Hue Lights and toggle Hue ON.`;
-  } else {
-    dot.className = "status-dot off";
-    badge.className = "badge";
-    badge.textContent = "NOT PAIRED";
-    sub.textContent = "Discover or enter your Hue Bridge IP, press its physical link button, then click Pair.";
-  }
-
-  panel.classList.toggle("hidden", !c.paired);
-  if (c.paired) {
-    if (!document.getElementById("hueStartCh").matches(":focus")) {
-      document.getElementById("hueStartCh").value = c.fseq_start_channel || 2601;
-    }
-    if (!document.getElementById("hueFseqMode").matches(":focus")) {
-      document.getElementById("hueFseqMode").value = c.fseq_mode || "rgb_auto_white";
-    }
-    if (!document.getElementById("hueLatencyMs").matches(":focus")) {
-      document.getElementById("hueLatencyMs").value = c.latency_offset_ms ?? 40;
-    }
-    if (!document.getElementById("hueMaxFps").matches(":focus")) {
-      document.getElementById("hueMaxFps").value = c.max_fps || 50;
-    }
-    if (!document.getElementById("hueSmoothingMs").matches(":focus")) {
-      document.getElementById("hueSmoothingMs").value = c.smoothing_ms ?? 35;
-    }
-    const nativeCb = document.getElementById("hueNativeStaticIdle");
-    if (nativeCb && !nativeCb.matches(":focus")) {
-      nativeCb.checked = c.native_static_idle !== false;
-    }
-    const extraCb = document.getElementById("hueIncludeExtraLights");
-    if (extraCb && !extraCb.matches(":focus")) {
-      extraCb.checked = c.include_extra_lights !== false;
-    }
-
-    const sel = document.getElementById("hueAreaSelect");
-    if (!hueAreasCache.length && c.area_id) {
-      sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option><option value="">-- None (Extra Lights Only) --</option>`;
-    } else if (hueAreasCache.length) {
-      sel.innerHTML =
-        `<option value="">-- None (Extra Lights Only · No Shows) --</option>` +
-        hueAreasCache
-          .map((a) => `<option value="${esc(a.id)}" ${a.id === c.area_id ? "selected" : ""}>${esc(a.name)} (${a.channels.length} bulbs)</option>`)
-          .join("");
-    } else {
-      sel.innerHTML = `<option value="">-- Click Sync All Hue Lights --</option>`;
-    }
-
-    const startBase = c.fseq_start_channel || 2601;
-    const chPerBulb = c.fseq_mode === "native" ? 5 : 3;
-    const chList = document.getElementById("hueChannelsList");
-    if (!chsAll.length) {
-      chList.innerHTML = `<span class="muted">Click Sync All Hue Lights to load your Entertainment Area and extra Bridge lights.</span>`;
-    } else {
-      const htmlParts = [];
-      if (entChs.length) {
-        htmlParts.push(`<div class="hue-ch-group-label">Entertainment Area · Sequenceable in Shows (${entChs.length})</div>`);
-        entChs.forEach((ch, idx) => {
-          const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
-          htmlParts.push(
-            `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`
-          );
-        });
-      }
-      if (extraChs.length) {
-        htmlParts.push(`<div class="hue-ch-group-label">Extra Bridge Lights · Home / Groups / Scenes Only · Not Sequenced (${extraChs.length})</div>`);
-        extraChs.forEach((ch) => {
-          const roomBit = ch.room_name ? `${esc(ch.room_name)} · ` : "";
-          const capBit = ch.supports_color === false ? (ch.supports_ct === false ? "Dim" : "White") : "Color";
-          htmlParts.push(
-            `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${roomBit}${capBit} · CLIP v2</span></span>`
-          );
-        });
-      }
-      chList.innerHTML = htmlParts.join("");
-    }
-  }
-}
-
-document.getElementById("btnHueDiscover").addEventListener("click", async () => {
-  toast("Searching for Hue Bridge...");
-  try {
-    const res = await api("/api/hue/discover", { method: "POST" });
-    if (res.bridges && res.bridges.length) {
-      document.getElementById("hueBridgeIp").value = res.bridges[0].ip;
-      toast(`Found Hue Bridge at ${res.bridges[0].ip}`);
-    } else {
-      toast("No Hue Bridge found via cloud discovery — enter its LAN IP directly");
-    }
-  } catch (e) {
-    toast("Discovery error: " + e.message);
-  }
-});
-
-document.getElementById("btnHuePair").addEventListener("click", async () => {
-  const bridge_ip = document.getElementById("hueBridgeIp").value.trim();
-  if (!bridge_ip) return toast("Enter your Hue Bridge IP first");
-  try {
-    const res = await api("/api/hue/pair", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ bridge_ip }),
-    });
-    hueAreasCache = res.areas || [];
-    hueLightsCache = res.lights || [];
-    toast(`Paired with Hue Bridge! (${hueAreasCache.length} area(s), ${hueLightsCache.length} light(s))`);
-    await loadHueStatus();
-  } catch (e) {
-    toast("Pair failed: " + e.message);
-  }
-});
-
-async function syncAllHueLights(silent = false) {
-  try {
-    const res = await api("/api/hue/sync-lights", { method: "POST" });
-    hueAreasCache = res.areas || [];
-    hueLightsCache = res.lights || [];
-    hueState = { config: res.config, status: res.status };
-    renderHueCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-    if (!silent) {
-      toast(`Synced ${res.ent_count} Entertainment + ${res.extra_count} extra Hue light(s)`);
-    }
-  } catch (e) {
-    toast("Hue sync failed: " + e.message);
-  }
-}
-
-document.getElementById("btnHueRefreshAreas").addEventListener("click", () => syncAllHueLights(false));
-
-document.getElementById("btnHueSave").addEventListener("click", saveHueConfig);
-document.getElementById("hueEnabledToggle").addEventListener("change", saveHueConfig);
-document.getElementById("hueNativeStaticIdle").addEventListener("change", saveHueConfig);
-document.getElementById("hueIncludeExtraLights").addEventListener("change", async () => {
-  const checked = document.getElementById("hueIncludeExtraLights").checked;
-  await saveHueConfig();
-  if (checked) {
-    await syncAllHueLights(false);
-  }
-});
-
-async function saveHueConfig() {
-  const selEl = document.getElementById("hueAreaSelect");
-  const areaId = selEl ? selEl.value : (hueState?.config?.area_id || "");
-  const areaObj = hueAreasCache.find((a) => a.id === areaId);
-  const existingChs = hueState?.config?.channels || [];
-  const includeExtra = document.getElementById("hueIncludeExtraLights")?.checked !== false;
-
-  const existingEnt = existingChs.filter((x) => x.in_entertainment !== false);
-  const existingExtra = existingChs.filter((x) => x.in_entertainment === false);
-
-  let entChannels = areaId ? existingEnt : [];
-  let areaName = areaId ? (hueState?.config?.area_name || "") : "";
-  const usedLids = new Set();
-
-  if (areaObj) {
-    areaName = areaObj.name;
-    entChannels = (areaObj.channels || []).map((ch) => {
-      const lids = ch.light_ids || (ch.light_id ? [ch.light_id] : []);
-      lids.forEach((l) => { if (l) usedLids.add(l); });
-      const prev = (ch.light_id && existingChs.find((x) => x.light_id === ch.light_id))
-        || existingEnt.find((x) => x.channel_id === ch.channel_id);
-      return {
-        channel_id: ch.channel_id,
-        name: ch.name,
-        power: prev ? prev.power : true,
-        brightness: prev ? prev.brightness : 255,
-        fseq_start_channel: prev && prev.in_entertainment !== false ? prev.fseq_start_channel : 0,
-        effect: prev ? prev.effect || null : null,
-        private: prev ? !!prev.private : false,
-        in_entertainment: true,
-        light_id: ch.light_id || (prev?.light_id || ""),
-        room_name: ch.room_name || (prev?.room_name || ""),
-        supports_color: ch.supports_color !== false,
-        supports_ct: ch.supports_ct !== false,
-        supports_dimming: ch.supports_dimming !== false,
-      };
-    });
-  } else {
-    entChannels.forEach((c) => { if (c.light_id) usedLids.add(c.light_id); });
-  }
-
-  let extraChannels = [];
-  if (includeExtra) {
-    if (hueLightsCache.length) {
-      const usedChIds = new Set(entChannels.map((c) => c.channel_id));
-      const candidates = hueLightsCache.filter((li) => li.light_id && !usedLids.has(li.light_id));
-      const matched = candidates.map((li) => {
-        const prev = existingChs.find((x) => x.light_id && x.light_id === li.light_id)
-          || existingExtra.find((x) => (x.name || "").trim().toLowerCase() === (li.name || "").trim().toLowerCase());
-        let assignedId = null;
-        if (prev && prev.in_entertainment === false && prev.channel_id >= 100 && prev.channel_id <= 255 && !usedChIds.has(prev.channel_id)) {
-          assignedId = prev.channel_id;
-          usedChIds.add(assignedId);
-        }
-        return { li, prev, assignedId };
-      });
-      let nextId = 100;
-      for (const item of matched) {
-        let cid = item.assignedId;
-        if (cid === null) {
-          while (usedChIds.has(nextId) && nextId <= 255) nextId++;
-          if (nextId > 255) continue;
-          cid = nextId++;
-          usedChIds.add(cid);
-        }
-        const { li, prev } = item;
-        extraChannels.push({
-          channel_id: cid,
-          name: li.name || `Hue Light ${cid}`,
-          power: prev ? prev.power : !!li.on,
-          brightness: prev ? prev.brightness : Math.max(1, Math.min(255, Number(li.brightness) || 255)),
-          fseq_start_channel: 0,
-          effect: prev ? prev.effect || null : null,
-          private: prev ? !!prev.private : false,
-          in_entertainment: false,
-          light_id: li.light_id,
-          room_name: li.room_name || "",
-          supports_color: li.supports_color !== false,
-          supports_ct: li.supports_ct !== false,
-          supports_dimming: li.supports_dimming !== false,
-        });
-      }
-    } else {
-      extraChannels = existingExtra.filter((c) => !c.light_id || !usedLids.has(c.light_id));
-    }
-  }
-
-  const channels = [...entChannels, ...extraChannels];
-
-  try {
-    await api("/api/hue/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        enabled: document.getElementById("hueEnabledToggle").checked,
-        bridge_ip: document.getElementById("hueBridgeIp").value.trim() || undefined,
-        area_id: areaId,
-        area_name: areaName,
-        fseq_start_channel: +document.getElementById("hueStartCh").value || 2601,
-        fseq_mode: document.getElementById("hueFseqMode").value || "rgb_auto_white",
-        latency_offset_ms: +document.getElementById("hueLatencyMs").value || 0,
-        max_fps: Math.min(50, +document.getElementById("hueMaxFps").value || 50),
-        smoothing_ms: Math.max(0, +document.getElementById("hueSmoothingMs").value || 0),
-        native_static_idle: document.getElementById("hueNativeStaticIdle").checked,
-        include_extra_lights: includeExtra,
-        channels,
-      }),
-    });
-    toast("Hue config saved");
-    await loadHueStatus();
-  } catch (e) {
-    toast("Hue save failed: " + e.message);
-  }
-}
-
-// ---------------- TP-LINK KASA / TAPO LAN DEVICES (NON-SHOW) ----------------
-async function loadKasaStatus() {
-  try {
-    kasaState = await api("/api/kasa/status");
-    renderKasaCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-  } catch {
-    // Ignore transient errors
-  }
-}
-
-function renderKasaCard() {
-  if (!kasaState) return;
-  const c = kasaState.config || {};
-  const st = kasaState.status || {};
-  const creds = kasaState.credentials || {};
-  const dot = document.getElementById("kasaStatusDot");
-  const badge = document.getElementById("kasaStatusBadge");
-  const sub = document.getElementById("kasaStatusSub");
-  const toggle = document.getElementById("kasaEnabledToggle");
-  const userEl = document.getElementById("kasaUsername");
-  const credStatus = document.getElementById("kasaCredStatus");
-  const listEl = document.getElementById("kasaDevicesList");
-  if (!dot || !badge || !listEl) return;
-
-  if (toggle) toggle.checked = c.enabled !== false;
-  if (userEl && !userEl.matches(":focus") && creds.username) userEl.value = creds.username;
-  if (credStatus) credStatus.textContent = creds.has_credentials ? "(saved)" : "(optional)";
-
-  const devs = c.devices || [];
-  const activeDevs = devs.filter((d) => !d.unsupported_reason);
-  const blockedDevs = devs.filter((d) => !!d.unsupported_reason);
-  const devSt = st.devices || {};
-
-  if (!st.available) {
-    dot.className = "status-dot off";
-    badge.className = "badge badge-warn";
-    badge.textContent = "LIBRARY MISSING";
-    sub.textContent = "Install python-kasa in the TetraManager Python venv to enable Kasa control.";
-  } else if (c.enabled !== false && activeDevs.length) {
-    const online = activeDevs.filter((d) => devSt[d.id]?.online !== false).length;
-    dot.className = "status-dot on";
-    badge.className = "badge badge-ok";
-    badge.textContent = `CONNECTED · ${online}/${activeDevs.length}`;
-    const blockedNote = blockedDevs.length ? ` · ${blockedDevs.length} need login/compatibility` : "";
-    sub.textContent = `${activeDevs.length} active Kasa LAN device(s)${blockedNote} · ${(st.updates_sent || 0).toLocaleString()} LAN syncs · Excluded from shows & Sequencer`;
-  } else if (devs.length) {
-    dot.className = "status-dot off";
-    badge.className = "badge badge-warn";
-    badge.textContent = c.enabled === false ? "DISABLED" : "NEEDS SETUP";
-    sub.textContent = `${devs.length} Kasa device(s) found (${blockedDevs.length} require TP-Link login or Third-Party Compatibility).`;
-  } else {
-    dot.className = "status-dot off";
-    badge.className = "badge";
-    badge.textContent = "NO DEVICES";
-    sub.textContent = "Click Discover & Sync Kasa to scan your LAN for Kasa plugs, dimmers, switches & bulbs.";
-  }
-
-  if (!devs.length) {
-    listEl.innerHTML = `<span class="muted">No Kasa devices loaded yet. Click <strong>Discover &amp; Sync Kasa</strong> above.</span>`;
-    return;
-  }
-
-  const parts = [];
-  if (activeDevs.length) {
-    parts.push(`<div class="hue-ch-group-label">Active Kasa LAN Devices · Home / Groups / Scenes Only (${activeDevs.length})</div>`);
-    for (const d of activeDevs) {
-      const cap = d.supports_color ? "Color" : d.supports_dimming ? "Dimmer" : "Switch";
-      const proto = (d.protocol || "xor").toUpperCase();
-      parts.push(
-        `<span class="strip-leaf ${!d.power ? "leaf-off" : ""}" title="${esc(d.ip || "")}"><span>${esc(d.name)}</span>${d.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${esc(d.model || cap)} · ${cap} · ${proto}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" onclick="deleteKasaDevice('${esc(d.id)}')">&times;</button></span>`
-      );
-    }
-  }
-  if (blockedDevs.length) {
-    parts.push(`<div class="hue-ch-group-label">Detected · Needs Login or App Setting (${blockedDevs.length})</div>`);
-    for (const d of blockedDevs) {
-      const proto = (d.protocol || "klap").toUpperCase();
-      parts.push(
-        `<span class="strip-leaf leaf-off" title="${esc(d.unsupported_reason)}"><span>${esc(d.name)}</span><span class="badge badge-warn">${proto}</span><span class="strip-leaf-range">${esc(d.ip)} · ${esc(d.unsupported_reason)}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" onclick="deleteKasaDevice('${esc(d.id)}')">&times;</button></span>`
-      );
-    }
-  }
-  listEl.innerHTML = parts.join("");
-}
-
-window.deleteKasaDevice = async function (deviceId) {
-  try {
-    const res = await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" });
-    kasaState = res;
-    renderKasaCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-    toast("Removed Kasa device");
-  } catch (e) {
-    toast("Remove Kasa failed: " + e.message);
-  }
-};
-
-document.getElementById("kasaEnabledToggle")?.addEventListener("change", async () => {
-  try {
-    kasaState = await api("/api/kasa/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled: document.getElementById("kasaEnabledToggle").checked }),
-    });
-    renderKasaCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    toast(kasaState.config.enabled ? "Kasa LAN control enabled" : "Kasa LAN control disabled");
-  } catch (e) {
-    toast("Kasa update failed: " + e.message);
-  }
-});
-
-document.getElementById("btnKasaSaveCreds")?.addEventListener("click", async () => {
-  const username = document.getElementById("kasaUsername").value.trim();
-  const password = document.getElementById("kasaPassword").value;
-  try {
-    kasaState = await api("/api/kasa/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password: password || undefined }),
-    });
-    document.getElementById("kasaPassword").value = "";
-    renderKasaCard();
-    toast("Saved TP-Link credentials (0600 secrets) — re-scanning LAN...");
-    document.getElementById("btnKasaDiscover")?.click();
-  } catch (e) {
-    toast("Save Kasa login failed: " + e.message);
-  }
-});
-
-document.getElementById("btnKasaClearCreds")?.addEventListener("click", async () => {
-  try {
-    kasaState = await api("/api/kasa/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_credentials: true }),
-    });
-    document.getElementById("kasaUsername").value = "";
-    document.getElementById("kasaPassword").value = "";
-    renderKasaCard();
-    toast("Cleared TP-Link credentials");
-  } catch (e) {
-    toast("Clear failed: " + e.message);
-  }
-});
-
-document.getElementById("btnKasaDiscover")?.addEventListener("click", async () => {
-  toast("Scanning LAN for TP-Link Kasa devices...");
-  try {
-    const res = await api("/api/kasa/discover", { method: "POST" });
-    kasaState = res;
-    renderKasaCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-    toast(`Found ${res.discovered_count || 0} Kasa device(s) on LAN`);
-  } catch (e) {
-    toast("Kasa discovery failed: " + e.message);
-  }
-});
-
-document.getElementById("btnKasaAddIp")?.addEventListener("click", async () => {
-  const ip = document.getElementById("kasaAddIp").value.trim();
-  if (!ip) return toast("Enter a Kasa device IP first");
-  try {
-    const res = await api("/api/kasa/add-ip", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ip }),
-    });
-    kasaState = res;
-    document.getElementById("kasaAddIp").value = "";
-    renderKasaCard();
-    renderHomeGroups();
-    renderHomeStrips();
-    updateOverridesBar();
-    toast(`Added Kasa device at ${ip}`);
-  } catch (e) {
-    toast("Add Kasa IP failed: " + e.message);
-  }
-});
-
 // ---------------- WEB UI LOGIN & SESSION LOCK ----------------
 function showLoginOverlay() {
   authRequiredLocked = true;
@@ -6216,13 +5860,14 @@ function initWebSocketBridge() {
       const all = scopes.has("all");
       if (all || scopes.has("config")) loadConfig();
       if (all || scopes.has("controllers")) loadControllers();
-      if (all || scopes.has("hue")) loadHueStatus();
-      if (all || scopes.has("kasa")) loadKasaStatus();
-      if (all || scopes.has("config") || scopes.has("controllers") || scopes.has("hue") || scopes.has("kasa")) {
-        if (authRole !== "guest") loadAutoGroupsStatus();
-      }
+      window.TetraPlugins?.handleWsScopes(scopes);
+      if (authRole !== "guest") loadAutoGroupsStatus();
       if (all || scopes.has("custom_effects")) window.loadCustomEffectsCatalog?.();
     }, delayMs);
+  });
+  window.TetraWS.on("plugins_changed", () => {
+    if (authRequiredLocked) return;
+    window.TetraPlugins?.syncWithServer();
   });
   window.TetraWS.on("ollama_pull_progress", (ev) => {
     if (ev) updateOllamaPullProgressUi(ev);
@@ -6252,8 +5897,7 @@ async function bootAuthenticatedData() {
   await window.loadCustomEffectsCatalog();
   await loadConfig();
   await loadControllers();
-  await loadHueStatus();
-  await loadKasaStatus();
+  await window.TetraPlugins?.syncWithServer();
   if (authRole !== "guest") {
     await loadFiles();
     await loadSecurityStatus();
@@ -6290,16 +5934,17 @@ async function bootAuthenticatedData() {
     if (!wsConnected && document.getElementById("tab-home")?.classList.contains("active")) {
       loadConfig();
       loadControllers();
-      loadHueStatus();
-      loadKasaStatus();
+      window.TetraPlugins?.loadAllStates();
     }
-    if (authRole !== "guest" && document.getElementById("tab-nodes").classList.contains("active")) {
-      loadControllers();
-      loadHueStatus();
-      loadKasaStatus();
-    }
-    if (authRole !== "guest" && document.getElementById("tab-settings").classList.contains("active")) {
-      loadSecurityStatus();
+    if (authRole !== "guest" && document.getElementById("tab-settings")?.classList.contains("active")) {
+      if (activeSettingsPane === "nodes") {
+        loadControllers();
+        window.TetraPlugins?.loadAllStates();
+      } else if (activeSettingsPane === "security") {
+        loadSecurityStatus();
+      } else if (activeSettingsPane.startsWith("plugin:")) {
+        window.TetraPlugins?.loadPluginState(activeSettingsPane.slice(7));
+      }
     }
   }, 3000);
 })();

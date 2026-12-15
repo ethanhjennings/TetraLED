@@ -1,0 +1,10 @@
+{
+  "id": "kasa",
+  "name": "TP-Link Kasa Lights & Plugs",
+  "description": "Local LAN control for TP-Link Kasa smart plugs, dimmers, switches & bulbs (XOR + KLAP). Home, Groups, Scenes & gentle ambient only — excluded from high-FPS shows.",
+  "version": "1.0.0",
+  "member_prefix": "kasa",
+  "capabilities": ["LAN Discovery", "Home & Groups", "Ambient", "0600 Secrets"],
+  "supports_realtime_show": false,
+  "ui_entry": "ui.js"
+}

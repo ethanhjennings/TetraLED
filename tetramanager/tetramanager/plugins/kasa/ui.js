@@ -1,0 +1,509 @@
+/* TP-Link Kasa / Tapo LAN Plugin UI (loaded dynamically when Kasa plugin is enabled) */
+(function () {
+  const host = window.TetraPlugins;
+  if (!host) return;
+
+  let kasaState = null;
+  let settingsCardRoot = null;
+  let nodesGroupRoot = null;
+  let wired = false;
+
+  function ensureSettingsPaneDom(mountEl) {
+    if (!mountEl) return null;
+    let el = mountEl.querySelector('[data-plugin-card="kasa"]');
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "card";
+      el.dataset.pluginCard = "kasa";
+      el.innerHTML = `
+        <div class="node-head">
+          <div>
+            <div class="node-title-row">
+              <span id="kasaStatusDot" class="status-dot off"></span>
+              <span>TP-Link Kasa Lights &amp; Plugs</span>
+              <span id="kasaStatusBadge" class="badge">NOT SCANNED</span>
+              <span class="badge" style="font-size:0.65rem; opacity:0.8;">Plugin</span>
+            </div>
+            <div id="kasaStatusSub" class="muted" style="margin-top:2px;">
+              Controls Kasa dimmers, smart plugs, switches &amp; bulbs over LAN (Home, Groups &amp; Scenes only — excluded from shows &amp; Sequencer since Kasa Wi-Fi polling is ~2–5 Hz vs Hue's 50 Hz stream).
+            </div>
+          </div>
+          <label class="power-switch" title="Enable TP-Link Kasa LAN control">
+            <input id="kasaEnabledToggle" type="checkbox" checked />
+            <span class="power-slider"></span>
+          </label>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:14px;">
+          <label>
+            <span>TP-Link Email <small class="muted">(optional · KLAP/newer switches)</small></span>
+            <input id="kasaUsername" type="email" placeholder="Only needed for KLAP/HS220+" autocomplete="off" />
+          </label>
+          <label>
+            <span>TP-Link Password <small id="kasaCredStatus" class="muted"></small></span>
+            <input id="kasaPassword" type="password" placeholder="Stored in 0600 secrets only" autocomplete="new-password" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnKasaSaveCreds" class="btn btn-sm">Save Login</button>
+            <button type="button" id="btnKasaClearCreds" class="btn btn-sm btn-danger">Clear</button>
+          </div>
+        </div>
+
+        <div class="form-grid-3" style="margin-top:10px;">
+          <label>
+            <span>Add Kasa Device by IP <small class="muted">(optional)</small></span>
+            <input id="kasaAddIp" type="text" placeholder="192.168.0.x" />
+          </label>
+          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
+            <button type="button" id="btnKasaAddIp" class="btn btn-sm">+ Add IP</button>
+            <button type="button" id="btnKasaDiscover" class="btn btn-primary btn-sm">Discover &amp; Sync Kasa</button>
+          </div>
+        </div>
+
+        <div style="margin-top:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span class="muted" style="font-size:0.78rem;">Active Kasa devices also appear as Nodes under <strong>Settings &rarr; Node Settings</strong>.</span>
+          <button type="button" class="btn btn-sm btn-subtle" onclick="window.openSettingsSubtab && window.openSettingsSubtab('nodes')">Open Node Settings &rarr;</button>
+        </div>
+
+        <div id="kasaDevicesList" class="strip-leaf-list" style="margin-top:10px;"></div>
+      `;
+      mountEl.appendChild(el);
+      wired = false;
+    }
+    settingsCardRoot = el;
+    if (!wired) wireEvents();
+    return el;
+  }
+
+  function wireEvents() {
+    if (!settingsCardRoot) return;
+    wired = true;
+    settingsCardRoot.querySelector("#kasaEnabledToggle")?.addEventListener("change", async () => {
+      try {
+        kasaState = await host.api("/api/kasa/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: settingsCardRoot.querySelector("#kasaEnabledToggle").checked }),
+        });
+        renderCard();
+        renderNodesList();
+        host.refreshHomeViews();
+        host.toast(kasaState.config.enabled ? "Kasa LAN control enabled" : "Kasa LAN control disabled");
+      } catch (e) {
+        host.toast("Kasa update failed: " + e.message);
+      }
+    });
+
+    settingsCardRoot.querySelector("#btnKasaSaveCreds")?.addEventListener("click", async () => {
+      const username = settingsCardRoot.querySelector("#kasaUsername").value.trim();
+      const password = settingsCardRoot.querySelector("#kasaPassword").value;
+      try {
+        kasaState = await host.api("/api/kasa/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password: password || undefined }),
+        });
+        settingsCardRoot.querySelector("#kasaPassword").value = "";
+        renderCard();
+        host.toast("Saved TP-Link credentials (0600 secrets) — re-scanning LAN...");
+        settingsCardRoot.querySelector("#btnKasaDiscover")?.click();
+      } catch (e) {
+        host.toast("Save Kasa login failed: " + e.message);
+      }
+    });
+
+    settingsCardRoot.querySelector("#btnKasaClearCreds")?.addEventListener("click", async () => {
+      try {
+        kasaState = await host.api("/api/kasa/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_credentials: true }),
+        });
+        settingsCardRoot.querySelector("#kasaUsername").value = "";
+        settingsCardRoot.querySelector("#kasaPassword").value = "";
+        renderCard();
+        host.toast("Cleared TP-Link credentials");
+      } catch (e) {
+        host.toast("Clear failed: " + e.message);
+      }
+    });
+
+    settingsCardRoot.querySelector("#btnKasaDiscover")?.addEventListener("click", async () => {
+      await discoverKasa();
+    });
+
+    settingsCardRoot.querySelector("#btnKasaAddIp")?.addEventListener("click", async () => {
+      const ipEl = settingsCardRoot.querySelector("#kasaAddIp");
+      const ip = ipEl.value.trim();
+      if (!ip) return host.toast("Enter a Kasa device IP first");
+      try {
+        const res = await host.api("/api/kasa/add-ip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ip }),
+        });
+        kasaState = res;
+        ipEl.value = "";
+        renderCard();
+        renderNodesList();
+        host.refreshHomeViews();
+        host.toast(`Added Kasa device at ${ip}`);
+      } catch (e) {
+        host.toast("Add Kasa IP failed: " + e.message);
+      }
+    });
+  }
+
+  async function discoverKasa() {
+    host.toast("Scanning LAN for TP-Link Kasa devices...");
+    try {
+      const res = await host.api("/api/kasa/discover", { method: "POST" });
+      kasaState = res;
+      renderCard();
+      renderNodesList();
+      host.refreshHomeViews();
+      host.toast(`Found ${res.discovered_count || 0} Kasa device(s) on LAN`);
+    } catch (e) {
+      host.toast("Kasa discovery failed: " + e.message);
+    }
+  }
+
+  function renderCard() {
+    if (!settingsCardRoot || !kasaState) return;
+    const esc = host.esc;
+    const c = kasaState.config || {};
+    const st = kasaState.status || {};
+    const creds = kasaState.credentials || {};
+    const dot = settingsCardRoot.querySelector("#kasaStatusDot");
+    const badge = settingsCardRoot.querySelector("#kasaStatusBadge");
+    const sub = settingsCardRoot.querySelector("#kasaStatusSub");
+    const toggle = settingsCardRoot.querySelector("#kasaEnabledToggle");
+    const userEl = settingsCardRoot.querySelector("#kasaUsername");
+    const credStatus = settingsCardRoot.querySelector("#kasaCredStatus");
+    const listEl = settingsCardRoot.querySelector("#kasaDevicesList");
+    if (!dot || !badge || !listEl) return;
+
+    if (toggle) toggle.checked = c.enabled !== false;
+    if (userEl && !userEl.matches(":focus") && creds.username) userEl.value = creds.username;
+    if (credStatus) credStatus.textContent = creds.has_credentials ? "(saved)" : "(optional)";
+
+    const devs = c.devices || [];
+    const activeDevs = devs.filter((d) => !d.unsupported_reason);
+    const blockedDevs = devs.filter((d) => !!d.unsupported_reason);
+    const devSt = st.devices || {};
+
+    if (!st.available) {
+      dot.className = "status-dot off";
+      badge.className = "badge badge-warn";
+      badge.textContent = "LIBRARY MISSING";
+      sub.textContent = "Install python-kasa in the TetraManager Python venv to enable Kasa control.";
+    } else if (c.enabled !== false && activeDevs.length) {
+      const online = activeDevs.filter((d) => devSt[d.id]?.online !== false).length;
+      dot.className = "status-dot on";
+      badge.className = "badge badge-ok";
+      badge.textContent = `CONNECTED · ${online}/${activeDevs.length}`;
+      const blockedNote = blockedDevs.length ? ` · ${blockedDevs.length} need login/compatibility` : "";
+      sub.textContent = `${activeDevs.length} active Kasa LAN device(s)${blockedNote} · ${(st.updates_sent || 0).toLocaleString()} LAN syncs · Excluded from shows & Sequencer`;
+    } else if (devs.length) {
+      dot.className = "status-dot off";
+      badge.className = "badge badge-warn";
+      badge.textContent = c.enabled === false ? "DISABLED" : "NEEDS SETUP";
+      sub.textContent = `${devs.length} Kasa device(s) found (${blockedDevs.length} require TP-Link login or Third-Party Compatibility).`;
+    } else {
+      dot.className = "status-dot off";
+      badge.className = "badge";
+      badge.textContent = "NO DEVICES";
+      sub.textContent = "Click Discover & Sync Kasa to scan your LAN for Kasa plugs, dimmers, switches & bulbs.";
+    }
+
+    if (!devs.length) {
+      listEl.innerHTML = `<span class="muted">No Kasa devices loaded yet. Click <strong>Discover &amp; Sync Kasa</strong> above.</span>`;
+      return;
+    }
+
+    const parts = [];
+    if (activeDevs.length) {
+      parts.push(`<div class="hue-ch-group-label">Active Kasa LAN Devices · Home / Groups / Scenes Only (${activeDevs.length})</div>`);
+      for (const d of activeDevs) {
+        const cap = d.supports_color ? "Color" : d.supports_dimming ? "Dimmer" : "Switch";
+        const proto = (d.protocol || "xor").toUpperCase();
+        parts.push(
+          `<span class="strip-leaf ${!d.power ? "leaf-off" : ""}" title="${esc(d.ip || "")}"><span>${esc(d.name)}</span>${d.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${esc(d.model || cap)} · ${cap} · ${proto}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" data-kasa-del="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kasaDel)">&times;</button></span>`
+        );
+      }
+    }
+    if (blockedDevs.length) {
+      parts.push(`<div class="hue-ch-group-label">Detected · Needs Login or App Setting (${blockedDevs.length})</div>`);
+      for (const d of blockedDevs) {
+        const proto = (d.protocol || "klap").toUpperCase();
+        parts.push(
+          `<span class="strip-leaf leaf-off" title="${esc(d.unsupported_reason)}"><span>${esc(d.name)}</span><span class="badge badge-warn">${proto}</span><span class="strip-leaf-range">${esc(d.ip)} · ${esc(d.unsupported_reason)}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" data-kasa-del="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kasaDel)">&times;</button></span>`
+        );
+      }
+    }
+    listEl.innerHTML = parts.join("");
+  }
+
+  /* Render individual active Kasa devices as Node cards inside Settings -> Node Settings */
+  function renderNodesList(mountEl) {
+    if (mountEl) {
+      let wrap = mountEl.querySelector('[data-plugin-nodes="kasa"]');
+      if (!wrap) {
+        wrap = document.createElement("div");
+        wrap.dataset.pluginNodes = "kasa";
+        wrap.style.marginTop = "18px";
+        mountEl.appendChild(wrap);
+      }
+      nodesGroupRoot = wrap;
+    }
+    if (!nodesGroupRoot) return;
+    const esc = host.esc;
+    const c = kasaState?.config || {};
+    const st = kasaState?.status || {};
+    const devSt = st.devices || {};
+    const activeDevs = (c.devices || []).filter((d) => !d.unsupported_reason);
+
+    const cardsHtml = activeDevs.length
+      ? activeDevs
+          .map((d) => {
+            const online = devSt[d.id] ? !!devSt[d.id].online : true;
+            const cap = d.supports_color ? "Color Bulb" : d.supports_dimming ? "Dimmer" : "Plug/Switch";
+            const proto = (d.protocol || "xor").toUpperCase();
+            const privBadge = d.private ? `<span class="badge badge-private">Private</span>` : "";
+            const lid = `kasa:${d.id}`;
+            return `
+              <div class="card node-card ${d.private ? "is-private-node" : ""}" style="padding:14px 16px;">
+                <div class="node-head">
+                  <div style="min-width:0;">
+                    <div class="node-title-row">
+                      <span class="status-dot ${online ? "on" : "off"}"></span>
+                      <span>${esc(d.name)}</span>
+                      <span class="badge" style="font-size:0.68rem;">TP-Link Kasa</span>
+                      <span class="badge badge-nonshow">Non-Show</span>
+                      ${privBadge}
+                    </div>
+                    <div class="muted" style="font-size:0.78rem; margin-top:3px;">${esc(d.model || cap)} &middot; ${cap} &middot; ${proto}${d.ip ? " &middot; " + esc(d.ip) : ""}${d.supports_dimming ? " &middot; Brightness " + host.pct(d.brightness ?? 255) : ""}</div>
+                  </div>
+                  <div class="btn-row" style="align-items:center;">
+                    <label class="checkbox-row" style="font-size:0.76rem; margin-right:4px;" title="Hide this Kasa device from Guest Mode">
+                      <input type="checkbox" ${d.private ? "checked" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeSetPrivate(this.dataset.kid, this.checked)" />
+                      <span>Private</span>
+                    </label>
+                    <button type="button" class="btn btn-sm" data-kid="${esc(d.id)}" data-cur="${esc(d.name)}" onclick="window._kasaNodeRename(this.dataset.kid, this.dataset.cur)">Rename</button>
+                    <button type="button" class="btn btn-sm" data-lid="${esc(lid)}" onclick="openLightEffectEditor(this.dataset.lid)">Effect &amp; Fade</button>
+                    <button type="button" class="btn btn-sm btn-danger" data-kid="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kid)">Remove</button>
+                    <label class="power-switch" title="Power on/off">
+                      <input type="checkbox" ${d.power ? "checked" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeToggle(this.dataset.kid, this.checked)" />
+                      <span class="power-slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>`;
+          })
+          .join("")
+      : `<div class="card"><div class="muted">No active TP-Link Kasa devices yet. Open <strong>Settings &rarr; TP-Link Kasa</strong> to discover LAN devices.</div></div>`;
+
+    nodesGroupRoot.innerHTML = `
+      <div class="section-head" style="margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0; font-size:0.98rem;">TP-Link Kasa Nodes <span class="badge" style="margin-left:6px;">${activeDevs.length}</span></h3>
+          <div class="muted" style="font-size:0.78rem;">Local LAN plugs, dimmers &amp; bulbs (Non-Show).</div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" onclick="window._kasaNodeDiscover()">Scan Kasa LAN</button>
+          <button type="button" class="btn btn-sm btn-subtle" onclick="window.openSettingsSubtab && window.openSettingsSubtab('plugin:kasa')">Kasa Settings &rarr;</button>
+        </div>
+      </div>
+      <div class="nodes-tree">${cardsHtml}</div>
+    `;
+  }
+
+  window._kasaNodeDiscover = () => discoverKasa();
+  window._kasaNodeToggle = async (deviceId, desired) => {
+    try {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ power: !!desired }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+    } catch (e) {
+      host.toast("Kasa toggle failed: " + e.message);
+    }
+  };
+  window._kasaNodeSetPrivate = async (deviceId, priv) => {
+    try {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private: !!priv }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+      host.toast(priv ? "Kasa device marked Private" : "Kasa device visible to Guests");
+    } catch (e) {
+      host.toast("Update privacy failed: " + e.message);
+    }
+  };
+  window._kasaNodeRename = async (deviceId, currentName) => {
+    const next = window.prompt("Rename Kasa device:", currentName || "");
+    if (!next || !next.trim() || next.trim() === currentName) return;
+    try {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: next.trim() }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+      host.toast(`Renamed Kasa device to "${next.trim()}"`);
+    } catch (e) {
+      host.toast("Rename failed: " + e.message);
+    }
+  };
+
+  window._kasaPluginDelete = async function (deviceId) {
+    try {
+      const res = await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, { method: "DELETE" });
+      kasaState = res;
+      renderCard();
+      renderNodesList();
+      host.refreshHomeViews();
+      host.toast("Removed Kasa device");
+    } catch (e) {
+      host.toast("Remove Kasa failed: " + e.message);
+    }
+  };
+
+  async function loadState() {
+    try {
+      kasaState = await host.api("/api/kasa/status");
+      renderCard();
+      renderNodesList();
+    } catch (_) {}
+  }
+
+  host.register({
+    id: "kasa",
+    name: "TP-Link Kasa",
+    kind: "kasa",
+    pickerTitle: "TP-Link Kasa Lights & Plugs",
+    quickSelectLabel: "All Kasa",
+    wsScopes: ["kasa"],
+    loadState,
+    renderSettingsPane(mountEl) {
+      ensureSettingsPaneDom(mountEl);
+      renderCard();
+    },
+    renderNodeCards(mountEl) {
+      renderNodesList(mountEl);
+    },
+    setAllPowerLocal(desired) {
+      if (kasaState?.config?.devices) {
+        for (const kd of kasaState.config.devices) kd.power = !!desired;
+      }
+    },
+    getHomeLights() {
+      const out = [];
+      if (!kasaState || !kasaState.config || !kasaState.config.enabled) return out;
+      const devStatusMap = (kasaState.status && kasaState.status.devices) || {};
+      for (const kd of kasaState.config.devices || []) {
+        if (kd.unsupported_reason) continue;
+        const ownPrivate = !!kd.private;
+        const st = devStatusMap[kd.id];
+        const online = st ? !!st.online : true;
+        const capLbl = kd.supports_color ? "Color Bulb" : kd.supports_dimming ? "Dimmer" : "Plug/Switch";
+        const parentLabel = `Kasa · ${kd.model || capLbl} · Non-Show`;
+        out.push({
+          id: `kasa:${kd.id}`,
+          kind: "kasa",
+          pluginId: "kasa",
+          name: kd.name,
+          parent: parentLabel,
+          parentHint: parentLabel,
+          online,
+          isSingle: false,
+          power: !!kd.power,
+          brightness: kd.brightness ?? 255,
+          effect: kd.effect || null,
+          transition: kd.transition || null,
+          ownPrivate,
+          parentPrivate: false,
+          isPrivate: ownPrivate,
+          kasaId: kd.id,
+          supportsDimming: !!kd.supports_dimming,
+        });
+      }
+      return out;
+    },
+    async toggleLight(light, desired) {
+      const deviceId = light.kasaId;
+      if (kasaState?.config?.devices) {
+        const kd = kasaState.config.devices.find((x) => x.id === deviceId);
+        if (kd) kd.power = !!desired;
+      }
+      host.markLightTilePowerUi(light.id, !!desired);
+      host.renderHomeGroups();
+      host.syncMasterPowerToggle(true);
+      try {
+        await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ power: !!desired }),
+        });
+        await loadState();
+        host.refreshHomeViews();
+      } catch (e) {
+        host.toast("Kasa toggle failed: " + e.message);
+        await loadState();
+        host.refreshHomeViews();
+      }
+    },
+    setLightBrightness(light, brightness, isFinal) {
+      const deviceId = light.kasaId;
+      const lblId = `pbri-${light.id}`;
+      const lbl = document.getElementById(lblId);
+      if (lbl) lbl.textContent = host.pct(brightness);
+      if (kasaState?.config?.devices) {
+        const kd = kasaState.config.devices.find((x) => x.id === deviceId);
+        if (kd) kd.brightness = brightness;
+      }
+      host.liveDispatch(
+        lblId,
+        brightness,
+        async (bri, isLive) => {
+          try {
+            await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+            });
+          } catch (e) {
+            host.toast("Kasa brightness failed: " + e.message);
+          }
+        },
+        { final: !!isFinal, intervalMs: 80 }
+      );
+    },
+    async patchLight(light, body, isLive) {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(light.kasaId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!isLive) {
+        await loadState();
+        host.refreshHomeViews();
+      }
+    },
+    unmount() {
+      if (settingsCardRoot && settingsCardRoot.parentNode) settingsCardRoot.parentNode.removeChild(settingsCardRoot);
+      if (nodesGroupRoot && nodesGroupRoot.parentNode) nodesGroupRoot.parentNode.removeChild(nodesGroupRoot);
+      settingsCardRoot = null;
+      nodesGroupRoot = null;
+      wired = false;
+      kasaState = null;
+    },
+  });
+})();
