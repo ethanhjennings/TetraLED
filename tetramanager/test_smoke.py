@@ -2669,9 +2669,11 @@ def test_configurable_transitions_and_hue_slider_sync():
     mid = fader.step_power("k_slow", True, 0.10, on_sec=2.0)
     assert 0.0 < mid < 0.05  # 2s ramp barely started at 100ms
 
-    # 2. Hue CLIP v2 dynamics & ignition lead compensation
+    # 2. Hue CLIP v2 dynamics & bidirectional ignition lead compensation
     d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 420, 550, 80, 100)
     assert d_on == 340 and off_dyn is False  # 420 - 80ms Hue ignition lead
+    d_on_neg, _ = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 400, 550, -40, 100)
+    assert d_on_neg == 440  # negative lead slows Hue relative to LEDs
     d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 80, 100)
     assert d_inst == 0 and off_dyn_inst is False
     d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 550, 80, 100)

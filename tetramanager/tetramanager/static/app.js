@@ -1123,7 +1123,7 @@ function fmtFadeShort(tr) {
 }
 bindSlider("powerOnMsSlider", "powerOnMsVal", (v) => fmtFadeMs(v), (v) => ({ power_on_ms: Math.round(+v) }));
 bindSlider("powerOffMsSlider", "powerOffMsVal", (v) => fmtFadeMs(v), (v) => ({ power_off_ms: Math.round(+v) }));
-window.applyGlobalFadePreset = function (onMs, offMs) {
+window.applyGlobalFadePreset = function (onMs, offMs, hueLeadMs = null) {
   const sOn = document.getElementById("powerOnMsSlider");
   const sOff = document.getElementById("powerOffMsSlider");
   if (sOn) sOn.value = onMs;
@@ -1132,7 +1132,15 @@ window.applyGlobalFadePreset = function (onMs, offMs) {
   const vOff = document.getElementById("powerOffMsVal");
   if (vOn) vOn.textContent = fmtFadeMs(onMs);
   if (vOff) vOff.textContent = fmtFadeMs(offMs);
-  scheduleSettingsPatch({ power_on_ms: onMs, power_off_ms: offMs }, false);
+  const patch = { power_on_ms: onMs, power_off_ms: offMs };
+  if (hueLeadMs !== null && hueLeadMs !== undefined) {
+    patch.hue_turn_on_lead_ms = hueLeadMs;
+    const hSl = document.getElementById("hueTurnOnLeadSlider");
+    const hVal = document.getElementById("hueTurnOnLeadVal");
+    if (hSl) hSl.value = hueLeadMs;
+    if (hVal) hVal.textContent = hueLeadMs > 0 ? `+${hueLeadMs} ms` : `${hueLeadMs} ms`;
+  }
+  scheduleSettingsPatch(patch, false);
 };
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));

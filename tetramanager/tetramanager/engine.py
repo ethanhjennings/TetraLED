@@ -76,9 +76,11 @@ class IncandescentFader:
     POWER_ON_SEC: float = 0.28
     SLIDER_TAU_SEC: float = 0.010
     OPTICAL_GAMMA: float = 2.2
+    OPTICAL_GAMMA_ON: float = 1.50
 
     def __init__(self) -> None:
         self._power: Dict[str, float] = {}
+        self._power_dir: Dict[str, int] = {}
         self._slider: Dict[str, float] = {}
 
     def step_power(
@@ -89,15 +91,29 @@ class IncandescentFader:
         on_sec: Optional[float] = None,
         off_sec: Optional[float] = None,
     ) -> float:
-        """Advance power state for `key` and return linear optical gain in [0.0, 1.0]."""
+        """Advance power state for `key` and return linear optical gain in [0.0, 1.0].
+
+        Uses `OPTICAL_GAMMA_ON` (1.50) when warming up so LED strips lift cleanly off black
+        right alongside Philips Hue's Zigbee hardware ignition curve, and `OPTICAL_GAMMA` (2.2)
+        when cooling down for a natural incandescent tungsten decay tail, remapping `cur`
+        continuously on mid-fade reversals so there is zero jump.
+        """
         target = 1.0 if is_on else 0.0
         cur = self._power.get(key)
         if cur is None:
             self._power[key] = target
+            self._power_dir[key] = 1 if is_on else -1
             return target
         dt = max(0.0, min(0.15, float(dt_sec)))
         eff_on = self.POWER_ON_SEC if on_sec is None else max(0.0, float(on_sec))
         eff_off = self.POWER_OFF_SEC if off_sec is None else max(0.0, float(off_sec))
+        prev_dir = self._power_dir.get(key, 1 if is_on else -1)
+        want_dir = 1 if target > cur else (-1 if target < cur else prev_dir)
+        if want_dir != prev_dir and 0.0 < cur < 1.0:
+            old_g = self.OPTICAL_GAMMA_ON if prev_dir > 0 else self.OPTICAL_GAMMA
+            new_g = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
+            cur = (cur ** old_g) ** (1.0 / new_g)
+        self._power_dir[key] = want_dir
         if target > cur:
             cur = 1.0 if eff_on <= 0.001 else min(1.0, cur + dt / eff_on)
         elif target < cur:
@@ -107,11 +123,13 @@ class IncandescentFader:
             return 0.0
         if cur >= 1.0:
             return 1.0
-        return cur ** self.OPTICAL_GAMMA
+        gam = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
+        return cur ** gam
 
     def sync_power(self, key: str, is_on: bool) -> None:
         """Snap power tracker (used when native Hue hardware handles the transition directly)."""
         self._power[key] = 1.0 if is_on else 0.0
+        self._power_dir[key] = 1 if is_on else -1
 
     def step_slider(
         self,
@@ -930,12 +948,16 @@ class ShowEngine:
                             if s.power:
                                 any_on = True
                     target.enabled = (target.enabled and any_on) or bool(enabled)
-                    self._save_config_obj(self.config)
-                    return target.model_copy(deep=True)
+                    rev, payload = self._next_config_payload_unlocked(self.config)
+                    saved = target.model_copy(deep=True)
+                    self._notify_interactive_control(0.65)
+                    self._write_config_payload(rev, payload)
+                    return saved
             target.enabled = bool(enabled)
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = target.model_copy(deep=True)
-        self._idle_wake.set()
+        self._notify_interactive_control(0.65)
+        self._write_config_payload(rev, payload)
         return saved
 
     def set_controller_brightness(
@@ -1017,7 +1039,7 @@ class ShowEngine:
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
-            self._idle_wake.set()
+            self._notify_interactive_control(0.65)
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1095,7 +1117,7 @@ class ShowEngine:
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
-            self._idle_wake.set()
+            self._notify_interactive_control(0.65)
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1549,7 +1571,7 @@ class ShowEngine:
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
-            self._idle_wake.set()
+            self._notify_interactive_control(0.65)
         self.sync_plugin_static_snapshots()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -1679,7 +1701,7 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self._idle_wake.set()
+        self._notify_interactive_control(0.65)
         self.sync_plugin_static_snapshots()
         self._write_config_payload(rev, payload)
         return saved
@@ -1919,7 +1941,7 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self._idle_wake.set()
+        self._notify_interactive_control(0.65)
         self.sync_plugin_static_snapshots()
         self._write_config_payload(rev, payload)
         return saved
@@ -3419,7 +3441,7 @@ class ShowEngine:
                 normal_controllers.append(ctrl)
                 ctrl_fade_data[ctrl.id] = (s_map, e_map)
 
-        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps > 100
+        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps >= 240
         interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
 
         # Keep fades and interactive slider drags locked at >= 60 Hz for silky motion

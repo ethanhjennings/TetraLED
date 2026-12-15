@@ -1027,7 +1027,7 @@ class HueEntertainmentStreamer:
         # Per-channel On/Off transition overrides (ms) + Hue ignition sync lead (ms)
         self._ent_transitions: Dict[int, Tuple[int, int]] = {}
         self._extra_transitions: Dict[int, Tuple[int, int]] = {}
-        self._turn_on_lead_ms: int = 80
+        self._turn_on_lead_ms: int = 35
         self._last_target_submit_mono: float = 0.0
 
         # Independent CLIP v2 worker state for extra non-Entertainment Hue lights
@@ -1159,7 +1159,7 @@ class HueEntertainmentStreamer:
         now_m = time.monotonic()
         with self._lock:
             if turn_on_lead_ms is not None:
-                self._turn_on_lead_ms = max(0, min(300, int(turn_on_lead_ms)))
+                self._turn_on_lead_ms = max(-200, min(300, int(turn_on_lead_ms)))
             if ent_transitions is not None:
                 self._ent_transitions = dict(ent_transitions)
             if extra_transitions is not None:

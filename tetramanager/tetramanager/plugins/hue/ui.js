@@ -113,10 +113,10 @@
     if (!el) {
       el = document.createElement("label");
       el.dataset.pluginFade = "hue";
-      el.title = "Compensates Philips Hue Bridge + Zigbee ignition wakeup delay so Hue bulbs finish turning ON at the exact same moment as ESP32 LED strips.";
+      el.title = "Fine-tune Philips Hue turn-on timing relative to ESP32 LED strips (+ speeds up Hue, - slows down Hue).";
       el.innerHTML = `
-        <span>Hue Turn-On Sync Lead (<strong id="hueTurnOnLeadVal">80 ms</strong>)</span>
-        <input id="hueTurnOnLeadSlider" type="range" min="0" max="250" step="5" value="80" />
+        <span>Hue Turn-On Sync Lead (<strong id="hueTurnOnLeadVal">+35 ms</strong>)</span>
+        <input id="hueTurnOnLeadSlider" type="range" min="-200" max="250" step="5" value="35" />
       `;
       slotEl.appendChild(el);
       wiredFade = false;
@@ -127,14 +127,15 @@
       const sl = el.querySelector("#hueTurnOnLeadSlider");
       const valEl = el.querySelector("#hueTurnOnLeadVal");
       if (sl) {
+        const fmtLead = (v) => (v > 0 ? `+${v} ms` : `${v} ms`);
         sl.addEventListener("input", (e) => {
-          const v = Math.max(0, Math.min(250, +e.target.value));
-          if (valEl) valEl.textContent = v + " ms";
-          host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, false);
+          const v = Math.max(-200, Math.min(250, +e.target.value));
+          if (valEl) valEl.textContent = fmtLead(v);
+          host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, true);
         });
         sl.addEventListener("change", (e) => {
-          const v = Math.max(0, Math.min(250, +e.target.value));
-          host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, true);
+          const v = Math.max(-200, Math.min(250, +e.target.value));
+          host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, false);
         });
       }
     }
@@ -145,12 +146,12 @@
     if (!fadeSlotRoot) return;
     const cfg = host.getAppConfig();
     if (!cfg) return;
-    const lead = Math.max(0, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 80))));
+    const lead = Math.max(-200, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 35))));
     host.setSliderIfIdle(
       fadeSlotRoot.querySelector("#hueTurnOnLeadSlider"),
       lead,
       fadeSlotRoot.querySelector("#hueTurnOnLeadVal"),
-      lead + " ms"
+      lead > 0 ? `+${lead} ms` : `${lead} ms`
     );
   }
 
