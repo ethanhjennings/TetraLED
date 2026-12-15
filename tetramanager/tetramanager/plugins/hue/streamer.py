@@ -31,6 +31,24 @@ from ...time_sync import master_clock_us
 
 logger = logging.getLogger(__name__)
 
+
+class _SuppressHueKeepaliveFilter(logging.Filter):
+    """Hide silent Hue TLS keepalive pings (`GET .../resource/bridge 200 OK`) from httpx INFO logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "/clip/v2/resource/bridge " in msg and "200 OK" in msg and "GET " in msg:
+            return False
+        return True
+
+
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(f, _SuppressHueKeepaliveFilter) for f in _httpx_logger.filters):
+    _httpx_logger.addFilter(_SuppressHueKeepaliveFilter())
+
 HUE_DTLS_PORT = 2100
 HUESTREAM_MAGIC = b"HueStream"
 BIO_NOCLOSE = 0
@@ -1003,6 +1021,7 @@ class HueEntertainmentStreamer:
         self._native_targets: Dict[int, Dict[str, Any]] = {}
         self._last_applied_native: Dict[int, Dict[str, Any]] = {}
         self._last_native_sync_mono: float = 0.0
+        self._last_http_keepalive_mono: float = 0.0
         self._boot_mono: float = time.monotonic()
         # After a power cut, Zigbee Hue bulbs may rejoin 15-80s after the Pi boots;
         # schedule idempotent state re-sync checkpoints during the first 90s of uptime.
@@ -1024,10 +1043,10 @@ class HueEntertainmentStreamer:
         self._runtime_unreachable: Dict[str, float] = {}
         # Last known lit appearance per light_id (persists across OFF so preserved-ON multicast works)
         self._last_lit_by_lid: Dict[str, Dict[str, Any]] = {}
-        # Per-channel On/Off transition overrides (ms) + Hue ignition sync lead (ms)
+        # Per-channel On/Off transition overrides (ms) + Hue trigger head-start lead (ms)
         self._ent_transitions: Dict[int, Tuple[int, int]] = {}
         self._extra_transitions: Dict[int, Tuple[int, int]] = {}
-        self._turn_on_lead_ms: int = 35
+        self._turn_on_lead_ms: int = 90
         self._last_target_submit_mono: float = 0.0
 
         # Independent CLIP v2 worker state for extra non-Entertainment Hue lights
@@ -1311,7 +1330,11 @@ class HueEntertainmentStreamer:
             self._http = httpx.Client(
                 verify=False,
                 timeout=4.0,
-                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+                limits=httpx.Limits(
+                    max_connections=4,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=None,
+                ),
             )
         return self._http
 
@@ -1328,7 +1351,11 @@ class HueEntertainmentStreamer:
             self._extra_http = httpx.Client(
                 verify=False,
                 timeout=4.0,
-                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+                limits=httpx.Limits(
+                    max_connections=4,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=None,
+                ),
             )
         return self._extra_http
 
@@ -1694,16 +1721,22 @@ class HueEntertainmentStreamer:
 
             conn_indiv = [lid for lid in indiv_list if lid not in unreachable_lids]
             unreach_indiv = [] if defer_unreachable else [lid for lid in indiv_list if lid in unreachable_lids]
-            for batch in (conn_indiv, unreach_indiv):
+            for is_unreach_batch, batch in ((False, conn_indiv), (True, unreach_indiv)):
                 if not batch or (abort_check and abort_check()):
                     continue
-                if len(batch) == 1:
-                    ok, lid, err = _do_light_put(batch[0])
-                    if ok:
-                        succeeded.add(lid)
-                        native_calls += 1
-                    elif err:
-                        any_err = err
+                # On Hue Bridge BSB002, a warm keep-alive TLS PUT takes ~10 ms whereas opening
+                # a new parallel TLS socket takes ~130 ms. Reuse the warm socket sequentially for
+                # <=6 connected lights; only parallelize large batches or slow unreachable retries.
+                if (not is_unreach_batch and len(batch) <= 6) or len(batch) == 1:
+                    for lid in batch:
+                        if abort_check and abort_check():
+                            break
+                        ok, _, err = _do_light_put(lid)
+                        if ok:
+                            succeeded.add(lid)
+                            native_calls += 1
+                        elif err:
+                            any_err = err
                 else:
                     # Cap concurrency at 3 to stay comfortably within Hue Bridge BSB002's TLS limits
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
@@ -1751,11 +1784,12 @@ class HueEntertainmentStreamer:
                     return (max(0, off_ms - 60) if off_ms > 0 else 0, True)
                 return (off_ms, False)
             return (fallback_dur_ms, False)
-        if prev_on is False:
-            # Subtract Hue Bridge + Zigbee ignition wakeup lead so Hue lands in sync with ESP32 strips!
-            return (max(0, on_ms - turn_on_lead_ms), False)
-        if came_from_dtls:
-            return (max(0, on_ms - turn_on_lead_ms), False)
+        if prev_on is False or came_from_dtls:
+            # Positive `turn_on_lead_ms` aligns trigger onset via ESP32 LED holdoff while keeping
+            # Hue at the exact matched `on_ms` ramp speed; negative values stretch Hue slower.
+            if turn_on_lead_ms < 0:
+                return (max(0, on_ms - turn_on_lead_ms), False)
+            return (max(0, on_ms), False)
         return (fallback_dur_ms, False)
 
     def _sync_unified_native(
@@ -1905,6 +1939,7 @@ class HueEntertainmentStreamer:
             self.mode = "native_idle"
             self.last_error = any_err
             self._last_native_sync_mono = now_m
+            self._last_http_keepalive_mono = now_m
             if extra_channels:
                 self.extra_connected = True
                 self.extra_last_error = any_err
@@ -2478,6 +2513,22 @@ class HueEntertainmentStreamer:
                             )
                         if newer_arrived:
                             continue
+                    elif (
+                        self.mode == "native_idle"
+                        and self._http is not None
+                        and (now_mono - self._last_http_keepalive_mono) >= 15.0
+                    ):
+                        # Keep the Bridge's persistent TLS socket permanently warm (~10 ms vs ~130 ms cold)
+                        # using a zero-Zigbee local Bridge GET every 15s while idle.
+                        try:
+                            self._http.get(
+                                f"https://{cfg.bridge_ip}/clip/v2/resource/bridge",
+                                headers={"hue-application-key": cfg.username},
+                            )
+                            self._last_http_keepalive_mono = time.monotonic()
+                        except Exception:
+                            self._close_http()
+                            self._last_http_keepalive_mono = time.monotonic()
 
                 # If only extra static bulbs are waiting on cooldown (or deferred offline bulbs settling),
                 # wake right at the boundary instead of sleeping 0.5s!

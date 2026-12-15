@@ -409,7 +409,7 @@ class AppConfig(BaseModel):
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
     power_on_ms: int = Field(default=400, ge=0, le=10000)
     power_off_ms: int = Field(default=550, ge=0, le=10000)
-    hue_turn_on_lead_ms: int = Field(default=35, ge=-200, le=300)
+    hue_turn_on_lead_ms: int = Field(default=90, ge=-200, le=300)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)

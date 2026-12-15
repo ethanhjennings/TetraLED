@@ -191,6 +191,14 @@ class LightProviderPlugin(ABC):
         """Immediately push static state after interactive API mutations (toggle/scene/group)."""
         pass
 
+    def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
+        """Optional LED fade-onset holdoff (ms) to align fast ESP32 strips with slower external lights."""
+        return 0
+
+    def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
+        """Return `{member_id: power_bool}` snapshot for joint power-toggle synchronization."""
+        return {}
+
     # ------------------------------------------------------------------
     # Real-Time Hot-Path Hooks (called directly with ZERO extra locks/copies)
     # ------------------------------------------------------------------

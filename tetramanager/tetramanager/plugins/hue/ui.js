@@ -113,10 +113,10 @@
     if (!el) {
       el = document.createElement("label");
       el.dataset.pluginFade = "hue";
-      el.title = "Fine-tune Philips Hue turn-on timing relative to ESP32 LED strips (+ speeds up Hue, - slows down Hue).";
+      el.title = "Head-start given to Philips Hue before ESP32 LED strips begin on joint On/Off toggles (+ delays LEDs so Hue and LEDs trigger together; 0 = instant LEDs; - slows Hue).";
       el.innerHTML = `
-        <span>Hue Turn-On Sync Lead (<strong id="hueTurnOnLeadVal">+35 ms</strong>)</span>
-        <input id="hueTurnOnLeadSlider" type="range" min="-200" max="250" step="5" value="35" />
+        <span>Hue Trigger Head-Start (<strong id="hueTurnOnLeadVal">+90 ms</strong>)</span>
+        <input id="hueTurnOnLeadSlider" type="range" min="-150" max="250" step="5" value="90" />
       `;
       slotEl.appendChild(el);
       wiredFade = false;
@@ -129,12 +129,12 @@
       if (sl) {
         const fmtLead = (v) => (v > 0 ? `+${v} ms` : `${v} ms`);
         sl.addEventListener("input", (e) => {
-          const v = Math.max(-200, Math.min(250, +e.target.value));
+          const v = Math.max(-150, Math.min(250, +e.target.value));
           if (valEl) valEl.textContent = fmtLead(v);
           host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, true);
         });
         sl.addEventListener("change", (e) => {
-          const v = Math.max(-200, Math.min(250, +e.target.value));
+          const v = Math.max(-150, Math.min(250, +e.target.value));
           host.scheduleSettingsPatch({ hue_turn_on_lead_ms: v }, false);
         });
       }
@@ -146,7 +146,7 @@
     if (!fadeSlotRoot) return;
     const cfg = host.getAppConfig();
     if (!cfg) return;
-    const lead = Math.max(-200, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 35))));
+    const lead = Math.max(-150, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 90))));
     host.setSliderIfIdle(
       fadeSlotRoot.querySelector("#hueTurnOnLeadSlider"),
       lead,

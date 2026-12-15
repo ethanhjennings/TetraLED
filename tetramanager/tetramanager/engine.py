@@ -79,9 +79,44 @@ class IncandescentFader:
     OPTICAL_GAMMA_ON: float = 1.50
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._power: Dict[str, float] = {}
         self._power_dir: Dict[str, int] = {}
+        self._power_hold: Dict[str, Tuple[bool, float]] = {}
         self._slider: Dict[str, float] = {}
+
+    def arm_power_holdoff(
+        self,
+        key: str,
+        target_is_on: bool,
+        delay_sec: float,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        """Hold `key`'s power transition onset until `now_mono + delay_sec` (aligns fast LEDs with Hue)."""
+        d = max(0.0, float(delay_sec))
+        if d <= 0.001:
+            return False
+        t_now = time.monotonic() if now_mono is None else float(now_mono)
+        want_on = bool(target_is_on)
+        with self._lock:
+            cur = self._power.get(key)
+            if cur is None:
+                # Seed pre-toggle level deterministically if light hasn't stepped yet
+                cur = 0.0 if want_on else 1.0
+                self._power[key] = cur
+                self._power_dir[key] = -1 if want_on else 1
+            if (want_on and cur >= 0.999) or ((not want_on) and cur <= 0.001):
+                self._power_hold.pop(key, None)
+                return False
+            self._power_hold[key] = (want_on, t_now + d)
+            return True
+
+    def next_hold_release_mono(self) -> float:
+        """Return earliest pending holdoff release monotonic timestamp (0.0 if none)."""
+        with self._lock:
+            if not self._power_hold:
+                return 0.0
+            return min(rel for _, rel in self._power_hold.values())
 
     def step_power(
         self,
@@ -90,6 +125,7 @@ class IncandescentFader:
         dt_sec: float,
         on_sec: Optional[float] = None,
         off_sec: Optional[float] = None,
+        now_mono: Optional[float] = None,
     ) -> float:
         """Advance power state for `key` and return linear optical gain in [0.0, 1.0].
 
@@ -99,37 +135,62 @@ class IncandescentFader:
         continuously on mid-fade reversals so there is zero jump.
         """
         target = 1.0 if is_on else 0.0
-        cur = self._power.get(key)
-        if cur is None:
-            self._power[key] = target
-            self._power_dir[key] = 1 if is_on else -1
-            return target
         dt = max(0.0, min(0.15, float(dt_sec)))
         eff_on = self.POWER_ON_SEC if on_sec is None else max(0.0, float(on_sec))
         eff_off = self.POWER_OFF_SEC if off_sec is None else max(0.0, float(off_sec))
-        prev_dir = self._power_dir.get(key, 1 if is_on else -1)
-        want_dir = 1 if target > cur else (-1 if target < cur else prev_dir)
-        if want_dir != prev_dir and 0.0 < cur < 1.0:
-            old_g = self.OPTICAL_GAMMA_ON if prev_dir > 0 else self.OPTICAL_GAMMA
-            new_g = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
-            cur = (cur ** old_g) ** (1.0 / new_g)
-        self._power_dir[key] = want_dir
-        if target > cur:
-            cur = 1.0 if eff_on <= 0.001 else min(1.0, cur + dt / eff_on)
-        elif target < cur:
-            cur = 0.0 if eff_off <= 0.001 else max(0.0, cur - dt / eff_off)
-        self._power[key] = cur
-        if cur <= 0.0:
-            return 0.0
-        if cur >= 1.0:
-            return 1.0
-        gam = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
-        return cur ** gam
+
+        with self._lock:
+            cur = self._power.get(key)
+            if cur is None:
+                self._power[key] = target
+                self._power_dir[key] = 1 if is_on else -1
+                return target
+
+            hold = self._power_hold.get(key)
+            if hold is not None:
+                hold_on, release_mono = hold
+                if hold_on != bool(is_on):
+                    # User reversed toggle mid-holdoff: cancel stale hold immediately
+                    self._power_hold.pop(key, None)
+                else:
+                    t_now = time.monotonic() if now_mono is None else float(now_mono)
+                    if t_now < release_mono:
+                        if cur <= 0.0:
+                            return 0.0
+                        if cur >= 1.0:
+                            return 1.0
+                        prev_d = self._power_dir.get(key, 1 if is_on else -1)
+                        gam_h = self.OPTICAL_GAMMA_ON if prev_d > 0 else self.OPTICAL_GAMMA
+                        return cur ** gam_h
+                    # Holdoff expired: advance by exact overshoot past `release_mono` (<1 ms phase accuracy)
+                    self._power_hold.pop(key, None)
+                    dt = min(dt, max(0.0, t_now - release_mono))
+
+            prev_dir = self._power_dir.get(key, 1 if is_on else -1)
+            want_dir = 1 if target > cur else (-1 if target < cur else prev_dir)
+            if want_dir != prev_dir and 0.0 < cur < 1.0:
+                old_g = self.OPTICAL_GAMMA_ON if prev_dir > 0 else self.OPTICAL_GAMMA
+                new_g = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
+                cur = (cur ** old_g) ** (1.0 / new_g)
+            self._power_dir[key] = want_dir
+            if target > cur:
+                cur = 1.0 if eff_on <= 0.001 else min(1.0, cur + dt / eff_on)
+            elif target < cur:
+                cur = 0.0 if eff_off <= 0.001 else max(0.0, cur - dt / eff_off)
+            self._power[key] = cur
+            if cur <= 0.0:
+                return 0.0
+            if cur >= 1.0:
+                return 1.0
+            gam = self.OPTICAL_GAMMA_ON if want_dir > 0 else self.OPTICAL_GAMMA
+            return cur ** gam
 
     def sync_power(self, key: str, is_on: bool) -> None:
         """Snap power tracker (used when native Hue hardware handles the transition directly)."""
-        self._power[key] = 1.0 if is_on else 0.0
-        self._power_dir[key] = 1 if is_on else -1
+        with self._lock:
+            self._power[key] = 1.0 if is_on else 0.0
+            self._power_dir[key] = 1 if is_on else -1
+            self._power_hold.pop(key, None)
 
     def step_slider(
         self,
@@ -162,7 +223,10 @@ class IncandescentFader:
         self._slider[key] = float(val)
 
     def has_active_power_fade(self, key: str, is_on: bool) -> bool:
-        cur = self._power.get(key)
+        with self._lock:
+            if key in self._power_hold:
+                return True
+            cur = self._power.get(key)
         if cur is None:
             return False
         target = 1.0 if is_on else 0.0
@@ -1518,6 +1582,75 @@ class ShowEngine:
             if clear_member_transition:
                 zone.transition = None
 
+    @staticmethod
+    def _snapshot_led_power_states(cfg: AppConfig) -> Dict[str, bool]:
+        """Snapshot effective power state `{tid: bool}` for every enabled LED strip & zone."""
+        out: Dict[str, bool] = {}
+        for ctrl in cfg.controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        out[f"zone:{ctrl.id}:{si}:{zi}"] = bool(ctrl.enabled and s.power and z.power)
+                else:
+                    out[f"strip:{ctrl.id}:{si}"] = bool(ctrl.enabled and s.power)
+        return out
+
+    def _snapshot_sync_plugins_unlocked(
+        self, guest_mode: bool = False
+    ) -> List[Tuple[Any, Dict[str, bool]]]:
+        """Snapshot power states for active plugins requesting LED trigger-onset synchronization."""
+        snaps: List[Tuple[Any, Dict[str, bool]]] = []
+        for plugin in self.plugins.active_plugins:
+            if plugin.get_power_sync_holdoff_ms(True) > 0 or plugin.get_power_sync_holdoff_ms(False) > 0:
+                snaps.append((plugin, plugin.get_member_power_states(guest_mode=guest_mode)))
+        return snaps
+
+    def _compute_led_sync_plan_unlocked(
+        self,
+        before_led: Dict[str, bool],
+        after_led: Dict[str, bool],
+        before_plugins: List[Tuple[Any, Dict[str, bool]]],
+        guest_mode: bool = False,
+    ) -> Tuple[List[str], List[str], int, int]:
+        """Determine LED targets needing onset holdoff so they trigger in lockstep with slower plugins."""
+        if not before_plugins:
+            return ([], [], 0, 0)
+        hold_on_ms = 0
+        hold_off_ms = 0
+        for plugin, prev_map in before_plugins:
+            after_map = plugin.get_member_power_states(guest_mode=guest_mode)
+            if any((not prev_map.get(k, False)) and v for k, v in after_map.items()):
+                hold_on_ms = max(hold_on_ms, int(plugin.get_power_sync_holdoff_ms(True)))
+            if any(prev_map.get(k, False) and (not v) for k, v in after_map.items()):
+                hold_off_ms = max(hold_off_ms, int(plugin.get_power_sync_holdoff_ms(False)))
+        if hold_on_ms <= 0 and hold_off_ms <= 0:
+            return ([], [], 0, 0)
+        turning_on = [tid for tid, now_on in after_led.items() if now_on and not before_led.get(tid, False)]
+        turning_off = [tid for tid, now_on in after_led.items() if (not now_on) and before_led.get(tid, False)]
+        return (turning_on, turning_off, hold_on_ms, hold_off_ms)
+
+    def _arm_led_sync_plan(
+        self,
+        plan: Tuple[List[str], List[str], int, int],
+    ) -> float:
+        """Arm per-LED onset holdoffs from `_compute_led_sync_plan_unlocked`; return max hold (sec)."""
+        turning_on, turning_off, hold_on_ms, hold_off_ms = plan
+        max_hold_s = 0.0
+        now_m = time.monotonic()
+        if hold_on_ms > 0 and turning_on:
+            d_on = hold_on_ms / 1000.0
+            for tid in turning_on:
+                if self._fader.arm_power_holdoff(f"pwr:{tid}", True, d_on, now_mono=now_m):
+                    max_hold_s = max(max_hold_s, d_on)
+        if hold_off_ms > 0 and turning_off:
+            d_off = hold_off_ms / 1000.0
+            for tid in turning_off:
+                if self._fader.arm_power_holdoff(f"pwr:{tid}", False, d_off, now_mono=now_m):
+                    max_hold_s = max(max_hold_s, d_off)
+        return max_hold_s
+
     def update_group_state(
         self,
         group_id: str,
@@ -1532,6 +1665,7 @@ class ShowEngine:
         defer_save: bool = False,
     ) -> LightGroup:
         blackout_targets: List[ControllerConfig] = []
+        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
         with self._cfg_lock:
             grp = next((g for g in self.config.groups if g.id == group_id), None)
             if grp is None:
@@ -1540,6 +1674,8 @@ class ShowEngine:
             if guest_mode:
                 if grp.private or (grp.members and all(m in priv_ids for m in grp.members)):
                     raise PermissionError("This group is private")
+            before_led = self._snapshot_led_power_states(self.config) if power is not None else {}
+            before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode) if power is not None else []
             if power is not None:
                 grp.power = bool(power)
             if brightness is not None:
@@ -1566,13 +1702,23 @@ class ShowEngine:
                     )
                 for p in touched_plugins:
                     p.on_config_persisted()
+            if power is not None and before_plugins:
+                sync_plan = self._compute_led_sync_plan_unlocked(
+                    before_led,
+                    self._snapshot_led_power_states(self.config),
+                    before_plugins,
+                    guest_mode=guest_mode,
+                )
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = grp.model_copy(deep=True)
-        if defer_save or brightness is not None or clear_effect or effect is not None:
-            self._notify_interactive_control()
-        elif power is not None:
-            self._notify_interactive_control(0.65)
+        # Dispatch slower plugins (Hue) FIRST so their warm TLS PUT leaves the NIC immediately,
+        # then arm LED onset holdoff and wake the ESP32 immediate-DDP loop in lockstep!
         self.sync_plugin_static_snapshots()
+        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        if defer_save or brightness is not None or clear_effect or effect is not None:
+            self._notify_interactive_control(max(0.25, 0.65 + max_hold_s) if max_hold_s > 0 else 0.25)
+        elif power is not None:
+            self._notify_interactive_control(0.65 + max_hold_s)
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1626,8 +1772,11 @@ class ShowEngine:
             if should_stop_show:
                 self.stop_show()
 
+        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
         with self._cfg_lock:
             cfg = self.config
+            before_led = self._snapshot_led_power_states(cfg)
+            before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode)
             if target_on and cfg.idle_mode == "off":
                 cfg.idle_mode = "warm_white_shimmer"
 
@@ -1698,11 +1847,19 @@ class ShowEngine:
                 g.power = target_on
 
             self._active_scene_id = ""
+            if before_plugins:
+                sync_plan = self._compute_led_sync_plan_unlocked(
+                    before_led,
+                    self._snapshot_led_power_states(cfg),
+                    before_plugins,
+                    guest_mode=guest_mode,
+                )
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self._notify_interactive_control(0.65)
         self.sync_plugin_static_snapshots()
+        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
         return saved
 
@@ -1842,6 +1999,7 @@ class ShowEngine:
             self.stop_show()
 
         blackout_targets: List[ControllerConfig] = []
+        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
         with self._cfg_lock:
             sc = next((s for s in self.config.scenes if s.id == scene_id), None)
             if sc is None:
@@ -1850,6 +2008,8 @@ class ShowEngine:
                 raise PermissionError("This scene is private")
 
             cfg = self.config
+            before_led = self._snapshot_led_power_states(cfg)
+            before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode)
             cfg.idle_mode = sc.idle_mode
             cfg.solid_color = list(sc.solid_color)
             cfg.test_speed = float(sc.test_speed)
@@ -1938,11 +2098,19 @@ class ShowEngine:
             self._was_bridge_active = False
             self._idle_fade_start_mono = 0.0
             self._active_scene_id = sc.id
+            if before_plugins:
+                sync_plan = self._compute_led_sync_plan_unlocked(
+                    before_led,
+                    self._snapshot_led_power_states(cfg),
+                    before_plugins,
+                    guest_mode=guest_mode,
+                )
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self._notify_interactive_control(0.65)
         self.sync_plugin_static_snapshots()
+        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
         return saved
 
@@ -2749,8 +2917,9 @@ class ShowEngine:
         group_map: Optional[Dict[str, EffectOverride]] = None,
         global_eff: Optional[EffectOverride] = None,
         group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
-        global_on_ms: int = 420,
+        global_on_ms: int = 400,
         global_off_ms: int = 550,
+        now_mono: Optional[float] = None,
     ) -> Tuple[Dict[str, int], Dict[str, EffectOverride], bool, bool]:
         """Advance incandescent power & snappy slider envelopes for all lights on `ctrl`.
 
@@ -2779,7 +2948,12 @@ class ShowEngine:
                         z.transition, tid, group_tr_map, global_on_ms, global_off_ms
                     )
                     pwr_gain = self._fader.step_power(
-                        f"pwr:{tid}", is_on, dt_sec, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
+                        f"pwr:{tid}",
+                        is_on,
+                        dt_sec,
+                        on_sec=on_ms / 1000.0,
+                        off_sec=off_ms / 1000.0,
+                        now_mono=now_mono,
                     )
                     target_bri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
                     smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
@@ -2811,7 +2985,12 @@ class ShowEngine:
                     s.transition, tid, group_tr_map, global_on_ms, global_off_ms
                 )
                 pwr_gain = self._fader.step_power(
-                    f"pwr:{tid}", is_on, dt_sec, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
+                    f"pwr:{tid}",
+                    is_on,
+                    dt_sec,
+                    on_sec=on_ms / 1000.0,
+                    off_sec=off_ms / 1000.0,
+                    now_mono=now_mono,
                 )
                 target_bri = (s.brightness * ctrl.brightness) / 255.0
                 smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
@@ -3434,6 +3613,7 @@ class ShowEngine:
                 group_tr_map=group_tr_map,
                 global_on_ms=global_on_ms,
                 global_off_ms=global_off_ms,
+                now_mono=now_mono,
             )
             if c_fading:
                 any_fade_active = True
@@ -3646,15 +3826,24 @@ class ShowEngine:
             )
 
         if interactive:
-            # Minimum 10 ms pacing (<= 100 Hz UDP ceiling), then wake immediately on next slider event
-            # or render at 60 Hz continuously while dragging.
+            # Minimum 10 ms pacing (<= 100 Hz UDP ceiling), waking right on any pending sync
+            # holdoff release (<1 ms accuracy) or immediately on the next slider/toggle event.
             min_gap_s = 0.010
             frame_gap_s = 1.0 / max(60, fps)
+            next_hold = self._fader.next_hold_release_mono()
             rem_min = min_gap_s - (time.monotonic() - now_mono)
+            if next_hold > 0.0:
+                rem_hold = next_hold - time.monotonic()
+                if rem_hold <= 0.0:
+                    rem_min = 0.0
+                else:
+                    rem_min = min(rem_min, rem_hold)
             if rem_min > 0.001:
                 self._stop.wait(timeout=rem_min)
             if not self._stop.is_set():
                 rem_frame = frame_gap_s - (time.monotonic() - now_mono)
+                if next_hold > 0.0:
+                    rem_frame = min(rem_frame, max(0.0, next_hold - time.monotonic()))
                 if rem_frame > 0.001:
                     self._idle_wake.wait(timeout=rem_frame)
                     self._idle_wake.clear()

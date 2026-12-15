@@ -2660,7 +2660,7 @@ def test_configurable_transitions_and_hue_slider_sync():
     )
     from tetramanager.server import create_app
 
-    # 1. IncandescentFader custom durations & 0ms instant snap
+    # 1. IncandescentFader custom durations, 0ms instant snap, and synchronized trigger holdoff
     fader = IncandescentFader()
     assert fader.step_power("k_fast", False, 0.01) == 0.0
     assert fader.step_power("k_fast", True, 0.01, on_sec=0.0) == 1.0
@@ -2669,18 +2669,29 @@ def test_configurable_transitions_and_hue_slider_sync():
     mid = fader.step_power("k_slow", True, 0.10, on_sec=2.0)
     assert 0.0 < mid < 0.05  # 2s ramp barely started at 100ms
 
-    # 2. Hue CLIP v2 dynamics & bidirectional ignition lead compensation
-    d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 420, 550, 80, 100)
-    assert d_on == 340 and off_dyn is False  # 420 - 80ms Hue ignition lead
+    # Holdoff freezes LED fade onset until `release_mono`, then starts cleanly with sub-ms overshoot
+    assert fader.step_power("k_sync", False, 0.01, now_mono=10.0) == 0.0
+    assert fader.arm_power_holdoff("k_sync", True, 0.090, now_mono=10.0) is True
+    assert fader.has_active_power_fade("k_sync", True) is True
+    assert fader.step_power("k_sync", True, 0.01, on_sec=0.40, now_mono=10.050) == 0.0  # still holding!
+    after_rel = fader.step_power("k_sync", True, 0.01, on_sec=0.40, now_mono=10.095)
+    assert after_rel > 0.0  # released at 10.090 with 5ms overshoot
+    # Mid-holdoff reversal cancels stale hold immediately
+    assert fader.arm_power_holdoff("k_rev", True, 0.100, now_mono=20.0) is True
+    assert fader.step_power("k_rev", False, 0.01, off_sec=0.40, now_mono=20.020) == 0.0
+
+    # 2. Hue CLIP v2 dynamics & bidirectional trigger head-start lead
+    d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 400, 550, 90, 100)
+    assert d_on == 400 and off_dyn is False  # positive lead holds LED onset, keeping Hue at full 400ms speed!
     d_on_neg, _ = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 400, 550, -40, 100)
     assert d_on_neg == 440  # negative lead slows Hue relative to LEDs
-    d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 80, 100)
+    d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 90, 100)
     assert d_inst == 0 and off_dyn_inst is False
-    d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 550, 80, 100)
+    d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 550, 90, 100)
     assert off_dyn_nat is False  # 350..650ms uses safe plain `on: false`
-    d_off_cut, off_dyn_cut = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 0, 80, 100)
+    d_off_cut, off_dyn_cut = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 0, 90, 100)
     assert d_off_cut == 0 and off_dyn_cut is True
-    d_off_slow, off_dyn_slow = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 2000, 80, 100)
+    d_off_slow, off_dyn_slow = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 2000, 90, 100)
     assert d_off_slow == 1940 and off_dyn_slow is True
 
     assert build_clip_v2_light_payload({"on": False}, duration_ms=0, send_off_dynamics=False) == {"on": {"on": False}}
@@ -2812,6 +2823,34 @@ def test_configurable_transitions_and_hue_slider_sync():
         assert guest.patch("/api/groups/grp_fade/state", json={"transition": {"on_ms": 50, "off_ms": 50}}).status_code == 403
         # Guest can still toggle power & brightness cleanly!
         assert guest.patch("/api/controllers/tr_node/strips/0", json={"brightness": 180}).status_code == 200
+
+        # 6. Joint Hue + LED power toggle arms LED fade-onset holdoff; LED-only group stays 0ms instant!
+        eng.upsert_group(LightGroup(id="grp_led_only", name="LED Only", members=["strip:tr_node:0"]))
+        eng._fader.sync_power("pwr:strip:tr_node:0", True)
+        eng._fader.sync_power("pwr:strip:tr_node:1", True)
+        eng.update_group_state("grp_led_only", power=False)
+        assert eng._fader.next_hold_release_mono() == 0.0  # LED-only toggle -> ZERO holdoff!
+        eng.update_group_state("grp_led_only", power=True)
+        assert eng._fader.next_hold_release_mono() == 0.0
+
+        # Mixed group (LED + Hue) arms holdoff on OFF (~65% of 95ms) and ON (95ms)!
+        eng._fader.sync_power("pwr:strip:tr_node:0", True)
+        eng._fader.sync_power("pwr:strip:tr_node:1", True)
+        eng.update_group_state("grp_fade", power=False)
+        assert eng._fader.next_hold_release_mono() > _time.monotonic()
+        eng._fader.sync_power("pwr:strip:tr_node:0", False)
+        eng._fader.sync_power("pwr:strip:tr_node:1", False)
+        eng.update_group_state("grp_fade", power=True)
+        assert eng._fader.next_hold_release_mono() > _time.monotonic()
+
+        # Master power arms holdoff cleanly and Hue HTTP client disables 5s keepalive expiry
+        eng._fader.sync_power("pwr:strip:tr_node:0", True)
+        eng._fader.sync_power("pwr:strip:tr_node:1", True)
+        eng.set_master_power(False)
+        assert eng._fader.next_hold_release_mono() > _time.monotonic()
+        http_client = hue_plug.streamer._get_http()
+        assert http_client._transport._pool._keepalive_expiry is None
+        hue_plug.streamer._close_http()
 
         eng.streamer.close()
     print("test_configurable_transitions_and_hue_slider_sync OK")
