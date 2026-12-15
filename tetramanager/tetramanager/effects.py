@@ -13,6 +13,122 @@ from typing import Dict, List, Optional, Tuple
 from .dither import get_dither_threshold, get_wash_dither_thresholds
 from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
+KELVIN_MIN: int = 1500
+KELVIN_MAX: int = 10000
+DEFAULT_KELVIN: int = 2940
+
+
+def legacy_warmth_to_kelvin(warmth: float) -> int:
+    """Convert legacy WarmWhiteConfig `warmth` (0..1) to Kelvin (4000K..2200K)."""
+    w = max(0.0, min(1.0, float(warmth)))
+    if w <= 0.733:
+        ww = min(1.0, 0.45 + 0.75 * w)
+        cw = max(0.0, 0.55 - 0.75 * w)
+        tot = max(1e-6, ww + cw)
+        mirek = (ww * 370.0 + cw * 153.0) / tot
+    else:
+        extra = (w - 0.733) / 0.267
+        mirek = 370.0 + extra * 84.0
+    return max(KELVIN_MIN, min(KELVIN_MAX, int(round(1_000_000.0 / mirek))))
+
+
+def kelvin_to_warmth(kelvin: float) -> float:
+    """Normalized warmth factor in [0, 1] (0 = 10000K arctic cool, 1 = 1500K deep ember)."""
+    k = max(float(KELVIN_MIN), min(float(KELVIN_MAX), float(kelvin)))
+    return max(0.0, min(1.0, (float(KELVIN_MAX) - k) / float(KELVIN_MAX - KELVIN_MIN)))
+
+
+def resolve_warm_white_kelvin(cfg: WarmWhiteConfig) -> int:
+    """Resolve exact Kelvin temperature (1500..10000 K) from WarmWhiteConfig."""
+    if cfg.kelvin is not None:
+        return max(KELVIN_MIN, min(KELVIN_MAX, int(cfg.kelvin)))
+    return legacy_warmth_to_kelvin(cfg.warmth)
+
+
+def kelvin_to_rgb_linear(kelvin: float) -> Tuple[float, float, float]:
+    """Convert Kelvin (1500..10000 K) to optical linear-light RGB PWM ratios in [0, 1].
+
+    Uses Tanner Helland's continuous Planckian locus approximation with linear LED
+    optical gamma so RGB strips visually match dedicated WW/CW LEDs across 1500K-10000K.
+    """
+    k = max(float(KELVIN_MIN), min(float(KELVIN_MAX), float(kelvin)))
+    t = k / 100.0
+    if t <= 66.0:
+        r_s = 1.0
+        g_s = max(0.0, min(1.0, (99.4708025861 * math.log(t) - 161.1195681661) / 255.0))
+        if t <= 19.0:
+            b_s = 0.0
+        else:
+            b_s = max(0.0, min(1.0, (138.5177312231 * math.log(t - 10.0) - 305.0447927307) / 255.0))
+    else:
+        r_s = max(0.0, min(1.0, (329.698727446 * ((t - 60.0) ** -0.1332047592)) / 255.0))
+        g_s = max(0.0, min(1.0, (288.1221695283 * ((t - 60.0) ** -0.0755148492)) / 255.0))
+        b_s = 1.0
+
+    r_l = r_s ** 1.85
+    g_l = g_s ** 1.85
+    b_l = b_s ** 1.85
+    mx = max(r_l, g_l, b_l, 1e-6)
+    return (r_l / mx, g_l / mx, b_l / mx)
+
+
+def kelvin_to_rgbcct_channels(kelvin: float) -> Tuple[float, float, float, float, float]:
+    """Map Kelvin (1500..10000 K) to 5-channel RGBCCT (R, G, B, WW, CW) linear ratios.
+
+    - 2700K..6500K: pure high-CRI mired-uniform blend of dedicated WW (2700K) & CW (6500K) dies.
+    - 1500K..2699K: seamlessly blends deep amber/red RGB past the native 2700K WW limit.
+    - 6501K..10000K: seamlessly blends sky-blue/ice-cyan RGB past the native 6500K CW limit.
+    """
+    k = max(float(KELVIN_MIN), min(float(KELVIN_MAX), float(kelvin)))
+    if k < 2700.0:
+        ext = (2700.0 - k) / 1200.0  # 0 at 2700K -> 1 at 1500K
+        ww = max(0.08, 1.0 - 0.88 * (ext ** 1.25))
+        r = min(1.0, 0.96 * (ext ** 0.88))
+        g = min(0.28, 0.25 * (ext ** 1.05) * (1.0 - 0.55 * ext))
+        return (r, g, 0.0, ww, 0.0)
+    if k <= 6500.0:
+        m = 1_000_000.0 / k
+        m_cw = 1_000_000.0 / 6500.0
+        m_ww = 1_000_000.0 / 2700.0
+        t_warm = max(0.0, min(1.0, (m - m_cw) / (m_ww - m_cw)))
+        return (0.0, 0.0, 0.0, t_warm, 1.0 - t_warm)
+    ext = (k - 6500.0) / 3500.0  # 0 at 6500K -> 1 at 10000K
+    cw = max(0.35, 1.0 - 0.55 * (ext ** 1.10))
+    g = 0.14 * (ext ** 1.15)
+    b = min(1.0, 0.94 * (ext ** 0.90))
+    return (0.0, g, b, 0.0, cw)
+
+
+def kelvin_to_rgbw_channels(kelvin: float) -> Tuple[float, float, float, float]:
+    """Map Kelvin (1500..10000 K) to 4-channel RGBW (R, G, B, W) linear ratios."""
+    k = max(float(KELVIN_MIN), min(float(KELVIN_MAX), float(kelvin)))
+    r_l, g_l, b_l = kelvin_to_rgb_linear(k)
+    if k < 3000.0:
+        ext = (3000.0 - k) / 1500.0
+        w_ch = max(0.15, 1.0 - 0.82 * (ext ** 1.2))
+        rgb_mix = 0.15 + 0.85 * ext
+    elif k <= 4500.0:
+        w_ch = 1.0
+        rgb_mix = 0.15
+    else:
+        ext = (k - 4500.0) / 5500.0
+        w_ch = max(0.35, 1.0 - 0.60 * (ext ** 1.1))
+        rgb_mix = 0.15 + 0.85 * ext
+    return (min(1.0, r_l * rgb_mix), min(1.0, g_l * rgb_mix), min(1.0, b_l * rgb_mix), w_ch)
+
+
+def kelvin_to_wwa_channels(kelvin: float) -> Tuple[float, float, float]:
+    """Map Kelvin (1500..10000 K) to 3-channel WWA (CW, WW, Amber) linear ratios."""
+    k = max(float(KELVIN_MIN), min(float(KELVIN_MAX), float(kelvin)))
+    if k < 2700.0:
+        ext = (2700.0 - k) / 1200.0
+        return (0.0, max(0.10, 1.0 - 0.80 * ext), min(1.0, ext ** 0.85))
+    if k <= 6500.0:
+        m = 1_000_000.0 / k
+        t_warm = max(0.0, min(1.0, (m - (1_000_000.0 / 6500.0)) / ((1_000_000.0 / 2700.0) - (1_000_000.0 / 6500.0))))
+        return (1.0 - t_warm, t_warm, 0.0)
+    return (1.0, 0.0, 0.0)
+
 
 def _quant_wash_ch(val: float, thresh: float, no_zero_one_dither: bool) -> int:
     """Quantize a float PWM value in [0, 255]; suppresses visible 0<->1 twinkle on dedicated WW/CW dies."""
@@ -45,25 +161,19 @@ class WarmWhiteShimmerEffect:
             return b""
 
         buf = bytearray(total_ch)
-        w = max(0.0, min(1.0, cfg.warmth))
+        kelvin = resolve_warm_white_kelvin(cfg)
         level = max(0.0, min(1.0, cfg.brightness / 255.0))
         if brightness is not None:
             level *= max(0.0, min(1.0, int(brightness) / 255.0))
 
-        # Bright linear-light warm white RGB (2700K tungsten -> 2200K warm candlelight)
-        base_r = 1.0
-        base_g = 0.64 - 0.18 * w   # 0.64 -> 0.46 linear optical green
-        base_b = 0.26 - 0.16 * w   # 0.26 -> 0.10 linear optical blue
-
-        # True CCT mix for 5-channel RGBCCT (FW1906 / WS2805)
-        cct_ww = min(1.0, 0.45 + 0.75 * w)
-        cct_cw = max(0.0, 0.55 - 0.75 * w)
-        cct_amber_r = max(0.0, (w - 0.65) / 0.35) * 0.28
-        cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
+        # Full-range 1500K..10000K optical channel mixes across RGB, RGBW, RGBCCT, and WWA
+        ch_rgb = kelvin_to_rgb_linear(kelvin)
+        ch_5 = kelvin_to_rgbcct_channels(kelvin)
+        ch_4 = kelvin_to_rgbw_channels(kelvin)
+        ch_wwa = kelvin_to_wwa_channels(kelvin)
 
         if frame_idx is not None:
-            # Chroma-locked 2-phase temporal (or 2x4 balanced spatial-temporal for >=8 LED washes)
-            # dithering directly in linear LED PWM space -> 4x finer steps on dimmed RGBCCT walls!
+            # Single-stage float brightness + per-GPIO white balance + optional dithering
             base_scale255 = level * 255.0
             fidx = int(frame_idx)
             thresh_1 = get_dither_threshold(fidx, eff_fps)
@@ -77,13 +187,16 @@ class WarmWhiteShimmerEffect:
                 if start < total_ch:
                     n_pix = min(strip.count, (total_ch - start) // bpp)
                     if bpp >= 5:
-                        ch_base = (cct_amber_r, cct_amber_g, 0.0, cct_ww, cct_cw)
+                        ch_base = ch_5
                     elif bpp == 4:
-                        ch_base = (base_r * 0.35, base_g * 0.25, base_b * 0.08, 1.0)
+                        ch_base = ch_4
                     elif strip.strip_type == "ws2812_wwa":
-                        ch_base = (cct_cw, cct_ww, 0.55 * w)
+                        ch_base = ch_wwa
                     else:
-                        ch_base = (base_r, base_g, base_b)
+                        ch_base = ch_rgb
+                    if not strip.is_white_balance_identity():
+                        wb = strip.white_balance_factors()
+                        ch_base = tuple(c * f for c, f in zip(ch_base, wb))
                     uni_s, px_s = (
                         strip_scales[si]
                         if (strip_scales is not None and si < len(strip_scales))
@@ -130,30 +243,6 @@ class WarmWhiteShimmerEffect:
         # Legacy un-dithered path (backwards compatible for direct callers without frame_idx)
         lut = _get_inv_gamma_lut(gamma)
 
-        pix_5 = bytes((
-            _encode_linear(cct_amber_r * level, lut),
-            _encode_linear(cct_amber_g * level, lut),
-            0,
-            _encode_linear(cct_ww * level, lut),
-            _encode_linear(cct_cw * level, lut),
-        ))
-        pix_4 = bytes((
-            _encode_linear(base_r * 0.35 * level, lut),
-            _encode_linear(base_g * 0.25 * level, lut),
-            _encode_linear(base_b * 0.08 * level, lut),
-            _encode_linear(level, lut),
-        ))
-        pix_wwa = bytes((
-            _encode_linear(cct_cw * level, lut),
-            _encode_linear(cct_ww * level, lut),
-            _encode_linear(0.55 * w * level, lut),
-        ))
-        pix_rgb = bytes((
-            _encode_linear(base_r * level, lut),
-            _encode_linear(base_g * level, lut),
-            _encode_linear(base_b * level, lut),
-        ))
-
         cursor = 0
         for strip in controller.strips:
             if not strip.enabled or strip.count <= 0:
@@ -164,13 +253,19 @@ class WarmWhiteShimmerEffect:
                 n_pix = min(strip.count, (total_ch - start) // bpp)
                 if n_pix > 0:
                     if bpp >= 5:
-                        pix = pix_5 if bpp == 5 else (pix_5 + bytes(bpp - 5))
+                        raw_ch = ch_5
                     elif bpp == 4:
-                        pix = pix_4
+                        raw_ch = ch_4
                     elif strip.strip_type == "ws2812_wwa":
-                        pix = pix_wwa
+                        raw_ch = ch_wwa
                     else:
-                        pix = pix_rgb
+                        raw_ch = ch_rgb
+                    if not strip.is_white_balance_identity():
+                        wb = strip.white_balance_factors()
+                        raw_ch = tuple(c * f for c, f in zip(raw_ch, wb))
+                    pix = bytes(_encode_linear(c * level, lut) for c in raw_ch)
+                    if len(pix) < bpp:
+                        pix = pix + bytes(bpp - len(pix))
                     buf[start : start + n_pix * bpp] = pix * n_pix
 
             cursor = start + strip.count * bpp
@@ -644,6 +739,9 @@ def render_solid_controller(
                     ch_base = (rf - wf, gf - wf, bf - wf, wf)
                 else:
                     ch_base = (rf, gf, bf)
+                if not strip.is_white_balance_identity():
+                    wb = strip.white_balance_factors()
+                    ch_base = tuple(c * f for c, f in zip(ch_base, wb))
                 uni_s, px_s = (
                     strip_scales[si]
                     if (strip_scales is not None and si < len(strip_scales))

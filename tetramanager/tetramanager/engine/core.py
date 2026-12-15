@@ -33,6 +33,7 @@ from ..models import (
     SHOW_PROGRESS_STAGES,
     StripConfig,
     TransitionConfig,
+    WhiteBalanceConfig,
 )
 from ..plugin_host import PluginHost, ShowLayoutLight
 from ..security import SecurityManager, VALID_SEC_MODES
@@ -704,6 +705,7 @@ class ShowEngine(
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        white_balance: Optional[WhiteBalanceConfig] = None,
         guest_mode: bool = False,
         defer_save: bool = False,
     ) -> ControllerConfig:
@@ -761,9 +763,11 @@ class ShowEngine(
                 strip.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 strip.private = bool(private)
+            if white_balance is not None and not guest_mode:
+                strip.white_balance = white_balance.model_copy(deep=True)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
-        if defer_save or brightness is not None or clear_effect or effect is not None:
+        if defer_save or brightness is not None or clear_effect or effect is not None or white_balance is not None:
             self._notify_interactive_control()
         elif power is not None:
             self._notify_fade_transition()

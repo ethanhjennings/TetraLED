@@ -8,6 +8,97 @@ const STRIP_TYPES = [
   { id: "ws2812_wwa",  label: "WS2812 WWA (CW/WW/Amber)",        short: "WWA",           ch: 3 },
 ];
 
+const KELVIN_MIN = 1500;
+const KELVIN_MAX = 10000;
+
+function legacyWarmthToKelvin(w) {
+  const cw = Math.max(0, Math.min(1, Number(w ?? 0.55)));
+  let mirek;
+  if (cw <= 0.733) {
+    const ww = Math.min(1.0, 0.45 + 0.75 * cw);
+    const cool = Math.max(0.0, 0.55 - 0.75 * cw);
+    const tot = Math.max(1e-6, ww + cool);
+    mirek = (ww * 370.0 + cool * 153.0) / tot;
+  } else {
+    const extra = (cw - 0.733) / 0.267;
+    mirek = 370.0 + extra * 84.0;
+  }
+  const raw = Math.round(1000000 / mirek / 50) * 50;
+  return Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, raw));
+}
+
+function kelvinToWarmth(k) {
+  const ck = Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Number(k || 2950)));
+  return Math.max(0, Math.min(1, (KELVIN_MAX - ck) / (KELVIN_MAX - KELVIN_MIN)));
+}
+
+function resolveWarmWhiteKelvin(ww) {
+  if (ww && ww.kelvin != null && !Number.isNaN(Number(ww.kelvin))) {
+    return Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Math.round(Number(ww.kelvin))));
+  }
+  return legacyWarmthToKelvin(ww?.warmth ?? 0.55);
+}
+
+function fmtKelvin(k) {
+  return `${Math.round(Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Number(k || 2950))))} K`;
+}
+
+function normalizeWhiteBalance(wb) {
+  const clamp = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 1.0;
+    return Math.max(0, Math.min(1, Math.round(n * 100) / 100));
+  };
+  return {
+    r: clamp(wb?.r ?? 1.0),
+    g: clamp(wb?.g ?? 1.0),
+    b: clamp(wb?.b ?? 1.0),
+    ww: clamp(wb?.ww ?? 1.0),
+    cw: clamp(wb?.cw ?? 1.0),
+  };
+}
+
+function getWhiteBalanceChannelsForStrip(stripType) {
+  const meta = stripTypeMeta(stripType);
+  if (stripType === "ws2812_wwa") {
+    return [
+      { key: "cw", label: "CW", color: "#d8eeff" },
+      { key: "ww", label: "WW", color: "#ffd399" },
+      { key: "r", label: "Amber", color: "#ff9b26" },
+    ];
+  }
+  if (meta.ch >= 5) {
+    return [
+      { key: "r", label: "R", color: "#ff5c72" },
+      { key: "g", label: "G", color: "#4ce68a" },
+      { key: "b", label: "B", color: "#58b4ff" },
+      { key: "ww", label: "WW", color: "#ffd399" },
+      { key: "cw", label: "CW", color: "#d8eeff" },
+    ];
+  }
+  if (meta.ch === 4) {
+    return [
+      { key: "r", label: "R", color: "#ff5c72" },
+      { key: "g", label: "G", color: "#4ce68a" },
+      { key: "b", label: "B", color: "#58b4ff" },
+      { key: "ww", label: "W", color: "#fff3df" },
+    ];
+  }
+  return [
+    { key: "r", label: "R", color: "#ff5c72" },
+    { key: "g", label: "G", color: "#4ce68a" },
+    { key: "b", label: "B", color: "#58b4ff" },
+  ];
+}
+
+function formatWhiteBalanceSummary(strip) {
+  const wb = normalizeWhiteBalance(strip?.white_balance);
+  const chs = getWhiteBalanceChannelsForStrip(strip?.strip_type);
+  const isDefault = chs.every((c) => wb[c.key] >= 0.995);
+  if (isDefault) return "";
+  return " · WB " + chs.map((c) => `${c.label}${Math.round(wb[c.key] * 100)}`).join("/");
+}
+
 const COLOR_ORDERS = ["GRB", "RGB", "BRG", "RBG", "GBR", "BGR"];
 // Matches PREVIEW_ZONE_PALETTE in effects.py
 const ZONE_COLORS = [
@@ -801,6 +892,7 @@ function syncControlsFromConfig() {
   window.TetraPlugins?.notifyConfigSynced();
 
   const ww = appConfig.warm_white;
+  const wwK = resolveWarmWhiteKelvin(ww);
   setSliderIfIdle(
     document.getElementById("wwBriSlider"),
     ww.brightness,
@@ -809,9 +901,9 @@ function syncControlsFromConfig() {
   );
   setSliderIfIdle(
     document.getElementById("wwWarmthSlider"),
-    Math.round(ww.warmth * 100),
+    wwK,
     document.getElementById("wwWarmthVal"),
-    Math.round(ww.warmth * 100) + "%"
+    fmtKelvin(wwK)
   );
 
   const tSpeed = Number(appConfig.test_speed || 1.0);
@@ -1157,7 +1249,18 @@ window.applyGlobalFadePreset = function (onMs, offMs, hueLeadMs = null) {
   scheduleSettingsPatch(patch, false);
 };
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
-bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
+bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => fmtKelvin(v), (v) => {
+  const k = Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Math.round(+v)));
+  return { warm_white: { kelvin: k, warmth: kelvinToWarmth(k) } };
+});
+window.applyHomeKelvinPreset = function (k) {
+  const ck = Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Math.round(+k)));
+  const sl = document.getElementById("wwWarmthSlider");
+  const vl = document.getElementById("wwWarmthVal");
+  if (sl) sl.value = ck;
+  if (vl) vl.textContent = fmtKelvin(ck);
+  scheduleSettingsPatch({ warm_white: { kelvin: ck, warmth: kelvinToWarmth(ck) } }, false);
+};
 bindSlider("smIntSlider", "smIntVal", (v) => v + "%", (v) => ({ shimmer: { intensity: +v / 100 } }));
 bindSlider("smSpdSlider", "smSpdVal", (v) => (+v / 100).toFixed(2) + "x", (v) => ({ shimmer: { speed: +v / 100 } }));
 bindSlider("smSpkSlider", "smSpkVal", (v) => v + "%", (v) => ({ shimmer: { sparkle_density: +v / 100 } }));
@@ -2547,6 +2650,7 @@ function buildDefaultEffectFromGlobal(mode = "global") {
     warm_white: {
       brightness: g.warm_white?.brightness ?? 255,
       warmth: g.warm_white?.warmth ?? 0.55,
+      kelvin: resolveWarmWhiteKelvin(g.warm_white),
       shimmer_amount: 0.0,
       shimmer_speed: 0.85,
       fps: g.warm_white?.fps ?? 40,
@@ -2631,9 +2735,10 @@ function syncEffectModalUi() {
     }
   }
 
-  // Warm White
+  // Warm White (Exact Kelvin 1500K-10000K)
   const ww = d.warm_white;
-  setSliderIfIdle(document.getElementById("effWwWarmthSlider"), Math.round(ww.warmth * 100), document.getElementById("effWwWarmthVal"), Math.round(ww.warmth * 100) + "%");
+  const effK = resolveWarmWhiteKelvin(ww);
+  setSliderIfIdle(document.getElementById("effWwWarmthSlider"), effK, document.getElementById("effWwWarmthVal"), fmtKelvin(effK));
   setSliderIfIdle(document.getElementById("effWwBriSlider"), ww.brightness, document.getElementById("effWwBriVal"), ww.brightness);
 
   // Shimmer
@@ -2850,7 +2955,7 @@ function bindEffSlider(id, applyFn) {
     const vEl = document.getElementById(valId);
     if (vEl && effModalDraft) {
       const d = effModalDraft;
-      if (id === "effWwWarmthSlider") vEl.textContent = Math.round(d.warm_white.warmth * 100) + "%";
+      if (id === "effWwWarmthSlider") vEl.textContent = fmtKelvin(resolveWarmWhiteKelvin(d.warm_white));
       else if (id === "effWwBriSlider") vEl.textContent = d.warm_white.brightness;
       else if (id === "effSmIntSlider") vEl.textContent = Math.round(d.shimmer.intensity * 100) + "%";
       else if (id === "effSmSpdSlider") vEl.textContent = Number(d.shimmer.speed).toFixed(2) + "x";
@@ -2868,7 +2973,22 @@ function bindEffSlider(id, applyFn) {
   el.addEventListener("change", () => handle(true));
 }
 
-bindEffSlider("effWwWarmthSlider", (v, d) => { d.warm_white.warmth = +v / 100; });
+bindEffSlider("effWwWarmthSlider", (v, d) => {
+  const k = Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Math.round(+v)));
+  d.warm_white.kelvin = k;
+  d.warm_white.warmth = kelvinToWarmth(k);
+});
+window.applyModalKelvinPreset = function (k) {
+  if (!effModalDraft) return;
+  const ck = Math.max(KELVIN_MIN, Math.min(KELVIN_MAX, Math.round(+k)));
+  effModalDraft.warm_white.kelvin = ck;
+  effModalDraft.warm_white.warmth = kelvinToWarmth(ck);
+  const sl = document.getElementById("effWwWarmthSlider");
+  const vl = document.getElementById("effWwWarmthVal");
+  if (sl) sl.value = ck;
+  if (vl) vl.textContent = fmtKelvin(ck);
+  pushEffectModalLive(true);
+};
 bindEffSlider("effWwBriSlider", (v, d) => { d.warm_white.brightness = +v; });
 
 bindEffSlider("effSmIntSlider", (v, d) => { d.shimmer.intensity = +v / 100; });
@@ -3397,6 +3517,7 @@ function renderNodesTree() {
         .map(({ s, si }) => {
           const meta = stripTypeMeta(s.strip_type);
           const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
+          const wbTxt = formatWhiteBalanceSummary(s);
           const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
           const xChCount = s.count * fseqBpp;
           const ddpChCount = s.count * meta.ch;
@@ -3455,7 +3576,7 @@ function renderNodesTree() {
                   <span class="gpio-pill">GPIO ${s.pin}</span>
                   <strong>${s.count} LEDs</strong>
                   ${s.private && zones.length > 0 ? `<span class="badge badge-private">PRIVATE</span>` : ""}
-                  <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${s.reversed ? " · Rev" : ""}${chInfo}</span>
+                  <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${wbTxt}${s.reversed ? " · Rev" : ""}${chInfo}</span>
                 </div>
               </div>
               <div class="strip-leaf-list">${leavesHtml}</div>
@@ -3573,7 +3694,7 @@ window.openControllerEditor = function (id) {
         fseq_start_channel: 1,
         max_brightness: 255,
         sync_interval_s: 60,
-        strips: [{ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, zones: [] }],
+        strips: [{ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, white_balance: normalizeWhiteBalance(null), zones: [] }],
       };
 
   document.getElementById("ctrlModalTitle").textContent = found ? `Configure ${c.name}` : "Add TetraNode";
@@ -3603,6 +3724,7 @@ window.openControllerEditor = function (id) {
     reversed: !!s.reversed,
     start_channel: s.start_channel ?? 0,
     private: !!s.private,
+    white_balance: normalizeWhiteBalance(s.white_balance),
     zones: (s.zones || []).map((z) => ({
       name: z.name || "Strip",
       start_led: z.start_led ?? 0,
@@ -3614,7 +3736,7 @@ window.openControllerEditor = function (id) {
     })),
   }));
   if (!editingStrips.length) {
-    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, zones: [] });
+    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, white_balance: normalizeWhiteBalance(null), zones: [] });
   }
   editorPreview = { active: false, ctrlId: c.id || "", stripIdx: -1, zoneIdx: -1 };
   updatePreviewBanner();
@@ -3927,6 +4049,26 @@ function renderStripsEditor() {
           </label>
         </div>
 
+        <div class="wb-panel">
+          <div class="wb-head">
+            <span>White Balance (GPIO ${s.pin} · ${meta.short})${ctrlId ? ` <span class="muted" style="font-weight:400;">· Live preview</span>` : ""}</span>
+            <button type="button" class="btn btn-sm btn-subtle" onclick="resetStripWhiteBalance(${i})">Reset 100%</button>
+          </div>
+          <div class="wb-sliders">
+            ${getWhiteBalanceChannelsForStrip(s.strip_type).map((ch) => {
+              const wb = normalizeWhiteBalance(s.white_balance);
+              const pctVal = Math.round(wb[ch.key] * 100);
+              return `
+                <label class="wb-ch-row">
+                  <span><span class="wb-dot" style="background:${ch.color};"></span>${ch.label} <strong id="wbVal-${i}-${ch.key}">${pctVal}%</strong></span>
+                  <input type="range" min="0" max="100" step="1" value="${pctVal}"
+                    oninput="updateStripWhiteBalance(${i}, '${ch.key}', +this.value, true)"
+                    onchange="updateStripWhiteBalance(${i}, '${ch.key}', +this.value, false)" />
+                </label>`;
+            }).join("")}
+          </div>
+        </div>
+
         <div class="subzones-wrap">
           <div class="subzones-head">
             <span>Strips on GPIO ${s.pin}</span>
@@ -3945,6 +4087,48 @@ window.updateStrip = function (idx, field, val, rerender = false) {
     recalcStripOffsets();
     renderStripsEditor();
   }
+};
+
+function pushLiveStripWhiteBalance(stripIdx, isLive) {
+  const ctrlId = document.getElementById("ctrlId")?.value || "";
+  if (!ctrlId) return;
+  const existing = controllersCache.find((x) => x.config.id === ctrlId);
+  if (!existing || stripIdx < 0 || stripIdx >= (existing.config.strips || []).length) return;
+  const wb = normalizeWhiteBalance(editingStrips[stripIdx]?.white_balance);
+  liveDispatch(
+    `wb:${ctrlId}:${stripIdx}`,
+    wb,
+    async (wbVal, liveFlag) => {
+      try {
+        const res = await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ white_balance: wbVal, live: liveFlag }),
+        });
+        if (res?.controller && existing) existing.config = res.controller;
+      } catch (_) {}
+    },
+    { final: !isLive, intervalMs: 25 }
+  );
+}
+
+window.updateStripWhiteBalance = function (idx, chKey, pctVal, isLive) {
+  const s = editingStrips[idx];
+  if (!s) return;
+  s.white_balance = normalizeWhiteBalance(s.white_balance);
+  const clampedPct = Math.max(0, Math.min(100, Math.round(+pctVal || 0)));
+  s.white_balance[chKey] = Math.round(clampedPct) / 100;
+  const lbl = document.getElementById(`wbVal-${idx}-${chKey}`);
+  if (lbl) lbl.textContent = clampedPct + "%";
+  pushLiveStripWhiteBalance(idx, !!isLive);
+};
+
+window.resetStripWhiteBalance = function (idx) {
+  const s = editingStrips[idx];
+  if (!s) return;
+  s.white_balance = normalizeWhiteBalance(null);
+  renderStripsEditor();
+  pushLiveStripWhiteBalance(idx, false);
 };
 
 window.removeStrip = function (idx) {
@@ -4056,6 +4240,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     reversed: false,
     start_channel: 0,
     private: false,
+    white_balance: normalizeWhiteBalance(null),
     zones: [],
   });
   recalcStripOffsets();

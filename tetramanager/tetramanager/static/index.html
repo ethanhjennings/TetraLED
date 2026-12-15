@@ -135,9 +135,18 @@
         </div>
 
         <div id="warmWhiteControls" class="inline-sliders">
-          <label>
-            <span>Warmth <strong id="wwWarmthVal">55%</strong></span>
-            <input id="wwWarmthSlider" type="range" min="0" max="100" value="55" />
+          <label style="grid-column:1 / -1;">
+            <span style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>Color Temp <strong id="wwWarmthVal">2950 K</strong></span>
+              <span class="kelvin-presets">
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(1800)">1800K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(2700)">2700K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(4000)">4000K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(6500)">6500K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(9000)">9000K</button>
+              </span>
+            </span>
+            <input id="wwWarmthSlider" class="kelvin-slider" type="range" min="1500" max="10000" step="50" value="2950" />
           </label>
         </div>
 
@@ -1708,9 +1717,18 @@
       </div>
 
       <div id="effWarmWhiteControls" class="inline-sliders hidden">
-        <label>
-          <span>Warmth <strong id="effWwWarmthVal">55%</strong></span>
-          <input id="effWwWarmthSlider" type="range" min="0" max="100" value="55" />
+        <label style="grid-column:1 / -1;">
+          <span style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>Color Temp <strong id="effWwWarmthVal">2950 K</strong></span>
+            <span class="kelvin-presets">
+              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(1800)">1800K</button>
+              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(2700)">2700K</button>
+              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(4000)">4000K</button>
+              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(6500)">6500K</button>
+              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(9000)">9000K</button>
+            </span>
+          </span>
+          <input id="effWwWarmthSlider" class="kelvin-slider" type="range" min="1500" max="10000" step="50" value="2950" />
         </label>
         <label>
           <span>Base Level <strong id="effWwBriVal">255</strong></span>

@@ -25,6 +25,30 @@ def get_strip_bri_lut(brightness: int, dither_frame_idx: Optional[int] = None) -
     return lut
 
 
+def apply_white_balance_to_strip_bytes(
+    buf: bytearray,
+    start: int,
+    end: int,
+    bpp: int,
+    factors: Tuple[float, ...],
+) -> None:
+    """Apply per-channel white-balance trim LUTs in-place over `buf[start:end]` at C speed."""
+    if start >= end or bpp <= 0:
+        return
+    if all(f >= 0.999 for f in factors[:bpp]):
+        return
+    for ch in range(min(bpp, len(factors))):
+        f = factors[ch]
+        if f >= 0.999:
+            continue
+        if f <= 0.0005:
+            sl = buf[start + ch : end : bpp]
+            buf[start + ch : end : bpp] = bytes(len(sl))
+        else:
+            lut = get_strip_bri_lut(int(round(f * 255.0)))
+            buf[start + ch : end : bpp] = bytes(buf[start + ch : end : bpp]).translate(lut)
+
+
 def resolve_strip_scale_factors(
     ctrl: ControllerConfig,
     strip_idx: int,
@@ -120,7 +144,11 @@ def pack_rgb_float_dithered(
         pwm = arr_f * np.float32(bri_scale)
 
     bpp = strip.ddp_channels_per_led()
+    wb = strip.white_balance_factors()
+    has_wb = not strip.is_white_balance_identity()
     if bpp == 3:
+        if has_wb:
+            pwm = pwm * np.asarray(wb[:3], dtype=np.float32)[None, :]
         u8 = (
             dither_float_to_u8(pwm, frame_idx, eff_fps=eff_fps)
             if enable_dither
@@ -139,12 +167,16 @@ def pack_rgb_float_dithered(
         out_f[:, 2] = b - w
         out_f[:, 3] = w
         out_f[:, 4] = w * (165.0 / 255.0)
+        if has_wb:
+            out_f *= np.asarray(wb[:5], dtype=np.float32)[None, :]
     else:
         out_f = np.empty((cnt, 4), dtype=np.float32)
         out_f[:, 0] = r - w
         out_f[:, 1] = g - w
         out_f[:, 2] = b - w
         out_f[:, 3] = w
+        if has_wb:
+            out_f *= np.asarray(wb[:4], dtype=np.float32)[None, :]
     if enable_dither:
         u8 = dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
         # Suppress visible 0<->1 twinkle on high-output dedicated WW/CW white channels (<1.0 PWM)
@@ -201,30 +233,36 @@ def apply_strip_postprocess(
     scale_map: Optional[Dict[str, float]] = None,
     dither_frame_idx: Optional[int] = None,
     skip_brightness: bool = False,
+    skip_white_balance: bool = False,
 ) -> bytes:
-    """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
+    """Apply per-GPIO-output power/brightness, white balance, shared-GPIO reversal, and per-output
     logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
     fade scales (0..255) per strip/zone instead of raw binary power/brightness.
     When `skip_brightness=True`, brightness/masking was already applied in float before
-    single-stage dithering, so only shared-pin and zone pixel reversals are executed."""
+    single-stage quantization; when `skip_white_balance=True`, per-GPIO white balance was
+    already applied in float."""
     if not frame_data:
         return frame_data
 
     shared = ctrl.shared_pins()
+    any_wb = (not skip_white_balance) and any(
+        s.enabled and s.count > 0 and (not s.is_white_balance_identity())
+        for s in ctrl.strips
+    )
     if skip_brightness:
-        needs_work = any(
+        needs_work = any_wb or any(
             s.enabled
             and s.count > 0
             and ((s.reversed and s.pin in shared) or any(z.reversed for z in s.zones))
             for s in ctrl.strips
         )
     elif scale_map is not None:
-        needs_work = any(v < 255 for v in scale_map.values()) or any(
+        needs_work = any_wb or any(v < 255 for v in scale_map.values()) or any(
             s.enabled and s.count > 0 and (bool(s.zones) or (s.reversed and s.pin in shared))
             for s in ctrl.strips
         )
     else:
-        needs_work = ctrl.brightness < 255 or any(
+        needs_work = any_wb or ctrl.brightness < 255 or any(
             s.enabled
             and s.count > 0
             and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
@@ -260,7 +298,7 @@ def apply_strip_postprocess(
                     out[start:end] = rev
 
                 if skip_brightness:
-                    # Only zone pixel reversals remain (brightness & uncovered zones already applied in float)
+                    # Only zone pixel reversals (and optional byte-level white balance) remain
                     if any(z.reversed for z in s.zones):
                         seg = bytearray(out[start:end])
                         for zone in s.zones:
@@ -275,6 +313,8 @@ def apply_strip_postprocess(
                                 if src_off + bpp <= end and dst_off + bpp <= len(seg):
                                     seg[dst_off : dst_off + bpp] = out[src_off : src_off + bpp]
                         out[start:end] = seg
+                    if (not skip_white_balance) and (not s.is_white_balance_identity()):
+                        apply_white_balance_to_strip_bytes(out, start, end, bpp, s.white_balance_factors())
                     cursor = start + span
                     continue
 
@@ -324,6 +364,10 @@ def apply_strip_postprocess(
                     elif eff_bri < 255:
                         lut = get_strip_bri_lut(eff_bri)
                         out[start:end] = bytes(out[start:end]).translate(lut)
+
+                # 4. Apply per-GPIO white balance channel trims (RGB / RGBW / RGBCCT / WWA)
+                if (not skip_white_balance) and (not s.is_white_balance_identity()):
+                    apply_white_balance_to_strip_bytes(out, start, end, bpp, s.white_balance_factors())
 
         cursor = start + span
 

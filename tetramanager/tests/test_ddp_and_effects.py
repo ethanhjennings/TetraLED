@@ -24,14 +24,27 @@ from tetramanager.effects import (
     WarmWhiteShimmerEffect,
     _encode_linear,
     _get_inv_gamma_lut,
+    kelvin_to_rgb_linear,
+    kelvin_to_rgbcct_channels,
+    kelvin_to_rgbw_channels,
+    kelvin_to_wwa_channels,
+    legacy_warmth_to_kelvin,
     render_chase_strobe_controller,
     render_fast_chase_controller,
     render_rainbow_controller,
     render_solid_controller,
     render_strip_preview_controller,
     render_sync_strobe_controller,
+    resolve_warm_white_kelvin,
 )
-from tetramanager.models import ControllerConfig, ShimmerConfig, StripConfig, StripZone, WarmWhiteConfig
+from tetramanager.models import (
+    ControllerConfig,
+    ShimmerConfig,
+    StripConfig,
+    StripZone,
+    WarmWhiteConfig,
+    WhiteBalanceConfig,
+)
 from tetramanager.security import SecurityManager, unwrap_secure_ddp
 
 
@@ -210,7 +223,7 @@ def test_ddp_send_paced_frames_and_empty_inputs():
 
 
 def test_warm_white_optimized_matches_all_strip_types():
-    """Verify fast WarmWhiteShimmerEffect matches reference pixel values bit-for-bit across all 4 strip types."""
+    """Verify WarmWhiteShimmerEffect full 1500K-10000K Kelvin range & legacy warmth compatibility across all 4 strip types."""
     ctrl = ControllerConfig(
         id="multi",
         name="AllTypes",
@@ -223,57 +236,89 @@ def test_warm_white_optimized_matches_all_strip_types():
         ],
     )
     ww = WarmWhiteShimmerEffect()
-    for warmth in (0.0, 0.55, 0.75, 1.0):
+
+    # Legacy warmth maps cleanly to expected Kelvin anchors (4000K -> 2700K -> 2200K)
+    assert 3950 <= legacy_warmth_to_kelvin(0.0) <= 4050
+    assert 2680 <= legacy_warmth_to_kelvin(0.733) <= 2720
+    assert 2180 <= legacy_warmth_to_kelvin(1.0) <= 2230
+
+    for kelvin in (1500, 2200, 2700, 4000, 6500, 9000, 10000):
         for bri in (0, 128, 255):
-            cfg = WarmWhiteConfig(brightness=bri, warmth=warmth, fps=140)
+            cfg = WarmWhiteConfig(brightness=bri, kelvin=kelvin, fps=140)
+            assert resolve_warm_white_kelvin(cfg) == kelvin
             frame = ww.render_controller(ctrl, t_sec=12.34, cfg=cfg, gamma=2.2)
             assert len(frame) == ctrl.total_channels() == 140
             if bri == 0:
                 assert frame == bytes(140)
             else:
-                # Verify every pixel within each strip matches exact reference encoding
                 lut = _get_inv_gamma_lut(2.2)
                 lvl = bri / 255.0
-                cct_ww = min(1.0, 0.45 + 0.75 * warmth)
-                cct_cw = max(0.0, 0.55 - 0.75 * warmth)
-                amb_r = max(0.0, (warmth - 0.65) / 0.35) * 0.28
-                amb_g = max(0.0, (warmth - 0.65) / 0.35) * 0.10
-                exp_5 = bytes((
-                    _encode_linear(amb_r * lvl, lut),
-                    _encode_linear(amb_g * lvl, lut),
-                    0,
-                    _encode_linear(cct_ww * lvl, lut),
-                    _encode_linear(cct_cw * lvl, lut),
-                ))
+                exp_5 = bytes(_encode_linear(c * lvl, lut) for c in kelvin_to_rgbcct_channels(kelvin))
                 assert frame[0:60] == exp_5 * 12
-                base_g = 0.64 - 0.18 * warmth
-                base_b = 0.26 - 0.16 * warmth
-                exp_4 = bytes((
-                    _encode_linear(0.35 * lvl, lut),
-                    _encode_linear(base_g * 0.25 * lvl, lut),
-                    _encode_linear(base_b * 0.08 * lvl, lut),
-                    _encode_linear(lvl, lut),
-                ))
+                exp_4 = bytes(_encode_linear(c * lvl, lut) for c in kelvin_to_rgbw_channels(kelvin))
                 assert frame[60:92] == exp_4 * 8
-                exp_wwa = bytes((
-                    _encode_linear(cct_cw * lvl, lut),
-                    _encode_linear(cct_ww * lvl, lut),
-                    _encode_linear(0.55 * warmth * lvl, lut),
-                ))
+                exp_wwa = bytes(_encode_linear(c * lvl, lut) for c in kelvin_to_wwa_channels(kelvin))
                 assert frame[92:110] == exp_wwa * 6
-                exp_rgb = bytes((
-                    _encode_linear(lvl, lut),
-                    _encode_linear(base_g * lvl, lut),
-                    _encode_linear(base_b * lvl, lut),
-                ))
+                exp_rgb = bytes(_encode_linear(c * lvl, lut) for c in kelvin_to_rgb_linear(kelvin))
                 assert frame[110:140] == exp_rgb * 10
+
+    # Verify extended color temp range past native white diodes on RGBCCT:
+    # 1500K adds strong red/amber RGB past 2700K WW; 2700K/4000K/6500K stay pure WW/CW (RGB=0);
+    # 9500K adds strong blue RGB past 6500K CW!
+    r15, g15, b15, ww15, cw15 = kelvin_to_rgbcct_channels(1500)
+    assert r15 > 0.8 and b15 == 0.0 and cw15 == 0.0
+    r27, g27, b27, ww27, cw27 = kelvin_to_rgbcct_channels(2700)
+    assert (r27, g27, b27) == (0.0, 0.0, 0.0) and ww27 > 0.99 and cw27 < 0.01
+    r65, g65, b65, ww65, cw65 = kelvin_to_rgbcct_channels(6500)
+    assert (r65, g65, b65) == (0.0, 0.0, 0.0) and cw65 > 0.99 and ww65 < 0.01
+    r95, g95, b95, ww95, cw95 = kelvin_to_rgbcct_channels(9500)
+    assert b95 > 0.7 and r95 == 0.0 and ww95 == 0.0 and cw95 > 0.35
+
+    # Verify per-GPIO white balance scales RGB & RGBCCT channels independently per GPIO
+    wb_ctrl = ControllerConfig(
+        id="wb_node",
+        name="WBNode",
+        ip="127.0.0.1",
+        strips=[
+            StripConfig(
+                pin=16,
+                count=4,
+                strip_type="ws281x",
+                start_channel=0,
+                white_balance=WhiteBalanceConfig(r=1.0, g=0.5, b=0.25),
+            ),
+            StripConfig(
+                pin=17,
+                count=4,
+                strip_type="fw1906",
+                start_channel=12,
+                white_balance=WhiteBalanceConfig(r=0.8, g=0.6, b=0.4, ww=0.5, cw=0.2),
+            ),
+        ],
+    )
+    f_wb = ww.render_controller(wb_ctrl, 0.0, WarmWhiteConfig(brightness=255, kelvin=6500), gamma=1.0, frame_idx=0, eff_fps=0.0)
+    # GPIO 16 (RGB @ 6500K): R~255, G~127, B~62
+    assert f_wb[0] >= 250 and 115 <= f_wb[1] <= 135 and 55 <= f_wb[2] <= 70
+    # GPIO 17 (RGBCCT @ 6500K): pure CW trimmed to 20% (~51), RGB/WW = 0
+    assert f_wb[12] == 0 and f_wb[13] == 0 and f_wb[14] == 0 and f_wb[15] == 0 and 48 <= f_wb[16] <= 54
+
+    # Verify apply_strip_postprocess applies per-GPIO white balance cleanly for FSEQ/byte paths
+    from tetramanager.engine.channel_mapper import apply_strip_postprocess
+
+    raw_full = bytes([200] * wb_ctrl.total_channels())
+    post = apply_strip_postprocess(wb_ctrl, raw_full)
+    assert post[0:3] == bytes([200, 100, 50])
+    assert post[12:17] == bytes([160, 120, 80, 100, 40])
+    # And skip_white_balance=True prevents double-application for float-scaled pipelines
+    post_skip = apply_strip_postprocess(wb_ctrl, raw_full, skip_white_balance=True)
+    assert post_skip == raw_full
 
     # Hot-path speed check: 500 frames on 114-LED RGBCCT strip must take < 50 ms
     big_ctrl = ControllerConfig(
         id="wall", name="Wall", ip="127.0.0.1",
         strips=[StripConfig(pin=16, count=114, strip_type="fw1906", start_channel=0)],
     )
-    cfg_live = WarmWhiteConfig(brightness=255, warmth=1.0, fps=140)
+    cfg_live = WarmWhiteConfig(brightness=255, kelvin=2200, fps=140)
     t0 = time.perf_counter()
     for _ in range(500):
         ww.render_controller(big_ctrl, 0.0, cfg_live, gamma=1.0)

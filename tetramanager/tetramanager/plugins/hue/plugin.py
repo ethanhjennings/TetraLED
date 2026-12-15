@@ -19,10 +19,12 @@ from fastapi import APIRouter
 
 from ...ddp_streamer import build_brightness_gamma_lut
 from ...effects import (
+    kelvin_to_rgb_linear,
     render_chase_strobe_controller,
     render_fast_chase_controller,
     render_solid_controller,
     render_sync_strobe_controller,
+    resolve_warm_white_kelvin,
 )
 from ...models import (
     AppConfig,
@@ -396,13 +398,19 @@ class HuePlugin(LightProviderPlugin):
         if not is_on:
             return {"on": False}
         if eff.mode == "warm_white_shimmer":
-            mirek = warmth_to_mirek(eff.warm_white.warmth)
+            kelvin = resolve_warm_white_kelvin(eff.warm_white)
             eff_bri = (eff.warm_white.brightness / 255.0) * (native_gb / 255.0) * (ch.brightness / 255.0)
             if eff_bri <= 0.002:
                 return {"on": False}
+            bri_pct = max(1.0, min(100.0, eff_bri * 100.0))
+            if (kelvin < 2000 or kelvin > 6535) and ch.supports_color:
+                rl, gl, bl = kelvin_to_rgb_linear(kelvin)
+                x, y, _ = rgbcct_to_hue_xy_bri(rl * 255.0, gl * 255.0, bl * 255.0, 0.0, 0.0)
+                return {"on": True, "brightness": bri_pct, "xy": (x, y)}
+            mirek = max(153, min(500, int(round(1_000_000.0 / kelvin))))
             return {
                 "on": True,
-                "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
+                "brightness": bri_pct,
                 "mirek": mirek,
             }
         sc = eff.solid_color or [255, 190, 100]
@@ -515,10 +523,15 @@ class HuePlugin(LightProviderPlugin):
                 x, y, _ = rgbcct_to_hue_xy_bri(r0, g0, b0, 0.0, 0.0)
                 return {"on": True, "brightness": bri_pct, "xy": (x, y)}
         # Default constant color temp for any animated room effect (Rainbow, Chase, Shimmer, Custom)
+        kelvin = resolve_warm_white_kelvin(eff.warm_white)
+        if (kelvin < 2000 or kelvin > 6535) and ch.supports_color:
+            rl, gl, bl = kelvin_to_rgb_linear(kelvin)
+            x, y, _ = rgbcct_to_hue_xy_bri(rl * 255.0, gl * 255.0, bl * 255.0, 0.0, 0.0)
+            return {"on": True, "brightness": bri_pct, "xy": (x, y)}
         return {
             "on": True,
             "brightness": bri_pct,
-            "mirek": warmth_to_mirek(eff.warm_white.warmth),
+            "mirek": max(153, min(500, int(round(1_000_000.0 / kelvin)))),
         }
 
     def _compute_extra_idle_targets(

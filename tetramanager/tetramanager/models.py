@@ -48,7 +48,8 @@ AUTO_STRIP_FAMILY_BY_TYPE = {
 
 class WarmWhiteConfig(BaseModel):
     brightness: int = Field(default=180, ge=0, le=255)
-    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # 0 = cool/neutral white, 1 = deep warm candlelight
+    warmth: float = Field(default=0.55, ge=0.0, le=1.0)  # Legacy 0..1 warmth kept for backwards compatibility
+    kelvin: Optional[int] = Field(default=None, ge=1500, le=10000)  # Exact color temperature (1500K-10000K)
     shimmer_amount: float = Field(default=0.0, ge=0.0, le=0.8)  # Legacy field kept for config compatibility
     shimmer_speed: float = Field(default=0.85, ge=0.1, le=3.0)  # Legacy field kept for config compatibility
     fps: int = Field(default=40, ge=10, le=200)
@@ -155,6 +156,15 @@ class StripZone(BaseModel):
     private: bool = False
 
 
+class WhiteBalanceConfig(BaseModel):
+    """Per-GPIO channel trim multipliers (0.0..1.0) for matching RGB, RGBW, RGBCCT & WWA LEDs."""
+    r: float = Field(default=1.0, ge=0.0, le=1.0)
+    g: float = Field(default=1.0, ge=0.0, le=1.0)
+    b: float = Field(default=1.0, ge=0.0, le=1.0)
+    ww: float = Field(default=1.0, ge=0.0, le=1.0)  # Warm White (5ch RGBCCT / 4ch RGBW W / WWA)
+    cw: float = Field(default=1.0, ge=0.0, le=1.0)  # Cool White (5ch RGBCCT / WWA)
+
+
 class StripConfig(BaseModel):
     name: str = Field(default="")
     enabled: bool = True
@@ -173,6 +183,7 @@ class StripConfig(BaseModel):
     # Optional logical strips within this GPIO output (0-based relative to this output).
     # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
     zones: List[StripZone] = Field(default_factory=list)
+    white_balance: WhiteBalanceConfig = Field(default_factory=WhiteBalanceConfig)
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
@@ -188,6 +199,21 @@ class StripConfig(BaseModel):
 
     def ddp_channels_per_led(self) -> int:
         return STRIP_TYPE_DDP_CHANNELS.get(self.strip_type, 3)
+
+    def white_balance_factors(self) -> tuple[float, ...]:
+        """Return per-DDP-channel trim tuple matching this strip's logical wire layout."""
+        wb = self.white_balance
+        bpp = self.ddp_channels_per_led()
+        if self.strip_type == "ws2812_wwa":
+            return (float(wb.cw), float(wb.ww), float(wb.r))
+        if bpp >= 5:
+            return (float(wb.r), float(wb.g), float(wb.b), float(wb.ww), float(wb.cw))
+        if bpp == 4:
+            return (float(wb.r), float(wb.g), float(wb.b), float(wb.ww))
+        return (float(wb.r), float(wb.g), float(wb.b))
+
+    def is_white_balance_identity(self) -> bool:
+        return all(f >= 0.999 for f in self.white_balance_factors())
 
     def fseq_channels_per_led(self) -> int:
         native = self.ddp_channels_per_led()

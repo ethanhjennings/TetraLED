@@ -2075,3 +2075,57 @@ body.guest-mode .scene-edit-btn {
     gap: 6px;
   }
 }
+
+/* Kelvin Color Temperature Slider & Presets */
+.kelvin-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.kelvin-presets .btn-sm {
+  padding: 2px 7px;
+  font-size: 0.72rem;
+  min-height: 22px;
+}
+input[type="range"].kelvin-slider {
+  background: linear-gradient(90deg, #ff6200 0%, #ffa94d 18%, #ffe7c2 38%, #fff8ef 58%, #cde6ff 80%, #86bfff 100%);
+  height: 7px;
+  border-radius: 999px;
+}
+
+/* Per-GPIO White Balance Calibration Panel */
+.wb-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border);
+}
+.wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.wb-sliders {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px 12px;
+}
+.wb-ch-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.76rem;
+}
+.wb-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}

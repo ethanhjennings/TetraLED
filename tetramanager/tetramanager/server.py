@@ -33,6 +33,7 @@ from .models import (
     ShowItem,
     StripConfig,
     TransitionConfig,
+    WhiteBalanceConfig,
 )
 from .routes_ai import create_ai_router
 from .routes_domain import create_domain_router
@@ -128,6 +129,7 @@ class StripStatePatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    white_balance: Optional[WhiteBalanceConfig] = None
     live: bool = False
 
 
@@ -1324,8 +1326,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     ):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit fade timing")
+            if (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.white_balance is not None
+            ):
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1371,8 +1379,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     ):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit fade timing")
+            if (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.white_balance is not None
+            ):
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1394,6 +1408,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                white_balance=req.white_balance,
                 guest_mode=is_guest,
                 defer_save=req.live,
             )
@@ -2123,8 +2138,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             cid = str(payload.get("controller_id", ""))
             si = int(payload.get("strip_index", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index")})
-            if is_guest and (req.name is not None or req.private is not None or req.transition is not None or req.clear_transition):
-                raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit fade timing")
+            if is_guest and (
+                req.name is not None
+                or req.private is not None
+                or req.transition is not None
+                or req.clear_transition
+                or req.white_balance is not None
+            ):
+                raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
             _kw = dict(
                 controller_id=cid,
                 strip_index=si,
@@ -2136,6 +2157,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                white_balance=req.white_balance,
                 guest_mode=is_guest,
                 defer_save=req.live,
             )

@@ -28,6 +28,7 @@ from ..models import (
 from ..time_sync import master_clock_us
 from .channel_mapper import (
     apply_strip_postprocess,
+    apply_white_balance_to_strip_bytes,
     get_strip_bri_lut,
     pack_rgb_float_dithered,
     pack_rgb_u8_for_strip,
@@ -714,11 +715,13 @@ class AmbientRendererMixin:
                 ctrl_eff_fps=ctrl_eff_fps,
                 strip_scales=strip_scales,
             )
+            wb_applied_in_float = sole_eff.mode in ("warm_white_shimmer", "solid", "custom_effect")
             return apply_strip_postprocess(
                 ctrl,
                 wire,
                 scale_map=scale_map,
                 skip_brightness=float_scaled,
+                skip_white_balance=wb_applied_in_float,
             )
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
@@ -772,11 +775,26 @@ class AmbientRendererMixin:
                                 seg = rev
                             if eff_bri < 255:
                                 seg = bytearray(bytes(seg).translate(get_strip_bri_lut(eff_bri)))
+                            if (
+                                eff is not None
+                                and eff.mode not in ("warm_white_shimmer", "solid", "custom_effect")
+                                and not s.is_white_balance_identity()
+                            ):
+                                apply_white_balance_to_strip_bytes(seg, 0, len(seg), bpp, s.white_balance_factors())
                             out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
                     zlist = zone_effs_by_strip.get(si, [])
                     rev_shared = s.reversed and s.pin in shared and (end - start == span)
+                    has_wb = not s.is_white_balance_identity()
+                    wb_luts = (
+                        [
+                            None if f >= 0.999 else get_strip_bri_lut(int(round(f * 255.0)))
+                            for f in s.white_balance_factors()[:bpp]
+                        ]
+                        if has_wb
+                        else None
+                    )
                     for zi, zone in enumerate(s.zones):
                         if zi >= len(zlist):
                             continue
@@ -791,7 +809,8 @@ class AmbientRendererMixin:
                             )
                         if z_eff_bri <= 0:
                             continue
-                        src_full = rendered_by_id.get(id(zlist[zi]))
+                        z_eff = zlist[zi]
+                        src_full = rendered_by_id.get(id(z_eff))
                         if src_full is None:
                             continue
                         z_start = max(0, min(s.count, zone.start_led))
@@ -799,6 +818,11 @@ class AmbientRendererMixin:
                         if z_stop <= z_start:
                             continue
                         z_lut = get_strip_bri_lut(z_eff_bri) if z_eff_bri < 255 else None
+                        apply_z_wb = wb_luts is not None and z_eff.mode not in (
+                            "warm_white_shimmer",
+                            "solid",
+                            "custom_effect",
+                        )
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -813,6 +837,10 @@ class AmbientRendererMixin:
                                 val = src_full[src_off + ch]
                                 if z_lut is not None:
                                     val = z_lut[val]
+                                if apply_z_wb:
+                                    wl = wb_luts[ch]
+                                    if wl is not None:
+                                        val = wl[val]
                                 if val > masked[dst_off + ch]:
                                     masked[dst_off + ch] = val
                     out[start:end] = masked
