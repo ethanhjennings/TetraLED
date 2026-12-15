@@ -254,10 +254,54 @@ static void testImmediatePushClearsStaleQueuedFrames() {
   }
 }
 
+static void testInterpolationOrderedDithering() {
+  DdpReceiver rx;
+  assert(rx.begin(12));
+  rx.setInterpEnabled(true);
+
+  // Frame A at t=100ms: pixel 0 = (0, 0, 255); Frame B at t=150ms (20 Hz): pixel 0 = (1, 0, 255)
+  std::vector<uint8_t> fA(12, 0);
+  std::vector<uint8_t> fB(12, 0);
+  fA[2] = 255;
+  fB[0] = 1;
+  fB[2] = 255;
+  sendFullFrame(rx, 100, fA, 50);
+  sendFullFrame(rx, 150, fB, 50);
+
+  std::vector<uint8_t> out(12, 0);
+  int32_t waitUs = 0, errUs = 0;
+  uint32_t outTs = 0;
+  bool hasTs = false, isInterp = false;
+
+  // Pop real Frame A at t=100ms
+  assert(rx.popDueFrame(100000, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && !isInterp && out[0] == 0 && out[1] == 0 && out[2] == 255);
+
+  // Step through interpolated sub-frames between 100ms and 150ms:
+  // ch 0 transitions smoothly 0 -> 1 via dithered pulses; ch 1 (0->0) stays strictly 0; ch 2 (255->255) stays 255!
+  int interpCount = 0;
+  int onesSeen = 0;
+  int zerosSeen = 0;
+  for (int64_t tUs = 101000; tUs < 149000; tUs += 1000) {
+    if (rx.popDueFrame(tUs, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
+      rx.recordTxResult(true, outTs, hasTs, errUs, isInterp);
+      assert(isInterp);
+      assert(out[1] == 0);    // 0 -> 0 MUST never sparkle!
+      assert(out[2] == 255);  // 255 -> 255 MUST never droop!
+      assert(out[0] <= 1);
+      if (out[0] == 1) onesSeen++;
+      else zerosSeen++;
+      interpCount++;
+    }
+  }
+  assert(interpCount >= 8 && onesSeen >= 2 && zerosSeen >= 2);
+}
+
 int main() {
   testFragmentRejectionAndReassembly();
   testHighFpsOverflowNoStarvationAndSafeLookahead();
   testImmediatePushClearsStaleQueuedFrames();
+  testInterpolationOrderedDithering();
   std::printf("tetranode/tests/test_ddp_receiver.cpp OK (ALL C++ assertions passed)\n");
   return 0;
 }

@@ -112,6 +112,64 @@ class FrameScheduler:
         self._idle_256_origin_us: int = 0
         self._ctrl_rate_accum: Dict[str, float] = {}
         self._ctrl_rate_limits: Dict[str, Dict[str, Any]] = {}
+        self._ctrl_next_target_us: Dict[str, int] = {}
+        self._ctrl_last_period_us: Dict[str, int] = {}
+
+    def next_controller_ambient_target(
+        self,
+        ctrl: ControllerConfig,
+        target_fps: float,
+        lookahead_ms: int,
+        global_target_us: int,
+        telemetry: Optional[Any] = None,
+    ) -> Optional[Tuple[int, int, float]]:
+        """Return `(ctrl_target_us, ctrl_target_ms_u32, ctrl_effective_fps)` or `None` if not due yet.
+
+        - Uncapped controllers emit directly on `global_target_us` with zero overhead.
+        - Wire- or buffer-limited controllers (e.g., 6.9 ms wall strips during a 200 Hz stream)
+          run on their own rock-steady evenly-spaced timestamp grid phase-locked to the Pi master
+          clock — completely eliminating 3:2 pulldown motion judder and RMT wire collisions while
+          staying spatially synchronized with faster strips!
+        """
+        lim = compute_controller_schedule_limits(
+            ctrl, target_fps=target_fps, lookahead_ms=lookahead_ms, telemetry=telemetry
+        )
+        if not lim["limited"]:
+            self._ctrl_rate_limits.pop(ctrl.id, None)
+            self._ctrl_rate_accum.pop(ctrl.id, None)
+            self._ctrl_next_target_us.pop(ctrl.id, None)
+            self._ctrl_last_period_us.pop(ctrl.id, None)
+            return (
+                int(global_target_us),
+                (int(global_target_us) // 1000) & 0xFFFFFFFF,
+                float(target_fps),
+            )
+
+        self._ctrl_rate_limits[ctrl.id] = lim
+        eff_fps = max(1.0, float(lim["effective_fps"]))
+        period_us = max(1_000, int(round(1_000_000.0 / eff_fps)))
+        nxt = self._ctrl_next_target_us.get(ctrl.id, 0)
+        prev_period = self._ctrl_last_period_us.get(ctrl.id, 0)
+        resnap_us = max(80_000, period_us * 3)
+
+        if (
+            nxt <= 0
+            or abs(prev_period - period_us) > max(200, period_us // 40)
+            or abs(nxt - int(global_target_us)) > resnap_us
+        ):
+            nxt = int(global_target_us)
+            self._ctrl_last_period_us[ctrl.id] = period_us
+
+        if nxt > int(global_target_us):
+            self._ctrl_next_target_us[ctrl.id] = nxt
+            return None
+
+        emit_us = nxt
+        nxt += period_us
+        while nxt < int(global_target_us) - period_us:
+            nxt += period_us
+        self._ctrl_next_target_us[ctrl.id] = nxt
+        return (emit_us, (emit_us // 1000) & 0xFFFFFFFF, eff_fps)
 
     def should_emit_controller_frame(
         self,
@@ -157,6 +215,8 @@ class FrameScheduler:
 
     def reset_idle_grid(self) -> None:
         self._idle_next_target_us = 0
+        self._ctrl_next_target_us.clear()
+        self._ctrl_last_period_us.clear()
 
     @staticmethod
     def estimate_controller_buf_cap(ctrl: ControllerConfig) -> int:
@@ -334,7 +394,12 @@ class FrameScheduler:
 
     @staticmethod
     def compute_pace_window_sec(step_sec: float, immediate: bool = False) -> float:
-        return 0.0 if immediate else max(0.0, float(step_sec)) * 0.45
+        if immediate:
+            return 0.0
+        s = max(0.0, float(step_sec))
+        # At >= 150 Hz (step <= 6.7 ms), keep packet pacing compact so the Pi finishes all
+        # encrypted controller sends comfortably inside each 5 ms frame budget!
+        return min(s * 0.30, 0.0012) if s <= 0.007 else min(s * 0.45, 0.005)
 
     @staticmethod
     def collect_live_future_targets(

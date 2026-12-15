@@ -26,7 +26,12 @@ from ..models import (
     LightGroup,
 )
 from ..time_sync import master_clock_us
-from .channel_mapper import apply_strip_postprocess, get_strip_bri_lut, pack_rgb_u8_for_strip
+from .channel_mapper import (
+    apply_strip_postprocess,
+    get_strip_bri_lut,
+    pack_rgb_float_dithered,
+    pack_rgb_u8_for_strip,
+)
 from .transition_engine import auto_group_specificity
 
 if TYPE_CHECKING:
@@ -292,6 +297,9 @@ class AmbientRendererMixin:
         t_sec: float,
         fps: int,
         current_tick: int = 0,
+        global_brightness: int = 255,
+        gamma: float = 1.0,
+        frame_idx: int = 0,
     ) -> bytes:
         """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
         total_ch = ctrl.total_channels()
@@ -352,8 +360,14 @@ class AmbientRendererMixin:
                 param_overrides=eff.custom_effect_params,
                 model_name=s.name or ctrl.name,
             )
-            rgb_u8 = np.clip(np.round(rgb_f * 255.0), 0, 255).astype(np.uint8)
-            packed = pack_rgb_u8_for_strip(rgb_u8, s)
+            packed = pack_rgb_float_dithered(
+                rgb_f,
+                s,
+                frame_idx=frame_idx,
+                brightness=global_brightness,
+                gamma=gamma,
+                enable_dither=True,
+            )
             if start < total_ch:
                 copy_len = min(len(packed), end - start)
                 out[start : start + copy_len] = packed[:copy_len]
@@ -426,8 +440,9 @@ class AmbientRendererMixin:
         shimmer_frame: int,
         current_tick: int,
         fps: int,
+        ctrl_eff_fps: Optional[float] = None,
     ) -> bytes:
-        """Render `ctrl` under a single EffectOverride and return wire-ready (brightness+gamma applied) bytes."""
+        """Render `ctrl` under a single EffectOverride and return wire-ready (dithered + brightness+gamma) bytes."""
         mode = eff.mode
         if mode == "shimmer":
             return self.rich_shimmer_effect.render_controller(
@@ -442,25 +457,68 @@ class AmbientRendererMixin:
             return bytes(ctrl.total_channels())
 
         if mode == "custom_effect":
-            raw = self._render_custom_effect_wire_buffer(ctrl, eff, t_sec, fps, current_tick=current_tick)
-        elif mode == "warm_white_shimmer":
-            raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
-        elif mode == "fast_chase":
-            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-            raw = render_fast_chase_controller(
-                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+            # Float gamma + brightness + 8-phase spatio-temporal dithering applied directly in float32
+            return self._render_custom_effect_wire_buffer(
+                ctrl,
+                eff,
+                t_sec,
+                fps,
+                current_tick=current_tick,
+                global_brightness=global_brightness,
+                gamma=gamma,
+                frame_idx=shimmer_frame,
             )
-        elif mode == "sync_strobe":
+        if mode == "warm_white_shimmer":
+            return self.shimmer_effect.render_controller(
+                ctrl,
+                t_sec,
+                eff.warm_white,
+                gamma=1.0,
+                brightness=global_brightness,
+                frame_idx=shimmer_frame,
+            )
+        if mode == "fast_chase":
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
+            # Only quantize t_sec when requested chase_fps is strictly below this node's actual
+            # delivery rate (preserves exact lower-FPS tests without causing 3:2 pulldown judder!)
+            quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
+            return render_fast_chase_controller(
+                ctrl,
+                t_sec,
+                eff.test_speed,
+                gamma=gamma,
+                target_fps=quant_fps,
+                brightness=global_brightness,
+                frame_idx=shimmer_frame,
+                wire_ready=True,
+            )
+        if mode == "chase_strobe":
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
+            quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
+            return render_chase_strobe_controller(
+                ctrl,
+                t_sec,
+                eff.test_speed,
+                gamma=gamma,
+                target_fps=quant_fps,
+                brightness=global_brightness,
+                frame_idx=shimmer_frame,
+                wire_ready=True,
+            )
+        if mode == "rainbow":
+            return render_rainbow_controller(
+                ctrl,
+                t_sec,
+                brightness=global_brightness,
+                gamma=gamma,
+                frame_idx=shimmer_frame,
+            )
+        if mode == "sync_strobe":
             raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
-        elif mode == "chase_strobe":
-            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-            raw = render_chase_strobe_controller(
-                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
-            )
         elif mode == "solid":
             raw = render_solid_controller(ctrl, eff.solid_color)
-        elif mode == "rainbow":
-            raw = render_rainbow_controller(ctrl, t_sec)
         else:
             raw = bytes(ctrl.total_channels())
 
@@ -482,6 +540,7 @@ class AmbientRendererMixin:
         global_eff: EffectOverride,
         scale_map: Optional[Dict[str, int]] = None,
         render_eff_map: Optional[Dict[str, EffectOverride]] = None,
+        ctrl_eff_fps: Optional[float] = None,
     ) -> bytes:
         """Render a controller supporting per-strip and per-zone mixed effects cleanly."""
         total_ch = ctrl.total_channels()
@@ -539,14 +598,34 @@ class AmbientRendererMixin:
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
             wire = self._render_effect_wire_buffer(
-                ctrl, sole_eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+                ctrl,
+                sole_eff,
+                t_sec,
+                global_brightness,
+                gamma,
+                wire_lut,
+                shimmer_frame,
+                current_tick,
+                fps,
+                ctrl_eff_fps=ctrl_eff_fps,
             )
-            return apply_strip_postprocess(ctrl, wire, scale_map=scale_map)
+            return apply_strip_postprocess(
+                ctrl, wire, scale_map=scale_map, dither_frame_idx=shimmer_frame
+            )
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
         rendered_by_id: Dict[int, bytes] = {
             eid: self._render_effect_wire_buffer(
-                ctrl, eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+                ctrl,
+                eff,
+                t_sec,
+                global_brightness,
+                gamma,
+                wire_lut,
+                shimmer_frame,
+                current_tick,
+                fps,
+                ctrl_eff_fps=ctrl_eff_fps,
             )
             for eid, eff in unique_effs.items()
         }
@@ -584,7 +663,11 @@ class AmbientRendererMixin:
                                     rev[do : do + bpp] = seg[so : so + bpp]
                                 seg = rev
                             if eff_bri < 255:
-                                seg = bytearray(bytes(seg).translate(get_strip_bri_lut(eff_bri)))
+                                seg = bytearray(
+                                    bytes(seg).translate(
+                                        get_strip_bri_lut(eff_bri, dither_frame_idx=shimmer_frame)
+                                    )
+                                )
                             out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
@@ -645,6 +728,7 @@ class AmbientRendererMixin:
             last_ws = self._studio_preview_last_ws_mono
         t_sec = max(0.0, now_m - t0)
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
         rgb_u8, fseq_bytes, _ = self.sequencer.render_studio_preview(
             effect_def=eff_def,
             target_id=target_id,
@@ -652,6 +736,7 @@ class AmbientRendererMixin:
             fps=60,
             cfg=cfg,
             audio=audio,
+            dither_frame_idx=self._idle_shimmer_frame,
         )
         target_us = master_clock_us() + 45_000
         self._send_fseq_frame(fseq_bytes, target_us)
@@ -849,24 +934,32 @@ class AmbientRendererMixin:
 
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
+            custom_ts_frames: List[Tuple[ControllerConfig, bytes, int]] = []
             for ctrl in normal_controllers:
                 # In 256 Hz mode, keep long strips (wire_time >= 3.4 ms) on even ticks (128 Hz) -> 0 RMT drops!
                 if fps == 256 and ctrl.estimated_wire_time_us() >= 3400 and ((current_tick & 1) == 1):
                     continue
-                # Respect per-controller wire time + buffer capacity + lookahead limits (never skip blackout tails!)
-                if (
-                    (not interactive)
-                    and ctrl.enabled
-                    and fps != 256
-                    and not self.scheduler.should_emit_controller_frame(
-                        ctrl, fps, lookahead_ms, telemetry=telem_map.get(ctrl.id)
+                ctrl_t_sec = t_sec
+                ctrl_t_ms = target_ms
+                ctrl_eff_fps = float(fps)
+                # Respect per-controller wire time + buffer capacity + lookahead limits using an
+                # evenly-spaced per-controller timestamp grid (eliminating 3:2 pulldown judder!)
+                if (not interactive) and ctrl.enabled and fps != 256:
+                    sched_tgt = self.scheduler.next_controller_ambient_target(
+                        ctrl,
+                        target_fps=fps,
+                        lookahead_ms=lookahead_ms,
+                        global_target_us=target_us,
+                        telemetry=telem_map.get(ctrl.id),
                     )
-                ):
-                    continue
+                    if sched_tgt is None:
+                        continue
+                    c_us, ctrl_t_ms, ctrl_eff_fps = sched_tgt
+                    ctrl_t_sec = c_us / 1_000_000.0
                 s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl,
-                    t_sec=t_sec,
+                    t_sec=ctrl_t_sec,
                     global_brightness=global_brightness,
                     gamma=gamma,
                     wire_lut=wire_lut,
@@ -877,16 +970,21 @@ class AmbientRendererMixin:
                     global_eff=global_eff,
                     scale_map=s_map,
                     render_eff_map=e_map,
+                    ctrl_eff_fps=ctrl_eff_fps,
                 )
                 if data:
-                    frames.append((ctrl, data))
+                    if (not interactive) and ctrl_t_ms != target_ms:
+                        custom_ts_frames.append((ctrl, data, ctrl_t_ms))
+                    else:
+                        frames.append((ctrl, data))
 
-            if frames:
+            if frames or custom_ts_frames:
                 if interactive:
+                    all_imm = frames + [(c, d) for c, d, _ in custom_ts_frames]
                     # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs)
                     with self._tx_lock:
                         self.streamer.send_paced_frames(
-                            frames,
+                            all_imm,
                             target_ms=target_ms,
                             brightness=255,
                             gamma=1.0,
@@ -906,7 +1004,7 @@ class AmbientRendererMixin:
                             with self._tx_lock:
                                 for ts in live_future:
                                     self.streamer.send_paced_frames(
-                                        frames,
+                                        all_imm,
                                         target_ms=ts,
                                         brightness=255,
                                         gamma=1.0,
@@ -916,14 +1014,26 @@ class AmbientRendererMixin:
                 else:
                     pace_win = self.scheduler.compute_pace_window_sec(frame_period_us / 1_000_000.0)
                     with self._tx_lock:
-                        self.streamer.send_paced_frames(
-                            frames,
-                            target_ms=target_ms,
-                            brightness=255,
-                            gamma=1.0,
-                            pace_window_sec=pace_win,
-                        )
-                    self._idle_sent_targets.append(target_ms)
+                        if frames:
+                            self.streamer.send_paced_frames(
+                                frames,
+                                target_ms=target_ms,
+                                brightness=255,
+                                gamma=1.0,
+                                pace_window_sec=pace_win,
+                            )
+                        for c_obj, c_data, c_ms in custom_ts_frames:
+                            self.streamer.send_paced_frames(
+                                [(c_obj, c_data)],
+                                target_ms=c_ms,
+                                brightness=255,
+                                gamma=1.0,
+                                pace_window_sec=0.0,
+                            )
+                    if frames:
+                        self._idle_sent_targets.append(target_ms)
+                    for _, _, c_ms in custom_ts_frames:
+                        self._idle_sent_targets.append(c_ms)
 
         if preview_frames:
             with self._tx_lock:

@@ -237,3 +237,55 @@ def test_channel_mapper_rgb_rgbw_5ch_and_postprocess():
     assert post[0] == (80 * 128) // 255
     assert post[7] == (255 * 128) // 255
     assert ChannelMapper.get_strip_bri_lut(255)[123] == 123
+
+
+def test_ordered_temporal_dithering_and_judder_free_per_controller_grid():
+    """Verify universal 8-phase float dithering (including custom shaders) and judder-free per-node grids."""
+    from tetramanager.engine import dither_float_to_u8, pack_rgb_float_dithered, quantize_dithered_u8
+
+    # 1. Exact endpoints & exact integers NEVER sparkle or droop across all 8 phases
+    for ph in range(8):
+        assert quantize_dithered_u8(0.0, 0, 0, ph) == 0
+        assert quantize_dithered_u8(255.0, 0, 0, ph) == 255
+        assert quantize_dithered_u8(200.0, 3, 1, ph) == 200
+
+    # 2. Fractional PWM 0.5 alternates 1,0,1,0 (100 Hz @ 200 FPS); 0.25 emits exact 2/8 pulses
+    half_seq = [quantize_dithered_u8(0.5, 0, 0, ph) for ph in range(8)]
+    qtr_seq = [quantize_dithered_u8(0.25, 0, 0, ph) for ph in range(8)]
+    assert half_seq == [0, 1, 0, 1, 0, 1, 0, 1], f"Expected alternating 0/1 for 0.5, got {half_seq}"
+    assert sum(qtr_seq) == 2, f"Expected 2/8 duty cycle for 0.25, got {qtr_seq}"
+
+    # 3. Vectorized float shader dithering eliminates dark-end gamma crush!
+    #    Float 0.05 with gamma=2.2, brightness=128 -> linear PWM = (0.05**2.2) * 128 = 0.176 -> ~1-2 pulses / 8 frames
+    s_rgb = StripConfig(pin=16, count=4, strip_type="ws281x", color_order="GRB")
+    dark_f = np.full((4, 3), 0.05, dtype=np.float32)
+    pulses = sum(pack_rgb_float_dithered(dark_f, s_rgb, frame_idx=ph, brightness=128, gamma=2.2)[0] for ph in range(8))
+    assert pulses >= 1, "Dark-end custom shader crushed to 0 despite float temporal dithering!"
+    # Exact black float 0.0 stays strictly 0 across all 8 phases
+    zero_f = np.zeros((4, 3), dtype=np.float32)
+    for ph in range(8):
+        assert pack_rgb_float_dithered(zero_f, s_rgb, frame_idx=ph, brightness=255, gamma=2.2) == bytes(12)
+        assert dither_float_to_u8(np.zeros((4, 3), dtype=np.float32), ph).max() == 0
+
+    # 4. Per-controller judder-free timestamp grid for wire-limited strip @ 200 Hz (no 5ms/10ms 3:2 pulldown!)
+    sched = FrameScheduler()
+    c_wall = ControllerConfig(
+        id="wall",
+        name="BackWall",
+        ip="10.0.0.10",
+        enabled=True,
+        strips=[StripConfig(pin=16, count=114, strip_type="fw1906", start_channel=0)],
+    )
+    telem_wall = ControllerTelemetry(id="wall", online=True, buf_cap=64, wire_time_us=6866, last_seen=time.time())
+    emitted_us: list[int] = []
+    for tick in range(40):
+        g_us = 10_000_000 + tick * 5_000  # 200 Hz global grid
+        res = sched.next_controller_ambient_target(c_wall, 200.0, 200, g_us, telemetry=telem_wall)
+        if res is not None:
+            emitted_us.append(res[0])
+    gaps_us = [emitted_us[i + 1] - emitted_us[i] for i in range(len(emitted_us) - 1)]
+    assert len(gaps_us) >= 20
+    # Every gap must be rock-steady ~7266 us (wire_time_us + 400 us, ZERO 5ms/10ms judder!)
+    assert min(gaps_us) >= 7_200 and max(gaps_us) <= 7_400 and (max(gaps_us) - min(gaps_us)) <= 10, (
+        f"Per-node grid still juddery: {gaps_us[:10]}"
+    )

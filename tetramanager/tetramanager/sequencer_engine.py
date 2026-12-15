@@ -31,6 +31,7 @@ import numpy as np
 from .ai_jobs import AiJobQueue
 from .ai_shader_gen import AudioTrackSampler, analyze_media_audio
 from .custom_effects import CustomEffectStore, render_custom_effect
+from .dither import dither_float_to_u8
 from .media_player import detect_media_type
 from .models import (
     AppConfig,
@@ -912,6 +913,7 @@ class SequencerManager:
         audio: Dict[str, Any],
         video: Optional[Dict[str, Any]] = None,
         param_overrides: Optional[Dict[str, Any]] = None,
+        dither_frame_idx: Optional[int] = None,
     ) -> Tuple[np.ndarray, bytes, RoomLayout]:
         """Render a live Effect Studio draft onto `target_id` (default 'all') for real-time room & 3D preview."""
         layout = self.get_room_layout(cfg)
@@ -942,7 +944,10 @@ class SequencerManager:
                 model_name=sl.name,
             )
             canvas[sl.indices] = blend_layers(canvas[sl.indices], rgb, alpha, "normal")
-        rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
+        if dither_frame_idx is not None:
+            rgb_u8 = dither_float_to_u8(np.clip(canvas, 0.0, 1.0) * 255.0, dither_frame_idx)
+        else:
+            rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
         return rgb_u8, fseq_bytes, layout
 
@@ -959,6 +964,7 @@ class SequencerManager:
         last_rgb_store: Optional[Dict[str, np.ndarray]] = None,
         render_fps: Optional[float] = None,
         frame_index: Optional[int] = None,
+        dither_frame_idx: Optional[int] = None,
     ) -> Tuple[np.ndarray, bytes, RoomLayout]:
         """Render complete room RGB frame at `t_ms` -> (rgb_u8 (N,3), fseq_bytes, layout).
 
@@ -1115,7 +1121,10 @@ class SequencerManager:
             else:
                 _render_single_into_canvas(clip, tr, eval_t, cov, f"p:{proj.id}:{clip.id}")
 
-        rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
+        if dither_frame_idx is not None:
+            rgb_u8 = dither_float_to_u8(np.clip(canvas, 0.0, 1.0) * 255.0, dither_frame_idx)
+        else:
+            rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
         return rgb_u8, fseq_bytes, layout
 

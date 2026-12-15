@@ -499,8 +499,16 @@ class DdpReceiver {
 
                     const uint8_t* a = _lastFrame;
                     const uint8_t* b = nextData;
+                    // 8-phase ordered spatio-temporal Bayer dither in [16..240]/256:
+                    // exact 0 stays 0, exact 255 stays 255, while fractional sub-frame blends
+                    // (e.g. slow 0 -> 1 transitions) dither flicker-free at 140-300 Hz!
+                    static const uint8_t kDither8[8] = {16U, 144U, 80U, 208U, 48U, 176U, 112U, 240U};
+                    uint32_t dPhase = (_interpFrames + (uint32_t)dueK) & 7U;
                     for (size_t i = 0; i < copyLen; i++) {
-                      outBuf[i] = (uint8_t)(((uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256 + 128U) >> 8);
+                      uint32_t acc = (uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256;
+                      uint32_t bias = kDither8[(dPhase + (uint32_t)(i * 3U)) & 7U];
+                      uint32_t v = (acc + bias) >> 8;
+                      outBuf[i] = (v > 255U) ? 255U : (uint8_t)v;
                     }
 
                     _interpSubIdx = dueK;

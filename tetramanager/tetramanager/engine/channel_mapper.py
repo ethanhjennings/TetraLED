@@ -6,19 +6,92 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
+from ..dither import DITHER8_THRESH, dither_float_to_u8, quantize_dithered_u8
 from ..models import ControllerConfig, StripConfig
 
 _STRIP_LUT_CACHE: Dict[int, bytes] = {}
+_STRIP_DITHER_LUT_CACHE: Dict[Tuple[int, int], bytes] = {}
 
 
-def get_strip_bri_lut(brightness: int) -> bytes:
-    """Return a cached 256-byte linear scaling lookup table for `brightness` (0..255)."""
+def get_strip_bri_lut(brightness: int, dither_frame_idx: Optional[int] = None) -> bytes:
+    """Return a cached 256-byte linear scaling lookup table for `brightness` (0..255).
+
+    When `dither_frame_idx` is supplied and `0 < brightness < 255`, returns an 8-phase
+    temporally dithered LUT applied at C `bytes.translate()` speed so fades never step at the bottom!
+    """
     b = max(0, min(255, int(brightness)))
+    if dither_frame_idx is not None and 0 < b < 255:
+        phase = int(dither_frame_idx) & 7
+        key = (b, phase)
+        dlut = _STRIP_DITHER_LUT_CACHE.get(key)
+        if dlut is None:
+            thresh = DITHER8_THRESH[phase]
+            dlut = bytes(
+                0 if v == 0 else min(255, int((v * b) / 255.0 + thresh))
+                for v in range(256)
+            )
+            _STRIP_DITHER_LUT_CACHE[key] = dlut
+        return dlut
     lut = _STRIP_LUT_CACHE.get(b)
     if lut is None:
         lut = bytes((v * b) // 255 for v in range(256))
         _STRIP_LUT_CACHE[b] = lut
     return lut
+
+
+def pack_rgb_float_dithered(
+    rgb_f: np.ndarray,
+    strip: StripConfig,
+    frame_idx: int = 0,
+    brightness: int = 255,
+    gamma: float = 1.0,
+    enable_dither: bool = True,
+) -> bytes:
+    """Convert float32 `[0, 1]` RGB directly to standardized logical DDP bytes with float gamma,
+    float brightness, float white-extraction, and 8-phase spatio-temporal dithering.
+
+    Eliminates dark-end gamma crush and 8-bit stair-stepping for ALL Custom Effects & AI Shaders.
+    """
+    cnt = strip.count
+    arr_f = np.asarray(rgb_f, dtype=np.float32)
+    if arr_f.shape[0] != cnt:
+        out = np.zeros((cnt, 3), dtype=np.float32)
+        k = min(cnt, arr_f.shape[0])
+        if k > 0:
+            out[:k] = arr_f[:k]
+        arr_f = out
+    arr_f = np.clip(arr_f, 0.0, 1.0)
+    if gamma > 1.01:
+        arr_f = np.power(arr_f, float(gamma), dtype=np.float32)
+    bri_scale = max(0.0, min(255.0, float(brightness)))
+    if bri_scale <= 0.0:
+        return bytes(cnt * strip.ddp_channels_per_led())
+    pwm = arr_f * bri_scale
+
+    bpp = strip.ddp_channels_per_led()
+    if bpp == 3:
+        u8 = dither_float_to_u8(pwm, frame_idx) if enable_dither else np.clip(np.round(pwm), 0.0, 255.0).astype(np.uint8)
+        return np.ascontiguousarray(u8, dtype=np.uint8).tobytes()
+
+    r = pwm[:, 0]
+    g = pwm[:, 1]
+    b = pwm[:, 2]
+    w = np.minimum(np.minimum(r, g), b)
+    if bpp >= 5:
+        out_f = np.empty((cnt, 5), dtype=np.float32)
+        out_f[:, 0] = r - w
+        out_f[:, 1] = g - w
+        out_f[:, 2] = b - w
+        out_f[:, 3] = w
+        out_f[:, 4] = w * (165.0 / 255.0)
+    else:
+        out_f = np.empty((cnt, 4), dtype=np.float32)
+        out_f[:, 0] = r - w
+        out_f[:, 1] = g - w
+        out_f[:, 2] = b - w
+        out_f[:, 3] = w
+    u8 = dither_float_to_u8(out_f, frame_idx) if enable_dither else np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
+    return u8.tobytes()
 
 
 def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
@@ -63,6 +136,7 @@ def apply_strip_postprocess(
     ctrl: ControllerConfig,
     frame_data: bytes,
     scale_map: Optional[Dict[str, int]] = None,
+    dither_frame_idx: Optional[int] = None,
 ) -> bytes:
     """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
     logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
@@ -126,7 +200,11 @@ def apply_strip_postprocess(
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        z_lut = get_strip_bri_lut(z_scale) if z_scale < 255 else None
+                        z_lut = (
+                            get_strip_bri_lut(z_scale, dither_frame_idx=dither_frame_idx)
+                            if z_scale < 255
+                            else None
+                        )
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -145,7 +223,7 @@ def apply_strip_postprocess(
                     if scale_map is None:
                         eff_bri = (s.brightness * ctrl.brightness) // 255
                         if eff_bri < 255:
-                            lut = get_strip_bri_lut(eff_bri)
+                            lut = get_strip_bri_lut(eff_bri, dither_frame_idx=dither_frame_idx)
                             out[start:end] = bytes(out[start:end]).translate(lut)
                 else:
                     # 3. Apply output-level and node-level brightness / incandescent fade scaling
@@ -156,7 +234,7 @@ def apply_strip_postprocess(
                     if eff_bri <= 0:
                         out[start:end] = bytes(end - start)
                     elif eff_bri < 255:
-                        lut = get_strip_bri_lut(eff_bri)
+                        lut = get_strip_bri_lut(eff_bri, dither_frame_idx=dither_frame_idx)
                         out[start:end] = bytes(out[start:end]).translate(lut)
 
         cursor = start + span
@@ -249,12 +327,33 @@ class ChannelMapper:
         return pack_rgb_u8_for_strip(rgb_u8, strip)
 
     @staticmethod
+    def pack_rgb_float_dithered(
+        rgb_f: np.ndarray,
+        strip: StripConfig,
+        frame_idx: int = 0,
+        brightness: int = 255,
+        gamma: float = 1.0,
+        enable_dither: bool = True,
+    ) -> bytes:
+        return pack_rgb_float_dithered(
+            rgb_f,
+            strip,
+            frame_idx=frame_idx,
+            brightness=brightness,
+            gamma=gamma,
+            enable_dither=enable_dither,
+        )
+
+    @staticmethod
     def apply_strip_postprocess(
         ctrl: ControllerConfig,
         frame_data: bytes,
         scale_map: Optional[Dict[str, int]] = None,
+        dither_frame_idx: Optional[int] = None,
     ) -> bytes:
-        return apply_strip_postprocess(ctrl, frame_data, scale_map=scale_map)
+        return apply_strip_postprocess(
+            ctrl, frame_data, scale_map=scale_map, dither_frame_idx=dither_frame_idx
+        )
 
     @staticmethod
     def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:

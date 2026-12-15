@@ -10,6 +10,7 @@ import colorsys
 import math
 from typing import Dict, List, Optional
 
+from .dither import DITHER8_THRESH, quantize_dithered_u8
 from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 
@@ -17,7 +18,13 @@ class WarmWhiteShimmerEffect:
     """Steady, optically balanced warm-to-cool white generator across RGB, RGBW, RGBCCT, and WWA strips."""
 
     def render_controller(
-        self, controller: ControllerConfig, t_sec: float, cfg: WarmWhiteConfig, gamma: float = 2.2
+        self,
+        controller: ControllerConfig,
+        t_sec: float,
+        cfg: WarmWhiteConfig,
+        gamma: float = 2.2,
+        brightness: Optional[int] = None,
+        frame_idx: Optional[int] = None,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -26,10 +33,8 @@ class WarmWhiteShimmerEffect:
         buf = bytearray(total_ch)
         w = max(0.0, min(1.0, cfg.warmth))
         level = max(0.0, min(1.0, cfg.brightness / 255.0))
-
-        # Pre-encode linear optical brightness with 1/gamma so ddp_streamer's ^gamma
-        # preserves full steady warm-white brightness without crushing mid-tones.
-        lut = _get_inv_gamma_lut(gamma)
+        if brightness is not None:
+            level *= max(0.0, min(1.0, int(brightness) / 255.0))
 
         # Bright linear-light warm white RGB (2700K tungsten -> 2200K warm candlelight)
         base_r = 1.0
@@ -41,6 +46,50 @@ class WarmWhiteShimmerEffect:
         cct_cw = max(0.0, 0.55 - 0.75 * w)
         cct_amber_r = max(0.0, (w - 0.65) / 0.35) * 0.28
         cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
+
+        if frame_idx is not None:
+            # High-FPS ordered spatio-temporal dithering directly in linear LED PWM space
+            # (eliminates low-brightness stepping down to 0.125/255!)
+            scale255 = level * 255.0
+            fidx = int(frame_idx)
+            cursor = 0
+            for strip in controller.strips:
+                if not strip.enabled or strip.count <= 0:
+                    continue
+                bpp = strip.ddp_channels_per_led()
+                start = strip.start_channel if strip.start_channel >= 0 else cursor
+                if start < total_ch:
+                    n_pix = min(strip.count, (total_ch - start) // bpp)
+                    if bpp >= 5:
+                        ch_vals = (cct_amber_r * scale255, cct_amber_g * scale255, 0.0, cct_ww * scale255, cct_cw * scale255)
+                    elif bpp == 4:
+                        ch_vals = (base_r * 0.35 * scale255, base_g * 0.25 * scale255, base_b * 0.08 * scale255, scale255)
+                    elif strip.strip_type == "ws2812_wwa":
+                        ch_vals = (cct_cw * scale255, cct_ww * scale255, 0.55 * w * scale255)
+                    else:
+                        ch_vals = (base_r * scale255, base_g * scale255, base_b * scale255)
+                    tile_len = min(8, n_pix)
+                    tile = bytearray(tile_len * bpp)
+                    n_ch = len(ch_vals)
+                    for p in range(tile_len):
+                        poff = p * bpp
+                        for c_i in range(n_ch):
+                            tile[poff + c_i] = quantize_dithered_u8(ch_vals[c_i], p, c_i, fidx)
+                    tile_b = bytes(tile)
+                    full_reps = n_pix // tile_len
+                    rem_pix = n_pix % tile_len
+                    if full_reps > 0:
+                        span_full = full_reps * tile_len * bpp
+                        buf[start : start + span_full] = tile_b * full_reps
+                        if rem_pix > 0:
+                            buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
+                    elif rem_pix > 0:
+                        buf[start : start + rem_pix * bpp] = tile_b[: rem_pix * bpp]
+                cursor = start + strip.count * bpp
+            return bytes(buf)
+
+        # Legacy un-dithered path (backwards compatible for direct callers without frame_idx)
+        lut = _get_inv_gamma_lut(gamma)
 
         pix_5 = bytes((
             _encode_linear(cct_amber_r * level, lut),
@@ -551,13 +600,23 @@ def render_solid_controller(controller: ControllerConfig, rgb: List[int]) -> byt
     return bytes(buf)
 
 
-def render_rainbow_controller(controller: ControllerConfig, t_sec: float) -> bytes:
-    """Test pattern for verifying strip direction, pin mapping, and color order."""
+def render_rainbow_controller(
+    controller: ControllerConfig,
+    t_sec: float,
+    brightness: int = 255,
+    gamma: float = 1.0,
+    frame_idx: Optional[int] = None,
+) -> bytes:
+    """Smooth high-FPS rainbow pattern with optional float gamma & ordered temporal dithering."""
     total_ch = controller.total_channels()
     if total_ch <= 0:
         return b""
 
     buf = bytearray(total_ch)
+    bri = max(0.0, min(255.0, float(brightness)))
+    gam = float(gamma)
+    use_dither = frame_idx is not None
+    fidx = int(frame_idx or 0)
     cursor = 0
     for strip in controller.strips:
         if not strip.enabled or strip.count <= 0:
@@ -568,12 +627,21 @@ def render_rainbow_controller(controller: ControllerConfig, t_sec: float) -> byt
         for p in range(strip.count):
             hue = (p / denom + t_sec * 0.18) % 1.0
             rf, gf, bf = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            if gam > 1.01:
+                rf = rf ** gam
+                gf = gf ** gam
+                bf = bf ** gam
             off = start + p * bpp
             if off + bpp > total_ch:
                 break
-            buf[off]     = int(rf * 255)
-            buf[off + 1] = int(gf * 255)
-            buf[off + 2] = int(bf * 255)
+            if use_dither:
+                buf[off]     = quantize_dithered_u8(rf * bri, p, 0, fidx)
+                buf[off + 1] = quantize_dithered_u8(gf * bri, p, 1, fidx)
+                buf[off + 2] = quantize_dithered_u8(bf * bri, p, 2, fidx)
+            else:
+                buf[off]     = int(rf * bri)
+                buf[off + 1] = int(gf * bri)
+                buf[off + 2] = int(bf * bri)
             if bpp >= 4:
                 buf[off + 3] = 0
             if bpp >= 5:
@@ -624,13 +692,17 @@ def render_fast_chase_controller(
     speed: float = 1.0,
     gamma: float = 2.2,
     target_fps: float = 0.0,
+    brightness: int = 255,
+    frame_idx: int = 0,
+    wire_ready: bool = False,
 ) -> bytes:
-    """Silky linear-light Gaussian sub-pixel comet chase synchronized across all controllers.
+    """Silky zero-cliff linear-light Gaussian sub-pixel comet chase synchronized across controllers.
 
-    Computes all sub-pixel blending in linear optical power and pre-encodes with
-    1/gamma so brightness never pulses as the comet crosses individual LEDs.
-    When target_fps > 0, quantizes the chase clock strictly to target_fps Hz so
-    the effect always runs at the exact configured framerate (even alongside higher-FPS effects).
+    - Eliminates hard leading-edge (`0 -> 7`) and tail (`4 -> 0`) truncation cliffs by tapering
+      smoothly to exact `0.000` across a wide 4.5-px leading Gaussian and 26-px exponential tail.
+    - When `wire_ready=True` (ambient live engine), applies global brightness in linear light and
+      quantizes with 8-phase ordered spatio-temporal dithering for effective 11-bit low-end precision.
+    - When `target_fps > 0`, quantizes the chase clock strictly to `target_fps` Hz.
     """
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -643,10 +715,11 @@ def render_fast_chase_controller(
     buf = bytearray(total_ch)
     spd = max(0.25, min(3.0, float(speed)))
     pixels_per_sec = 72.0 * spd
-    front_width = 2.6   # Smooth Gaussian ramp ahead of comet peak
-    tail_len = 14.0     # Long silky exponential tail
-    lut = _get_inv_gamma_lut(gamma)
     exp = math.exp
+    scale255 = max(0.0, min(255.0, float(brightness)))
+    fidx = int(frame_idx)
+    dither_t = DITHER8_THRESH
+    lut = None if wire_ready else _get_inv_gamma_lut(gamma)
 
     cursor = 0
     for strip in controller.strips:
@@ -655,6 +728,15 @@ def render_fast_chase_controller(
         bpp = strip.ddp_channels_per_led()
         start = strip.start_channel if strip.start_channel >= 0 else cursor
         n = strip.count
+
+        # Wide zero-cliff windows (capped cleanly for very short strips like 10-LED Periodic Table)
+        front_width = min(4.5, max(2.2, n * 0.30))
+        front_floor = exp(-0.5 * (front_width / 0.95) ** 2)
+        front_norm = 1.0 / max(1e-6, 1.0 - front_floor)
+
+        tail_len = min(26.0, max(5.0, n - front_width - 0.5))
+        tail_floor = exp(-tail_len / 3.4)
+        tail_norm = 1.0 / max(1e-6, 1.0 - tail_floor)
 
         comet_count = 2 if n >= 100 else 1
         head_base = (t_sec * pixels_per_sec) % n
@@ -673,65 +755,80 @@ def render_fast_chase_controller(
             for c in range(comet_count):
                 head = (head_base + (c * n / comet_count)) % n
                 # Signed wrapped distance behind comet peak:
-                # dist in (-front_width, 0]: Gaussian leading edge ahead of peak
-                # dist in (0, tail_len): smooth exponential tail behind peak
+                # dist in (-front_width, 0]: zero-cliff Gaussian leading edge ahead of peak
+                # dist in (0, tail_len): zero-cliff smooth exponential tail behind peak
                 dist = (head - px) % n
                 if dist > n - front_width:
                     dist -= n
 
                 if -front_width < dist <= 0.0:
-                    # Smooth Gaussian leading ramp (constant energy across pixels)
-                    alpha = exp(-0.5 * (dist / 0.95) ** 2)
-                    if bpp >= 5:
-                        r_lin += 0.25 * alpha
-                        g_lin += 0.65 * alpha
-                        b_lin += 1.00 * alpha
-                        ww_lin += 0.55 * alpha
-                        cw_lin += 1.00 * alpha
-                    elif bpp == 4:
-                        r_lin += 0.25 * alpha
-                        g_lin += 0.65 * alpha
-                        b_lin += 1.00 * alpha
-                        ww_lin += 1.00 * alpha
-                    else:
-                        r_lin += 1.00 * alpha
-                        g_lin += 1.00 * alpha
-                        b_lin += 1.00 * alpha
+                    alpha = (exp(-0.5 * (dist / 0.95) ** 2) - front_floor) * front_norm
+                    if alpha > 0.0:
+                        if bpp >= 5:
+                            r_lin += 0.25 * alpha
+                            g_lin += 0.65 * alpha
+                            b_lin += 1.00 * alpha
+                            ww_lin += 0.55 * alpha
+                            cw_lin += 1.00 * alpha
+                        elif bpp == 4:
+                            r_lin += 0.25 * alpha
+                            g_lin += 0.65 * alpha
+                            b_lin += 1.00 * alpha
+                            ww_lin += 1.00 * alpha
+                        else:
+                            r_lin += 1.00 * alpha
+                            g_lin += 1.00 * alpha
+                            b_lin += 1.00 * alpha
                 elif 0.0 < dist < tail_len:
-                    # Smooth exponential optical decay
-                    env = exp(-dist / 3.4)
-                    # Smooth color transition: white core -> Neon-Tetra cyan -> coral-red
-                    core = exp(-dist / 1.1)
-                    red_mix = min(1.0, max(0.0, (dist - 2.2) / 4.2))
-                    cyan_mix = max(0.0, (1.0 - core) * (1.0 - red_mix))
+                    env = (exp(-dist / 3.4) - tail_floor) * tail_norm
+                    if env > 0.0:
+                        core = exp(-dist / 1.1)
+                        red_mix = min(1.0, max(0.0, (dist - 2.2) / 4.2))
+                        cyan_mix = max(0.0, (1.0 - core) * (1.0 - red_mix))
 
+                        if bpp >= 5:
+                            r_lin += env * (0.25 * core + 1.00 * red_mix)
+                            g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                            b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+                            ww_lin += env * 0.55 * core
+                            cw_lin += env * 1.00 * core
+                        elif bpp == 4:
+                            r_lin += env * (0.25 * core + 1.00 * red_mix)
+                            g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                            b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+                            ww_lin += env * 1.00 * core
+                        else:
+                            r_lin += env * (1.00 * core + 1.00 * red_mix)
+                            g_lin += env * (1.00 * core + 0.85 * cyan_mix + 0.04 * red_mix)
+                            b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
+
+            if r_lin > 1e-6 or g_lin > 1e-6 or b_lin > 1e-6 or ww_lin > 1e-6 or cw_lin > 1e-6:
+                if wire_ready:
+                    base_d = fidx + px * 3
+                    qr = 0 if r_lin <= 0.0 else (255 if r_lin >= 1.0 and scale255 >= 255.0 else min(255, int(r_lin * scale255 + dither_t[base_d & 7])))
+                    qg = 0 if g_lin <= 0.0 else (255 if g_lin >= 1.0 and scale255 >= 255.0 else min(255, int(g_lin * scale255 + dither_t[(base_d + 5) & 7])))
+                    qb = 0 if b_lin <= 0.0 else (255 if b_lin >= 1.0 and scale255 >= 255.0 else min(255, int(b_lin * scale255 + dither_t[(base_d + 2) & 7])))
                     if bpp >= 5:
-                        r_lin += env * (0.25 * core + 1.00 * red_mix)
-                        g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
-                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
-                        ww_lin += env * 0.55 * core
-                        cw_lin += env * 1.00 * core
+                        qww = 0 if ww_lin <= 0.0 else (255 if ww_lin >= 1.0 and scale255 >= 255.0 else min(255, int(ww_lin * scale255 + dither_t[(base_d + 7) & 7])))
+                        qcw = 0 if cw_lin <= 0.0 else (255 if cw_lin >= 1.0 and scale255 >= 255.0 else min(255, int(cw_lin * scale255 + dither_t[(base_d + 4) & 7])))
+                        _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                     elif bpp == 4:
-                        r_lin += env * (0.25 * core + 1.00 * red_mix)
-                        g_lin += env * (0.65 * core + 0.85 * cyan_mix + 0.04 * red_mix)
-                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
-                        ww_lin += env * 1.00 * core
+                        qww = 0 if ww_lin <= 0.0 else (255 if ww_lin >= 1.0 and scale255 >= 255.0 else min(255, int(ww_lin * scale255 + dither_t[(base_d + 7) & 7])))
+                        _set_pixel(buf, off, bpp, qr, qg, qb, qww)
                     else:
-                        r_lin += env * (1.00 * core + 1.00 * red_mix)
-                        g_lin += env * (1.00 * core + 0.85 * cyan_mix + 0.04 * red_mix)
-                        b_lin += env * (1.00 * core + 1.00 * cyan_mix + 0.06 * red_mix)
-
-            if r_lin > 0.0005 or g_lin > 0.0005 or b_lin > 0.0005 or ww_lin > 0.0005 or cw_lin > 0.0005:
-                _set_pixel(
-                    buf,
-                    off,
-                    bpp,
-                    _encode_linear(r_lin, lut),
-                    _encode_linear(g_lin, lut),
-                    _encode_linear(b_lin, lut),
-                    _encode_linear(ww_lin, lut),
-                    _encode_linear(cw_lin, lut),
-                )
+                        _set_pixel(buf, off, bpp, qr, qg, qb)
+                else:
+                    assert lut is not None
+                    _set_pixel(
+                        buf,
+                        off,
+                        bpp,
+                        _encode_linear(r_lin, lut),
+                        _encode_linear(g_lin, lut),
+                        _encode_linear(b_lin, lut),
+                        _encode_linear(ww_lin, lut),
+                        _encode_linear(cw_lin, lut),
+                    )
 
         cursor = start + n * bpp
     return bytes(buf)
@@ -794,8 +891,11 @@ def render_chase_strobe_controller(
     speed: float = 1.0,
     gamma: float = 2.2,
     target_fps: float = 0.0,
+    brightness: int = 255,
+    frame_idx: int = 0,
+    wire_ready: bool = False,
 ) -> bytes:
-    """Combined latency test: silky comet chase + crisp 1-frame sync flash on every beat."""
+    """Combined latency test: silky zero-cliff comet chase + crisp 1-frame sync flash on every beat."""
     spd = max(0.25, min(3.0, float(speed)))
     if target_fps > 0.0:
         t_sec = math.floor(t_sec * target_fps + 1e-3) / target_fps
@@ -812,6 +912,8 @@ def render_chase_strobe_controller(
         if total_ch <= 0:
             return b""
         buf = bytearray(total_ch)
+        bri = max(0, min(255, int(brightness))) if wire_ready else 255
+        ww_flash = (200 * bri) // 255
         cursor = 0
         for strip in controller.strips:
             if not strip.enabled or strip.count <= 0:
@@ -823,16 +925,23 @@ def render_chase_strobe_controller(
                 if off + bpp > total_ch:
                     break
                 if bpp >= 5:
-                    _set_pixel(buf, off, bpp, 0, 0, 0, 200, 255)
+                    _set_pixel(buf, off, bpp, 0, 0, 0, ww_flash, bri)
                 elif bpp == 4:
-                    _set_pixel(buf, off, bpp, 0, 0, 0, 255)
+                    _set_pixel(buf, off, bpp, 0, 0, 0, bri)
                 else:
-                    _set_pixel(buf, off, bpp, 255, 255, 255)
+                    _set_pixel(buf, off, bpp, bri, bri, bri)
             cursor = start + strip.count * bpp
         return bytes(buf)
 
     return render_fast_chase_controller(
-        controller, t_sec, speed=spd, gamma=gamma, target_fps=target_fps
+        controller,
+        t_sec,
+        speed=spd,
+        gamma=gamma,
+        target_fps=target_fps,
+        brightness=brightness,
+        frame_idx=frame_idx,
+        wire_ready=wire_ready,
     )
 
 

@@ -337,6 +337,31 @@ def test_all_idle_effects_across_strip_types_and_preview():
     assert len(pv_strip) == expected_len and any(b > 0 for b in pv_strip)
     assert len(pv_zone) == expected_len and pv_zone != pv_strip
 
+    # 4. Zero-cliff sub-pixel Fast Chase: leading edge ramps smoothly 0 -> 1 -> 2 (NO 0 -> 7 pop!)
+    ctrl_rgb = ControllerConfig(
+        id="fc_smooth",
+        name="SmoothChase",
+        ip="192.168.0.55",
+        strips=[StripConfig(pin=16, count=50, strip_type="ws281x", start_channel=0)],
+    )
+    px10_vals: list[int] = []
+    for fi in range(220):
+        raw = render_fast_chase_controller(
+            ctrl_rgb, fi / 200.0, speed=0.25, gamma=1.0, target_fps=0.0, brightness=255, frame_idx=fi, wire_ready=True
+        )
+        px10_vals.append(raw[10 * 3])
+    first_nz = next((v for v in px10_vals if v > 0), None)
+    assert first_nz == 1, f"Fast Chase leading edge cliff detected! First non-zero pixel was {first_nz}"
+    assert max(px10_vals) >= 240
+    # Verify smooth leading entry (0 -> 1 -> 2 -> ... with zero 0 -> 7 cliff!)
+    peak_i = px10_vals.index(max(px10_vals))
+    ramp = px10_vals[:peak_i]
+    for a, b in zip(ramp, ramp[1:]):
+        if a <= 6:
+            assert b - a <= 2, f"Fast Chase ramp jumped too sharply at dark entry: {a} -> {b}"
+        elif a <= 12:
+            assert b - a <= 4, f"Fast Chase ramp jumped too sharply: {a} -> {b}"
+
 
 def run_all() -> None:
     test_ddp_lut_caching_and_bounds()

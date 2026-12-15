@@ -8,9 +8,12 @@ channel mapping, transition dimming, ambient rendering, show playback, and seque
 from .channel_mapper import (
     ChannelMapper,
     apply_strip_postprocess,
+    dither_float_to_u8,
     extract_controller_fseq_frame,
     get_strip_bri_lut,
+    pack_rgb_float_dithered,
     pack_rgb_u8_for_strip,
+    quantize_dithered_u8,
 )
 from .configuration_store import ConfigurationStore
 from .core import ShowEngine
