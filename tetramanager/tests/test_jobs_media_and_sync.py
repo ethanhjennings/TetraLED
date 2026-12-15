@@ -589,6 +589,97 @@ def test_hue_off_retries_confirm_reassert_and_state_verify():
     assert streamer._pending_group_confirm is not None and streamer._pending_state_verify is not None
 
 
+def test_hue_slider_delta_payloads_and_zero_abort_starvation():
+    """Verify Hue slider drags send single-cluster delta payloads (3x less Zigbee traffic)
+    and never starve or burn slider cooldown slots when superseded before sending."""
+    from tetramanager.plugins.hue.streamer import (
+        HueEntertainmentStreamer,
+        build_clip_v2_grouped_light_payload,
+        build_clip_v2_light_payload,
+    )
+
+    prev_on = {"on": True, "brightness": 80.0, "mirek": 340}
+    # 1. Brightness-only drag omits `on` and `color_temperature` -> 1 Zigbee cluster frame!
+    p_bri = build_clip_v2_light_payload(
+        {"on": True, "brightness": 45.0, "mirek": 340},
+        duration_ms=60,
+        prev_target=prev_on,
+    )
+    assert p_bri == {"dimming": {"brightness": 45.0}, "dynamics": {"duration": 60}}
+
+    # 2. Color-temp-only drag omits `on` and `dimming` -> 1 Zigbee cluster frame!
+    p_ct = build_clip_v2_grouped_light_payload(
+        {"on": True, "brightness": 80.0, "mirek": 220},
+        duration_ms=100,
+        prev_target=prev_on,
+    )
+    assert p_ct == {"color_temperature": {"mirek": 220}, "dynamics": {"duration": 100}}
+
+    # 3. Turning ON from OFF (or prev_target=None) still emits full payload including `on`!
+    p_full = build_clip_v2_light_payload(
+        {"on": True, "brightness": 80.0, "mirek": 340},
+        duration_ms=100,
+        prev_target={"on": False},
+    )
+    assert p_full["on"] == {"on": True} and "dimming" in p_full and "color_temperature" in p_full
+
+    # 4. Aborting before sending ANY PUT must NOT advance `_last_native_sync_mono`,
+    #    and `allow_first_op=True` guarantees the first PUT executes under continuous drags!
+    cfg = HueConfig(enabled=True, bridge_ip="127.0.0.1", username="u", area_id="a" * 36)
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: cfg)
+    sent_puts: list[tuple[str, dict]] = []
+
+    class _RespOK:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [], "errors": []}
+
+    class _MockCli:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            sent_puts.append((short, dict(json or {})))
+            return _RespOK()
+
+    streamer._http = _MockCli()  # type: ignore[assignment]
+    streamer._channel_lights_key = ("127.0.0.1", "a" * 36)
+    streamer._channel_lights = {
+        0: [("l1", 153, 500, True, True, True)],
+        1: [("l2", 153, 500, True, True, True)],
+    }
+    streamer._bridge_topo_key = ("127.0.0.1", "u")
+    streamer._bridge_caps = {
+        "l1": (153, 500, True, True, True),
+        "l2": (153, 500, True, True, True),
+    }
+    streamer._bridge_groups = [("g_home", frozenset({"l1", "l2"}), "Home")]
+    streamer._desired_mode = "native_idle"
+    streamer._last_applied_native = {0: dict(prev_on), 1: dict(prev_on)}
+    streamer._last_native_sync_mono = 123.0
+
+    t_old = {0: {"on": True, "brightness": 60.0, "mirek": 340}, 1: {"on": True, "brightness": 60.0, "mirek": 340}}
+    t_new = {0: {"on": True, "brightness": 50.0, "mirek": 340}, 1: {"on": True, "brightness": 50.0, "mirek": 340}}
+    # Simulate a newer slider tick already in _native_targets while t_old enters _sync_unified_native
+    streamer._native_targets = dict(t_new)
+    ok1 = streamer._sync_unified_native(
+        cfg, ent_targets=t_old, extra_channels=[], extra_targets={}, duration_ms=100, allow_first_op=False
+    )
+    assert ok1 is True
+    assert sent_puts == [], "Stale pass should abort cleanly before sending"
+    assert streamer._last_native_sync_mono == 123.0, "Zero-send abort must NOT advance slider cooldown clock!"
+
+    # Next pass with allow_first_op=True sends delta-only dimming PUT even while superseded!
+    ok2 = streamer._sync_unified_native(
+        cfg, ent_targets=t_old, extra_channels=[], extra_targets={}, duration_ms=100, allow_first_op=True
+    )
+    assert ok2 is True
+    assert sent_puts == [("grouped_light/g_home", {"dimming": {"brightness": 60.0}, "dynamics": {"duration": 100}})]
+    assert streamer._last_native_sync_mono > 123.0
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -598,7 +689,8 @@ def run_all() -> None:
     test_hue_multicast_and_offline_bulb_stall_prevention()
     test_hue_snappy_off_home_multicast_and_supersede_abort()
     test_hue_off_retries_confirm_reassert_and_state_verify()
-    print("tests/test_jobs_media_and_sync.py OK (8 tests)")
+    test_hue_slider_delta_payloads_and_zero_abort_starvation()
+    print("tests/test_jobs_media_and_sync.py OK (9 tests)")
 
 
 if __name__ == "__main__":
