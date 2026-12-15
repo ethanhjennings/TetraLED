@@ -183,6 +183,12 @@ class GroupStatePatch(BaseModel):
     live: bool = False
 
 
+class AutoGroupsRegenerateRequest(BaseModel):
+    restore_deleted: bool = True
+    auto_types: Optional[List[str]] = None
+    reset_names: bool = False
+
+
 class SceneCaptureRequest(BaseModel):
     id: str = ""
     name: str
@@ -1380,6 +1386,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         out["groups"] = [
             gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, priv_ids)) is not None
         ]
+        out.pop("dismissed_auto_groups", None)
+        out.pop("auto_groups_initialized", None)
         out["scenes"] = [
             sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
         ]
@@ -2082,7 +2090,29 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if not group.id:
             group.id = uuid.uuid4().hex[:10]
         saved = engine.upsert_group(group)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True, "group": saved.model_dump()}
+
+    @app.get("/api/groups/auto/status")
+    async def api_auto_groups_status():
+        return engine.get_auto_groups_summary()
+
+    @app.post("/api/groups/auto/regenerate")
+    async def api_regenerate_auto_groups(req: Optional[AutoGroupsRegenerateRequest] = None):
+        opts = req or AutoGroupsRegenerateRequest()
+        res = engine.regenerate_auto_groups(
+            restore_deleted=opts.restore_deleted,
+            auto_types=opts.auto_types,
+            reset_names=opts.reset_names,
+        )
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    @app.delete("/api/groups/auto")
+    async def api_delete_all_auto_groups():
+        res = engine.delete_all_auto_groups()
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
 
     @app.patch("/api/groups/{group_id}/state")
     async def api_patch_group_state(group_id: str, req: GroupStatePatch, request: Request):
@@ -2122,6 +2152,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def api_delete_group(group_id: str):
         if not engine.delete_group(group_id):
             raise HTTPException(status_code=404, detail="Group not found")
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True}
 
     @app.get("/api/scenes")

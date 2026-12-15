@@ -552,6 +552,31 @@
         </div>
       </div>
 
+      <!-- ==================== AUTOMATIC LIGHT-TYPE GROUPS ==================== -->
+      <div class="card" style="margin-top:16px;">
+        <div class="card-head">
+          <div>
+            <h2>Automatic Light-Type Groups</h2>
+            <div id="autoGroupsSummaryText" class="muted" style="margin-top:2px;">
+              Auto-creates Home groups by light type (LED Strips, Strip Types, Hue Bulbs, Kasa Lights &amp; Plugs) and stays synced as lights change. Delete any you don&rsquo;t need or regenerate them anytime.
+            </div>
+          </div>
+          <span id="autoGroupsBadge" class="badge">CHECKING</span>
+        </div>
+
+        <div class="btn-row" style="margin-bottom:12px;">
+          <button type="button" id="btnRegenAutoGroups" class="btn btn-primary btn-sm">Regenerate Auto Groups</button>
+          <button type="button" id="btnDeleteAllAutoGroups" class="btn btn-danger btn-sm">Delete All Auto Groups</button>
+        </div>
+
+        <div id="autoGroupsActiveList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+
+        <div id="autoGroupsDismissedWrap" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div class="muted" style="font-size:0.78rem; margin-bottom:6px;">Deleted automatic groups (stay removed until restored or regenerated):</div>
+          <div id="autoGroupsDismissedList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+        </div>
+      </div>
+
       <!-- ==================== SECURITY & HARDWARE ENCRYPTION ==================== -->
       <div class="grid-2" style="margin-top:16px;">
         <div class="card">
@@ -1674,6 +1699,9 @@
       </div>
       <form id="groupForm">
         <input type="hidden" id="groupId" />
+        <div id="groupAutoHint" class="sec-hw-note hidden" style="margin-bottom:12px; font-size:0.8rem;">
+          <strong>Automatic Light-Type Group:</strong> Matching lights stay synced automatically. You can rename it, toggle Private, or delete it (regenerate anytime in <strong>Settings</strong>). Changing its selected lights converts it into a custom group.
+        </div>
         <div class="form-grid">
           <label>
             <span>Group Name</span>

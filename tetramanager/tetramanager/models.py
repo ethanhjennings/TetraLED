@@ -25,6 +25,16 @@ STRIP_TYPE_LABELS = {
     "ws2812_wwa": "WS2812 WWA",
 }
 
+AUTO_STRIP_TYPE_GROUP_NAMES = {
+    "ws281x": "WS281x RGB Strips",
+    "fw1906": "FW1906 RGBCCT Strips",
+    "ws2805": "WS2805 RGBCCT Strips",
+    "sk6812_rgbw": "SK6812 RGBW Strips",
+    "tm1814": "TM1814 RGBW Strips",
+    "ws2811_400k": "WS2811 400kHz Strips",
+    "ws2812_wwa": "WS2812 WWA Strips",
+}
+
 
 class WarmWhiteConfig(BaseModel):
     brightness: int = Field(default=180, ge=0, le=255)
@@ -87,6 +97,9 @@ class LightGroup(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    # Non-empty for auto-generated light-type groups (e.g. "led_all", "strip_type:fw1906",
+    # "hue_all", "hue_entertainment", "hue_extra", "kasa_all", "kasa_dimmer", "kasa_switch").
+    auto_type: str = Field(default="")
 
 
 class SceneLightState(BaseModel):
@@ -480,6 +493,8 @@ class AppConfig(BaseModel):
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     controllers: List[ControllerConfig] = Field(default_factory=list)
     groups: List[LightGroup] = Field(default_factory=list)
+    auto_groups_initialized: bool = False
+    dismissed_auto_groups: List[str] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
     hue: HueConfig = Field(default_factory=HueConfig)
     kasa: KasaConfig = Field(default_factory=KasaConfig)

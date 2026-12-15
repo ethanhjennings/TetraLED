@@ -489,9 +489,11 @@ def test_per_light_effects_groups_and_scenes() -> None:
         assert after_g.hue.channels[0].brightness == 128
         assert eng._compute_idle_fps(after_g) >= 140
 
-        # Reload from disk to verify persistence
+        # Reload from disk to verify persistence (manual group g1 first + auto groups synced)
         eng2 = ShowEngine(base_dir=tmp)
-        assert len(eng2.get_config().groups) == 1
+        g2_list = eng2.get_config().groups
+        assert g2_list[0].id == "g1" and g2_list[0].auto_type == ""
+        assert {g.auto_type for g in g2_list if g.auto_type} == {"led_all", "hue_all"}
         assert len(eng2.get_config().scenes) == 1
         eng.streamer.close()
         eng2.streamer.close()
@@ -937,11 +939,15 @@ def test_guest_privacy_filtering() -> None:
         assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["zone_idx"] == 1
         assert g_cfg["controllers"][0]["strips"][0]["zones"][0]["name"] == "PublicZone"
         assert [ch["channel_id"] for ch in g_cfg["hue"]["channels"]] == [1]
-        assert [g["id"] for g in g_cfg["groups"]] == ["g_mixed"]
-        assert g_cfg["groups"][0]["members"] == ["zone:c_mix:1:1", "hue:1"]
+        g_by_id = {g["id"]: g for g in g_cfg["groups"]}
+        assert set(g_by_id.keys()) == {"g_mixed", "auto_led_all", "auto_hue_all"}
+        assert g_by_id["g_mixed"]["members"] == ["zone:c_mix:1:1", "hue:1"]
+        assert g_by_id["auto_led_all"]["members"] == ["zone:c_mix:1:1"]
+        assert g_by_id["auto_hue_all"]["members"] == ["hue:1"]
+        assert "dismissed_auto_groups" not in g_cfg
         assert [s["id"] for s in g_cfg["scenes"]] == [sc_pub["id"]]
         assert set(g_cfg["scenes"][0]["lights"].keys()) == {"zone:c_mix:1:1", "hue:1"}
-        assert set(g_cfg["scenes"][0]["groups"].keys()) == {"g_mixed"}
+        assert set(g_cfg["scenes"][0]["groups"].keys()) == {"g_mixed", "auto_led_all", "auto_hue_all"}
         assert [s["id"] for s in g_cfg["shows"]] == ["sh_pub"]
 
         # /api/controllers, /api/hue/status, /api/groups, /api/scenes, /api/shows, /api/status
@@ -949,7 +955,11 @@ def test_guest_privacy_filtering() -> None:
         assert len(g_ctrls) == 1 and g_ctrls[0]["config"]["strips"][0]["strip_idx"] == 1
         assert g_ctrls[0]["config"]["strips"][0]["zones"][0]["zone_idx"] == 1
         assert [ch["channel_id"] for ch in guest.get("/api/hue/status").json()["config"]["channels"]] == [1]
-        assert [g["id"] for g in guest.get("/api/groups").json()["groups"]] == ["g_mixed"]
+        assert {g["id"] for g in guest.get("/api/groups").json()["groups"]} == {
+            "g_mixed",
+            "auto_led_all",
+            "auto_hue_all",
+        }
         g_sc = guest.get("/api/scenes").json()
         assert [s["id"] for s in g_sc["scenes"]] == [sc_pub["id"]] and g_sc["active_scene_id"] == ""
         assert [s["id"] for s in guest.get("/api/shows").json()["shows"]] == ["sh_pub"]
@@ -3053,6 +3063,196 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
     print("test_effect_studio_nested_ai_and_cost_safety_split OK")
 
 
+def test_auto_light_type_groups_delete_and_regenerate() -> None:
+    """Verify automatic light-type groups creation, live sync, deletion persistence, regeneration & Guest RBAC."""
+    from fastapi.testclient import TestClient
+    from tetramanager.models import KasaDeviceConfig, TransitionConfig
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        eng.security.set_ui_password("admin-auto-groups-pw", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "admin-auto-groups-pw"}).status_code == 200
+
+        # 1. Single LED strip type -> only "LED Strips" (no redundant single-subtype duplicate!)
+        eng.upsert_controller(
+            ControllerConfig(
+                id="n_ws",
+                name="Tree",
+                ip="192.168.0.151",
+                strips=[StripConfig(pin=16, count=50, strip_type="ws281x")],
+            )
+        )
+        auto_types = [g.auto_type for g in eng.get_config().groups if g.auto_type]
+        assert auto_types == ["led_all"], f"Expected only led_all for single strip type, got {auto_types}"
+
+        # 2. Add second strip type (fw1906 with 2 zones), mixed Hue (entertainment + extra), mixed Kasa (dimmer + switch)
+        eng.upsert_controller(
+            ControllerConfig(
+                id="n_fw",
+                name="Wall",
+                ip="192.168.0.152",
+                strips=[
+                    StripConfig(
+                        pin=17,
+                        count=40,
+                        strip_type="fw1906",
+                        zones=[
+                            StripZone(name="Left", start_led=0, stop_led=20),
+                            StripZone(name="Right", start_led=20, stop_led=40, private=True),
+                        ],
+                    )
+                ],
+            )
+        )
+        eng.update_hue_config(
+            {
+                "enabled": True,
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="Show Bulb", in_entertainment=True),
+                    HueChannelConfig(channel_id=1, name="Hallway Bulb", in_entertainment=False),
+                ],
+            }
+        )
+        eng.update_kasa_config(
+            {
+                "enabled": True,
+                "devices": [
+                    KasaDeviceConfig(id="k_dim", name="Lava Lamp", ip="192.168.0.160", device_type="dimmer", supports_dimming=True),
+                    KasaDeviceConfig(id="k_sw", name="Neon Sign", ip="192.168.0.161", device_type="plug", supports_dimming=False),
+                ],
+            }
+        )
+        # Add a custom manual group too — should always sit ahead of auto groups!
+        assert admin.post(
+            "/api/groups",
+            json={"id": "g_manual", "name": "Living Room", "members": ["strip:n_ws:0", "hue:0"]},
+        ).status_code == 200
+
+        cfg = eng.get_config()
+        assert cfg.groups[0].id == "g_manual" and cfg.groups[0].auto_type == ""
+        by_at = {g.auto_type: g for g in cfg.groups if g.auto_type}
+        assert set(by_at.keys()) == {
+            "led_all",
+            "strip_type:ws281x",
+            "strip_type:fw1906",
+            "hue_all",
+            "hue_entertainment",
+            "hue_extra",
+            "kasa_all",
+            "kasa_dimmer",
+            "kasa_switch",
+        }
+        assert by_at["led_all"].members == ["strip:n_ws:0", "zone:n_fw:0:0", "zone:n_fw:0:1"]
+        assert by_at["strip_type:fw1906"].name == "FW1906 RGBCCT Strips"
+        assert by_at["strip_type:fw1906"].members == ["zone:n_fw:0:0", "zone:n_fw:0:1"]
+        assert by_at["hue_entertainment"].members == ["hue:0"]
+        assert by_at["hue_extra"].members == ["hue:1"]
+        assert by_at["kasa_dimmer"].members == ["kasa:k_dim"]
+        assert by_at["kasa_switch"].members == ["kasa:k_sw"]
+
+        # 3. Effect/transition priority: manual > subtype auto > broad auto
+        eng.update_group_state("auto_led_all", effect=EffectOverride(mode="solid", solid_color=[10, 10, 10]))
+        eng.update_group_state("auto_strip_ws281x", effect=EffectOverride(mode="solid", solid_color=[0, 255, 0]))
+        eng.update_group_state("g_manual", effect=EffectOverride(mode="solid", solid_color=[255, 0, 0]))
+        gmap = eng._build_group_effect_map(eng.get_config().groups)
+        assert gmap["strip:n_ws:0"].solid_color == [255, 0, 0]   # manual wins over subtype & broad
+        assert gmap["zone:n_fw:0:0"].solid_color == [10, 10, 10]  # broad auto applies where no subtype/manual override
+
+        # 4. Customize auto group name + transition, then add a new WS281x node -> new light joins AND customizations stay!
+        ws_grp = next(g for g in eng.get_config().groups if g.auto_type == "strip_type:ws281x")
+        ws_grp.name = "My WS281x LEDs"
+        ws_grp.transition = TransitionConfig(on_ms=700, off_ms=900)
+        eng.upsert_group(ws_grp)
+        eng.upsert_controller(
+            ControllerConfig(
+                id="n_ws2",
+                name="Wreath",
+                ip="192.168.0.153",
+                strips=[StripConfig(pin=16, count=30, strip_type="ws281x")],
+            )
+        )
+        ws_after = next(g for g in eng.get_config().groups if g.auto_type == "strip_type:ws281x")
+        assert ws_after.name == "My WS281x LEDs"
+        assert ws_after.transition.on_ms == 700
+        assert ws_after.members == ["strip:n_ws:0", "strip:n_ws2:0"]
+
+        # 5. Delete an automatic group -> stays dismissed across new light additions AND disk reloads!
+        assert admin.delete("/api/groups/auto_hue_extra").status_code == 200
+        assert "hue_extra" in eng.get_config().dismissed_auto_groups
+        eng.update_hue_config(
+            {
+                "enabled": True,
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="Show Bulb", in_entertainment=True),
+                    HueChannelConfig(channel_id=1, name="Hallway Bulb", in_entertainment=False),
+                    HueChannelConfig(channel_id=2, name="Desk Bulb", in_entertainment=False),
+                ],
+            }
+        )
+        assert not any(g.auto_type == "hue_extra" for g in eng.get_config().groups)
+        # Reload from disk: dismissed auto group MUST NOT come back on restart!
+        eng_reloaded = ShowEngine(base_dir=tmp)
+        assert not any(g.auto_type == "hue_extra" for g in eng_reloaded.get_config().groups)
+        assert "hue_extra" in eng_reloaded.get_config().dismissed_auto_groups
+        eng_reloaded.streamer.close()
+
+        # 6. Hand-editing members of an auto group converts it to manual and dismisses the auto_type
+        k_grp = next(g for g in eng.get_config().groups if g.auto_type == "kasa_all")
+        k_grp.members = ["kasa:k_dim"]
+        saved_custom = eng.upsert_group(k_grp)
+        assert saved_custom.auto_type == ""
+        assert "kasa_all" in eng.get_config().dismissed_auto_groups
+
+        # 7. Settings API: status + single restore + full regenerate + delete all auto groups
+        st = admin.get("/api/groups/auto/status").json()
+        assert st["dismissed_count"] == 2
+        assert {d["auto_type"] for d in st["dismissed"]} == {"hue_extra", "kasa_all"}
+
+        # Restore just hue_extra
+        res_one = admin.post(
+            "/api/groups/auto/regenerate",
+            json={"restore_deleted": True, "auto_types": ["hue_extra"]},
+        ).json()
+        assert res_one["ok"] is True
+        assert "hue_extra" in res_one["created"]
+        assert res_one["dismissed_count"] == 1
+
+        # Regenerate all -> restores kasa_all cleanly (allocates non-colliding ID because manual kept old ID!)
+        res_all = admin.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).json()
+        assert res_all["ok"] is True
+        assert res_all["dismissed_count"] == 0
+        assert res_all["active_count"] == 9
+        k_auto_new = next(g for g in eng.get_config().groups if g.auto_type == "kasa_all")
+        assert k_auto_new.id != saved_custom.id and set(k_auto_new.members) == {"kasa:k_dim", "kasa:k_sw"}
+
+        # Delete ALL auto groups -> preserves manual groups cleanly
+        res_del = admin.delete("/api/groups/auto").json()
+        assert res_del["ok"] is True and res_del["deleted_count"] == 9 and res_del["active_count"] == 0
+        rem_ids = {g.id for g in eng.get_config().groups}
+        assert "g_manual" in rem_ids and saved_custom.id in rem_ids
+
+        # Regenerate all back again!
+        assert admin.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).json()["active_count"] == 9
+
+        # 8. Guest Mode RBAC: 403 on all /api/groups/auto* endpoints, and private zone redacted from auto groups!
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        assert guest.get("/api/groups/auto/status").status_code == 403
+        assert guest.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).status_code == 403
+        assert guest.delete("/api/groups/auto").status_code == 403
+        g_groups = {g["id"]: g for g in guest.get("/api/groups").json()["groups"]}
+        assert "zone:n_fw:0:1" not in g_groups["auto_led_all"]["members"]
+        assert g_groups["auto_strip_fw1906"]["members"] == ["zone:n_fw:0:0"]
+
+        eng.streamer.close()
+    print("test_auto_light_type_groups_delete_and_regenerate OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -3075,4 +3275,5 @@ if __name__ == "__main__":
     test_live_slider_zero_lag_and_coalesced_save()
     test_configurable_transitions_and_hue_slider_sync()
     test_effect_studio_nested_ai_and_cost_safety_split()
+    test_auto_light_type_groups_delete_and_regenerate()
     print("ALL SMOKE TESTS PASSED")

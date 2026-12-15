@@ -41,6 +41,7 @@ from .hue_streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth
 from .kasa_manager import KasaManager, rgb_to_kasa_hsv, warmth_to_kelvin
 from .media_player import MpvMediaPlayer, detect_media_type
 from .models import (
+    AUTO_STRIP_TYPE_GROUP_NAMES,
     AppConfig,
     ControllerConfig,
     CustomEffectDef,
@@ -562,6 +563,7 @@ class ShowEngine:
                     with open(cand, "r", encoding="utf-8") as f:
                         raw = json.load(f)
                     cfg = AppConfig(**raw)
+                    auto_res = self._sync_auto_groups_unlocked(cfg)
                     if cand == bak_path:
                         logger.warning(
                             "Primary %s was unreadable after power loss; restored from %s",
@@ -569,11 +571,13 @@ class ShowEngine:
                             bak_path,
                         )
                         self._save_config_obj(cfg)
+                    elif auto_res["changed"]:
+                        self._save_config_obj(cfg)
                     return cfg
                 except Exception as exc:
                     logger.warning("Failed to load %s (%s)", cand, exc)
         logger.warning("No valid settings file found; initializing defaults")
-        cfg = AppConfig()
+        cfg = AppConfig(auto_groups_initialized=True)
         self._save_config_obj(cfg)
         return cfg
 
@@ -711,6 +715,7 @@ class ShowEngine:
                 if ch.transition is None and prev is not None and prev.transition is not None:
                     ch.transition = prev.transition.model_copy(deep=True)
             self.config.hue = new_hue
+            self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = self.config.hue.model_copy(deep=True)
         self.hue.notify_config_changed()
@@ -791,6 +796,7 @@ class ShowEngine:
                 if dev.transition is None and prev is not None and prev.transition is not None:
                     dev.transition = prev.transition.model_copy(deep=True)
             self.config.kasa = new_kasa
+            self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = self.config.kasa.model_copy(deep=True)
         self.kasa.notify_config_changed()
@@ -838,6 +844,7 @@ class ShowEngine:
             self.config.kasa.devices = [d for d in self.config.kasa.devices if d.id != device_id]
             changed = len(self.config.kasa.devices) != before
             if changed:
+                self._sync_auto_groups_unlocked(self.config)
                 self._save_config_obj(self.config)
         if changed:
             self.kasa.notify_config_changed()
@@ -847,7 +854,14 @@ class ShowEngine:
         with self._cfg_lock:
             merged = self.config.model_dump()
             for key, val in updates.items():
-                if key in merged and key not in ("controllers", "shows", "groups", "scenes"):
+                if key in merged and key not in (
+                    "controllers",
+                    "shows",
+                    "groups",
+                    "scenes",
+                    "auto_groups_initialized",
+                    "dismissed_auto_groups",
+                ):
                     if key in ("warm_white", "shimmer") and isinstance(val, dict):
                         merged[key].update(val)
                     else:
@@ -912,6 +926,7 @@ class ShowEngine:
                 self.config.controllers.append(ctrl)
                 if not ctrl.enabled:
                     send_off = True
+            self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = ctrl.model_copy(deep=True)
         return saved
@@ -1188,8 +1203,288 @@ class ShowEngine:
         return saved
 
     # ------------------------------------------------------------------
-    # Light Groups & Per-Light Effect Overrides
+    # Light Groups, Automatic Light-Type Groups & Per-Light Overrides
     # ------------------------------------------------------------------
+    @staticmethod
+    def _auto_group_specificity(group: LightGroup) -> int:
+        """Priority for effect/transition resolution: broad auto (0) < subtype auto (1) < manual (2)."""
+        at = (group.auto_type or "").strip()
+        if not at:
+            return 2
+        if at in ("led_all", "hue_all", "kasa_all"):
+            return 0
+        return 1
+
+    @staticmethod
+    def _compute_desired_auto_groups(cfg: AppConfig) -> List[Tuple[str, str, str, List[str]]]:
+        """Return canonical automatic light-type groups: [(auto_type, stable_id, default_name, members)].
+
+        Subtypes (e.g. per-strip-type, Hue Entertainment vs Extra, Kasa Dimmers vs Switches)
+        are only emitted when 2+ distinct subtypes exist within that light family so we never
+        clutter the UI with a redundant duplicate of the parent group.
+        """
+        desired: List[Tuple[str, str, str, List[str]]] = []
+
+        # 1. ESP32 LED Strips & Zones (plus per strip hardware type when 2+ strip types exist)
+        led_all: List[str] = []
+        by_strip_type: Dict[str, List[str]] = {}
+        for ctrl in cfg.controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                stype = (s.strip_type or "ws281x").strip() or "ws281x"
+                if s.zones:
+                    mids = [f"zone:{ctrl.id}:{si}:{zi}" for zi in range(len(s.zones))]
+                else:
+                    mids = [f"strip:{ctrl.id}:{si}"]
+                led_all.extend(mids)
+                by_strip_type.setdefault(stype, []).extend(mids)
+
+        if led_all:
+            desired.append(("led_all", "auto_led_all", "LED Strips", led_all))
+            if len(by_strip_type) > 1:
+                for stype, st_members in by_strip_type.items():
+                    label = AUTO_STRIP_TYPE_GROUP_NAMES.get(
+                        stype, f"{stype.replace('_', ' ').upper()} Strips"
+                    )
+                    safe_slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in stype.lower())
+                    desired.append((f"strip_type:{stype}", f"auto_strip_{safe_slug}", label, st_members))
+
+        # 2. Philips Hue Bulbs (plus Entertainment vs Extra Non-Show subtypes when both exist)
+        if cfg.hue.enabled and cfg.hue.channels:
+            hue_all = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels]
+            hue_ent = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels if ch.in_entertainment]
+            hue_extra = [f"hue:{ch.channel_id}" for ch in cfg.hue.channels if not ch.in_entertainment]
+            desired.append(("hue_all", "auto_hue_all", "Hue Bulbs", hue_all))
+            if hue_ent and hue_extra:
+                desired.append(("hue_entertainment", "auto_hue_entertainment", "Hue Entertainment", hue_ent))
+                desired.append(("hue_extra", "auto_hue_extra", "Hue Extra Lights", hue_extra))
+
+        # 3. TP-Link Kasa Lights & Plugs (plus Color / Dimmer / Switch subtypes when 2+ exist)
+        if cfg.kasa.enabled and cfg.kasa.devices:
+            active_kasa = [d for d in cfg.kasa.devices if not d.unsupported_reason]
+            if active_kasa:
+                kasa_all = [f"kasa:{d.id}" for d in active_kasa]
+                kasa_color: List[str] = []
+                kasa_dimmer: List[str] = []
+                kasa_switch: List[str] = []
+                for d in active_kasa:
+                    mid = f"kasa:{d.id}"
+                    if d.supports_color:
+                        kasa_color.append(mid)
+                    elif d.supports_dimming or d.device_type in ("dimmer", "bulb"):
+                        kasa_dimmer.append(mid)
+                    else:
+                        kasa_switch.append(mid)
+                desired.append(("kasa_all", "auto_kasa_all", "Kasa Lights & Plugs", kasa_all))
+                subtypes = [
+                    item
+                    for item in (
+                        ("kasa_color", "auto_kasa_color", "Kasa Color Bulbs", kasa_color),
+                        ("kasa_dimmer", "auto_kasa_dimmer", "Kasa Dimmers", kasa_dimmer),
+                        ("kasa_switch", "auto_kasa_switch", "Kasa Switches & Plugs", kasa_switch),
+                    )
+                    if item[3]
+                ]
+                if len(subtypes) > 1:
+                    desired.extend(subtypes)
+
+        return desired
+
+    @classmethod
+    def _sync_auto_groups_unlocked(
+        cls,
+        cfg: AppConfig,
+        restore_dismissed: bool = False,
+        restore_types: Optional[List[str]] = None,
+        reset_names: bool = False,
+    ) -> Dict[str, Any]:
+        """Synchronize automatic light-type groups in-place on `cfg` (caller holds _cfg_lock)."""
+        changed = False
+        if not cfg.auto_groups_initialized:
+            cfg.auto_groups_initialized = True
+            changed = True
+
+        if restore_dismissed:
+            if restore_types is None:
+                if cfg.dismissed_auto_groups:
+                    cfg.dismissed_auto_groups = []
+                    changed = True
+            else:
+                rset = {str(t).strip() for t in restore_types if str(t).strip()}
+                new_dis = [t for t in cfg.dismissed_auto_groups if t not in rset]
+                if len(new_dis) != len(cfg.dismissed_auto_groups):
+                    cfg.dismissed_auto_groups = new_dis
+                    changed = True
+
+        dismissed = set(cfg.dismissed_auto_groups)
+        desired = cls._compute_desired_auto_groups(cfg)
+        desired_types = {at for at, _, _, _ in desired}
+
+        manual_groups: List[LightGroup] = []
+        existing_auto: Dict[str, LightGroup] = {}
+        for g in cfg.groups:
+            if not g.auto_type:
+                manual_groups.append(g)
+            elif g.auto_type not in existing_auto:
+                existing_auto[g.auto_type] = g
+            else:
+                changed = True
+
+        used_ids = {g.id for g in manual_groups}
+        created: List[str] = []
+        updated: List[str] = []
+        removed: List[str] = []
+
+        for at in list(existing_auto.keys()):
+            if at not in desired_types or at in dismissed:
+                removed.append(at)
+                changed = True
+
+        next_auto: List[LightGroup] = []
+        for at, stable_id, default_name, members in desired:
+            if at in dismissed:
+                continue
+            existing = existing_auto.get(at)
+            if existing is not None:
+                g_changed = False
+                if existing.members != members:
+                    existing.members = list(members)
+                    g_changed = True
+                if reset_names and existing.name != default_name:
+                    existing.name = default_name
+                    g_changed = True
+                if g_changed:
+                    updated.append(at)
+                    changed = True
+                used_ids.add(existing.id)
+                next_auto.append(existing)
+            else:
+                gid = stable_id if stable_id not in used_ids else f"{stable_id}_{uuid.uuid4().hex[:4]}"
+                used_ids.add(gid)
+                next_auto.append(
+                    LightGroup(
+                        id=gid,
+                        name=default_name,
+                        members=list(members),
+                        power=True,
+                        brightness=255,
+                        auto_type=at,
+                    )
+                )
+                created.append(at)
+                changed = True
+
+        new_groups = manual_groups + next_auto
+        if [g.id for g in new_groups] != [g.id for g in cfg.groups]:
+            changed = True
+        cfg.groups = new_groups
+        return {
+            "changed": changed,
+            "created": created,
+            "updated": updated,
+            "removed": removed,
+        }
+
+    def _build_auto_groups_summary_unlocked(self, cfg: AppConfig) -> Dict[str, Any]:
+        desired = self._compute_desired_auto_groups(cfg)
+        desired_map = {at: (sid, name, members) for at, sid, name, members in desired}
+        dismissed_set = set(cfg.dismissed_auto_groups)
+        active_by_type = {g.auto_type: g for g in cfg.groups if g.auto_type}
+
+        active: List[Dict[str, Any]] = []
+        dismissed: List[Dict[str, Any]] = []
+        for at, _sid, default_name, members in desired:
+            if at in active_by_type:
+                g = active_by_type[at]
+                active.append(
+                    {
+                        "id": g.id,
+                        "auto_type": at,
+                        "name": g.name,
+                        "default_name": default_name,
+                        "member_count": len(g.members),
+                        "private": bool(g.private),
+                    }
+                )
+            elif at in dismissed_set:
+                dismissed.append(
+                    {
+                        "auto_type": at,
+                        "name": default_name,
+                        "member_count": len(members),
+                    }
+                )
+
+        return {
+            "active": active,
+            "dismissed": dismissed,
+            "total_available": len(desired),
+            "active_count": len(active),
+            "dismissed_count": len(dismissed),
+        }
+
+    def get_auto_groups_summary(self) -> Dict[str, Any]:
+        with self._cfg_lock:
+            return self._build_auto_groups_summary_unlocked(self.config)
+
+    def regenerate_auto_groups(
+        self,
+        restore_deleted: bool = True,
+        auto_types: Optional[List[str]] = None,
+        reset_names: bool = False,
+    ) -> Dict[str, Any]:
+        with self._cfg_lock:
+            res = self._sync_auto_groups_unlocked(
+                self.config,
+                restore_dismissed=restore_deleted,
+                restore_types=auto_types,
+                reset_names=reset_names,
+            )
+            if res["changed"]:
+                self._save_config_obj(self.config)
+            summary = self._build_auto_groups_summary_unlocked(self.config)
+            groups_dump = [g.model_dump() for g in self.config.groups]
+        return {
+            "ok": True,
+            **res,
+            **summary,
+            "groups": groups_dump,
+        }
+
+    def delete_all_auto_groups(self) -> Dict[str, Any]:
+        with self._cfg_lock:
+            desired = self._compute_desired_auto_groups(self.config)
+            deleted = 0
+            dismissed = list(self.config.dismissed_auto_groups)
+            dismissed_set = set(dismissed)
+            kept: List[LightGroup] = []
+            for g in self.config.groups:
+                if g.auto_type:
+                    deleted += 1
+                    if g.auto_type not in dismissed_set:
+                        dismissed.append(g.auto_type)
+                        dismissed_set.add(g.auto_type)
+                else:
+                    kept.append(g)
+            for at, _, _, _ in desired:
+                if at not in dismissed_set:
+                    dismissed.append(at)
+                    dismissed_set.add(at)
+            changed = deleted > 0 or len(dismissed) != len(self.config.dismissed_auto_groups)
+            self.config.groups = kept
+            self.config.dismissed_auto_groups = dismissed
+            if changed:
+                self._save_config_obj(self.config)
+            summary = self._build_auto_groups_summary_unlocked(self.config)
+            groups_dump = [g.model_dump() for g in self.config.groups]
+        return {
+            "ok": True,
+            "deleted_count": deleted,
+            **summary,
+            "groups": groups_dump,
+        }
+
     def upsert_group(self, group: LightGroup) -> LightGroup:
         group.name = (group.name or "").strip() or "Group"
         # Deduplicate members while preserving order
@@ -1205,21 +1500,41 @@ class ShowEngine:
         with self._cfg_lock:
             for idx, existing in enumerate(self.config.groups):
                 if existing.id == group.id:
+                    if existing.auto_type:
+                        # Keep auto-sync if only name/privacy/effect/transition changed;
+                        # if the user hand-edited members, convert cleanly to a manual group
+                        # and dismiss the auto_type so future syncs never overwrite their selection.
+                        if set(group.members) == set(existing.members):
+                            group.auto_type = existing.auto_type
+                        else:
+                            group.auto_type = ""
+                            if existing.auto_type not in self.config.dismissed_auto_groups:
+                                self.config.dismissed_auto_groups.append(existing.auto_type)
+                    else:
+                        group.auto_type = ""
                     self.config.groups[idx] = group
                     self._save_config_obj(self.config)
                     return group.model_copy(deep=True)
-            self.config.groups.append(group)
+            # New manual groups always stay ahead of automatic groups
+            group.auto_type = ""
+            insert_idx = next(
+                (i for i, g in enumerate(self.config.groups) if g.auto_type),
+                len(self.config.groups),
+            )
+            self.config.groups.insert(insert_idx, group)
             self._save_config_obj(self.config)
             return group.model_copy(deep=True)
 
     def delete_group(self, group_id: str) -> bool:
         with self._cfg_lock:
-            before = len(self.config.groups)
+            target = next((g for g in self.config.groups if g.id == group_id), None)
+            if target is None:
+                return False
+            if target.auto_type and target.auto_type not in self.config.dismissed_auto_groups:
+                self.config.dismissed_auto_groups.append(target.auto_type)
             self.config.groups = [g for g in self.config.groups if g.id != group_id]
-            changed = len(self.config.groups) != before
-            if changed:
-                self._save_config_obj(self.config)
-            return changed
+            self._save_config_obj(self.config)
+            return True
 
     def _apply_member_state(
         self,
@@ -1890,6 +2205,7 @@ class ShowEngine:
             ]
             changed = len(self.config.controllers) != before
             if changed:
+                self._sync_auto_groups_unlocked(self.config)
                 self._save_config_obj(self.config)
             return changed
 
@@ -2087,7 +2403,7 @@ class ShowEngine:
     @staticmethod
     def _build_group_effect_map(groups: List[LightGroup]) -> Dict[str, EffectOverride]:
         gmap: Dict[str, EffectOverride] = {}
-        for g in groups:
+        for g in sorted(groups, key=ShowEngine._auto_group_specificity):
             if g.effect is not None and g.effect.mode and g.effect.mode != "global":
                 for m in g.members:
                     gmap[m] = g.effect
@@ -2110,7 +2426,7 @@ class ShowEngine:
     @staticmethod
     def _build_group_transition_map(groups: List[LightGroup]) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
         tmap: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
-        for g in groups:
+        for g in sorted(groups, key=ShowEngine._auto_group_specificity):
             tr = g.transition
             if tr is None or (tr.on_ms is None and tr.off_ms is None):
                 continue
