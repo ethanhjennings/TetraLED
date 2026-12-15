@@ -659,11 +659,21 @@ class SecurityManager:
         self._session_secret: bytes = secrets.token_bytes(32)
         self._api_token: str = secrets.token_urlsafe(32)
         self._ssl_info: Dict[str, Any] = {}
-        # AI Shader LLM provider settings (API key stored ONLY here with 0600 permissions)
-        self._ai_provider: str = "builtin"  # "builtin" | "gemini" | "openai_compat"
+        # AI Shader LLM provider settings (API keys & relay secret stored ONLY here with 0600 permissions)
+        self._ai_provider: str = "builtin"  # "builtin" | "gemini" | "openai_compat" | "ollama_local" | "antigravity_chat" | "antigravity_relay"
         self._ai_model: str = "gemini-2.5-flash"
         self._ai_base_url: str = ""
         self._ai_api_key: str = ""
+        self._ai_ollama_url: str = "http://127.0.0.1:11434"
+        self._ai_ollama_model: str = "qwen2.5-coder:1.5b"
+        self._ai_relay_url: str = ""
+        self._ai_relay_secret: str = ""
+        self._ai_antigravity_tier: str = "flash"  # "flash_lite" | "flash" | "pro"
+        # Sandboxed Guest Mode AI settings (STRICTLY local Ollama / Gemini Flash-Lite / built-in — NEVER Antigravity!)
+        self._guest_ai_enabled: bool = True
+        self._guest_ai_provider: str = "ollama_local"  # "ollama_local" | "gemini_flash_lite" | "builtin"
+        self._guest_ai_per_min: int = 3
+        self._guest_ai_per_hour: int = 15
         # TP-Link Kasa/Tapo local auth credentials (KLAP/TPAP devices; stored 0600 ONLY here)
         self._kasa_username: str = ""
         self._kasa_password: str = ""
@@ -724,6 +734,17 @@ class SecurityManager:
             self._ai_model = str(raw.get("ai_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
             self._ai_base_url = str(raw.get("ai_base_url", "")).strip()
             self._ai_api_key = str(raw.get("ai_api_key", "")).strip()
+            self._ai_ollama_url = str(raw.get("ai_ollama_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434"
+            self._ai_ollama_model = str(raw.get("ai_ollama_model", "qwen2.5-coder:1.5b")).strip() or "qwen2.5-coder:1.5b"
+            self._ai_relay_url = str(raw.get("ai_relay_url", "")).strip()
+            self._ai_relay_secret = str(raw.get("ai_relay_secret", "")).strip()
+            tier = str(raw.get("ai_antigravity_tier", "flash")).strip().lower()
+            self._ai_antigravity_tier = tier if tier in ("flash_lite", "flash", "pro") else "flash"
+            self._guest_ai_enabled = bool(raw.get("guest_ai_enabled", True))
+            gp = str(raw.get("guest_ai_provider", "ollama_local")).strip().lower()
+            self._guest_ai_provider = gp if gp in ("ollama_local", "gemini_flash_lite", "builtin") else "ollama_local"
+            self._guest_ai_per_min = max(1, min(30, int(raw.get("guest_ai_per_min", 3) or 3)))
+            self._guest_ai_per_hour = max(self._guest_ai_per_min, min(200, int(raw.get("guest_ai_per_hour", 15) or 15)))
             self._kasa_username = str(raw.get("kasa_username", "")).strip()
             self._kasa_password = str(raw.get("kasa_password", ""))
             raw_dom = raw.get("custom_domain")
@@ -754,6 +775,15 @@ class SecurityManager:
             "ai_model": self._ai_model,
             "ai_base_url": self._ai_base_url,
             "ai_api_key": self._ai_api_key,
+            "ai_ollama_url": self._ai_ollama_url,
+            "ai_ollama_model": self._ai_ollama_model,
+            "ai_relay_url": self._ai_relay_url,
+            "ai_relay_secret": self._ai_relay_secret,
+            "ai_antigravity_tier": self._ai_antigravity_tier,
+            "guest_ai_enabled": self._guest_ai_enabled,
+            "guest_ai_provider": self._guest_ai_provider,
+            "guest_ai_per_min": self._guest_ai_per_min,
+            "guest_ai_per_hour": self._guest_ai_per_hour,
             "kasa_username": self._kasa_username,
             "kasa_password": self._kasa_password,
             "custom_domain": dict(self._domain_cfg),
@@ -893,7 +923,7 @@ class SecurityManager:
             return dict(self._ssl_info)
 
     # ------------------------------------------------------------------
-    # AI Shader LLM Provider Config (API key stored 0600, never exposed)
+    # AI Shader LLM Provider Config (API keys & relay secret stored 0600)
     # ------------------------------------------------------------------
     def get_ai_config(self, include_secret: bool = False) -> Dict[str, Any]:
         with self._lock:
@@ -905,16 +935,42 @@ class SecurityManager:
                     key = env_gemini
                 elif self._ai_provider == "openai_compat" and env_openai:
                     key = env_openai
+            gemini_key = self._ai_api_key if self._ai_provider == "gemini" else ""
+            if not gemini_key and env_gemini:
+                gemini_key = env_gemini
+            if not gemini_key and self._ai_api_key and self._ai_api_key.startswith("AIza"):
+                gemini_key = self._ai_api_key
             out: Dict[str, Any] = {
                 "provider": self._ai_provider,
                 "model": self._ai_model,
                 "base_url": self._ai_base_url,
                 "has_api_key": bool(key),
                 "using_env_key": bool((not self._ai_api_key) and key),
+                "ollama_url": self._ai_ollama_url,
+                "ollama_model": self._ai_ollama_model,
+                "antigravity_relay_url": self._ai_relay_url,
+                "has_relay_secret": bool(self._ai_relay_secret),
+                "antigravity_model_tier": self._ai_antigravity_tier,
+                "guest_ai_enabled": self._guest_ai_enabled,
+                "guest_ai_provider": self._guest_ai_provider,
+                "guest_ai_per_min": self._guest_ai_per_min,
+                "guest_ai_per_hour": self._guest_ai_per_hour,
             }
             if include_secret:
                 out["api_key"] = key
+                out["gemini_api_key"] = gemini_key
+                out["antigravity_relay_secret"] = self._ai_relay_secret
             return out
+
+    def get_guest_ai_public_config(self) -> Dict[str, Any]:
+        """Minimal safe Guest Mode AI metadata (NEVER leaks Antigravity, Relay, or API secrets)."""
+        with self._lock:
+            return {
+                "enabled": bool(self._guest_ai_enabled),
+                "provider": self._guest_ai_provider,
+                "per_min": self._guest_ai_per_min,
+                "per_hour": self._guest_ai_per_hour,
+            }
 
     def set_ai_config(
         self,
@@ -923,11 +979,21 @@ class SecurityManager:
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         clear_api_key: bool = False,
+        ollama_url: Optional[str] = None,
+        ollama_model: Optional[str] = None,
+        antigravity_relay_url: Optional[str] = None,
+        antigravity_relay_secret: Optional[str] = None,
+        clear_relay_secret: bool = False,
+        antigravity_model_tier: Optional[str] = None,
+        guest_ai_enabled: Optional[bool] = None,
+        guest_ai_provider: Optional[str] = None,
+        guest_ai_per_min: Optional[int] = None,
+        guest_ai_per_hour: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if provider is not None:
                 p = str(provider).strip().lower()
-                if p in ("builtin", "gemini", "openai_compat"):
+                if p in ("builtin", "gemini", "openai_compat", "ollama_local", "antigravity_chat", "antigravity_relay"):
                     self._ai_provider = p
             if model is not None:
                 self._ai_model = str(model).strip() or "gemini-2.5-flash"
@@ -937,6 +1003,30 @@ class SecurityManager:
                 self._ai_api_key = ""
             elif api_key is not None and str(api_key).strip():
                 self._ai_api_key = str(api_key).strip()
+            if ollama_url is not None:
+                self._ai_ollama_url = str(ollama_url).strip() or "http://127.0.0.1:11434"
+            if ollama_model is not None:
+                self._ai_ollama_model = str(ollama_model).strip() or "qwen2.5-coder:1.5b"
+            if antigravity_relay_url is not None:
+                self._ai_relay_url = str(antigravity_relay_url).strip()
+            if clear_relay_secret:
+                self._ai_relay_secret = ""
+            elif antigravity_relay_secret is not None and str(antigravity_relay_secret).strip():
+                self._ai_relay_secret = str(antigravity_relay_secret).strip()
+            if antigravity_model_tier is not None:
+                t = str(antigravity_model_tier).strip().lower()
+                if t in ("flash_lite", "flash", "pro"):
+                    self._ai_antigravity_tier = t
+            if guest_ai_enabled is not None:
+                self._guest_ai_enabled = bool(guest_ai_enabled)
+            if guest_ai_provider is not None:
+                gp = str(guest_ai_provider).strip().lower()
+                if gp in ("ollama_local", "gemini_flash_lite", "builtin"):
+                    self._guest_ai_provider = gp
+            if guest_ai_per_min is not None:
+                self._guest_ai_per_min = max(1, min(30, int(guest_ai_per_min)))
+            if guest_ai_per_hour is not None:
+                self._guest_ai_per_hour = max(self._guest_ai_per_min, min(200, int(guest_ai_per_hour)))
             self._save()
         return self.get_ai_config(include_secret=False)
 

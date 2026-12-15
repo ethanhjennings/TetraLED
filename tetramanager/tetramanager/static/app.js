@@ -58,6 +58,8 @@ let wsPort = null;
 let wsReader = null;
 let wsReadBuffer = "";
 let wsReading = false;
+let customEffectsCache = [];
+let _tapBpmTimes = [];
 
 const EFFECT_MODE_LABELS = {
   global: "Global",
@@ -68,6 +70,7 @@ const EFFECT_MODE_LABELS = {
   sync_strobe: "Sync Strobe",
   solid: "Solid",
   rainbow: "Rainbow",
+  custom_effect: "Studio FX",
   off: "Off",
 };
 
@@ -566,7 +569,185 @@ function updateIdleModeUi(mode) {
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
   document.getElementById("solidControls").classList.toggle("hidden", mode !== "solid");
+  document.getElementById("customEffectControls")?.classList.toggle("hidden", mode !== "custom_effect");
+  if (mode === "custom_effect") syncHomeCustomEffectUi();
 }
+
+function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) {
+  if (!containerEl) return;
+  const sliders = (effObj && effObj.sliders) || [];
+  if (!sliders.length) {
+    containerEl.innerHTML = "";
+    return;
+  }
+  const sig = `${effObj.id}:${sliders.map((s) => s.id).join(",")}`;
+  if (containerEl.dataset.sliderSig !== sig) {
+    containerEl.dataset.sliderSig = sig;
+    containerEl.innerHTML = sliders
+      .map((sp) => {
+        const cur = valuesMap[sp.id] ?? sp.default;
+        if (sp.type === "color") {
+          return `<label class="color-inline"><span>${esc(sp.label)}</span><input type="color" data-csid="${esc(sp.id)}" value="${esc(cur || "#00f5ff")}" /></label>`;
+        }
+        if (sp.type === "toggle") {
+          return `<label class="checkbox-row"><input type="checkbox" data-csid="${esc(sp.id)}" ${cur ? "checked" : ""} /><span>${esc(sp.label)}</span></label>`;
+        }
+        return `<label><span>${esc(sp.label)} <strong data-csval="${esc(sp.id)}">${Number(cur).toFixed(2)}${esc(sp.unit || "")}</strong></span><input type="range" data-csid="${esc(sp.id)}" min="${sp.min}" max="${sp.max}" step="${sp.step || 0.05}" value="${cur}" /></label>`;
+      })
+      .join("");
+    containerEl.querySelectorAll("[data-csid]").forEach((inp) => {
+      const sid = inp.dataset.csid;
+      const sp = sliders.find((s) => s.id === sid);
+      const fire = (isLive) => {
+        let val;
+        if (inp.type === "checkbox") val = inp.checked;
+        else if (inp.type === "color") val = inp.value;
+        else {
+          val = parseFloat(inp.value);
+          const lbl = containerEl.querySelector(`[data-csval="${sid}"]`);
+          if (lbl) lbl.textContent = val.toFixed(2) + (sp?.unit || "");
+        }
+        onChangeFn(sid, val, isLive);
+      };
+      inp.addEventListener("input", () => fire(true));
+      inp.addEventListener("change", () => fire(false));
+    });
+  } else {
+    sliders.forEach((sp) => {
+      const inp = containerEl.querySelector(`[data-csid="${sp.id}"]`);
+      if (!inp || isSliderBusy(inp)) return;
+      const cur = valuesMap[sp.id] ?? sp.default;
+      if (inp.type === "checkbox") inp.checked = !!cur;
+      else if (inp.type === "color") inp.value = cur || "#00f5ff";
+      else {
+        inp.value = cur;
+        const lbl = containerEl.querySelector(`[data-csval="${sp.id}"]`);
+        if (lbl) lbl.textContent = Number(cur).toFixed(2) + (sp.unit || "");
+      }
+    });
+  }
+}
+
+function syncHomeCustomEffectUi() {
+  const sel = document.getElementById("homeCustomEffectSelect");
+  const bpmEl = document.getElementById("homeBpmVal");
+  if (bpmEl && appConfig) bpmEl.textContent = Math.round(appConfig.home_bpm || 120);
+  if (!sel) return;
+  const curId = (appConfig && appConfig.custom_effect_id) || (customEffectsCache[0]?.id || "");
+  const optsSig = customEffectsCache.map((e) => `${e.id}:${e.name}`).join("|");
+  if (sel.dataset.optsSig !== optsSig) {
+    sel.dataset.optsSig = optsSig;
+    sel.innerHTML = customEffectsCache.length
+      ? customEffectsCache.map((e) => `<option value="${esc(e.id)}">[${esc(e.category || "Custom")}] ${esc(e.name)}</option>`).join("")
+      : `<option value="">No Studio Effects yet</option>`;
+  }
+  if (curId && sel.value !== curId) sel.value = curId;
+  const effObj = customEffectsCache.find((e) => e.id === sel.value);
+  const vals = { ...(effObj?.slider_values || {}), ...((appConfig && appConfig.custom_effect_params) || {}) };
+  renderDynamicEffectSliders(
+    document.getElementById("homeCustomEffectSliders"),
+    effObj,
+    vals,
+    (sid, val, isLive) => {
+      const nextP = { ...((appConfig && appConfig.custom_effect_params) || {}), [sid]: val };
+      if (appConfig) appConfig.custom_effect_params = nextP;
+      scheduleSettingsPatch({ idle_mode: "custom_effect", custom_effect_id: sel.value, custom_effect_params: nextP }, isLive);
+    }
+  );
+}
+
+window.loadCustomEffectsCatalog = async function () {
+  try {
+    const res = await api("/api/effects/custom");
+    customEffectsCache = res.effects || [];
+    syncHomeCustomEffectUi();
+    if (effModalDraft) syncEffectModalUi();
+    renderHomeGroups();
+    renderHomeStrips();
+  } catch (_) {}
+};
+
+document.getElementById("homeCustomEffectSelect")?.addEventListener("change", (e) => {
+  const id = e.target.value;
+  if (!id) return;
+  const effObj = customEffectsCache.find((x) => x.id === id);
+  const defP = { ...(effObj?.slider_values || {}) };
+  if (appConfig) {
+    appConfig.idle_mode = "custom_effect";
+    appConfig.custom_effect_id = id;
+    appConfig.custom_effect_params = defP;
+  }
+  syncHomeCustomEffectUi();
+  scheduleSettingsPatch({ idle_mode: "custom_effect", custom_effect_id: id, custom_effect_params: defP }, false);
+});
+
+document.getElementById("btnHomeOpenStudio")?.addEventListener("click", () => {
+  const id = document.getElementById("homeCustomEffectSelect")?.value || (appConfig && appConfig.custom_effect_id);
+  window.EffectStudio?.openEffectById(id);
+});
+
+document.getElementById("btnHomeTapBpm")?.addEventListener("click", () => {
+  const now = performance.now();
+  if (_tapBpmTimes.length && now - _tapBpmTimes[_tapBpmTimes.length - 1] > 2200) _tapBpmTimes = [];
+  _tapBpmTimes.push(now);
+  if (_tapBpmTimes.length > 6) _tapBpmTimes.shift();
+  if (_tapBpmTimes.length >= 2) {
+    let sum = 0;
+    for (let i = 1; i < _tapBpmTimes.length; i++) sum += _tapBpmTimes[i] - _tapBpmTimes[i - 1];
+    const bpm = Math.max(40, Math.min(240, Math.round(60000 / (sum / (_tapBpmTimes.length - 1)))));
+    const el = document.getElementById("homeBpmVal");
+    if (el) el.textContent = bpm;
+    scheduleSettingsPatch({ home_bpm: bpm }, false);
+  }
+});
+
+// Sandboxed Guest AI Vibe Generator (strictly Ollama / Gemini Flash-Lite — NEVER Antigravity!)
+async function loadGuestAiStatus() {
+  const card = document.getElementById("guestAiCard");
+  if (!card) return;
+  if (authRole !== "guest") {
+    card.classList.add("hidden");
+    return;
+  }
+  try {
+    const res = await api("/api/guest/ai/status");
+    const ga = res.guest_ai || {};
+    card.classList.toggle("hidden", !ga.enabled);
+    const st = document.getElementById("guestAiStatus");
+    if (st && ga.enabled) {
+      const pLbl = ga.provider === "ollama_local" ? "Local On-Device AI" : ga.provider === "gemini_flash_lite" ? "Fast Cloud AI" : "Instant AI";
+      st.textContent = `Powered by ${pLbl} · Up to ${ga.per_min || 3} vibes/min`;
+    }
+  } catch (_) {
+    card.classList.add("hidden");
+  }
+}
+
+document.getElementById("btnGuestAiGen")?.addEventListener("click", async () => {
+  const inp = document.getElementById("guestAiPromptInput");
+  const btn = document.getElementById("btnGuestAiGen");
+  const st = document.getElementById("guestAiStatus");
+  const promptTxt = (inp?.value || "").trim();
+  if (!promptTxt) return toast("Describe a lighting mood first!");
+  if (btn) { btn.disabled = true; btn.textContent = "Creating..."; }
+  if (st) st.textContent = "Generating custom lighting vibe...";
+  try {
+    const res = await api("/api/guest/ai/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: promptTxt, apply_global: true }),
+    });
+    await window.loadCustomEffectsCatalog();
+    await loadConfig();
+    if (st) st.textContent = `Live: "${res.effect?.name || "AI Vibe"}"`;
+    toast(`Applied "${res.effect?.name || "AI Vibe"}"!`);
+  } catch (err) {
+    if (st) st.textContent = err.message;
+    toast("AI Vibe failed: " + err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Generate"; }
+  }
+});
 
 function bindSlider(id, valId, formatter, buildPatch, mirrorId = null, mirrorValId = null) {
   const el = document.getElementById(id);
@@ -1098,6 +1279,10 @@ function hasCustomEffect(eff) {
 
 function describeEffect(eff) {
   if (!hasCustomEffect(eff)) return "Global";
+  if (eff.mode === "custom_effect") {
+    const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
+    return hit ? hit.name : "Studio FX";
+  }
   const base = EFFECT_MODE_LABELS[eff.mode] || eff.mode;
   if (eff.mode === "shimmer" && eff.shimmer && eff.shimmer.palette) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
@@ -1108,6 +1293,10 @@ function describeEffect(eff) {
 
 function effectDotStyle(eff) {
   if (!hasCustomEffect(eff)) return "background:var(--muted);";
+  if (eff.mode === "custom_effect") {
+    const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
+    return `background:${hit?.accent_color || "#38e4ff"};`;
+  }
   switch (eff.mode) {
     case "solid":
       return `background:${rgbToHex(eff.solid_color)};`;
@@ -1877,6 +2066,8 @@ function buildDefaultEffectFromGlobal(mode = "global") {
       wave_flow: Number(g.shimmer?.wave_flow ?? 0.3),
       strobe_burst: Number(g.shimmer?.strobe_burst ?? 0.0),
     },
+    custom_effect_id: g.custom_effect_id || (customEffectsCache[0]?.id || ""),
+    custom_effect_params: { ...(g.custom_effect_params || {}) },
   };
 }
 
@@ -1894,6 +2085,8 @@ function mergeEffectDraft(existing) {
       ...(existing.shimmer || {}),
       base_color: [...(existing.shimmer?.base_color || base.shimmer.base_color)],
     },
+    custom_effect_id: existing.custom_effect_id || base.custom_effect_id,
+    custom_effect_params: { ...(existing.custom_effect_params || {}) },
   };
 }
 
@@ -1914,6 +2107,33 @@ function syncEffectModalUi() {
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
   document.getElementById("effSolidControls").classList.toggle("hidden", mode !== "solid");
+  document.getElementById("effCustomControls")?.classList.toggle("hidden", mode !== "custom_effect");
+  if (mode === "custom_effect") {
+    const cSel = document.getElementById("effCustomEffectSelect");
+    if (cSel) {
+      const sig = customEffectsCache.map((e) => `${e.id}:${e.name}`).join("|");
+      if (cSel.dataset.sig !== sig) {
+        cSel.dataset.sig = sig;
+        cSel.innerHTML = customEffectsCache.length
+          ? customEffectsCache.map((e) => `<option value="${esc(e.id)}">[${esc(e.category || "Custom")}] ${esc(e.name)}</option>`).join("")
+          : `<option value="">No Studio Effects</option>`;
+      }
+      if (!d.custom_effect_id && customEffectsCache.length) d.custom_effect_id = customEffectsCache[0].id;
+      cSel.value = d.custom_effect_id || "";
+      const cObj = customEffectsCache.find((e) => e.id === cSel.value);
+      const cVals = { ...(cObj?.slider_values || {}), ...(d.custom_effect_params || {}) };
+      renderDynamicEffectSliders(
+        document.getElementById("effCustomSliders"),
+        cObj,
+        cVals,
+        (sid, val, isLive) => {
+          if (!effModalDraft) return;
+          effModalDraft.custom_effect_params = { ...(effModalDraft.custom_effect_params || {}), [sid]: val };
+          pushEffectModalLive(!isLive);
+        }
+      );
+    }
+  }
 
   // Warm White
   const ww = d.warm_white;
@@ -2197,6 +2417,16 @@ document.getElementById("effSolidColorPicker")?.addEventListener("input", (e) =>
 document.getElementById("effSolidColorPicker")?.addEventListener("change", (e) => {
   if (!effModalDraft) return;
   effModalDraft.solid_color = hexToRgb(e.target.value);
+  pushEffectModalLive(true);
+});
+
+document.getElementById("effCustomEffectSelect")?.addEventListener("change", (e) => {
+  if (!effModalDraft) return;
+  effModalDraft.mode = "custom_effect";
+  effModalDraft.custom_effect_id = e.target.value;
+  const cObj = customEffectsCache.find((x) => x.id === e.target.value);
+  effModalDraft.custom_effect_params = { ...(cObj?.slider_values || {}) };
+  syncEffectModalUi();
   pushEffectModalLive(true);
 });
 
@@ -5225,51 +5455,192 @@ document.getElementById("btnUsbResetSec")?.addEventListener("click", () => {
   }
 });
 
-// ---------------- AI Shader LLM Provider Config (Settings) ----------------
+// ---------------- AI Engine, Local Pi 5 Ollama & Antigravity Config (Settings) ----------------
+async function loadOllamaStatus() {
+  if (authRole === "guest") return;
+  const txt = document.getElementById("ollamaStatusText");
+  const grid = document.getElementById("ollamaPresetsGrid");
+  if (!grid) return;
+  try {
+    const res = await api("/api/ai/ollama/status");
+    const activeModel = document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b";
+    if (txt) {
+      txt.textContent = res.running
+        ? `Ollama running at ${res.base_url} · ${(res.models || []).length} model(s) installed`
+        : `Ollama not detected at ${res.base_url} (${res.error || "offline"})`;
+      txt.style.color = res.running ? "var(--green)" : "var(--warn)";
+    }
+    if (res.pull && res.pull.active) updateOllamaPullProgressUi(res.pull);
+    const presets = res.presets || [];
+    grid.innerHTML = presets
+      .map((p) => {
+        const isSel = activeModel === p.id;
+        return `
+          <div class="ollama-preset-card ${isSel ? "is-selected" : ""}">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+              <strong style="font-size:0.84rem;">${esc(p.name)}</strong>
+              <span class="badge ${p.installed ? "badge-ok" : ""}" style="font-size:0.66rem;">${p.installed ? "INSTALLED" : esc(p.badge)}</span>
+            </div>
+            <div class="muted" style="font-size:0.73rem;"><code>${esc(p.id)}</code> · ${p.size_gb} GB disk · ${esc(p.speed_hint)}</div>
+            <div class="muted" style="font-size:0.72rem;">${esc(p.desc)}</div>
+            <div class="btn-row" style="margin-top:4px; gap:6px;">
+              ${
+                p.installed
+                  ? `<button type="button" class="btn btn-sm ${isSel ? "btn-primary" : ""}" onclick="selectOllamaModel('${esc(p.id)}')">${isSel ? "Active Model" : "Use Model"}</button>
+                     <button type="button" class="btn btn-sm btn-danger" onclick="deleteOllamaModel('${esc(p.id)}')">Remove</button>`
+                  : `<button type="button" class="btn btn-primary btn-sm" ${res.running ? "" : "disabled"} onclick="pullOllamaModel('${esc(p.id)}')">Download (${p.size_gb} GB)</button>`
+              }
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch (err) {
+    if (txt) txt.textContent = "Ollama check failed: " + err.message;
+  }
+}
+
+function updateOllamaPullProgressUi(ev) {
+  const wrap = document.getElementById("ollamaPullProgressWrap");
+  const msg = document.getElementById("ollamaPullMsg");
+  const pctEl = document.getElementById("ollamaPullPct");
+  const bar = document.getElementById("ollamaPullBar");
+  if (!wrap) return;
+  if (ev.active) {
+    wrap.classList.remove("hidden");
+    if (msg) msg.textContent = `${ev.model}: ${ev.status || "downloading"}`;
+    if (pctEl) pctEl.textContent = `${Number(ev.pct || 0).toFixed(1)}%`;
+    if (bar) bar.style.width = `${Math.max(2, Math.min(100, Number(ev.pct || 0)))}%`;
+  } else {
+    if (ev.status === "complete") {
+      if (msg) msg.textContent = `${ev.model}: Download complete!`;
+      if (pctEl) pctEl.textContent = "100%";
+      if (bar) bar.style.width = "100%";
+      setTimeout(() => { wrap.classList.add("hidden"); loadOllamaStatus(); }, 1800);
+    } else if (ev.status === "error") {
+      if (msg) msg.textContent = `Download error: ${ev.error || "failed"}`;
+      setTimeout(() => wrap.classList.add("hidden"), 4000);
+    } else {
+      wrap.classList.add("hidden");
+    }
+  }
+}
+
+window.pullOllamaModel = async function (modelId) {
+  try {
+    await api("/api/ai/ollama/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: modelId }),
+    });
+    toast(`Downloading ${modelId} on Pi 5...`);
+    updateOllamaPullProgressUi({ active: true, model: modelId, status: "starting", pct: 0 });
+  } catch (err) {
+    toast("Pull failed: " + err.message);
+  }
+};
+
+window.selectOllamaModel = async function (modelId) {
+  const el = document.getElementById("aiOllamaModelInput");
+  if (el) el.value = modelId;
+  try {
+    await api("/api/ai/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ollama_model: modelId }),
+    });
+    await loadAiConfig();
+    toast(`Active Pi Ollama model: ${modelId}`);
+  } catch (err) {
+    toast("Select model failed: " + err.message);
+  }
+};
+
+window.deleteOllamaModel = async function (modelId) {
+  if (!confirm(`Remove local model "${modelId}" from Pi 5 storage?`)) return;
+  try {
+    await api(`/api/ai/ollama/models/${encodeURIComponent(modelId)}`, { method: "DELETE" });
+    await loadOllamaStatus();
+    toast(`Removed ${modelId}`);
+  } catch (err) {
+    toast("Delete failed: " + err.message);
+  }
+};
+
 async function loadAiConfig() {
   if (authRole === "guest") return;
   try {
     const res = await api("/api/ai/config");
     const ai = res.ai || {};
-    const provSel = document.getElementById("aiProviderSelect");
-    const modEl = document.getElementById("aiModelInput");
-    const urlEl = document.getElementById("aiBaseUrlInput");
-    const badge = document.getElementById("aiConfigBadge");
-    const keySt = document.getElementById("aiKeyStatus");
-    if (provSel) provSel.value = ai.provider || "builtin";
-    if (modEl) modEl.value = ai.model || "gemini-2.5-flash";
-    if (urlEl) urlEl.value = ai.base_url || "";
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    setVal("aiProviderSelect", ai.provider || "builtin");
+    setVal("aiModelInput", ai.model || "gemini-2.5-flash");
+    setVal("aiBaseUrlInput", ai.base_url || "");
+    setVal("aiOllamaUrlInput", ai.ollama_url || "http://127.0.0.1:11434");
+    setVal("aiOllamaModelInput", ai.ollama_model || "qwen2.5-coder:1.5b");
+    setVal("aiRelayUrlInput", ai.antigravity_relay_url || "");
+    setVal("aiAntigravityTierSelect", ai.antigravity_model_tier || "flash");
+    setVal("guestAiProviderSelect", ai.guest_ai_provider || "ollama_local");
+    setVal("guestAiPerMinInput", ai.guest_ai_per_min ?? 3);
+    setVal("guestAiPerHourInput", ai.guest_ai_per_hour ?? 15);
+    const gEn = document.getElementById("guestAiEnabledToggle");
+    if (gEn) gEn.checked = ai.guest_ai_enabled !== false;
+
     syncAiProviderFields();
+    const badge = document.getElementById("aiConfigBadge");
     if (badge) {
-      const lbl = ai.provider === "gemini" ? (ai.has_api_key ? "GEMINI READY" : "GEMINI (NO KEY)")
-        : ai.provider === "openai_compat" ? "OPENAI / OLLAMA"
-        : "BUILTIN OFFLINE";
-      badge.textContent = lbl;
-      badge.className = "badge " + (ai.has_api_key || ai.provider === "builtin" ? "badge-ok" : "badge-warn");
+      const pMap = {
+        antigravity_chat: "ANTIGRAVITY CHAT",
+        antigravity_relay: "ANTIGRAVITY RELAY",
+        ollama_local: `PI OLLAMA (${ai.ollama_model || "1.5b"})`,
+        gemini: ai.has_api_key ? "GEMINI READY" : "GEMINI (NO KEY)",
+        openai_compat: "OPENAI / COMPAT",
+        builtin: "BUILTIN OFFLINE",
+      };
+      badge.textContent = pMap[ai.provider] || "BUILTIN";
+      badge.className = "badge " + (ai.provider === "gemini" && !ai.has_api_key ? "badge-warn" : "badge-ok");
     }
+    const keySt = document.getElementById("aiKeyStatus");
     if (keySt) {
       keySt.textContent = ai.has_api_key
         ? (ai.using_env_key ? "· using environment variable" : "· saved in 0600 secrets")
         : "· none set";
     }
+    const relSt = document.getElementById("aiRelaySecretStatus");
+    if (relSt) relSt.textContent = ai.has_relay_secret ? "· saved in 0600 secrets" : "· none set";
+    loadOllamaStatus();
   } catch (_) {}
 }
 
+document.getElementById("btnRefreshOllama")?.addEventListener("click", loadOllamaStatus);
+
 document.getElementById("btnSaveAiConfig")?.addEventListener("click", async () => {
   try {
-    const provider = document.getElementById("aiProviderSelect")?.value || "builtin";
-    const model = document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash";
-    const base_url = document.getElementById("aiBaseUrlInput")?.value.trim() || "";
-    const api_key = document.getElementById("aiApiKeyInput")?.value.trim() || "";
+    const body = {
+      provider: document.getElementById("aiProviderSelect")?.value || "builtin",
+      model: document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash",
+      base_url: document.getElementById("aiBaseUrlInput")?.value.trim() || "",
+      api_key: document.getElementById("aiApiKeyInput")?.value.trim() || undefined,
+      ollama_url: document.getElementById("aiOllamaUrlInput")?.value.trim() || "http://127.0.0.1:11434",
+      ollama_model: document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b",
+      antigravity_relay_url: document.getElementById("aiRelayUrlInput")?.value.trim() || "",
+      antigravity_relay_secret: document.getElementById("aiRelaySecretInput")?.value.trim() || undefined,
+      antigravity_model_tier: document.getElementById("aiAntigravityTierSelect")?.value || "flash",
+      guest_ai_enabled: !!document.getElementById("guestAiEnabledToggle")?.checked,
+      guest_ai_provider: document.getElementById("guestAiProviderSelect")?.value || "ollama_local",
+      guest_ai_per_min: Math.max(1, parseInt(document.getElementById("guestAiPerMinInput")?.value || "3", 10)),
+      guest_ai_per_hour: Math.max(1, parseInt(document.getElementById("guestAiPerHourInput")?.value || "15", 10)),
+    };
     await api("/api/ai/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, model, base_url, api_key: api_key || undefined }),
+      body: JSON.stringify(body),
     });
     const keyIn = document.getElementById("aiApiKeyInput");
     if (keyIn) keyIn.value = "";
+    const secIn = document.getElementById("aiRelaySecretInput");
+    if (secIn) secIn.value = "";
     await loadAiConfig();
-    toast("AI Shader LLM provider saved");
+    toast("AI Engine settings saved");
   } catch (e) {
     toast("Save AI config failed: " + e.message);
   }
@@ -5283,9 +5654,32 @@ document.getElementById("btnClearAiKey")?.addEventListener("click", async () => 
       body: JSON.stringify({ clear_api_key: true }),
     });
     await loadAiConfig();
-    toast("Cleared stored AI API key");
+    toast("Cleared stored Cloud AI API key");
   } catch (e) {
     toast("Clear failed: " + e.message);
+  }
+});
+
+document.getElementById("btnClearAiRelaySecret")?.addEventListener("click", async () => {
+  try {
+    await api("/api/ai/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear_relay_secret: true }),
+    });
+    await loadAiConfig();
+    toast("Cleared PC Relay secret");
+  } catch (e) {
+    toast("Clear failed: " + e.message);
+  }
+});
+
+document.getElementById("btnTestAiRelay")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/ai/relay/test", { method: "POST" });
+    toast("PC Relay connected: " + (res.relay?.status || "OK"));
+  } catch (e) {
+    toast("PC Relay test failed: " + e.message);
   }
 });
 
@@ -5698,7 +6092,11 @@ function initWebSocketBridge() {
       if (all || scopes.has("controllers")) loadControllers();
       if (all || scopes.has("hue")) loadHueStatus();
       if (all || scopes.has("kasa")) loadKasaStatus();
+      if (all || scopes.has("custom_effects")) window.loadCustomEffectsCatalog?.();
     }, delayMs);
+  });
+  window.TetraWS.on("ollama_pull_progress", (ev) => {
+    if (ev) updateOllamaPullProgressUi(ev);
   });
   window.TetraWS.on("auth_revoked", () => {
     authRequiredLocked = true;
@@ -5722,6 +6120,7 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
 
 async function bootAuthenticatedData() {
   window.TetraWS?.connect();
+  await window.loadCustomEffectsCatalog();
   await loadConfig();
   await loadControllers();
   await loadHueStatus();
@@ -5731,6 +6130,8 @@ async function bootAuthenticatedData() {
     await loadSecurityStatus();
     await loadDomainStatus();
     await loadAiConfig();
+  } else {
+    await loadGuestAiStatus();
   }
   await pollStatus();
 }

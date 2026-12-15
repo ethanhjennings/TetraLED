@@ -542,12 +542,171 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
             {"id": "decay", "label": "Smoothness", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.05, "default": 0.5},
         ],
     },
+    # ---- WLED Classic & Video-Reactive Shader Effects ----
+    {
+        "id": "pacifica",
+        "name": "WLED Pacifica",
+        "category": "WLED",
+        "color": "#00d2ff",
+        "desc": "Iconic WLED Pacifica — 4 overlapping deep-ocean harmonic wave layers with shimmering whitecaps.",
+        "params": [
+            {"id": "speed", "label": "Wave Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.1},
+            {"id": "whitecaps", "label": "Whitecaps", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.45},
+            {"id": "depth", "label": "Ocean Depth", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.02, "default": 0.65},
+            {"id": "use_palette", "label": "Use Palette", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "sinelon",
+        "name": "WLED Sinelon",
+        "category": "WLED",
+        "color": "#ff5599",
+        "desc": "Smooth sinusoidal sweeping comet(s) with silky phosphor decay tails.",
+        "params": [
+            {"id": "speed", "label": "Sweep Speed", "type": "slider", "min": 0.2, "max": 8.0, "step": 0.1, "default": 1.8},
+            {"id": "comets", "label": "Comets", "type": "slider", "min": 1, "max": 4, "step": 1, "default": 2},
+            {"id": "trail", "label": "Trail Length", "type": "slider", "min": 0.05, "max": 0.9, "step": 0.02, "default": 0.35},
+            {"id": "width", "label": "Head Width", "type": "slider", "min": 0.02, "max": 0.25, "step": 0.01, "default": 0.06},
+        ],
+    },
+    {
+        "id": "juggle",
+        "name": "WLED Juggle",
+        "category": "WLED",
+        "color": "#ffae34",
+        "desc": "8 out-of-sync colored dots weaving smoothly in and out of harmonic phase.",
+        "params": [
+            {"id": "dots", "label": "Dots", "type": "slider", "min": 2, "max": 10, "step": 1, "default": 8},
+            {"id": "speed", "label": "Speed", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 1.5},
+            {"id": "width", "label": "Dot Size", "type": "slider", "min": 0.02, "max": 0.25, "step": 0.01, "default": 0.07},
+        ],
+    },
+    {
+        "id": "pride_2015",
+        "name": "WLED Pride 2015",
+        "category": "WLED",
+        "color": "#ff59e8",
+        "desc": "Mark Kriegsman's classic continuously shifting, saturating, breathing multi-frequency rainbow.",
+        "params": [
+            {"id": "speed", "label": "Flow Speed", "type": "slider", "min": 0.1, "max": 6.0, "step": 0.05, "default": 1.2},
+            {"id": "saturation", "label": "Saturation", "type": "slider", "min": 0.2, "max": 1.0, "step": 0.02, "default": 0.92},
+            {"id": "scale", "label": "Wave Scale", "type": "slider", "min": 0.3, "max": 4.0, "step": 0.05, "default": 1.4},
+        ],
+    },
+    {
+        "id": "aurora",
+        "name": "WLED Aurora 3D",
+        "category": "WLED",
+        "color": "#2effb8",
+        "desc": "Volumetric Northern Lights curtains rippling smoothly across 3D room coordinates.",
+        "params": [
+            {"id": "speed", "label": "Drift Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.0},
+            {"id": "intensity", "label": "Curtain Density", "type": "slider", "min": 0.3, "max": 4.0, "step": 0.05, "default": 1.8},
+            {"id": "shimmer", "label": "Ion Shimmer", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.35},
+        ],
+    },
+    {
+        "id": "fire2012",
+        "name": "WLED Fire 2012",
+        "category": "WLED",
+        "color": "#ff6a00",
+        "desc": "Stateful physical heat-diffusion and sparking flame simulation (uses persistent per-layer state).",
+        "params": [
+            {"id": "cooling", "label": "Cooling", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.02, "default": 0.52},
+            {"id": "sparking", "label": "Sparking", "type": "slider", "min": 0.05, "max": 1.0, "step": 0.02, "default": 0.45},
+            {"id": "speed", "label": "Flame Speed", "type": "slider", "min": 0.2, "max": 4.0, "step": 0.05, "default": 1.2},
+            {"id": "use_palette", "label": "Use Palette", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "lake",
+        "name": "WLED Lake",
+        "category": "WLED",
+        "color": "#45b6fe",
+        "desc": "Tranquil shimmering reflections over gentle multi-harmonic water ripples.",
+        "params": [
+            {"id": "speed", "label": "Ripple Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.0},
+            {"id": "depth", "label": "Wave Contrast", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.02, "default": 0.65},
+            {"id": "scale", "label": "Ripple Scale", "type": "slider", "min": 0.5, "max": 6.0, "step": 0.1, "default": 2.2},
+        ],
+    },
+    {
+        "id": "bouncing_balls",
+        "name": "WLED Bouncing Balls",
+        "category": "WLED",
+        "color": "#ffdc42",
+        "desc": "Realistic gravity physics balls bouncing smoothly with anti-aliased energy trails.",
+        "params": [
+            {"id": "balls", "label": "Balls", "type": "slider", "min": 1, "max": 8, "step": 1, "default": 4},
+            {"id": "gravity", "label": "Gravity", "type": "slider", "min": 0.3, "max": 3.0, "step": 0.05, "default": 1.1},
+            {"id": "size", "label": "Ball Size", "type": "slider", "min": 0.03, "max": 0.25, "step": 0.01, "default": 0.08},
+        ],
+    },
+    {
+        "id": "colortwinkles",
+        "name": "WLED Colortwinkles",
+        "category": "WLED",
+        "color": "#ffd280",
+        "desc": "Continuous smooth fade-in and fade-out twinkling palette jewels with zero stepping.",
+        "params": [
+            {"id": "speed", "label": "Twinkle Speed", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 1.4},
+            {"id": "density", "label": "Density", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.02, "default": 0.55},
+            {"id": "sharpness", "label": "Spark Crispness", "type": "slider", "min": 0.8, "max": 6.0, "step": 0.1, "default": 2.2},
+        ],
+    },
+    {
+        "id": "plasma_ripples",
+        "name": "WLED 3D Ripples",
+        "category": "WLED",
+        "color": "#7c7cff",
+        "desc": "Audio- & time-triggered expanding spherical water ripples across your 3D room.",
+        "params": [
+            {"id": "speed", "label": "Ripple Speed", "type": "slider", "min": 0.2, "max": 5.0, "step": 0.1, "default": 1.5},
+            {"id": "rate", "label": "Drop Rate", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 1.8},
+            {"id": "width", "label": "Ring Width", "type": "slider", "min": 0.04, "max": 0.45, "step": 0.01, "default": 0.14},
+            {"id": "audio_trigger", "label": "Audio Boost", "type": "toggle", "default": True},
+        ],
+    },
+    {
+        "id": "lighthouse",
+        "name": "WLED Lighthouse 3D",
+        "category": "WLED",
+        "color": "#fff0a8",
+        "desc": "Rotating 3D volumetric spotlight beam sweeping smoothly around the room.",
+        "params": [
+            {"id": "speed", "label": "Spin Speed", "type": "slider", "min": -6.0, "max": 6.0, "step": 0.1, "default": 1.2},
+            {"id": "beam_width", "label": "Beam Width", "type": "slider", "min": 0.05, "max": 0.8, "step": 0.02, "default": 0.22},
+            {"id": "dual", "label": "Dual Opposite Beam", "type": "toggle", "default": False},
+            {"id": "ambient", "label": "Ambient Glow", "type": "slider", "min": 0.0, "max": 0.4, "step": 0.01, "default": 0.06},
+        ],
+    },
+    {
+        "id": "video_ambilight",
+        "name": "Video Ambilight 3D",
+        "category": "Video Reactive",
+        "color": "#ff884d",
+        "desc": "Samples live pre-analyzed video frames onto your 3D room coordinates with motion & edge boost.",
+        "params": [
+            {"id": "mode", "label": "Mapping", "type": "select", "options": ["spatial_xy", "edges_3d", "dominant_wash", "strip_uv"], "default": "spatial_xy"},
+            {"id": "saturation", "label": "Vividness", "type": "slider", "min": 0.5, "max": 2.0, "step": 0.05, "default": 1.25},
+            {"id": "motion_boost", "label": "Motion Flash", "type": "slider", "min": 0.0, "max": 1.5, "step": 0.05, "default": 0.35},
+            {"id": "mirror_x", "label": "Mirror Left/Right", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "custom_effect",
+        "name": "Studio Effect",
+        "category": "Studio",
+        "color": "#38e4ff",
+        "desc": "Multi-layer WLED & Shader effect created in Effect Studio (shared with Home tab).",
+        "params": [],
+    },
     {
         "id": "ai_shader",
         "name": "AI Shader",
         "category": "AI",
         "color": "#d66bff",
-        "desc": "LLM-authored custom high-FPS 3D shader with full song, stem, beat & timeline context + auto-generated sliders.",
+        "desc": "LLM-authored custom high-FPS 3D shader or nested multi-effect timeline clip with full audio, video & 3D context.",
         "params": [],
     },
 ]
@@ -765,19 +924,85 @@ _ALLOWED_ATTRS = frozenset(
     {
         # Safe ndarray attributes/methods
         "shape", "size", "dtype", "astype", "clip", "copy", "min", "max", "mean", "sum", "reshape",
-        # Safe dict/list helpers
-        "get", "keys", "values", "items",
+        "argmax", "argmin",
+        # Safe dict/list/state helpers
+        "get", "keys", "values", "items", "setdefault", "clear", "append",
         # Safe numpy module math functions
         "sin", "cos", "tan", "arcsin", "arccos", "arctan", "arctan2", "sinh", "cosh", "tanh",
         "exp", "log", "log2", "log10", "sqrt", "abs", "power", "mod", "fmod", "floor", "ceil",
-        "round", "sign", "clip", "where", "minimum", "maximum", "linspace", "zeros", "ones",
-        "zeros_like", "ones_like", "full_like", "stack", "interp", "pi", "e", "float32",
+        "round", "sign", "clip", "where", "minimum", "maximum", "linspace", "arange", "zeros", "ones",
+        "full", "zeros_like", "ones_like", "full_like", "stack", "concatenate", "tile", "repeat",
+        "roll", "convolve", "interp", "mean", "sum", "min", "max", "pi", "e", "float32",
     }
 )
 
 
 class ShaderSecurityError(ValueError):
     """Raised when an AI shader contains unsafe syntax or disallowed operations."""
+
+
+class ShaderStateBox:
+    """Bounded per-layer state container (<= 64 KB total) for stateful shaders (Fire2012, Ripples, trails)."""
+
+    MAX_BYTES = 65536
+    MAX_KEYS = 32
+
+    def __init__(self) -> None:
+        self._data: Dict[str, Any] = {}
+        self._sizes: Dict[str, int] = {}
+        self._total_bytes: int = 0
+
+    @staticmethod
+    def _estimate_size(val: Any) -> int:
+        if isinstance(val, np.ndarray):
+            return int(val.nbytes)
+        if isinstance(val, (int, float, bool)):
+            return 16
+        if isinstance(val, (list, tuple)):
+            return min(65537, len(val) * 16 + 32)
+        if isinstance(val, str):
+            return len(val.encode("utf-8", errors="ignore")) + 32
+        return 64
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._data.get(str(key), default)
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        k = str(key)
+        if k in self._data:
+            return self._data[k]
+        self[k] = default
+        return self._data[k]
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[str(key)]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        k = str(key)
+        if isinstance(value, np.ndarray):
+            if value.dtype != np.float32 and value.dtype != np.int32 and value.dtype != np.bool_:
+                value = value.astype(np.float32)
+            value = value.copy()
+        sz = self._estimate_size(value)
+        old_sz = self._sizes.get(k, 0)
+        if (k not in self._data) and len(self._data) >= self.MAX_KEYS:
+            raise ShaderSecurityError(f"Shader ctx['state'] exceeded {self.MAX_KEYS} keys limit")
+        if (self._total_bytes - old_sz + sz) > self.MAX_BYTES:
+            raise ShaderSecurityError(f"Shader ctx['state'] exceeded {self.MAX_BYTES} byte memory budget")
+        self._data[k] = value
+        self._sizes[k] = sz
+        self._total_bytes = self._total_bytes - old_sz + sz
+
+    def __contains__(self, key: object) -> bool:
+        return str(key) in self._data
+
+    def clear(self) -> None:
+        self._data.clear()
+        self._sizes.clear()
+        self._total_bytes = 0
+
+    def keys(self):
+        return self._data.keys()
 
 
 def validate_shader_ast(code: str) -> ast.Module:
@@ -814,8 +1039,26 @@ def validate_shader_ast(code: str) -> ast.Module:
     return tree
 
 
+def _bounded_shape(shape: Any) -> Any:
+    if isinstance(shape, int):
+        if shape < 0 or shape > 4096:
+            raise ShaderSecurityError("Shader array allocation capped at 4096 elements")
+        return shape
+    if isinstance(shape, (tuple, list)):
+        tot = 1
+        for d in shape:
+            di = int(d)
+            if di < 0 or di > 4096:
+                raise ShaderSecurityError("Shader array dimension out of bounds")
+            tot *= di
+        if tot > 16384:
+            raise ShaderSecurityError("Shader array allocation capped at 16384 elements")
+        return tuple(int(d) for d in shape)
+    raise ShaderSecurityError("Invalid array shape in shader")
+
+
 class _SafeNpProxy:
-    """Expose ONLY safe pure-math NumPy operations to AI shaders."""
+    """Expose ONLY safe bounded pure-math NumPy operations to AI shaders."""
     pi = math.pi
     e = math.e
     float32 = np.float32
@@ -846,14 +1089,58 @@ class _SafeNpProxy:
     where = staticmethod(np.where)
     minimum = staticmethod(np.minimum)
     maximum = staticmethod(np.maximum)
-    linspace = staticmethod(np.linspace)
-    zeros = staticmethod(np.zeros)
-    ones = staticmethod(np.ones)
+    mean = staticmethod(np.mean)
+    sum = staticmethod(np.sum)
+    min = staticmethod(np.min)
+    max = staticmethod(np.max)
+    roll = staticmethod(np.roll)
+    convolve = staticmethod(np.convolve)
+    concatenate = staticmethod(np.concatenate)
+    stack = staticmethod(np.stack)
+    interp = staticmethod(np.interp)
     zeros_like = staticmethod(np.zeros_like)
     ones_like = staticmethod(np.ones_like)
     full_like = staticmethod(np.full_like)
-    stack = staticmethod(np.stack)
-    interp = staticmethod(np.interp)
+
+    @staticmethod
+    def linspace(start: float, stop: float, num: int = 50, **kw: Any) -> np.ndarray:
+        n = int(num)
+        if n < 0 or n > 4096:
+            raise ShaderSecurityError("linspace capped at 4096 elements")
+        return np.linspace(start, stop, n, dtype=np.float32)
+
+    @staticmethod
+    def arange(*args: Any, **kw: Any) -> np.ndarray:
+        arr = np.arange(*args, dtype=np.float32)
+        if arr.size > 4096:
+            raise ShaderSecurityError("arange capped at 4096 elements")
+        return arr
+
+    @staticmethod
+    def zeros(shape: Any, dtype: Any = np.float32) -> np.ndarray:
+        return np.zeros(_bounded_shape(shape), dtype=np.float32)
+
+    @staticmethod
+    def ones(shape: Any, dtype: Any = np.float32) -> np.ndarray:
+        return np.ones(_bounded_shape(shape), dtype=np.float32)
+
+    @staticmethod
+    def full(shape: Any, fill_value: float, dtype: Any = np.float32) -> np.ndarray:
+        return np.full(_bounded_shape(shape), fill_value, dtype=np.float32)
+
+    @staticmethod
+    def tile(a: Any, reps: Any) -> np.ndarray:
+        out = np.tile(np.asarray(a, dtype=np.float32), reps)
+        if out.size > 16384:
+            raise ShaderSecurityError("tile capped at 16384 elements")
+        return out
+
+    @staticmethod
+    def repeat(a: Any, repeats: Any, axis: Optional[int] = None) -> np.ndarray:
+        out = np.repeat(np.asarray(a, dtype=np.float32), repeats, axis=axis)
+        if out.size > 16384:
+            raise ShaderSecurityError("repeat capped at 16384 elements")
+        return out
 
 
 _SAFE_NP = _SafeNpProxy()
@@ -964,8 +1251,13 @@ def eval_ai_shader(
     slider_values: Dict[str, Any],
     audio_state: Dict[str, Any],
     model_name: str = "",
+    video_state: Optional[Dict[str, Any]] = None,
+    prev_rgb: Optional[np.ndarray] = None,
+    last_rgb: Optional[np.ndarray] = None,
+    state_box: Optional[ShaderStateBox] = None,
+    extra_ctx: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
-    """Execute a compiled AI Shader safely and return (N, 3) float32 RGB in [0, 1]."""
+    """Execute a compiled AI Shader safely with total room/audio/video/layer/state context."""
     n = u.shape[0]
     fn = compile_ai_shader(code)
 
@@ -976,32 +1268,90 @@ def eval_ai_shader(
         stems = audio_state.get("stems") or {}
         return float(stems.get(str(name).lower(), default))
 
+    r_sph = np.sqrt(x * x + y * y + z * z).astype(np.float32)
+    theta_sph = np.arctan2(z, x).astype(np.float32)
+    phi_sph = np.arctan2(y, np.sqrt(x * x + z * z) + 1e-6).astype(np.float32)
+
+    vs = video_state or {}
+    if not vs:
+        zero3 = np.zeros(3, dtype=np.float32)
+
+        def _no_vid_sample(su: Any, sv: Any) -> np.ndarray:
+            arr = np.asarray(su, dtype=np.float32)
+            return np.zeros((arr.size, 3), dtype=np.float32)
+
+        def _no_vid_edge(side: str = "top") -> np.ndarray:
+            return zero3
+
+        vs = {
+            "has_video": False,
+            "video_luma": 0.0,
+            "video_dom_rgb": zero3,
+            "video_motion": 0.0,
+            "video_sample": _no_vid_sample,
+            "video_edge_rgb": _no_vid_edge,
+        }
+
+    ex = extra_ctx or {}
+    dt_val = float(ex.get("dt", 1.0 / max(10, fps)))
+    fft_bands = np.asarray(audio_state.get("fft_bands") or [0.0] * 8, dtype=np.float32)
+    if fft_bands.size != 8:
+        fft_bands = np.zeros(8, dtype=np.float32)
+    bpm_val = float(audio_state.get("bpm", 120.0))
+    beat_p = float(audio_state.get("beat_phase", 0.0))
+    bar_p = float(audio_state.get("bar_phase", ((t_sec * bpm_val / 60.0) / 4.0) % 1.0))
+
+    prev_arr = prev_rgb if (prev_rgb is not None and prev_rgb.shape == (n, 3)) else np.zeros((n, 3), dtype=np.float32)
+    last_arr = last_rgb if (last_rgb is not None and last_rgb.shape == (n, 3)) else np.zeros((n, 3), dtype=np.float32)
+    sbox = state_box if state_box is not None else ShaderStateBox()
+
     ctx: Dict[str, Any] = {
         "x": x,
         "y": y,
         "z": z,
         "u": u,
         "v": v,
+        "r": r_sph,
+        "theta": theta_sph,
+        "phi": phi_sph,
         "idx": np.arange(n, dtype=np.float32),
         "count": n,
+        "is_hue": ex.get("is_hue") if ex.get("is_hue") is not None else np.zeros(n, dtype=np.float32),
+        "led_model_idx": ex.get("led_model_idx") if ex.get("led_model_idx") is not None else np.zeros(n, dtype=np.float32),
+        "models": ex.get("models") or {},
         "t": float(t_sec),
         "local_t": float(local_t),
+        "dt": dt_val,
         "progress": float(progress),
         "duration": float(duration_sec),
         "frame": int(frame_idx),
         "fps": int(fps),
-        "bpm": float(audio_state.get("bpm", 120.0)),
-        "beat": float(audio_state.get("beat_phase", 0.0)),
+        "bpm": bpm_val,
+        "beat": beat_p,
+        "beat_phase": beat_p,
         "beat_pulse": float(audio_state.get("beat_pulse", 0.0)),
+        "bar_phase": bar_p,
+        "has_audio": bool(audio_state.get("has_audio", False)),
         "bass": float(audio_state.get("bass", 0.0)),
         "mid": float(audio_state.get("mid", 0.0)),
         "high": float(audio_state.get("high", 0.0)),
         "rms": float(audio_state.get("rms", 0.0)),
         "onset": float(audio_state.get("onset", 0.0)),
+        "centroid": float(audio_state.get("centroid", 0.5)),
+        "fft_bands": fft_bands,
         "audio": audio_state,
         "stem": _stem_fn,
+        "has_video": bool(vs.get("has_video", False)),
+        "video_luma": float(vs.get("video_luma", 0.0)),
+        "video_dom_rgb": vs.get("video_dom_rgb"),
+        "video_motion": float(vs.get("video_motion", 0.0)),
+        "video_sample": vs.get("video_sample"),
+        "video_edge_rgb": vs.get("video_edge_rgb"),
         "palette": _palette_fn,
         "colors": pal_arr,
+        "prev_rgb": prev_arr,
+        "last_rgb": last_arr,
+        "state": sbox,
         "p": slider_values,
         "params": slider_values,
         "model": model_name,
@@ -1041,6 +1391,11 @@ def _render_effect_core(
     audio: Dict[str, Any],
     clip: Optional[TimelineClip] = None,
     model_name: str = "",
+    video: Optional[Dict[str, Any]] = None,
+    prev_rgb: Optional[np.ndarray] = None,
+    last_rgb: Optional[np.ndarray] = None,
+    state_box: Optional[ShaderStateBox] = None,
+    extra_ctx: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
     n = u.shape[0]
     p = params or {}
@@ -2039,9 +2394,256 @@ def _render_effect_core(
         col = sample_palette(pal_arr, bar_f, cyclic=False)
         return np.clip(col * mask[:, None], 0.0, 1.0)
 
+    # ---- 12 WLED Classic & Video-Reactive Built-In Effects ----
+    if effect_type == "pacifica":
+        spd = max(0.05, pf("speed", 1.1))
+        wcap = max(0.0, min(1.0, pf("whitecaps", 0.45)))
+        depth = max(0.1, min(1.0, pf("depth", 0.65)))
+        tt = local_t * spd
+        w1 = 0.5 + 0.5 * np.sin(u * TAU * 1.4 - tt * 0.85 + x * 1.2)
+        w2 = 0.5 + 0.5 * np.sin(u * TAU * 2.6 + tt * 1.15 - y * 1.4)
+        w3 = 0.5 + 0.5 * np.sin(u * TAU * 4.2 - tt * 1.65 + z * 1.5)
+        w4 = 0.5 + 0.5 * np.sin(u * TAU * 6.8 + tt * 0.62)
+        wave = np.clip((w1 * 0.38 + w2 * 0.28 + w3 * 0.20 + w4 * 0.14), 0.0, 1.0).astype(np.float32)
+        if pb("use_palette", False):
+            col = sample_palette(pal_arr, wave * 0.85 + tt * 0.04, cyclic=True)
+        else:
+            deep = np.array([0.00, 0.05, 0.22], dtype=np.float32)
+            mid_c = np.array([0.00, 0.38, 0.72], dtype=np.float32)
+            crest = np.array([0.06, 0.86, 0.94], dtype=np.float32)
+            m1 = np.clip(wave * 2.0, 0.0, 1.0)[:, None]
+            m2 = np.clip((wave - 0.5) * 2.0, 0.0, 1.0)[:, None]
+            col = (deep * (1.0 - m1) + mid_c * m1) * (1.0 - m2) + crest * m2
+        caps = np.power(np.clip((wave - 0.64) / 0.36, 0.0, 1.0), 2.2) * wcap
+        lvl = (1.0 - depth * 0.65) + depth * 0.65 * wave
+        return np.clip(col * lvl[:, None] + caps[:, None] * np.array([0.85, 0.96, 1.0], dtype=np.float32), 0.0, 1.0)
+
+    if effect_type == "sinelon":
+        spd = max(0.1, pf("speed", 1.8))
+        comets = max(1, min(4, int(round(pf("comets", 2.0)))))
+        trail = max(0.04, min(0.95, pf("trail", 0.35)))
+        width = max(0.015, pf("width", 0.06))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        samples = 14
+        for ci in range(comets):
+            ph0 = ci * (TAU / comets)
+            col = sample_palette(pal_arr, np.array([ci / max(1, comets) + local_t * 0.08], dtype=np.float32), cyclic=True)[0]
+            for si in range(samples):
+                dt_s = si * (trail * 0.055)
+                pos = 0.5 + 0.47 * math.sin((local_t - dt_s) * spd * 1.9 + ph0)
+                decay = math.pow(1.0 - si / samples, 1.7)
+                w = np.exp(-(((u - pos) / width) ** 2)).astype(np.float32) * decay
+                acc += w[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "juggle":
+        dots = max(2, min(10, int(round(pf("dots", 8.0)))))
+        spd = max(0.1, pf("speed", 1.5))
+        width = max(0.015, pf("width", 0.07))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        for di in range(dots):
+            freq = (di + 1) * 0.42 * spd
+            pos = 0.5 + 0.48 * math.sin(local_t * freq * 2.1 + di * 0.35)
+            d2 = ((u - pos) / width) ** 2
+            glow = np.exp(-d2).astype(np.float32)
+            col = sample_palette(pal_arr, np.array([di / max(1, dots) + local_t * 0.05], dtype=np.float32), cyclic=True)[0]
+            acc += glow[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "pride_2015":
+        spd = max(0.05, pf("speed", 1.2))
+        sat_max = max(0.2, min(1.0, pf("saturation", 0.92)))
+        scale = max(0.2, pf("scale", 1.4))
+        tt = local_t * spd
+        sat_wave = 0.78 + 0.22 * math.sin(tt * 0.31)
+        hue_inc = 0.55 + 0.35 * math.sin(tt * 0.19)
+        bri_wave = 0.55 + 0.45 * np.sin(u * TAU * scale * 1.6 + tt * 1.15)
+        h = (u * scale * hue_inc + tt * 0.14 + 0.18 * np.sin(u * TAU * 0.9 - tt * 0.47)) % 1.0
+        s = np.full(n, sat_max * sat_wave, dtype=np.float32)
+        val = np.clip(0.32 + 0.68 * np.power(bri_wave, 1.35), 0.0, 1.0).astype(np.float32)
+        return np.clip(hsv_to_rgb_vec(h, s, val), 0.0, 1.0)
+
+    if effect_type == "aurora":
+        spd = max(0.05, pf("speed", 1.0))
+        dens = max(0.2, pf("intensity", 1.8))
+        sh = max(0.0, min(1.0, pf("shimmer", 0.35)))
+        tt = local_t * spd
+        n1 = noise3d_vec(x * dens + tt * 0.28, y * dens * 0.55 - tt * 0.16, z * dens + tt * 0.22)
+        n2 = noise3d_vec(x * dens * 2.1 - tt * 0.44, y * dens * 1.2 + tt * 0.31, z * dens * 1.8)
+        curtain = np.clip(0.5 + 0.48 * n1 + 0.25 * n2, 0.0, 1.0).astype(np.float32)
+        ribbon = np.power(np.maximum(0.0, np.sin(curtain * math.pi)), 1.4)
+        ion = 1.0 - sh * 0.4 * (0.5 + 0.5 * np.sin(u * 31.0 + tt * 5.2 + y * 6.0))
+        col = sample_palette(pal_arr, curtain * 0.85 + tt * 0.05, cyclic=True)
+        return np.clip(col * (0.18 + 0.82 * ribbon * ion)[:, None], 0.0, 1.0)
+
+    if effect_type == "fire2012":
+        cool = max(0.05, min(1.0, pf("cooling", 0.52)))
+        spark = max(0.05, min(1.0, pf("sparking", 0.45)))
+        spd = max(0.1, pf("speed", 1.2))
+        sbox = state_box
+        if sbox is not None and n > 0:
+            heat = sbox.get("fire_heat")
+            if not isinstance(heat, np.ndarray) or heat.shape != (n,):
+                heat = np.clip(1.0 - u, 0.0, 1.0).astype(np.float32) * 0.55
+            else:
+                heat = heat.copy()
+            # Deterministic smooth PRNG driven by frame_idx so baking & live play stay silky
+            h1, h2, h3 = _pixel_hashes(n, 701 + (frame_idx % 97))
+            dt_scale = min(1.0, max(0.15, spd * (30.0 / max(10, fps))))
+            # 1. Cool every cell gently
+            heat = np.maximum(0.0, heat - (cool * 0.14 * dt_scale) * (0.35 + 0.65 * h1))
+            # 2. Advect & diffuse upward along strip u
+            if n >= 3:
+                up = np.empty_like(heat)
+                up[0] = heat[0]
+                up[1] = heat[0] * 0.65 + heat[1] * 0.35
+                up[2:] = (heat[1:-1] * 0.55 + heat[:-2] * 0.35 + heat[2:] * 0.10)
+                heat = heat * (1.0 - 0.55 * dt_scale) + up * (0.55 * dt_scale)
+            # 3. Ignite sparks near bottom base (first 12% of strip)
+            base_k = max(1, min(n, int(round(n * 0.12)) + 1))
+            ign = (h2[:base_k] < spark * 0.48 * dt_scale).astype(np.float32)
+            heat[:base_k] = np.clip(heat[:base_k] + ign * (0.55 + 0.45 * h3[:base_k]), 0.0, 1.0)
+            sbox["fire_heat"] = heat
+        else:
+            # Stateless fallback if no state_box supplied
+            n1 = noise3d_vec(x * 2.5, y * 2.5 - local_t * spd * 2.8, z * 2.5 + local_t * 0.5)
+            heat = np.clip((1.0 - u * (0.7 + cool * 0.6)) + 0.38 * n1 * spark, 0.0, 1.0).astype(np.float32)
+        if pb("use_palette", False):
+            return np.clip(sample_palette(pal_arr, heat, cyclic=False) * np.power(heat, 0.7)[:, None], 0.0, 1.0)
+        # Classic blackbody fire ramp (black -> deep red -> orange -> gold -> white)
+        r_c = np.clip(heat * 2.6, 0.0, 1.0)
+        g_c = np.clip((heat - 0.32) * 2.1, 0.0, 1.0)
+        b_c = np.clip((heat - 0.72) * 3.2, 0.0, 1.0)
+        return np.stack([r_c, g_c, b_c], axis=-1).astype(np.float32)
+
+    if effect_type == "lake":
+        spd = max(0.05, pf("speed", 1.0))
+        depth = max(0.1, min(1.0, pf("depth", 0.65)))
+        sc = max(0.4, pf("scale", 2.2))
+        tt = local_t * spd
+        w = (
+            0.45 * np.sin(u * TAU * sc + tt * 0.9)
+            + 0.30 * np.sin(u * TAU * sc * 1.73 - tt * 1.25 + x * 1.4)
+            + 0.25 * np.cos(v * TAU * sc * 0.8 + tt * 0.7 + z * 1.2)
+        )
+        val = np.clip(0.5 + 0.5 * w, 0.0, 1.0).astype(np.float32)
+        col = sample_palette(pal_arr, val * 0.9 + tt * 0.04, cyclic=True)
+        lvl = (1.0 - depth * 0.65) + depth * 0.65 * val
+        return np.clip(col * lvl[:, None], 0.0, 1.0)
+
+    if effect_type == "bouncing_balls":
+        nb = max(1, min(8, int(round(pf("balls", 4.0)))))
+        grav = max(0.2, pf("gravity", 1.1))
+        sz = max(0.02, pf("size", 0.08))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        for bi in range(nb):
+            period = (1.15 + bi * 0.23) / math.sqrt(grav)
+            ph = ((local_t + bi * 0.37) % period) / period
+            # Parabolic gravity arc h(ph) = 4 * ph * (1 - ph)
+            h_pos = 4.0 * ph * (1.0 - ph)
+            d = np.abs(u - h_pos)
+            glow = np.exp(-((d / sz) ** 2)).astype(np.float32)
+            col = sample_palette(pal_arr, np.array([bi / max(1, nb)], dtype=np.float32), cyclic=True)[0]
+            acc += glow[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "colortwinkles":
+        spd = max(0.1, pf("speed", 1.4))
+        dens = max(0.05, min(1.0, pf("density", 0.55)))
+        sharp = max(0.6, pf("sharpness", 2.2))
+        h1, h2, h3 = _pixel_hashes(n, 607)
+        ph = local_t * spd * (0.45 + 0.95 * h2) + h1 * 17.0
+        cyc = np.mod(ph, 1.0)
+        slot = np.floor(ph).astype(np.uint32)
+        gate_h = ((slot * np.uint32(2654435761) + np.arange(n, dtype=np.uint32) * np.uint32(1597334677)) & np.uint32(0xFFFF)).astype(np.float32) / 65535.0
+        active = (gate_h < dens).astype(np.float32)
+        env = np.power(np.maximum(0.0, np.sin(cyc * math.pi)), sharp) * active
+        col_pos = ((slot.astype(np.float32) * 0.37 + h3) % 1.0)
+        col = sample_palette(pal_arr, col_pos, cyclic=True)
+        return np.clip(col * env[:, None], 0.0, 1.0)
+
+    if effect_type == "plasma_ripples":
+        spd = max(0.1, pf("speed", 1.5))
+        rate = max(0.2, pf("rate", 1.8))
+        rw = max(0.03, pf("width", 0.14))
+        aud_trig = pb("audio_trigger", True)
+        acc = np.zeros((n, 3), dtype=np.float32)
+        n_drops = 5
+        boost = 1.0 + (float(audio.get("onset", 0.0)) * 0.7 + float(audio.get("beat_pulse", 0.0)) * 0.45 if aud_trig else 0.0)
+        for di in range(n_drops):
+            slot_t = local_t * rate * 0.45 + di / n_drops
+            slot = int(math.floor(slot_t))
+            age = slot_t - slot
+            # Deterministic 3D origin per ripple slot
+            ox = math.sin(slot * 12.9898 + di * 4.1) * 0.75
+            oy = math.cos(slot * 78.233 + di * 2.7) * 0.65
+            oz = math.sin(slot * 39.425 + di * 5.3) * 0.55
+            dist = np.sqrt((x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2)
+            rad = age * spd * 1.45
+            ring = np.exp(-(((dist - rad) / rw) ** 2)).astype(np.float32) * math.pow(1.0 - age, 1.35) * boost
+            col = sample_palette(pal_arr, np.array([(slot * 0.27 + di * 0.19) % 1.0], dtype=np.float32), cyclic=True)[0]
+            acc += ring[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "lighthouse":
+        spd = pf("speed", 1.2)
+        bw = max(0.04, pf("beam_width", 0.22))
+        dual = pb("dual", False)
+        amb = max(0.0, min(0.5, pf("ambient", 0.06)))
+        ang = np.arctan2(z, x)
+        if np.ptp(x) < 0.05 and np.ptp(z) < 0.05:
+            ang = u * TAU - math.pi
+        beam_ang = local_t * spd * 1.8
+        d1 = np.abs(np.arctan2(np.sin(ang - beam_ang), np.cos(ang - beam_ang))) / math.pi
+        glow = np.exp(-((d1 / bw) ** 2)).astype(np.float32)
+        if dual:
+            d2 = np.abs(np.arctan2(np.sin(ang - beam_ang - math.pi), np.cos(ang - beam_ang - math.pi))) / math.pi
+            glow = np.maximum(glow, np.exp(-((d2 / bw) ** 2)).astype(np.float32))
+        col = sample_palette(pal_arr, np.clip(1.0 - d1, 0.0, 1.0) * 0.6 + local_t * 0.05, cyclic=True)
+        return np.clip(col * (amb + (1.0 - amb) * glow)[:, None], 0.0, 1.0)
+
+    if effect_type == "video_ambilight":
+        vmode = ps("mode", "spatial_xy")
+        sat = max(0.4, min(2.2, pf("saturation", 1.25)))
+        mboost = max(0.0, pf("motion_boost", 0.35))
+        mir = pb("mirror_x", False)
+        vs = video or {}
+        if vs.get("has_video", False) and callable(vs.get("video_sample")):
+            sx = np.clip((x + 1.0) * 0.5, 0.0, 1.0)
+            sy = np.clip((y + 1.0) * 0.5, 0.0, 1.0)
+            if mir:
+                sx = 1.0 - sx
+            if vmode == "dominant_wash":
+                dom = np.asarray(vs.get("video_dom_rgb", [0.0, 0.0, 0.0]), dtype=np.float32)
+                rgb = np.broadcast_to(dom, (n, 3)).copy()
+            elif vmode == "edges_3d":
+                e_fn = vs.get("video_edge_rgb")
+                c_top = np.asarray(e_fn("top"), dtype=np.float32) if callable(e_fn) else np.zeros(3, dtype=np.float32)
+                c_bot = np.asarray(e_fn("bottom"), dtype=np.float32) if callable(e_fn) else np.zeros(3, dtype=np.float32)
+                c_left = np.asarray(e_fn("left"), dtype=np.float32) if callable(e_fn) else np.zeros(3, dtype=np.float32)
+                c_right = np.asarray(e_fn("right"), dtype=np.float32) if callable(e_fn) else np.zeros(3, dtype=np.float32)
+                horiz = c_left[None, :] * (1.0 - sx[:, None]) + c_right[None, :] * sx[:, None]
+                vert = c_bot[None, :] * (1.0 - sy[:, None]) + c_top[None, :] * sy[:, None]
+                rgb = 0.5 * (horiz + vert)
+            elif vmode == "strip_uv":
+                su = (1.0 - u) if mir else u
+                rgb = vs["video_sample"](su, np.full(n, 0.5, dtype=np.float32))
+            else:  # spatial_xy
+                rgb = vs["video_sample"](sx, sy)
+            if abs(sat - 1.0) > 0.02:
+                hh, ss, vv = rgb_to_hsv_vec(rgb)
+                rgb = hsv_to_rgb_vec(hh, np.clip(ss * sat, 0.0, 1.0), vv)
+            mot = float(vs.get("video_motion", 0.0))
+            if mboost > 0.01 and mot > 0.01:
+                rgb = np.clip(rgb * (1.0 + mot * mboost), 0.0, 1.0)
+            return np.clip(rgb, 0.0, 1.0).astype(np.float32)
+        # Graceful ambient glow fallback when no video track is loaded
+        wave = 0.45 + 0.55 * np.sin(x * 2.2 + y * 1.4 - local_t * 1.1)
+        return np.clip(sample_palette(pal_arr, u * 0.6 + local_t * 0.08, cyclic=True) * wave[:, None], 0.0, 1.0)
+
     if effect_type == "ai_shader":
         code = (clip.ai_code if clip else "") or str(p.get("ai_code", ""))
-        sliders = dict(clip.ai_slider_values) if clip else {}
+        sliders = dict(clip.ai_slider_values) if clip else dict(p)
         if clip and clip.ai_sliders:
             for spec in clip.ai_sliders:
                 sliders.setdefault(spec.id, spec.default)
@@ -2053,7 +2655,9 @@ def _render_effect_core(
                     t_sec=t_sec, local_t=local_t, progress=progress,
                     duration_sec=duration_sec, frame_idx=frame_idx, fps=fps,
                     pal_arr=pal_arr, slider_values=sliders, audio_state=audio,
-                    model_name=model_name,
+                    model_name=model_name, video_state=video,
+                    prev_rgb=prev_rgb, last_rgb=last_rgb,
+                    state_box=state_box, extra_ctx=extra_ctx,
                 )
             except Exception:
                 # Visual amber diagnostic pulse if user manually introduces a syntax error while typing
@@ -2189,6 +2793,116 @@ def blend_layers(
     return base * (1.0 - a) + top * a
 
 
+def get_builtin_shader_template(effect_type: str) -> Dict[str, Any]:
+    """Return a clean editable pure-shader Python template (`def shade(ctx):`) for any built-in effect."""
+    et = (effect_type or "").strip().lower()
+    if et == "pacifica":
+        return {
+            "sliders": [
+                {"id": "speed", "label": "Wave Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.1},
+                {"id": "whitecaps", "label": "Whitecaps", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.45},
+            ],
+            "code": (
+                "def shade(ctx):\n"
+                "    p = ctx['p']\n"
+                "    tt = ctx['local_t'] * float(p.get('speed', 1.1))\n"
+                "    wcap = float(p.get('whitecaps', 0.45))\n"
+                "    w1 = 0.5 + 0.5 * sin(ctx['u'] * tau * 1.4 - tt * 0.85 + ctx['x'] * 1.2)\n"
+                "    w2 = 0.5 + 0.5 * sin(ctx['u'] * tau * 2.6 + tt * 1.15 - ctx['y'] * 1.4)\n"
+                "    w3 = 0.5 + 0.5 * sin(ctx['u'] * tau * 4.2 - tt * 1.65 + ctx['z'] * 1.5)\n"
+                "    wave = clip(w1 * 0.42 + w2 * 0.33 + w3 * 0.25, 0.0, 1.0)\n"
+                "    col = ctx['palette'](wave * 0.85 + tt * 0.04)\n"
+                "    caps = clip((wave - 0.65) / 0.35, 0.0, 1.0) ** 2.2 * wcap\n"
+                "    return clip(col * (0.35 + 0.65 * wave)[:, None] + caps[:, None] * 0.9, 0.0, 1.0)\n"
+            ),
+        }
+    if et == "fire2012":
+        return {
+            "sliders": [
+                {"id": "cooling", "label": "Cooling", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.02, "default": 0.52},
+                {"id": "sparking", "label": "Sparking", "type": "slider", "min": 0.05, "max": 1.0, "step": 0.02, "default": 0.45},
+            ],
+            "code": (
+                "def shade(ctx):\n"
+                "    p = ctx['p']\n"
+                "    n = ctx['count']\n"
+                "    cool = float(p.get('cooling', 0.52))\n"
+                "    spark = float(p.get('sparking', 0.45))\n"
+                "    st = ctx['state']\n"
+                "    heat = st.get('heat')\n"
+                "    if heat is None or heat.size != n:\n"
+                "        heat = clip(1.0 - ctx['u'], 0.0, 1.0) * 0.5\n"
+                "    h_rand = fract(sin(ctx['idx'] * 12.9898 + ctx['frame'] * 1.37) * 43758.5453)\n"
+                "    heat = maximum(0.0, heat - cool * 0.08 * (0.4 + 0.6 * h_rand))\n"
+                "    heat = heat * 0.55 + np.roll(heat, 1) * 0.45\n"
+                "    base_mask = where(ctx['u'] < 0.14, 1.0, 0.0)\n"
+                "    heat = clip(heat + base_mask * where(h_rand < spark * 0.45, 0.65, 0.0), 0.0, 1.0)\n"
+                "    st['heat'] = heat\n"
+                "    r = clip(heat * 2.5, 0.0, 1.0)\n"
+                "    g = clip((heat - 0.32) * 2.1, 0.0, 1.0)\n"
+                "    b = clip((heat - 0.72) * 3.2, 0.0, 1.0)\n"
+                "    return (r, g, b)\n"
+            ),
+        }
+    if et == "video_ambilight":
+        return {
+            "sliders": [
+                {"id": "motion_boost", "label": "Motion Flash", "type": "slider", "min": 0.0, "max": 1.5, "step": 0.05, "default": 0.4},
+                {"id": "audio_glow", "label": "Beat Lift", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "default": 0.25},
+            ],
+            "code": (
+                "def shade(ctx):\n"
+                "    p = ctx['p']\n"
+                "    mb = float(p.get('motion_boost', 0.4))\n"
+                "    ag = float(p.get('audio_glow', 0.25))\n"
+                "    if ctx['has_video']:\n"
+                "        sx = clip((ctx['x'] + 1.0) * 0.5, 0.0, 1.0)\n"
+                "        sy = clip((ctx['y'] + 1.0) * 0.5, 0.0, 1.0)\n"
+                "        rgb = ctx['video_sample'](sx, sy)\n"
+                "        gain = 1.0 + ctx['video_motion'] * mb + ctx['beat_pulse'] * ag\n"
+                "        return clip(rgb * gain, 0.0, 1.0)\n"
+                "    w = 0.5 + 0.5 * sin(ctx['x'] * 2.5 + ctx['y'] * 1.5 - ctx['local_t'] * 1.4)\n"
+                "    return clip(ctx['palette'](ctx['u'] + ctx['local_t'] * 0.1) * w[:, None], 0.0, 1.0)\n"
+            ),
+        }
+    if et in ("aurora", "plasma"):
+        return {
+            "sliders": [
+                {"id": "speed", "label": "Flow Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.1},
+                {"id": "scale", "label": "3D Scale", "type": "slider", "min": 0.4, "max": 5.0, "step": 0.1, "default": 2.0},
+            ],
+            "code": (
+                "def shade(ctx):\n"
+                "    p = ctx['p']\n"
+                "    tt = ctx['local_t'] * float(p.get('speed', 1.1))\n"
+                "    sc = float(p.get('scale', 2.0))\n"
+                "    n1 = noise3d(ctx['x'] * sc + tt * 0.35, ctx['y'] * sc * 0.7 - tt * 0.2, ctx['z'] * sc + tt * 0.25)\n"
+                "    n2 = noise3d(ctx['x'] * sc * 1.9 - tt * 0.5, ctx['y'] * sc * 1.4, ctx['z'] * sc * 1.6)\n"
+                "    f = clip(0.5 + 0.4 * n1 + 0.22 * n2, 0.0, 1.0)\n"
+                "    col = ctx['palette'](f + tt * 0.06)\n"
+                "    return clip(col * (0.2 + 0.8 * smootherstep(f))[:, None], 0.0, 1.0)\n"
+            ),
+        }
+    return {
+        "sliders": [
+            {"id": "speed", "label": "Speed", "type": "slider", "min": 0.1, "max": 6.0, "step": 0.1, "default": 1.6},
+            {"id": "density", "label": "Wave Density", "type": "slider", "min": 0.5, "max": 8.0, "step": 0.1, "default": 2.5},
+            {"id": "beat_react", "label": "Beat Pulse", "type": "slider", "min": 0.0, "max": 1.5, "step": 0.05, "default": 0.4},
+        ],
+        "code": (
+            "def shade(ctx):\n"
+            "    p = ctx['p']\n"
+            "    spd = float(p.get('speed', 1.6))\n"
+            "    dens = float(p.get('density', 2.5))\n"
+            "    br = float(p.get('beat_react', 0.4))\n"
+            "    w = 0.5 + 0.5 * sin(ctx['u'] * tau * dens - ctx['local_t'] * spd * 2.0 + ctx['theta'])\n"
+            "    col = ctx['palette'](ctx['u'] * 0.8 + ctx['local_t'] * 0.12)\n"
+            "    gain = 0.75 + br * max(ctx['beat_pulse'], ctx['bass'])\n"
+            "    return clip(col * (w * gain)[:, None], 0.0, 1.0)\n"
+        ),
+    }
+
+
 def render_clip_on_leds(
     clip: TimelineClip,
     u_1d: np.ndarray,
@@ -2197,6 +2911,12 @@ def render_clip_on_leds(
     fps: int,
     audio: Dict[str, Any],
     model_name: str = "",
+    video: Optional[Dict[str, Any]] = None,
+    prev_rgb: Optional[np.ndarray] = None,
+    last_rgb: Optional[np.ndarray] = None,
+    state_box: Optional[ShaderStateBox] = None,
+    extra_ctx: Optional[Dict[str, Any]] = None,
+    custom_effect_resolver: Optional[Callable[[str], Any]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Render one TimelineClip onto a set of LEDs -> (rgb (N,3), alpha (N,1)) in float32 [0,1]."""
     n = u_1d.shape[0]
@@ -2211,6 +2931,42 @@ def render_clip_on_leds(
     u, v, x, y, z = project_coords(u_1d, xyz, ls.buffer_style)
     pal_arr = active_palette_array(clip.palette)
 
+    if clip.effect_type == "custom_effect" and custom_effect_resolver is not None:
+        eff_def = custom_effect_resolver(clip.custom_effect_id or str(clip.params.get("custom_effect_id", "")))
+        if eff_def is not None:
+            from .custom_effects import render_custom_effect
+            rgb, c_alpha = render_custom_effect(
+                effect_def=eff_def,
+                u_1d=u_1d,
+                xyz=xyz,
+                t_ms=t_ms,
+                local_t=local_t,
+                progress=progress,
+                duration_sec=dur_ms / 1000.0,
+                fps=fps,
+                audio=audio,
+                video=video,
+                prev_rgb=prev_rgb,
+                state_store=extra_ctx.get("state_store") if extra_ctx else None,
+                state_prefix=f"clip:{clip.id}",
+                extra_ctx=extra_ctx,
+                param_overrides=clip.params,
+                model_name=model_name,
+            )
+            rgb = _apply_palette_grading(rgb, clip.palette, t_sec, audio)
+            if ls.blur > 0.01:
+                rgb = _apply_spatial_blur(rgb, ls.blur)
+            alpha = c_alpha[:, 0] * float(ls.opacity)
+            if ls.fade_in_ms > 0 and local_ms < ls.fade_in_ms:
+                alpha *= _transition_mask(ls.transition_in, local_ms / ls.fade_in_ms, u, xyz, ls.easing)
+            rem_ms = dur_ms - local_ms
+            if ls.fade_out_ms > 0 and rem_ms < ls.fade_out_ms:
+                alpha *= _transition_mask(ls.transition_out, rem_ms / ls.fade_out_ms, u, xyz, ls.easing)
+            if ls.strobe_hz > 0.1:
+                gate = 1.0 if ((local_t * ls.strobe_hz) % 1.0) < 0.5 else 0.0
+                alpha *= gate
+            return np.asarray(rgb, dtype=np.float32), alpha[:, None]
+
     rgb = _render_effect_core(
         effect_type=clip.effect_type,
         params=clip.params,
@@ -2218,6 +2974,8 @@ def render_clip_on_leds(
         t_sec=t_sec, local_t=local_t, progress=progress,
         duration_sec=dur_ms / 1000.0, frame_idx=frame_idx, fps=fps,
         pal_arr=pal_arr, audio=audio, clip=clip, model_name=model_name,
+        video=video, prev_rgb=prev_rgb, last_rgb=last_rgb,
+        state_box=state_box, extra_ctx=extra_ctx,
     )
     rgb = _apply_palette_grading(rgb, clip.palette, t_sec, audio)
     if ls.blur > 0.01:

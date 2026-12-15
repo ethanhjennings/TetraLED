@@ -44,6 +44,7 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="home">Home</button>
+    <button class="tab" data-tab="effects">Effect Studio <span class="tab-badge-new">WLED+AI</span></button>
     <button class="tab" data-tab="sequencer">Sequencer <span class="tab-badge-new">Studio</span></button>
     <button class="tab" data-tab="mapper">3D Map</button>
     <button class="tab" data-tab="shows">Shows &amp; Media</button>
@@ -126,6 +127,7 @@
             <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
             <button class="pill" data-mode="solid">Solid</button>
             <button class="pill" data-mode="rainbow">Rainbow</button>
+            <button class="pill" data-mode="custom_effect">Studio FX</button>
             <button class="pill" data-mode="off">Off</button>
           </div>
           <div id="customOverridesBar" class="overrides-bar hidden">
@@ -211,6 +213,26 @@
             <span>Color</span>
             <input id="solidColorPicker" type="color" value="#ffbe64" />
           </label>
+        </div>
+
+        <div id="customEffectControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <select id="homeCustomEffectSelect" style="flex:1; min-width:190px; padding:6px 10px;"></select>
+            <button type="button" id="btnHomeTapBpm" class="btn btn-sm" title="Tap repeatedly to sync shaders to music tempo">BPM: <strong id="homeBpmVal">120</strong></button>
+            <button type="button" id="btnHomeLiveMic" class="btn btn-sm" title="Stream browser microphone spectrum (30 Hz) to audio-reactive shaders">Mic Off</button>
+            <button type="button" id="btnHomeOpenStudio" class="btn btn-sm admin-only" title="Edit this effect in Effect Studio">Edit in Studio</button>
+          </div>
+          <div id="homeCustomEffectSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
+        </div>
+
+        <!-- Sandboxed AI Vibe Generator (visible in Guest Mode when enabled; strictly Ollama / Flash-Lite, NEVER Antigravity!) -->
+        <div id="guestAiCard" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="badge" style="background:rgba(214,107,255,0.18); color:#e29cff; border-color:rgba(214,107,255,0.4);">AI Vibe</span>
+            <input id="guestAiPromptInput" type="text" placeholder="Describe a room lighting vibe (e.g. ocean aurora with slow gold sparkles)..." style="flex:1; min-width:200px;" />
+            <button type="button" id="btnGuestAiGen" class="btn btn-primary btn-sm">Generate</button>
+          </div>
+          <div id="guestAiStatus" class="muted" style="font-size:0.76rem; margin-top:5px;"></div>
         </div>
       </div>
 
@@ -791,39 +813,244 @@
         <div id="domQuickGuide" class="sec-hw-note" style="margin-top:12px;"></div>
       </div>
 
-      <!-- ==================== AI SHADER LLM PROVIDER ==================== -->
+      <!-- ==================== AI ENGINE, LOCAL PI 5 OLLAMA & ANTIGRAVITY ==================== -->
       <div class="card" style="margin-top:16px;">
         <div class="card-head">
           <div>
-            <h2>AI Shader LLM Provider (Sequencer)</h2>
-            <div class="muted" style="margin-top:2px;">Powers AI Shader clips in the Sequencer with full timeline, song, stem &amp; 3D room context. API keys are stored in <code>0600</code> secrets only.</div>
+            <h2>AI Effect Engine · Local Pi 5 Models &amp; Antigravity</h2>
+            <div class="muted" style="margin-top:2px;">Best Cost &amp; Safety Split: Admin can use Antigravity Chat / PC Auto-Relay (<code>CreateConversation</code>), Local Pi 5 Ollama ($0), or Cloud APIs. Guest Mode is strictly isolated to Local Pi Ollama / Gemini Flash-Lite and never sees Antigravity.</div>
           </div>
           <span id="aiConfigBadge" class="badge">BUILTIN</span>
         </div>
+
         <div class="form-grid-3">
           <label>
-            <span>LLM Provider</span>
+            <span>Admin Default AI Provider</span>
             <select id="aiProviderSelect">
-              <option value="builtin">Built-in Procedural Synthesizer (Offline · No Key)</option>
-              <option value="gemini">Google Gemini API (Recommended)</option>
-              <option value="openai_compat">OpenAI-Compatible / Local Ollama / OpenRouter</option>
+              <option value="antigravity_chat">Antigravity Chat (Existing Chat Skill · Subscription)</option>
+              <option value="antigravity_relay">Antigravity Auto-Relay (PC CreateConversation · Subscription)</option>
+              <option value="ollama_local">Local Pi 5 Ollama ($0 · On-Device)</option>
+              <option value="gemini">Google Gemini API</option>
+              <option value="openai_compat">OpenAI-Compatible / LAN Ollama / OpenRouter</option>
+              <option value="builtin">Built-in Procedural Synthesizer (Instant Offline)</option>
             </select>
           </label>
           <label>
-            <span>Model Name</span>
+            <span>Cloud Model Name</span>
             <input id="aiModelInput" type="text" placeholder="gemini-2.5-flash" />
           </label>
           <label id="aiBaseUrlWrap">
-            <span>Custom Base URL (OpenAI-compat / Ollama)</span>
+            <span>OpenAI-Compat Base URL</span>
             <input id="aiBaseUrlInput" type="text" placeholder="http://192.168.0.x:11434/v1" />
           </label>
           <label>
-            <span>API Key <small id="aiKeyStatus" class="muted"></small></span>
+            <span>Cloud API Key <small id="aiKeyStatus" class="muted"></small></span>
             <input id="aiApiKeyInput" type="password" placeholder="Leave blank to keep existing key" autocomplete="new-password" />
           </label>
-          <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
-            <button type="button" id="btnSaveAiConfig" class="btn btn-primary btn-sm">Save AI Provider</button>
-            <button type="button" id="btnClearAiKey" class="btn btn-danger btn-sm">Clear Key</button>
+          <label>
+            <span>Local Pi Ollama URL</span>
+            <input id="aiOllamaUrlInput" type="text" placeholder="http://127.0.0.1:11434" />
+          </label>
+          <label>
+            <span>Local Pi Ollama Active Model</span>
+            <input id="aiOllamaModelInput" type="text" placeholder="qwen2.5-coder:1.5b" />
+          </label>
+        </div>
+
+        <!-- Admin-Only Antigravity PC CreateConversation Relay -->
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <strong style="font-size:0.9rem;">Antigravity PC Auto-Relay (<code>CreateConversation</code> · Admin Only)</strong>
+            <button type="button" id="btnTestAiRelay" class="btn btn-sm">Test PC Relay</button>
+          </div>
+          <div class="form-grid-3">
+            <label>
+              <span>Windows PC Relay URL</span>
+              <input id="aiRelayUrlInput" type="text" placeholder="http://192.168.0.84:8765" />
+            </label>
+            <label>
+              <span>Relay Shared Secret <small id="aiRelaySecretStatus" class="muted"></small></span>
+              <input id="aiRelaySecretInput" type="password" placeholder="Leave blank to keep existing secret" autocomplete="new-password" />
+            </label>
+            <label>
+              <span>Antigravity Model Tier</span>
+              <select id="aiAntigravityTierSelect">
+                <option value="flash_lite">Flash Lite (Fastest / Lowest Quota)</option>
+                <option value="flash">Flash (Balanced Default)</option>
+                <option value="pro">Pro (Deepest Multi-Effect Shaders)</option>
+              </select>
+            </label>
+          </div>
+          <div class="muted" style="font-size:0.75rem; margin-top:4px;">
+            Run <code>tools/start_antigravity_relay.ps1</code> on your PC for zero-click <code>CreateConversation</code> dispatch, or use <strong>Antigravity Chat</strong> mode with zero PC daemon to paste into your existing chat.
+          </div>
+        </div>
+
+        <!-- Guest Mode AI Safety Split -->
+        <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+          <strong style="font-size:0.9rem; display:block; margin-bottom:8px;">Guest Mode AI Split (Sandboxed · Never Offers Antigravity)</strong>
+          <div class="form-grid-3">
+            <label class="checkbox-row" style="align-self:center;">
+              <input id="guestAiEnabledToggle" type="checkbox" checked />
+              <span>Allow Guests to generate room vibes</span>
+            </label>
+            <label>
+              <span>Guest AI Provider</span>
+              <select id="guestAiProviderSelect">
+                <option value="ollama_local">Local Pi 5 Ollama ($0 · Safest)</option>
+                <option value="gemini_flash_lite">Gemini 2.5 Flash-Lite (Ultra-Cheap)</option>
+                <option value="builtin">Built-in Offline Procedural ($0)</option>
+              </select>
+            </label>
+            <div style="display:flex; gap:8px;">
+              <label style="flex:1;">
+                <span>Max / Min</span>
+                <input id="guestAiPerMinInput" type="number" min="1" max="30" value="3" />
+              </label>
+              <label style="flex:1;">
+                <span>Max / Hour</span>
+                <input id="guestAiPerHourInput" type="number" min="1" max="200" value="15" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-top:12px;">
+          <button type="button" id="btnSaveAiConfig" class="btn btn-primary btn-sm">Save AI Settings</button>
+          <button type="button" id="btnClearAiKey" class="btn btn-danger btn-sm">Clear Cloud Key</button>
+          <button type="button" id="btnClearAiRelaySecret" class="btn btn-subtle btn-sm">Clear Relay Secret</button>
+        </div>
+
+        <!-- Built-In Local Pi 5 Ollama Model Presets -->
+        <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <div>
+              <strong style="font-size:0.92rem;">Built-In Local Raspberry Pi 5 Models (Ollama · Nice=15 · 3-Core Cap)</strong>
+              <div id="ollamaStatusText" class="muted" style="font-size:0.78rem;">Checking local Ollama daemon...</div>
+            </div>
+            <button type="button" id="btnRefreshOllama" class="btn btn-sm">Refresh</button>
+          </div>
+          <div id="ollamaPullProgressWrap" class="hidden" style="margin-bottom:10px;">
+            <div style="display:flex; justify-content:space-between; font-size:0.78rem; margin-bottom:4px;">
+              <span id="ollamaPullMsg">Downloading model...</span>
+              <strong id="ollamaPullPct">0%</strong>
+            </div>
+            <div class="prog-bar-track"><div id="ollamaPullBar" class="prog-bar-fill" style="width:0%;"></div></div>
+          </div>
+          <div id="ollamaPresetsGrid" class="grid-2" style="gap:8px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB: WLED-STYLE EFFECT STUDIO & SHADER EDITOR ==================== -->
+    <section id="tab-effects" class="tab-panel">
+      <div class="section-head" style="margin-bottom:12px;">
+        <div>
+          <h2>Effect Studio <span class="badge" style="margin-left:6px; background:rgba(56,228,255,0.14); color:var(--cyan);">WLED Layers + Total-Context Shaders + AI</span></h2>
+          <p class="muted" style="margin-top:2px;">Compose multi-layer WLED effects &amp; pure Python/NumPy shaders with full 3D room, audio, video &amp; stateful context. Effects saved here work on both the <strong>Home tab</strong> and <strong>Sequencer</strong>.</p>
+        </div>
+        <div class="btn-row">
+          <button type="button" id="btnStudioNew" class="btn btn-primary btn-sm">+ New Effect</button>
+          <button type="button" id="btnStudioDup" class="btn btn-sm">Duplicate</button>
+          <button type="button" id="btnStudioApplyHome" class="btn btn-sm" style="border-color:rgba(46,230,166,0.5); color:var(--green);">Apply to Home</button>
+          <button type="button" id="btnStudioSave" class="btn btn-primary btn-sm">Save Effect</button>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns:250px minmax(300px,1fr) 390px; gap:12px; align-items:start;" class="studio-layout-grid">
+        <!-- Left: Saved Studio Effects Library -->
+        <div class="card" style="padding:12px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+            <strong style="font-size:0.86rem;">Effect Library</strong>
+            <span id="studioLibCount" class="muted" style="font-size:0.75rem;">0 effects</span>
+          </div>
+          <div id="studioEffectsList" style="display:flex; flex-direction:column; gap:6px; max-height:640px; overflow-y:auto;"></div>
+        </div>
+
+        <!-- Center: Live 3D Room Preview + Layer Stack -->
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <div class="card" style="padding:12px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:180px;">
+                <input id="studioEffName" type="text" placeholder="Effect Name" style="font-weight:600; flex:1;" />
+                <input id="studioEffColor" type="color" value="#38e4ff" style="width:34px; height:32px; padding:2px;" title="Accent Color" />
+              </div>
+              <label class="checkbox-row" style="font-size:0.8rem;">
+                <input id="studioEffPrivate" type="checkbox" />
+                <span>Private</span>
+              </label>
+            </div>
+            <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <button type="button" id="btnStudioLivePreview" class="btn btn-sm" style="border-color:rgba(56,228,255,0.5);">▶ Live Room Preview</button>
+              <select id="studioTargetSelect" style="width:auto; min-width:140px; padding:4px 8px; font-size:0.8rem;">
+                <option value="all">All Lights</option>
+              </select>
+              <button type="button" id="btnStudioMic" class="btn btn-sm">Mic Off</button>
+              <button type="button" id="btnStudioDelete" class="btn btn-danger btn-sm" style="margin-left:auto;">Delete</button>
+            </div>
+            <div style="position:relative; width:100%; height:220px; border-radius:10px; overflow:hidden; background:#090d16; border:1px solid var(--border);">
+              <canvas id="studioPreviewCanvas" style="width:100%; height:100%; display:block;"></canvas>
+              <div id="studioPreviewHint" class="muted" style="position:absolute; bottom:8px; left:10px; font-size:0.72rem; pointer-events:none;">Click "Live Room Preview" to stream at 60 Hz</div>
+            </div>
+          </div>
+
+          <!-- WLED Multi-Layer Stack -->
+          <div class="card" style="padding:12px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+              <strong style="font-size:0.88rem;">Layers (WLED Stack)</strong>
+              <div class="btn-row" style="gap:5px;">
+                <button type="button" id="btnStudioAddBuiltin" class="btn btn-sm">+ Built-in Layer</button>
+                <button type="button" id="btnStudioAddShader" class="btn btn-sm" style="border-color:rgba(214,107,255,0.5); color:#e29cff;">+ Shader Layer</button>
+              </div>
+            </div>
+            <div id="studioLayersList" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
+
+          <!-- Exposed Top-Level Sliders (shared on Home & Sequencer) -->
+          <div class="card" style="padding:12px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+              <strong style="font-size:0.88rem;">Exposed Sliders &amp; Controls (Live in Home + Sequencer)</strong>
+              <button type="button" id="btnStudioAddSlider" class="btn btn-sm">+ Add Slider</button>
+            </div>
+            <div id="studioSlidersList" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+        </div>
+
+        <!-- Right: Selected Layer Inspector + Shader Code Editor + AI Effect Author -->
+        <div style="display:flex; flex-direction:column; gap:12px;">
+          <!-- AI Studio Effect Author (Admin: Antigravity Chat, Auto-Relay, Local Pi Ollama, Cloud) -->
+          <div class="card" style="padding:12px; border-color:rgba(214,107,255,0.35);">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;">
+              <strong style="font-size:0.88rem; color:#e29cff;">✨ AI Effect Author</strong>
+              <select id="studioAiProviderSelect" style="width:auto; padding:3px 7px; font-size:0.76rem;">
+                <option value="">Default Provider</option>
+                <option value="antigravity_chat">Antigravity Chat (This Chat)</option>
+                <option value="antigravity_relay">Antigravity Auto-Relay (CreateConversation)</option>
+                <option value="ollama_local">Local Pi 5 Ollama ($0)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai_compat">OpenAI-Compat</option>
+                <option value="builtin">Built-in Offline</option>
+              </select>
+            </div>
+            <textarea id="studioAiPrompt" rows="3" placeholder="Describe any custom multi-layer or 3D shader effect (uses full room 3D coords, audio spectrum, video &amp; state)..." style="width:100%; font-size:0.82rem;"></textarea>
+            <div style="display:flex; align-items:center; gap:6px; margin-top:6px; flex-wrap:wrap;">
+              <select id="studioAiTierSelect" style="width:auto; padding:4px 7px; font-size:0.76rem;" title="Antigravity model tier">
+                <option value="flash_lite">Tier: Flash Lite</option>
+                <option value="flash" selected>Tier: Flash</option>
+                <option value="pro">Tier: Pro</option>
+              </select>
+              <button type="button" id="btnStudioAiGen" class="btn btn-primary btn-sm" style="flex:1;">Generate / Regenerate</button>
+            </div>
+            <div id="studioAiJobBanner" class="hidden" style="margin-top:8px; padding:8px; border-radius:8px; background:rgba(56,228,255,0.1); border:1px solid rgba(56,228,255,0.35); font-size:0.77rem;"></div>
+          </div>
+
+          <!-- Selected Layer Controls + WLED Segment + Shader Editor -->
+          <div class="card" style="padding:12px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+              <strong id="studioLayerInspectorTitle" style="font-size:0.88rem;">Layer Settings</strong>
+              <button type="button" id="btnStudioConvertShader" class="btn btn-sm" title="Convert this built-in layer into editable pure Python shader code">Convert to Shader</button>
+            </div>
+            <div id="studioLayerInspectorBody"></div>
           </div>
         </div>
       </div>
@@ -1498,6 +1725,7 @@
         <button type="button" class="pill" data-mode="sync_strobe">Sync Strobe</button>
         <button type="button" class="pill" data-mode="solid">Solid</button>
         <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
+        <button type="button" class="pill" data-mode="custom_effect">Studio FX</button>
         <button type="button" class="pill" data-mode="off">Off</button>
       </div>
 
@@ -1592,6 +1820,14 @@
           <span>Color</span>
           <input id="effSolidColorPicker" type="color" value="#ffbe64" />
         </label>
+      </div>
+
+      <div id="effCustomControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+        <label style="display:block; margin-bottom:8px;">
+          <span>Studio / Custom Effect</span>
+          <select id="effCustomEffectSelect" style="width:100%; margin-top:4px;"></select>
+        </label>
+        <div id="effCustomSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
       </div>
 
       <!-- Per-light / Per-group On/Off Fade Speed Override (Admin only) -->
@@ -1968,6 +2204,7 @@
   <script src="/static/ws_client.js"></script>
   <script src="/static/viewport3d.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/effect_studio_ui.js"></script>
   <script src="/static/sequencer_ui.js"></script>
   <script src="/static/mapper3d_ui.js"></script>
 </body>

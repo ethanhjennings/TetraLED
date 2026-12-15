@@ -1893,3 +1893,59 @@ body.guest-mode .scene-edit-btn {
   }
   .xl-rule-row .xl-rule-notes { display: none; }
 }
+
+/* ==================== EFFECT STUDIO & OLLAMA PRESETS ==================== */
+.studio-lib-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.studio-lib-item:hover {
+  border-color: rgba(56, 228, 255, 0.45);
+}
+.studio-lib-item.active {
+  border-color: var(--cyan);
+  background: rgba(56, 228, 255, 0.10);
+}
+.studio-layer-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 0.8rem;
+}
+.studio-layer-row.active {
+  border-color: var(--cyan);
+  background: rgba(56, 228, 255, 0.08);
+}
+.studio-layer-row.is-muted {
+  opacity: 0.55;
+}
+.ollama-preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+}
+.ollama-preset-card.is-selected {
+  border-color: var(--cyan);
+  background: rgba(56, 228, 255, 0.08);
+}
+@media (max-width: 1120px) {
+  .studio-layout-grid {
+    grid-template-columns: 1fr !important;
+  }
+}

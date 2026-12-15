@@ -27,18 +27,23 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .ai_jobs import AiJobQueue
 from .ai_shader_gen import AudioTrackSampler, analyze_media_audio
+from .custom_effects import CustomEffectStore, render_custom_effect
 from .media_player import detect_media_type
 from .models import (
     AppConfig,
     ControllerConfig,
+    CustomEffectDef,
     SequenceProject,
     SpatialMapConfig,
     SpatialPoint3D,
     TimelineClip,
     TimelineTrack,
 )
-from .sequencer_effects import blend_layers, render_clip_on_leds
+from .ollama_manager import OllamaManager
+from .sequencer_effects import ShaderStateBox, blend_layers, render_clip_on_leds
+from .video_analyzer import VideoTrackSampler, analyze_media_video
 from .xlights_importer import XlightsRulesStore
 
 logger = logging.getLogger(__name__)
@@ -70,6 +75,10 @@ class RoomLayout:
     # Calibration flags
     has_calibrated_3d: bool = False
     strip_ranges: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # canonical_id -> (start, end)
+    # Per-LED model metadata for total-context shaders
+    is_hue: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    led_model_idx: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    models_info: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = None) -> RoomLayout:
@@ -259,6 +268,34 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
     # Pad FSEQ channel count to multiple of 4 (xLights standard)
     fseq_ch = ((max(3, max_fseq_ch) + 3) // 4) * 4
 
+    # Precompute per-LED model index, Hue indicator, and model bounding-box/center dict for shaders
+    is_hue_arr = np.zeros(total_leds, dtype=np.float32)
+    led_model_idx_arr = np.zeros(total_leds, dtype=np.float32)
+    models_info: Dict[str, Dict[str, Any]] = {}
+    m_i = 0
+    for meta in led_meta:
+        mid = str(meta.get("id") or "")
+        st_i = int(meta.get("start", 0))
+        cnt_i = int(meta.get("count", 0))
+        en_i = min(total_leds, st_i + cnt_i)
+        if meta.get("kind") == "hue" and 0 <= st_i < total_leds:
+            is_hue_arr[st_i:en_i] = 1.0
+        if meta.get("kind") in ("strip", "hue") and en_i > st_i:
+            led_model_idx_arr[st_i:en_i] = float(m_i)
+            m_i += 1
+        if en_i > st_i:
+            pts_m = xyz[st_i:en_i]
+            models_info[mid] = {
+                "name": meta.get("name", mid),
+                "kind": meta.get("kind", "strip"),
+                "start": st_i,
+                "end": en_i,
+                "count": en_i - st_i,
+                "center": [round(float(v), 3) for v in pts_m.mean(axis=0)],
+                "bounds_min": [round(float(v), 3) for v in pts_m.min(axis=0)],
+                "bounds_max": [round(float(v), 3) for v in pts_m.max(axis=0)],
+            }
+
     return RoomLayout(
         total_leds=total_leds,
         fseq_channel_count=fseq_ch,
@@ -271,6 +308,9 @@ def build_room_layout(cfg: AppConfig, spatial_map: Optional[SpatialMapConfig] = 
         fseq_5ch_ch_off=np.concatenate(ch5_ch_off_list) if ch5_ch_off_list else np.zeros(0, dtype=np.int32),
         has_calibrated_3d=has_cal,
         strip_ranges=strip_ranges,
+        is_hue=is_hue_arr,
+        led_model_idx=led_model_idx_arr,
+        models_info=models_info,
     )
 
 
@@ -402,9 +442,16 @@ class SequencerManager:
         self._lock = threading.RLock()
         self._spatial_map: SpatialMapConfig = self._load_spatial_map()
         self.xlights_rules: XlightsRulesStore = XlightsRulesStore(base_dir)
+        self.custom_effects: CustomEffectStore = CustomEffectStore(base_dir)
+        self.ai_jobs: AiJobQueue = AiJobQueue(base_dir)
+        self.ollama: OllamaManager = OllamaManager()
         self._active_project: Optional[SequenceProject] = None
         self._active_sampler: Optional[AudioTrackSampler] = None
+        self._active_video_sampler: Optional[VideoTrackSampler] = None
         self._active_analysis: Dict[str, Any] = {}
+        self._active_video_analysis: Dict[str, Any] = {}
+        self._shader_states: Dict[str, ShaderStateBox] = {}
+        self._last_clip_rgb: Dict[str, np.ndarray] = {}
         self._cached_layout_sig: str = ""
         self._cached_layout: Optional[RoomLayout] = None
 
@@ -643,7 +690,9 @@ class SequencerManager:
         proj = self._active_project
         if proj is None:
             self._active_analysis = {}
+            self._active_video_analysis = {}
             self._active_sampler = None
+            self._active_video_sampler = None
             return
         if proj.media_file:
             mpath = os.path.join(self.media_dir, os.path.basename(proj.media_file))
@@ -651,22 +700,126 @@ class SequencerManager:
             if self._active_analysis.get("has_audio") and self._active_analysis.get("duration_ms", 0) > 1000:
                 if proj.duration_ms == 60000:
                     proj.duration_ms = int(self._active_analysis["duration_ms"])
+            if detect_media_type(mpath) == "video":
+                self._active_video_analysis = analyze_media_video(mpath, self.analysis_dir)
+            else:
+                self._active_video_analysis = {"has_video": False}
         else:
             self._active_analysis = {"has_audio": False, "bpm": proj.bpm, "waveform": [], "beats_ms": [], "onsets_ms": []}
+            self._active_video_analysis = {"has_video": False}
         self._active_sampler = AudioTrackSampler(
             analysis=self._active_analysis,
             stem_cues=proj.stem_cues,
             bpm=proj.bpm,
             beat_offset_ms=proj.beat_offset_ms,
         )
+        self._active_video_sampler = VideoTrackSampler(self._active_video_analysis)
 
     def analyze_project_media(self, media_file: str) -> Dict[str, Any]:
         mpath = os.path.join(self.media_dir, os.path.basename(media_file))
         return analyze_media_audio(mpath, self.analysis_dir)
 
+    def analyze_project_video(self, media_file: str) -> Dict[str, Any]:
+        if not media_file:
+            return {"has_video": False}
+        mpath = os.path.join(self.media_dir, os.path.basename(media_file))
+        return analyze_media_video(mpath, self.analysis_dir)
+
+    def get_active_video_sampler(self, media_file: Optional[str] = None) -> VideoTrackSampler:
+        with self._lock:
+            if (
+                self._active_video_sampler is not None
+                and (not media_file or (self._active_project and self._active_project.media_file == media_file))
+            ):
+                return self._active_video_sampler
+        if media_file:
+            return VideoTrackSampler(self.analyze_project_video(media_file))
+        return VideoTrackSampler(None)
+
+    @staticmethod
+    def unwrap_ai_clip(proj: SequenceProject, clip_id: str) -> SequenceProject:
+        """Delete outer AI prompt clip and promote its `ai_children` to standalone timeline clips."""
+        out = proj.model_copy(deep=True)
+        idx = next((i for i, c in enumerate(out.clips) if c.id == clip_id), -1)
+        if idx < 0:
+            raise KeyError(f"Clip '{clip_id}' not found")
+        parent = out.clips[idx]
+        if not parent.ai_children:
+            raise ValueError("This clip has no nested AI child effects to unwrap")
+        promoted: List[TimelineClip] = []
+        for ci, ch in enumerate(parent.ai_children):
+            c_copy = ch.model_copy(deep=True)
+            c_copy.id = f"clip_{uuid.uuid4().hex[:8]}"
+            if not c_copy.track_id:
+                c_copy.track_id = parent.track_id
+            c_copy.ai_children = []
+            c_copy.ai_expanded = False
+            promoted.append(c_copy)
+        out.clips = out.clips[:idx] + promoted + out.clips[idx + 1 :]
+        return out
+
     # ------------------------------------------------------------------
     # Real-Time High-FPS Multi-Layer Frame Compositor
     # ------------------------------------------------------------------
+    def _build_slice_extra_ctx(
+        self,
+        layout: RoomLayout,
+        indices: np.ndarray,
+        fps: int,
+        state_store: Dict[str, ShaderStateBox],
+    ) -> Dict[str, Any]:
+        return {
+            "dt": 1.0 / max(10, int(fps)),
+            "is_hue": layout.is_hue[indices] if layout.is_hue.size == layout.total_leds else np.zeros(indices.size, dtype=np.float32),
+            "led_model_idx": layout.led_model_idx[indices] if layout.led_model_idx.size == layout.total_leds else np.zeros(indices.size, dtype=np.float32),
+            "models": layout.models_info,
+            "state_store": state_store,
+        }
+
+    def render_studio_preview(
+        self,
+        effect_def: CustomEffectDef,
+        target_id: str,
+        t_ms: float,
+        fps: int,
+        cfg: AppConfig,
+        audio: Dict[str, Any],
+        video: Optional[Dict[str, Any]] = None,
+        param_overrides: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[np.ndarray, bytes, RoomLayout]:
+        """Render a live Effect Studio draft onto `target_id` (default 'all') for real-time room & 3D preview."""
+        layout = self.get_room_layout(cfg)
+        n = layout.total_leds
+        if n <= 0:
+            return np.zeros((0, 3), dtype=np.uint8), bytes(layout.fseq_channel_count), layout
+        sl = layout.targets.get(target_id or "all") or layout.targets.get("all")
+        canvas = np.zeros((n, 3), dtype=np.float32)
+        if sl is not None and sl.indices.size > 0:
+            pts = layout.xyz[sl.indices]
+            extra_ctx = self._build_slice_extra_ctx(layout, sl.indices, fps, self._shader_states)
+            rgb, alpha = render_custom_effect(
+                effect_def=effect_def,
+                u_1d=sl.u_1d,
+                xyz=pts,
+                t_ms=t_ms,
+                local_t=t_ms / 1000.0,
+                progress=((t_ms / 1000.0) % 10.0) / 10.0,
+                duration_sec=10.0,
+                fps=fps,
+                audio=audio,
+                video=video,
+                prev_rgb=canvas[sl.indices],
+                state_store=self._shader_states,
+                state_prefix=f"studio_prev:{target_id}",
+                extra_ctx=extra_ctx,
+                param_overrides=param_overrides,
+                model_name=sl.name,
+            )
+            canvas[sl.indices] = blend_layers(canvas[sl.indices], rgb, alpha, "normal")
+        rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
+        fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
+        return rgb_u8, fseq_bytes, layout
+
     def render_frame(
         self,
         proj: SequenceProject,
@@ -674,13 +827,16 @@ class SequencerManager:
         cfg: AppConfig,
         sampler: Optional[AudioTrackSampler] = None,
         frame_step_ms: Optional[float] = None,
+        video_sampler: Optional[VideoTrackSampler] = None,
+        state_store: Optional[Dict[str, ShaderStateBox]] = None,
     ) -> Tuple[np.ndarray, bytes, RoomLayout]:
         """Render complete room RGB frame at `t_ms` -> (rgb_u8 (N,3), fseq_bytes, layout).
 
-        Supports arbitrarily small resolution-independent sub-millisecond clip timings:
-        normal clips are evaluated at exact `t_ms`; ultra-short micro-clips falling inside
-        the current frame's shutter window `[t_ms - 0.5*step, t_ms + 0.5*step]` are never
-        skipped (they render at their midpoint with smooth temporal coverage).
+        Supports:
+        - Arbitrarily small resolution-independent sub-millisecond clip timings
+        - Total shader context (3D/spherical/model coords, 50 Hz audio + 8-band FFT, 16x9 video, prev_rgb, stateful ctx['state'])
+        - Reusable Effect Studio `custom_effect` clips
+        - 1-level nested editable AI child clips (`clip.ai_children`)
         """
         layout = self.get_room_layout(cfg)
         n = layout.total_leds
@@ -694,7 +850,16 @@ class SequencerManager:
                 else:
                     sampler = AudioTrackSampler(None, proj.stem_cues, proj.bpm, proj.beat_offset_ms)
 
+        if video_sampler is None:
+            with self._lock:
+                if self._active_project is not None and self._active_project.id == proj.id and self._active_video_sampler is not None:
+                    video_sampler = self._active_video_sampler
+                else:
+                    video_sampler = VideoTrackSampler(None)
+
+        s_store = state_store if state_store is not None else self._shader_states
         audio = sampler.sample(t_ms)
+        video = video_sampler.sample(t_ms)
         canvas = np.zeros((n, 3), dtype=np.float32)
 
         any_solo = any(tr.solo for tr in proj.tracks)
@@ -704,6 +869,16 @@ class SequencerManager:
         step_ms = float(frame_step_ms) if frame_step_ms is not None else (1000.0 / max(10, proj.fps))
         win_lo = t_ms - 0.5 * step_ms
         win_hi = t_ms + 0.5 * step_ms
+
+        def _clip_active_window(c: TimelineClip) -> Optional[Tuple[float, float]]:
+            if c.start_ms <= t_ms <= c.end_ms:
+                return (t_ms, 1.0)
+            clip_dur = max(0.0, float(c.end_ms) - float(c.start_ms))
+            if clip_dur > 0.0 and clip_dur < step_ms and c.end_ms > win_lo and c.start_ms < win_hi:
+                overlap = min(win_hi, float(c.end_ms)) - max(win_lo, float(c.start_ms))
+                if overlap > 0.0:
+                    return (0.5 * (float(c.start_ms) + float(c.end_ms)), min(1.0, math.sqrt(overlap / max(1e-4, step_ms))))
+            return None
 
         # Filter clips active at `t_ms` (or micro-clips overlapping this frame's shutter window)
         active_clips: List[Tuple[int, int, int, TimelineClip, TimelineTrack, float, float]] = []
@@ -715,44 +890,84 @@ class SequencerManager:
                 continue
             if any_solo and not tr.solo:
                 continue
-            if clip.start_ms <= t_ms <= clip.end_ms:
-                eval_t = t_ms
-                cov = 1.0
-            else:
-                # Sub-frame micro-clip capture: never drop short hits placed between frame ticks!
-                clip_dur = max(0.0, float(clip.end_ms) - float(clip.start_ms))
-                if clip_dur > 0.0 and clip_dur < step_ms and clip.end_ms > win_lo and clip.start_ms < win_hi:
-                    overlap = min(win_hi, float(clip.end_ms)) - max(win_lo, float(clip.start_ms))
-                    if overlap <= 0.0:
-                        continue
-                    eval_t = 0.5 * (float(clip.start_ms) + float(clip.end_ms))
-                    # Perceptual energy-preserving temporal coverage (keeps micro-flashes crisp!)
-                    cov = min(1.0, math.sqrt(overlap / max(1e-4, step_ms)))
-                else:
-                    continue
-            active_clips.append((track_order.get(tr.id, 999), int(clip.layer), c_idx, clip, tr, eval_t, cov))
+            hit = _clip_active_window(clip)
+            if hit is None:
+                continue
+            active_clips.append((track_order.get(tr.id, 999), int(clip.layer), c_idx, clip, tr, hit[0], hit[1]))
 
         active_clips.sort(key=lambda item: (item[0], item[1], item[2]))
 
-        for _, _, _, clip, tr, eval_t, cov in active_clips:
-            sl = layout.targets.get(tr.target_id)
+        def _render_single_into_canvas(
+            c_obj: TimelineClip,
+            tr_obj: TimelineTrack,
+            eval_t: float,
+            cov: float,
+            state_key: str,
+            alpha_mult: float = 1.0,
+        ) -> None:
+            sl = layout.targets.get(tr_obj.target_id)
             if sl is None or sl.indices.size == 0:
-                continue
+                return
             pts = layout.xyz[sl.indices]
+            base_slice = canvas[sl.indices]
+            sbox = s_store.get(state_key)
+            if sbox is None:
+                sbox = ShaderStateBox()
+                s_store[state_key] = sbox
+            last_rgb = self._last_clip_rgb.get(state_key)
+            if last_rgb is not None and last_rgb.shape != (sl.indices.size, 3):
+                last_rgb = None
+            extra_ctx = self._build_slice_extra_ctx(layout, sl.indices, proj.fps, s_store)
             rgb, alpha = render_clip_on_leds(
-                clip=clip,
+                clip=c_obj,
                 u_1d=sl.u_1d,
                 xyz=pts,
                 t_ms=eval_t,
                 fps=proj.fps,
                 audio=audio,
-                model_name=tr.name,
+                model_name=tr_obj.name,
+                video=video,
+                prev_rgb=base_slice,
+                last_rgb=last_rgb,
+                state_box=sbox,
+                extra_ctx=extra_ctx,
+                custom_effect_resolver=self.custom_effects.get_effect,
             )
-            if cov < 0.999:
-                alpha = alpha * cov
-            base_slice = canvas[sl.indices]
-            blended = blend_layers(base_slice, rgb, alpha, clip.layer_settings.blend_mode)
-            canvas[sl.indices] = blended
+            self._last_clip_rgb[state_key] = rgb
+            eff_mult = cov * alpha_mult
+            if eff_mult < 0.999:
+                alpha = alpha * eff_mult
+            canvas[sl.indices] = blend_layers(base_slice, rgb, alpha, c_obj.layer_settings.blend_mode)
+
+        for _, _, _, clip, tr, eval_t, cov in active_clips:
+            if clip.ai_children:
+                # Outer AI container: render outer code first if present, then composite active nested children!
+                if clip.ai_code.strip():
+                    _render_single_into_canvas(clip, tr, eval_t, cov, f"p:{proj.id}:{clip.id}")
+                parent_opacity = float(clip.layer_settings.opacity)
+                sorted_children = sorted(
+                    enumerate(clip.ai_children),
+                    key=lambda pair: (int(pair[1].layer), pair[0]),
+                )
+                for ci, child in sorted_children:
+                    if child.muted:
+                        continue
+                    c_hit = _clip_active_window(child)
+                    if c_hit is None:
+                        continue
+                    c_tr = track_map.get(child.track_id) or tr
+                    if c_tr.muted or (any_solo and not c_tr.solo):
+                        continue
+                    _render_single_into_canvas(
+                        child,
+                        c_tr,
+                        c_hit[0],
+                        c_hit[1] * cov,
+                        f"p:{proj.id}:{clip.id}:c:{child.id or ci}",
+                        alpha_mult=parent_opacity,
+                    )
+            else:
+                _render_single_into_canvas(clip, tr, eval_t, cov, f"p:{proj.id}:{clip.id}")
 
         rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
@@ -774,6 +989,9 @@ class SequencerManager:
 
         analysis = self.analyze_project_media(proj.media_file) if proj.media_file else {"has_audio": False, "bpm": proj.bpm}
         sampler = AudioTrackSampler(analysis, proj.stem_cues, proj.bpm, proj.beat_offset_ms)
+        video_ana = self.analyze_project_video(proj.media_file) if proj.media_file else {"has_video": False}
+        video_sampler = VideoTrackSampler(video_ana)
+        bake_states: Dict[str, ShaderStateBox] = {}
 
         safe_base = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", (output_filename or proj.name or "sequence").strip()) or "sequence"
         if not safe_base.lower().endswith(".fseq"):
@@ -785,7 +1003,15 @@ class SequencerManager:
             last_report = 0.0
             for f_idx in range(total_frames):
                 t_ms = f_idx * step_ms
-                _, fseq_bytes, _ = self.render_frame(proj, t_ms, cfg, sampler=sampler, frame_step_ms=step_ms)
+                _, fseq_bytes, _ = self.render_frame(
+                    proj,
+                    t_ms,
+                    cfg,
+                    sampler=sampler,
+                    frame_step_ms=step_ms,
+                    video_sampler=video_sampler,
+                    state_store=bake_states,
+                )
                 yield fseq_bytes
                 if progress_cb is not None:
                     now = time.monotonic()

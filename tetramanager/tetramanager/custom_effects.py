@@ -1,0 +1,488 @@
+"""WLED-Style Effect Studio Store, Segment Modifiers & Multi-Layer Shader Compositor.
+
+Powers reusable `CustomEffectDef` presets shared identically across:
+- Standalone **Effect Studio** tab (layers, segment bounds/mirror/grouping, live shader editor, sliders)
+- **Home tab** (Global room mode, Groups, Individual Lights, and Scenes)
+- **Sequencer** timeline (`effect_type == "custom_effect"` or "Edit in Effect Studio" from AI clips)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .models import (
+    CustomEffectDef,
+    EffectLayerDef,
+    EffectSegmentConfig,
+    ShaderParamSpec,
+    TimelinePalette,
+)
+from .sequencer_effects import (
+    ShaderStateBox,
+    _apply_palette_grading,
+    _apply_spatial_blur,
+    _render_effect_core,
+    active_palette_array,
+    blend_layers,
+    eval_ai_shader,
+    project_coords,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def apply_segment_modifiers(
+    u_1d: np.ndarray,
+    seg: EffectSegmentConfig,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply WLED segment bounds, reverse, mirror, offset, grouping, and spacing.
+
+    Returns:
+        (u_mod (N,) float32 in [0, 1], seg_mask (N,) float32 in [0, 1])
+    """
+    n = u_1d.shape[0]
+    if n <= 0:
+        return u_1d, np.zeros(0, dtype=np.float32)
+
+    s_lo = max(0.0, min(1.0, float(seg.start_pct)))
+    s_hi = max(s_lo, min(1.0, float(seg.end_pct)))
+    span = s_hi - s_lo
+
+    if span <= 1e-4:
+        return np.zeros(n, dtype=np.float32), np.zeros(n, dtype=np.float32)
+
+    mask = ((u_1d >= s_lo - 1e-5) & (u_1d <= s_hi + 1e-5)).astype(np.float32)
+    u_loc = np.clip((u_1d - s_lo) / span, 0.0, 1.0).astype(np.float32)
+
+    if seg.reverse:
+        u_loc = 1.0 - u_loc
+    if seg.mirror:
+        u_loc = 1.0 - np.abs(u_loc * 2.0 - 1.0)
+    if abs(float(seg.offset)) > 1e-4:
+        u_loc = np.mod(u_loc + float(seg.offset), 1.0).astype(np.float32)
+
+    grp = max(1, int(seg.grouping))
+    spc = max(0, int(seg.spacing))
+    if grp > 1 or spc > 0:
+        idx = np.arange(n, dtype=np.int32)
+        stride = grp + spc
+        pos_in_stride = idx % stride
+        if spc > 0:
+            mask *= (pos_in_stride < grp).astype(np.float32)
+        if grp > 1:
+            # Quantize u cleanly per pixel group while keeping smooth continuous center sampling
+            group_id = idx // stride
+            total_groups = max(1, (n + stride - 1) // stride)
+            u_loc = np.clip((group_id.astype(np.float32) + 0.5) / float(total_groups), 0.0, 1.0)
+            if seg.reverse:
+                u_loc = 1.0 - u_loc
+            if seg.mirror:
+                u_loc = 1.0 - np.abs(u_loc * 2.0 - 1.0)
+            if abs(float(seg.offset)) > 1e-4:
+                u_loc = np.mod(u_loc + float(seg.offset), 1.0).astype(np.float32)
+
+    return u_loc, mask
+
+
+def render_custom_effect(
+    effect_def: CustomEffectDef,
+    u_1d: np.ndarray,
+    xyz: np.ndarray,
+    t_ms: float,
+    local_t: float,
+    progress: float,
+    duration_sec: float,
+    fps: int,
+    audio: Dict[str, Any],
+    video: Optional[Dict[str, Any]] = None,
+    prev_rgb: Optional[np.ndarray] = None,
+    state_store: Optional[Dict[str, ShaderStateBox]] = None,
+    state_prefix: str = "studio",
+    extra_ctx: Optional[Dict[str, Any]] = None,
+    param_overrides: Optional[Dict[str, Any]] = None,
+    model_name: str = "",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Composite all enabled layers of a `CustomEffectDef` -> (rgb (N,3), alpha (N,1)) in float32 [0,1]."""
+    n = u_1d.shape[0]
+    if n <= 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 1), dtype=np.float32)
+
+    t_sec = float(t_ms) / 1000.0
+    frame_idx = int(round(t_sec * fps))
+
+    # Resolve top-level exposed slider values: defaults -> effect saved values -> caller overrides
+    slider_vals: Dict[str, Any] = {}
+    for sp in effect_def.sliders:
+        slider_vals[sp.id] = sp.default
+    if effect_def.slider_values:
+        slider_vals.update(effect_def.slider_values)
+    if param_overrides:
+        for k, v in param_overrides.items():
+            if k != "custom_effect_id":
+                slider_vals[k] = v
+
+    canvas = np.zeros((n, 3), dtype=np.float32)
+    any_enabled = False
+
+    for li, layer in enumerate(effect_def.layers):
+        if not layer.enabled:
+            continue
+        any_enabled = True
+        lid = layer.id or f"L{li}"
+        u_seg, seg_mask = apply_segment_modifiers(u_1d, layer.segment)
+        u, v, x, y, z = project_coords(u_seg, xyz, layer.buffer_style)
+        pal_arr = active_palette_array(layer.palette)
+
+        layer_t = local_t * max(0.05, float(layer.speed))
+        s_key = f"{state_prefix}:{effect_def.id}:{lid}"
+        sbox: Optional[ShaderStateBox] = None
+        last_arr: Optional[np.ndarray] = None
+        if state_store is not None:
+            sbox = state_store.get(s_key)
+            if sbox is None:
+                sbox = ShaderStateBox()
+                state_store[s_key] = sbox
+            prev_stored = sbox.get("__last_rgb")
+            if isinstance(prev_stored, np.ndarray) and prev_stored.shape == (n, 3):
+                last_arr = prev_stored
+
+        layer_prev = canvas if li > 0 else (prev_rgb if prev_rgb is not None else canvas)
+
+        if layer.source_kind == "shader" and layer.shader_code.strip():
+            # Merge layer params + exposed top-level sliders so shaders see both cleanly
+            merged_p = dict(layer.params or {})
+            merged_p.update(slider_vals)
+            try:
+                rgb = eval_ai_shader(
+                    code=layer.shader_code,
+                    x=x, y=y, z=z, u=u, v=v,
+                    t_sec=t_sec * max(0.05, float(layer.speed)),
+                    local_t=layer_t,
+                    progress=progress,
+                    duration_sec=duration_sec,
+                    frame_idx=frame_idx,
+                    fps=fps,
+                    pal_arr=pal_arr,
+                    slider_values=merged_p,
+                    audio_state=audio,
+                    model_name=model_name or effect_def.name,
+                    video_state=video,
+                    prev_rgb=layer_prev,
+                    last_rgb=last_arr,
+                    state_box=sbox,
+                    extra_ctx=extra_ctx,
+                )
+            except Exception:
+                pulse = 0.25 + 0.15 * float(np.sin(t_sec * 6.0))
+                rgb = np.broadcast_to(np.array([pulse, pulse * 0.35, 0.0], dtype=np.float32), (n, 3)).copy()
+        else:
+            merged_p = dict(layer.params or {})
+            # Allow top-level sliders with matching parameter IDs to control built-in layers too!
+            for k, v_ov in slider_vals.items():
+                if k in merged_p or k in ("speed", "intensity", "scale", "depth", "density", "sparkle"):
+                    merged_p[k] = v_ov
+            rgb = _render_effect_core(
+                effect_type=layer.effect_type or "plasma",
+                params=merged_p,
+                u=u, v=v, x=x, y=y, z=z,
+                t_sec=t_sec * max(0.05, float(layer.speed)),
+                local_t=layer_t,
+                progress=progress,
+                duration_sec=duration_sec,
+                frame_idx=frame_idx,
+                fps=fps,
+                pal_arr=pal_arr,
+                audio=audio,
+                clip=None,
+                model_name=model_name or effect_def.name,
+                video=video,
+                prev_rgb=layer_prev,
+                last_rgb=last_arr,
+                state_box=sbox,
+                extra_ctx=extra_ctx,
+            )
+
+        if sbox is not None and rgb.nbytes <= 32768:
+            try:
+                sbox["__last_rgb"] = rgb
+            except Exception:
+                pass
+
+        rgb = _apply_palette_grading(rgb, layer.palette, t_sec, audio)
+        if layer.blur > 0.01:
+            rgb = _apply_spatial_blur(rgb, layer.blur)
+
+        layer_alpha = (seg_mask * max(0.0, min(1.0, float(layer.opacity))))[:, None]
+        if li == 0 and layer.blend_mode in ("normal", "override"):
+            canvas = rgb * layer_alpha
+        else:
+            canvas = blend_layers(canvas, rgb, layer_alpha, layer.blend_mode)
+
+    if not any_enabled:
+        return np.zeros((n, 3), dtype=np.float32), np.zeros((n, 1), dtype=np.float32)
+
+    return np.clip(canvas, 0.0, 1.0).astype(np.float32), np.ones((n, 1), dtype=np.float32)
+
+
+def build_starter_custom_effects() -> List[CustomEffectDef]:
+    """Curated WLED & Shader Studio starter presets seeded on first launch."""
+    now = time.time()
+    return [
+        CustomEffectDef(
+            id="studio_aurora_ocean",
+            name="Aurora Ocean Stack",
+            description="WLED Pacifica deep ocean base layered with volumetric 3D Aurora curtains and diamond twinkles.",
+            category="WLED Stack",
+            accent_color="#2effb8",
+            layers=[
+                EffectLayerDef(
+                    id="l_ocean",
+                    name="Pacifica Base",
+                    source_kind="builtin",
+                    effect_type="pacifica",
+                    params={"speed": 1.0, "whitecaps": 0.35, "depth": 0.7, "use_palette": False},
+                    palette=TimelinePalette(
+                        colors=["#001a4d", "#0066cc", "#00d4ff", "#00ffaa", "#ffffff", "#6e44ff", "#00b894", "#a0f0ff"],
+                        active=[0, 1, 2, 3],
+                    ),
+                    blend_mode="normal",
+                    opacity=1.0,
+                ),
+                EffectLayerDef(
+                    id="l_aurora",
+                    name="3D Aurora Curtains",
+                    source_kind="builtin",
+                    effect_type="aurora",
+                    params={"speed": 0.85, "intensity": 1.6, "shimmer": 0.4},
+                    palette=TimelinePalette(
+                        colors=["#00ff87", "#00e1ff", "#6e44ff", "#c44dff", "#00b894", "#0984e3", "#e0ffff", "#ff66cc"],
+                        active=[0, 1, 2, 3],
+                    ),
+                    blend_mode="screen",
+                    buffer_style="per_preview_3d",
+                    opacity=0.72,
+                ),
+                EffectLayerDef(
+                    id="l_stars",
+                    name="Diamond Sparkles",
+                    source_kind="builtin",
+                    effect_type="colortwinkles",
+                    params={"speed": 1.3, "density": 0.28, "sharpness": 3.2},
+                    palette=TimelinePalette(
+                        colors=["#ffffff", "#c7f2ff", "#80ffdb", "#e0c3fc", "#ffffff", "#ffffff", "#ffffff", "#ffffff"],
+                        active=[0, 1, 2],
+                    ),
+                    blend_mode="add",
+                    opacity=0.55,
+                ),
+            ],
+            sliders=[
+                ShaderParamSpec(id="speed", label="Flow Speed", type="slider", min=0.2, max=4.0, step=0.05, default=1.0, unit="x"),
+            ],
+            slider_values={"speed": 1.0},
+            created_at=now,
+            updated_at=now,
+        ),
+        CustomEffectDef(
+            id="studio_cyber_pulse",
+            name="Cyber Pulse 3D Shader",
+            description="Pure Python/NumPy 3D shader reacting to beats, bass & spherical room coordinates with live sliders.",
+            category="Shader",
+            accent_color="#00f5ff",
+            layers=[
+                EffectLayerDef(
+                    id="l_shader",
+                    name="3D Harmonic Pulse",
+                    source_kind="shader",
+                    shader_code=(
+                        "def shade(ctx):\n"
+                        "    p = ctx['p']\n"
+                        "    spd = float(p.get('speed', 1.5))\n"
+                        "    twist = float(p.get('twist', 2.4))\n"
+                        "    punch = float(p.get('beat_punch', 0.8))\n"
+                        "    tint = hex_rgb(str(p.get('accent', '#00f5ff')))\n"
+                        "    tt = ctx['local_t'] * spd\n"
+                        "    phase = fract(ctx['theta'] / tau * 2.0 + ctx['y'] * twist * 0.35 - tt * 0.45)\n"
+                        "    ribbon = exp(-(((phase - 0.5) / 0.22) ** 2))\n"
+                        "    ring = exp(-(((fract(ctx['r'] * 0.8 - tt * 0.5) - 0.5) / 0.16) ** 2))\n"
+                        "    beat = max(ctx['beat_pulse'], ctx['bass'])\n"
+                        "    col = ctx['palette'](ctx['u'] * 0.75 + tt * 0.12)\n"
+                        "    r = clip(col[:, 0] * ribbon * (0.7 + beat * punch) + tint[0] * ring * (0.35 + beat * 0.65), 0.0, 1.0)\n"
+                        "    g = clip(col[:, 1] * ribbon * (0.7 + beat * punch) + tint[1] * ring * (0.35 + beat * 0.65), 0.0, 1.0)\n"
+                        "    b = clip(col[:, 2] * ribbon * (0.7 + beat * punch) + tint[2] * ring * (0.35 + beat * 0.65), 0.0, 1.0)\n"
+                        "    return (r, g, b)\n"
+                    ),
+                    palette=TimelinePalette(
+                        colors=["#00f5ff", "#6e56ff", "#ff0088", "#22e584", "#ffe600", "#ffffff", "#1e1b4b", "#ff7b54"],
+                        active=[0, 1, 2],
+                    ),
+                    blend_mode="normal",
+                    buffer_style="per_preview_3d",
+                    opacity=1.0,
+                ),
+            ],
+            sliders=[
+                ShaderParamSpec(id="speed", label="Motion Speed", type="slider", min=0.2, max=5.0, step=0.05, default=1.5, unit="x"),
+                ShaderParamSpec(id="twist", label="3D Helix Twist", type="slider", min=-6.0, max=6.0, step=0.1, default=2.4),
+                ShaderParamSpec(id="beat_punch", label="Beat / Bass Punch", type="slider", min=0.0, max=1.5, step=0.05, default=0.8),
+                ShaderParamSpec(id="accent", label="Pulse Ring Color", type="color", default="#00f5ff"),
+            ],
+            slider_values={"speed": 1.5, "twist": 2.4, "beat_punch": 0.8, "accent": "#00f5ff"},
+            created_at=now,
+            updated_at=now,
+        ),
+        CustomEffectDef(
+            id="studio_ember_hearth",
+            name="Ember Fireplace (Stateful)",
+            description="Stateful WLED Fire 2012 convection flame mirrored from the edges with warm golden embers.",
+            category="WLED Stack",
+            accent_color="#ff6a00",
+            layers=[
+                EffectLayerDef(
+                    id="l_fire",
+                    name="Fire 2012 Simulation",
+                    source_kind="builtin",
+                    effect_type="fire2012",
+                    params={"cooling": 0.50, "sparking": 0.48, "speed": 1.15, "use_palette": False},
+                    blend_mode="normal",
+                    opacity=1.0,
+                    segment=EffectSegmentConfig(mirror=True),
+                ),
+                EffectLayerDef(
+                    id="l_glow",
+                    name="Warm Hearth Glow",
+                    source_kind="builtin",
+                    effect_type="candle",
+                    params={"agility": 1.6, "flicker": 0.35, "warmth": 0.85},
+                    blend_mode="add",
+                    opacity=0.28,
+                ),
+            ],
+            sliders=[
+                ShaderParamSpec(id="speed", label="Flame Speed", type="slider", min=0.2, max=3.5, step=0.05, default=1.15, unit="x"),
+            ],
+            slider_values={"speed": 1.15},
+            created_at=now,
+            updated_at=now,
+        ),
+        CustomEffectDef(
+            id="studio_video_ambilight",
+            name="Cinema Video Ambilight 3D",
+            description="Maps live pre-analyzed video frames onto 3D room positions with subtle motion flash and beat lift.",
+            category="Video Reactive",
+            accent_color="#ff884d",
+            layers=[
+                EffectLayerDef(
+                    id="l_vid",
+                    name="Spatial Video Map",
+                    source_kind="builtin",
+                    effect_type="video_ambilight",
+                    params={"mode": "spatial_xy", "saturation": 1.3, "motion_boost": 0.4, "mirror_x": False},
+                    blend_mode="normal",
+                    buffer_style="per_preview_3d",
+                    opacity=1.0,
+                ),
+            ],
+            sliders=[],
+            slider_values={},
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+
+
+class CustomEffectStore:
+    """Thread-safe atomic JSON store for Effect Studio `CustomEffectDef` presets."""
+
+    def __init__(self, base_dir: str) -> None:
+        self.path = os.path.join(base_dir, "data", "custom_effects.json")
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._lock = threading.RLock()
+        self._effects: Dict[str, CustomEffectDef] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                items = raw.get("effects", raw) if isinstance(raw, dict) else raw
+                if isinstance(items, list):
+                    for item in items:
+                        try:
+                            eff = CustomEffectDef.model_validate(item)
+                            if eff.id:
+                                self._effects[eff.id] = eff
+                        except Exception as exc:
+                            logger.warning("Skipping invalid custom effect entry: %s", exc)
+                    return
+            except Exception as exc:
+                logger.warning("Failed loading custom_effects.json: %s", exc)
+
+        # Seed curated starter presets on fresh installation
+        for eff in build_starter_custom_effects():
+            self._effects[eff.id] = eff
+        self._save_locked()
+
+    def _save_locked(self) -> None:
+        tmp = self.path + ".tmp"
+        payload = {
+            "version": 1,
+            "effects": [e.model_dump() for e in self._effects.values()],
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def list_effects(self, include_private: bool = True) -> List[CustomEffectDef]:
+        with self._lock:
+            out = [
+                e.model_copy(deep=True)
+                for e in self._effects.values()
+                if include_private or not e.private
+            ]
+        out.sort(key=lambda e: (e.category.lower(), e.name.lower()))
+        return out
+
+    def get_effect(self, effect_id: str) -> Optional[CustomEffectDef]:
+        if not effect_id:
+            return None
+        with self._lock:
+            eff = self._effects.get(effect_id)
+            return eff.model_copy(deep=True) if eff is not None else None
+
+    def upsert_effect(self, eff: CustomEffectDef) -> CustomEffectDef:
+        now = time.time()
+        with self._lock:
+            if not eff.id:
+                eff.id = f"fx_{uuid.uuid4().hex[:10]}"
+            existing = self._effects.get(eff.id)
+            eff.created_at = existing.created_at if (existing and existing.created_at > 0) else (eff.created_at or now)
+            eff.updated_at = now
+            for idx, lay in enumerate(eff.layers):
+                if not lay.id:
+                    lay.id = f"lay_{uuid.uuid4().hex[:6]}_{idx}"
+            if not eff.layers:
+                eff.layers = [EffectLayerDef(id=f"lay_{uuid.uuid4().hex[:6]}_0", name="Layer 1")]
+            saved = eff.model_copy(deep=True)
+            self._effects[saved.id] = saved
+            self._save_locked()
+            return saved.model_copy(deep=True)
+
+    def delete_effect(self, effect_id: str) -> bool:
+        with self._lock:
+            if effect_id in self._effects:
+                del self._effects[effect_id]
+                self._save_locked()
+                return True
+            return False

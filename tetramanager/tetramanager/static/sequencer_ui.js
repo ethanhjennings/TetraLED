@@ -9,6 +9,7 @@
   const RULER_H = 30;
   const WAVE_H = 34;
   const LAYER_H = 30;
+  const CHILD_H = 24;
   const TRACK_GAP = 4;
 
   const BLEND_MODES = [
@@ -54,11 +55,13 @@
 
   let seqActive = false;
   let seqBooted = false;
-  let catalog = { effects: [], palettes: [], layout: null, ai: {} };
+  let catalog = { effects: [], custom_effects: [], palettes: [], layout: null, ai: {} };
   let projectsList = [];
   let project = null;
   let analysis = { has_audio: false, waveform: [], beats_ms: [], downbeats_ms: [], onsets_ms: [], bpm: 120 };
   let viewport = null;
+  let selectedChildRef = null; // { parentId, childIdx } when editing a nested AI child clip
+  let pendingSeqAiJobs = new Map(); // job_id -> { clipId, prompt, mode }
 
   // Timeline view & interaction state
   let pxPerSec = 55;
@@ -483,26 +486,42 @@
     const catsWrap = document.getElementById("seqEffCategories");
     const grid = document.getElementById("seqEffLibrary");
     if (!catsWrap || !grid) return;
-    const cats = ["All", "AI", "Core", "Motion", "Organic", "3D Volumetric", "Audio Reactive"];
+    const cats = ["All", "AI", "Studio", "WLED", "Core", "Motion", "Organic", "3D Volumetric", "Audio Reactive", "Video Reactive"];
     catsWrap.innerHTML = cats
       .map((c) => `<button type="button" class="eff-cat-btn ${activeEffCat === c ? "active" : ""}" onclick="seqFilterEffCat('${esc(c)}')">${esc(c)}</button>`)
       .join("");
 
-    const list = (catalog.effects || []).filter((e) => activeEffCat === "All" || e.category === activeEffCat);
+    const list = (catalog.effects || []).filter(
+      (e) => e.id !== "custom_effect" && (activeEffCat === "All" || e.category === activeEffCat)
+    );
     // Always float AI Shader at top when visible!
     list.sort((a, b) => (a.id === "ai_shader" ? -1 : b.id === "ai_shader" ? 1 : 0));
 
-    grid.innerHTML = list
-      .map(
-        (e) => `
+    const studioCards =
+      activeEffCat === "All" || activeEffCat === "Studio"
+        ? (catalog.custom_effects || []).map(
+            (ce) => `
+      <div class="eff-card" style="--eff-c:${esc(ce.accent_color || "#38e4ff")}; border-color:rgba(56,228,255,0.28);"
+           draggable="true" data-eff-id="custom:${esc(ce.id)}" title="Studio Effect: ${esc(ce.description || ce.name)}"
+           onclick="seqQuickInsertEffect('custom:${esc(ce.id)}')">
+        <span class="eff-card-dot"></span>
+        <span class="nm">★ ${esc(ce.name)}</span>
+      </div>`
+          )
+        : [];
+
+    grid.innerHTML =
+      list
+        .map(
+          (e) => `
       <div class="eff-card ${e.id === "ai_shader" ? "is-ai" : ""}" style="--eff-c:${esc(e.color || "#38e4ff")};"
            draggable="true" data-eff-id="${esc(e.id)}" title="${esc(e.desc || e.name)}"
            onclick="seqQuickInsertEffect('${esc(e.id)}')">
         <span class="eff-card-dot"></span>
-        <span class="nm">${e.id === "ai_shader" ? "✦ AI Shader (LLM)" : esc(e.name)}</span>
+        <span class="nm">${e.id === "ai_shader" ? "✦ AI Shader / Compound" : esc(e.name)}</span>
       </div>`
-      )
-      .join("");
+        )
+        .join("") + studioCards.join("");
 
     grid.querySelectorAll(".eff-card").forEach((el) => {
       el.addEventListener("dragstart", (ev) => {
@@ -532,7 +551,11 @@
   function insertEffectAt(effId, trackId, layer, startMs) {
     if (!project) return;
     pushUndo();
-    const meta = effMeta(effId);
+    const isCustomStudio = String(effId).startsWith("custom:");
+    const customId = isCustomStudio ? String(effId).slice(7) : "";
+    const customObj = isCustomStudio ? (catalog.custom_effects || []).find((x) => x.id === customId) : null;
+    const realEffType = isCustomStudio ? "custom_effect" : effId;
+    const meta = effMeta(realEffType);
     const beatMs = 60000 / Math.max(40, project.bpm || 120);
     const dur = roundMs(Math.max(50, beatMs * 8));
     const st = roundMs(Math.max(0, Math.min(project.duration_ms - 1, startMs)));
@@ -543,9 +566,10 @@
       layer: Math.max(0, layer),
       start_ms: st,
       end_ms: Math.max(st + 0.5, en),
-      effect_type: effId,
-      label: effId === "ai_shader" ? "AI Shader" : meta.name,
-      params: defaultParamsForEffect(effId),
+      effect_type: realEffType,
+      custom_effect_id: customId,
+      label: isCustomStudio ? (customObj?.name || "Studio FX") : (realEffType === "ai_shader" ? "AI Shader" : meta.name),
+      params: isCustomStudio ? { ...(customObj?.slider_values || {}) } : defaultParamsForEffect(realEffType),
       palette: defaultPalette(),
       layer_settings: defaultLayerSettings(),
       ai_prompt: "",
@@ -554,12 +578,18 @@
       ai_slider_values: {},
       ai_summary: "",
       ai_provider: "",
+      ai_children: [],
+      ai_expanded: false,
+      ai_child_key: "",
+      ai_user_modified_params: {},
+      ai_user_modified_timing: false,
       muted: false,
       locked: false,
     };
     project.clips.push(clip);
+    selectedChildRef = null;
     selectedClipIds = new Set([clip.id]);
-    if (effId === "ai_shader") activeInspTab = "ai";
+    if (realEffType === "ai_shader") activeInspTab = "ai";
     else activeInspTab = "effect";
     syncHotProject(true, true);
     renderInspector();
@@ -567,11 +597,42 @@
   }
 
   // ---------------- Clip Inspector (Effect | Palette | Layer | AI Shader) ----------------
+  function getSelectedNestedChild() {
+    if (!project || !selectedChildRef) return null;
+    const parent = (project.clips || []).find((c) => c.id === selectedChildRef.parentId);
+    if (!parent || !Array.isArray(parent.ai_children)) return null;
+    const child = parent.ai_children[selectedChildRef.childIdx];
+    if (!child) return null;
+    return { parent, child, idx: selectedChildRef.childIdx };
+  }
+
   function getPrimarySelectedClip() {
-    if (!project || !selectedClipIds.size) return null;
+    if (!project) return null;
+    const nested = getSelectedNestedChild();
+    if (nested) return nested.child;
+    if (!selectedClipIds.size) return null;
     const firstId = Array.from(selectedClipIds)[0];
     return project.clips.find((c) => c.id === firstId) || null;
   }
+
+  window.seqSelectNestedChild = function (parentId, childIdx) {
+    selectedChildRef = { parentId, childIdx };
+    selectedClipIds = new Set([parentId]);
+    const nested = getSelectedNestedChild();
+    if (nested) {
+      activeInspTab = nested.child.effect_type === "ai_shader" ? "ai" : "effect";
+    }
+    renderInspector();
+  };
+
+  window.seqSelectParentOfChild = function () {
+    if (!selectedChildRef) return;
+    const pid = selectedChildRef.parentId;
+    selectedChildRef = null;
+    selectedClipIds = new Set([pid]);
+    activeInspTab = "ai";
+    renderInspector();
+  };
 
   function renderInspector() {
     const body = document.getElementById("seqInspBody");
@@ -582,6 +643,7 @@
       b.classList.toggle("active", b.dataset.itab === activeInspTab);
     });
 
+    const nested = getSelectedNestedChild();
     const clip = getPrimarySelectedClip();
     if (!clip) {
       if (titleEl) titleEl.textContent = "Clip Inspector";
@@ -590,8 +652,12 @@
     }
 
     const meta = effMeta(clip.effect_type);
-    const multiNote = selectedClipIds.size > 1 ? ` (+${selectedClipIds.size - 1} more)` : "";
-    if (titleEl) titleEl.textContent = `${clip.label || meta.name}${multiNote}`;
+    const multiNote = !nested && selectedClipIds.size > 1 ? ` (+${selectedClipIds.size - 1} more)` : "";
+    if (titleEl) {
+      titleEl.textContent = nested
+        ? `↳ Child: ${clip.label || meta.name}`
+        : `${clip.label || meta.name}${multiNote}`;
+    }
 
     if (activeInspTab === "effect") {
       renderInspectorEffectTab(body, clip, meta);
@@ -601,6 +667,15 @@
       renderInspectorLayerTab(body, clip);
     } else {
       renderInspectorAiTab(body, clip);
+    }
+
+    if (nested) {
+      const banner = document.createElement("div");
+      banner.style.cssText =
+        "display:flex; align-items:center; justify-content:space-between; gap:6px; padding:6px 8px; margin-bottom:8px; border-radius:7px; background:rgba(185,131,255,0.16); border:1px solid rgba(185,131,255,0.4); font-size:0.74rem;";
+      banner.innerHTML = `<span>Nested inside <strong>${esc(nested.parent.label || "AI Clip")}</strong>${nested.child.ai_user_modified_timing ? " · <span style='color:var(--cyan)'>Custom Timing</span>" : ""}</span>
+        <button type="button" class="btn btn-sm" style="padding:2px 7px;" onclick="seqSelectParentOfChild()">↑ Outer Prompt</button>`;
+      body.prepend(banner);
     }
   }
 
@@ -657,9 +732,33 @@
             <input type="number" min="0.5" step="any" value="${clip.end_ms}" onchange="seqSetClipTiming(null, +this.value)" />
           </label>
         </div>
-        ${controls || (clip.effect_type === "ai_shader"
-          ? `<div class="sec-hw-note">This is an <strong>AI Shader</strong> clip. Switch to the <strong>AI Shader</strong> tab above to edit its prompt, sliders, and code!</div>`
-          : `<div class="muted">No additional parameters.</div>`)}
+        ${clip.effect_type === "custom_effect"
+          ? (() => {
+              const ce = (catalog.custom_effects || []).find((x) => x.id === clip.custom_effect_id);
+              const cOpts = (catalog.custom_effects || [])
+                .map((x) => `<option value="${esc(x.id)}" ${x.id === clip.custom_effect_id ? "selected" : ""}>[${esc(x.category || "Custom")}] ${esc(x.name)}</option>`)
+                .join("");
+              const cSliders = (ce?.sliders || [])
+                .map((sp) => {
+                  const val = clip.params?.[sp.id] ?? ce.slider_values?.[sp.id] ?? sp.default;
+                  if (sp.type === "color") return `<label class="color-inline"><span>${esc(sp.label)}</span><input type="color" value="${esc(String(val || "#00f5ff"))}" oninput="seqSetClipParam('${esc(sp.id)}', this.value, false)" onchange="seqSetClipParam('${esc(sp.id)}', this.value, true)" /></label>`;
+                  if (sp.type === "toggle") return `<label class="checkbox-row"><input type="checkbox" ${val ? "checked" : ""} onchange="seqSetClipParam('${esc(sp.id)}', this.checked, true)" /><span>${esc(sp.label)}</span></label>`;
+                  return `<label><span>${esc(sp.label)} <strong id="seqp-${esc(sp.id)}">${Number(val).toFixed(2)}${esc(sp.unit || "")}</strong></span><input type="range" min="${sp.min}" max="${sp.max}" step="${sp.step || 0.05}" value="${val}" oninput="seqSetClipParam('${esc(sp.id)}', +this.value, false)" onchange="seqSetClipParam('${esc(sp.id)}', +this.value, true)" /></label>`;
+                })
+                .join("");
+              return `
+                <label>
+                  <span>Studio Effect Preset</span>
+                  <select onchange="seqSetClipField('custom_effect_id', this.value)">${cOpts}</select>
+                </label>
+                ${cSliders}
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" onclick="window.EffectStudio?.openEffectById('${esc(clip.custom_effect_id || "")}')">Edit in Effect Studio</button>
+                </div>`;
+            })()
+          : (controls || (clip.effect_type === "ai_shader"
+              ? `<div class="sec-hw-note">This is an <strong>AI Shader</strong> clip. Switch to the <strong>AI Shader</strong> tab above to edit its prompt, sliders, nested effects, and code!</div>`
+              : `<div class="muted">No additional parameters.</div>`))}
       </div>`;
   }
 
@@ -780,34 +879,37 @@
   }
 
   function renderInspectorAiTab(body, clip) {
+    const nested = getSelectedNestedChild();
     const tr = (project.tracks || []).find((t) => t.id === clip.track_id);
     const stemKeys = Object.keys(project.stem_cues || {});
     const ctxPills = [
-      project.media_file ? `Song: ${project.media_file}` : `BPM: ${Math.round(project.bpm || 120)}`,
+      project.media_file ? `Media: ${project.media_file}` : `BPM: ${Math.round(project.bpm || 120)}`,
       `${project.fps || 60} Hz (${Math.round(((clip.end_ms - clip.start_ms) / 1000) * (project.fps || 60))} frames)`,
       tr ? tr.name : "All Lights",
       catalog.layout?.has_calibrated_3d ? "Calibrated 3D Map" : "3D Auto-Layout",
-      stemKeys.length ? `Stems: ${stemKeys.slice(0, 4).join(",")}` : "Bass/Mid/High/Beats",
+      stemKeys.length ? `Stems: ${stemKeys.slice(0, 4).join(",")}` : "8-Band FFT/Video/3D",
     ];
 
     const sliders = clip.ai_sliders || [];
     const sliderHtml = sliders.length
       ? `<div class="ai-sliders-box">
-          <div style="font-size:0.75rem; font-weight:700; color:#d8b4ff; text-transform:uppercase; letter-spacing:0.04em;">AI-Generated Controls (${sliders.length})</div>
+          <div style="font-size:0.75rem; font-weight:700; color:#d8b4ff; text-transform:uppercase; letter-spacing:0.04em;">Editable Shader Sliders (${sliders.length})</div>
           ${sliders.map((sp) => {
             const cur = clip.ai_slider_values?.[sp.id] ?? sp.default;
+            const isTweak = !!(clip.ai_user_modified_params && clip.ai_user_modified_params[sp.id]);
+            const modDot = isTweak ? `<span title="Tweaked — preserved on Regenerate" style="color:var(--cyan); margin-left:4px;">●</span>` : "";
             if (sp.type === "color") {
-              return `<label class="color-inline"><span>${esc(sp.label)}</span><input type="color" value="${esc(String(cur || "#00f5ff"))}" oninput="seqSetAiSlider('${esc(sp.id)}', this.value, false)" onchange="seqSetAiSlider('${esc(sp.id)}', this.value, true)" /></label>`;
+              return `<label class="color-inline"><span>${esc(sp.label)}${modDot}</span><input type="color" value="${esc(String(cur || "#00f5ff"))}" oninput="seqSetAiSlider('${esc(sp.id)}', this.value, false)" onchange="seqSetAiSlider('${esc(sp.id)}', this.value, true)" /></label>`;
             }
             if (sp.type === "toggle") {
-              return `<label class="checkbox-row"><input type="checkbox" ${cur ? "checked" : ""} onchange="seqSetAiSlider('${esc(sp.id)}', this.checked, true)" /><span>${esc(sp.label)}</span></label>`;
+              return `<label class="checkbox-row"><input type="checkbox" ${cur ? "checked" : ""} onchange="seqSetAiSlider('${esc(sp.id)}', this.checked, true)" /><span>${esc(sp.label)}${modDot}</span></label>`;
             }
             if (sp.type === "select") {
-              return `<label><span>${esc(sp.label)}</span><select onchange="seqSetAiSlider('${esc(sp.id)}', this.value, true)">${(sp.options || []).map((o) => `<option value="${esc(o)}" ${String(cur) === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
+              return `<label><span>${esc(sp.label)}${modDot}</span><select onchange="seqSetAiSlider('${esc(sp.id)}', this.value, true)">${(sp.options || []).map((o) => `<option value="${esc(o)}" ${String(cur) === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
             }
             return `
               <label>
-                <span>${esc(sp.label)} <strong id="seqai-${esc(sp.id)}">${Number(cur).toFixed(sp.step >= 1 ? 0 : 2)}${esc(sp.unit || "")}</strong></span>
+                <span>${esc(sp.label)}${modDot} <strong id="seqai-${esc(sp.id)}">${Number(cur).toFixed(sp.step >= 1 ? 0 : 2)}${esc(sp.unit || "")}</strong></span>
                 <input type="range" min="${sp.min}" max="${sp.max}" step="${sp.step}" value="${cur}"
                        oninput="seqSetAiSlider('${esc(sp.id)}', +this.value, false)"
                        onchange="seqSetAiSlider('${esc(sp.id)}', +this.value, true)" />
@@ -816,27 +918,96 @@
         </div>`
       : "";
 
-    body.innerHTML = `
-      <div class="form-grid" style="gap:8px;">
-        ${clip.effect_type !== "ai_shader"
-          ? `<div class="sec-hw-note">Clicking <strong>Generate AI Shader</strong> will convert this clip into a live LLM-powered <strong>AI Shader</strong> with custom sliders.</div>`
-          : ""}
-        <div>
-          <span class="muted" style="font-size:0.74rem;">Describe the exact motion, mood, beat/stem reaction &amp; 3D geometry:</span>
-          <textarea id="seqAiPromptInput" class="ai-prompt-box" placeholder="e.g. Silky cyan 3D laser plane sweeping diagonally on every snare hit, exploding into warm gold sparkles on the kick drop...">${esc(clip.ai_prompt || "")}</textarea>
+    const children = (!nested && Array.isArray(clip.ai_children)) ? clip.ai_children : [];
+    const childrenHtml = !nested && children.length
+      ? `<div style="padding:8px; border-radius:8px; background:rgba(185,131,255,0.08); border:1px solid rgba(185,131,255,0.28);">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px;">
+            <strong style="font-size:0.78rem; color:#e29cff;">Nested Effects (${children.length})</strong>
+            <div class="btn-row" style="gap:4px;">
+              <button type="button" class="btn btn-sm" style="padding:2px 7px;" onclick="seqToggleAiExpand('${esc(clip.id)}')">${clip.ai_expanded ? "Collapse Lanes" : "Expand Lanes"}</button>
+              <button type="button" class="btn btn-sm" style="padding:2px 7px; border-color:rgba(245,185,91,0.5); color:var(--accent);" title="Delete outer AI prompt and leave inner effects as standalone clips" onclick="seqUnwrapAiClip('${esc(clip.id)}')">Unwrap (Delete Outer)</button>
+            </div>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:4px;">
+            ${children.map((ch, idx) => `
+              <div style="display:flex; align-items:center; gap:6px; padding:4px 7px; border-radius:6px; background:rgba(0,0,0,0.25); font-size:0.74rem; cursor:pointer;" onclick="seqSelectNestedChild('${esc(clip.id)}', ${idx})">
+                <span style="flex:1; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(ch.label || ch.effect_type)}</span>
+                <span class="muted">${(ch.start_ms / 1000).toFixed(1)}s–${(ch.end_ms / 1000).toFixed(1)}s</span>
+                <span class="badge" style="font-size:0.65rem;">${esc(ch.effect_type)}</span>
+              </div>`).join("")}
+          </div>
+        </div>`
+      : "";
+
+    const defaultMode = children.length ? "multi_effect" : "single_shader";
+    const pendingEntry = Array.from(pendingSeqAiJobs.entries()).find(([, v]) => v.clipId === clip.id);
+    const pendingBanner = pendingEntry
+      ? `<div style="padding:8px; border-radius:8px; background:rgba(56,228,255,0.1); border:1px solid rgba(56,228,255,0.35); font-size:0.75rem;">
+          <div><strong>Waiting for Antigravity (${esc(pendingEntry[0])})</strong></div>
+          <div class="muted" style="margin-top:2px;">${esc(pendingEntry[1].relayStatus || "Paste trigger in Antigravity Chat — applies live on completion!")}</div>
+          <div style="display:flex; gap:6px; margin-top:5px;">
+            <code style="flex:1; padding:2px 5px; background:rgba(0,0,0,0.3); border-radius:4px;">${esc(pendingEntry[1].triggerText || "")}</code>
+            <button type="button" class="btn btn-sm" onclick="navigator.clipboard?.writeText('${esc(pendingEntry[1].triggerText || "")}'); toast('Copied trigger!');">Copy</button>
+          </div>
+        </div>`
+      : "";
+
+    const genBlock = !nested
+      ? `<div>
+          <span class="muted" style="font-size:0.74rem;">Describe motion, mood, beat/stem/video reaction &amp; 3D geometry:</span>
+          <textarea id="seqAiPromptInput" class="ai-prompt-box" placeholder="e.g. Start with calm cyan aurora, ramp into spinning spirals on the build, then explode with a custom 3D bass shockwave shader on the drop...">${esc(clip.ai_prompt || "")}</textarea>
           <div class="ai-ctx-pills">${ctxPills.map((c) => `<span class="ai-ctx-pill">${esc(c)}</span>`).join("")}</div>
-          <div class="btn-row">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:6px;">
+            <select id="seqAiGenMode" style="padding:4px 6px; font-size:0.76rem;">
+              <option value="single_shader" ${defaultMode === "single_shader" ? "selected" : ""}>Mode: Single Shader</option>
+              <option value="multi_effect" ${defaultMode === "multi_effect" ? "selected" : ""}>Mode: Nested Multi-Effect</option>
+            </select>
+            <select id="seqAiProviderOverride" style="padding:4px 6px; font-size:0.76rem;">
+              <option value="">Provider: Default</option>
+              <option value="antigravity_chat">Antigravity Chat (This Chat)</option>
+              <option value="antigravity_relay">Antigravity Auto-Relay (CreateConv)</option>
+              <option value="ollama_local">Local Pi 5 Ollama ($0)</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai_compat">OpenAI-Compat</option>
+              <option value="builtin">Built-in Offline</option>
+            </select>
+          </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-top:6px; flex-wrap:wrap;">
+            <label class="checkbox-row" style="font-size:0.74rem;">
+              <input id="seqAiPreserveTweaks" type="checkbox" checked />
+              <span>Preserve edited sliders &amp; timings</span>
+            </label>
+            <select id="seqAiTierOverride" style="width:auto; padding:3px 6px; font-size:0.74rem;" title="Antigravity model tier">
+              <option value="flash_lite">Tier: Flash Lite</option>
+              <option value="flash" selected>Tier: Flash</option>
+              <option value="pro">Tier: Pro</option>
+            </select>
+          </div>
+          <div class="btn-row" style="margin-top:6px; flex-wrap:wrap;">
             <button type="button" id="btnSeqGenAiShader" class="btn btn-primary btn-sm" ${aiGenerating ? "disabled" : ""} onclick="seqGenerateAiShader()">
-              ${aiGenerating ? "Generating Shader..." : (clip.ai_code ? "✦ Refine Shader with AI" : "✦ Generate AI Shader")}
+              ${aiGenerating ? "Generating..." : ((clip.ai_code || children.length) ? "✦ Regenerate (Preserve Tweaks)" : "✦ Generate with AI")}
             </button>
+            ${clip.ai_code ? `<button type="button" class="btn btn-sm" onclick="seqOpenClipInStudio()">Edit in Studio</button>` : ""}
             ${clip.ai_provider ? `<span class="badge badge-private">${esc(clip.ai_provider)}</span>` : ""}
           </div>
           ${clip.ai_summary ? `<div class="muted" style="margin-top:6px; font-size:0.77rem;">${esc(clip.ai_summary)}</div>` : ""}
-        </div>
+          ${pendingBanner}
+        </div>`
+      : `<div class="btn-row" style="margin-bottom:4px;">
+          ${clip.ai_code ? `<button type="button" class="btn btn-sm" onclick="seqOpenClipInStudio()">Open Child Shader in Effect Studio</button>` : ""}
+        </div>`;
+
+    body.innerHTML = `
+      <div class="form-grid" style="gap:8px;">
+        ${!nested && clip.effect_type !== "ai_shader"
+          ? `<div class="sec-hw-note">Clicking <strong>Generate with AI</strong> converts this clip into an editable <strong>AI Shader</strong> or <strong>Nested Multi-Effect</strong> clip.</div>`
+          : ""}
+        ${genBlock}
+        ${childrenHtml}
         ${sliderHtml}
         ${clip.ai_code ? `
-          <details>
-            <summary class="muted" style="cursor:pointer; font-size:0.76rem; margin-top:4px;">View / Edit Shader Code (Vectorized NumPy Sandbox)</summary>
+          <details open>
+            <summary class="muted" style="cursor:pointer; font-size:0.76rem; margin-top:4px;">View / Edit Shader Code (Total-Context NumPy Sandbox)</summary>
             <textarea id="seqAiCodeEditor" class="ai-code-editor" style="margin-top:6px;">${esc(clip.ai_code)}</textarea>
             <div class="btn-row" style="margin-top:6px;">
               <button type="button" class="btn btn-sm" onclick="seqApplyManualShaderCode()">Validate &amp; Apply Code</button>
@@ -848,6 +1019,11 @@
   // ---------------- Inspector Live Mutators (Instant WS Push!) ----------------
   function forEachSelectedClip(fn) {
     if (!project) return;
+    const nested = getSelectedNestedChild();
+    if (nested) {
+      fn(nested.child);
+      return;
+    }
     for (const c of project.clips) {
       if (selectedClipIds.has(c.id)) fn(c);
     }
@@ -875,9 +1051,11 @@
 
   window.seqSetClipTiming = function (st, en) {
     pushUndo();
+    const nested = getSelectedNestedChild();
     forEachSelectedClip((c) => {
       if (st !== null && Number.isFinite(st)) c.start_ms = roundMs(Math.max(0, Math.min(c.end_ms - 0.5, st)));
       if (en !== null && Number.isFinite(en)) c.end_ms = roundMs(Math.max(c.start_ms + 0.5, Math.min(project.duration_ms, en)));
+      if (nested) c.ai_user_modified_timing = true;
     });
     syncHotProject(true, true);
   };
@@ -888,6 +1066,8 @@
     forEachSelectedClip((c) => {
       c.params = c.params || {};
       c.params[pid] = val;
+      c.ai_user_modified_params = c.ai_user_modified_params || {};
+      c.ai_user_modified_params[pid] = true;
     });
     syncHotProject(persist, persist);
   };
@@ -959,15 +1139,92 @@
     forEachSelectedClip((c) => {
       c.ai_slider_values = c.ai_slider_values || {};
       c.ai_slider_values[sid] = val;
+      c.ai_user_modified_params = c.ai_user_modified_params || {};
+      c.ai_user_modified_params[sid] = true;
     });
     syncHotProject(persist, persist);
+  };
+
+  function applyAiGenerationResultToClip(clip, res, prompt) {
+    pushUndo();
+    clip.effect_type = "ai_shader";
+    clip.label = clip.label && clip.label !== "AI Shader" ? clip.label : (prompt || "AI Effect").slice(0, 26);
+    clip.ai_prompt = prompt || clip.ai_prompt || "";
+    clip.ai_code = res.code || "";
+    clip.ai_sliders = res.sliders || [];
+    clip.ai_slider_values = { ...(res.slider_values || {}) };
+    for (const s of clip.ai_sliders) {
+      if (!(s.id in clip.ai_slider_values)) clip.ai_slider_values[s.id] = s.default;
+    }
+    if (res.user_modified_params && typeof res.user_modified_params === "object") {
+      clip.ai_user_modified_params = { ...res.user_modified_params };
+    }
+    if (Array.isArray(res.children) && res.children.length) {
+      clip.ai_children = res.children;
+      clip.ai_expanded = true;
+    } else if (res.mode === "single_shader") {
+      clip.ai_children = [];
+      clip.ai_expanded = false;
+    }
+    clip.ai_summary = res.summary || "";
+    clip.ai_provider = res.provider || "builtin";
+    selectedChildRef = null;
+    syncHotProject(true, true);
+    renderInspector();
+    const nCh = (clip.ai_children || []).length;
+    toast(nCh ? `Generated ${nCh} editable nested AI effects (${clip.ai_provider})!` : `Generated AI Shader with ${clip.ai_sliders.length} sliders (${clip.ai_provider})!`);
+  }
+
+  window.seqToggleAiExpand = function (clipId) {
+    const c = (project?.clips || []).find((x) => x.id === clipId);
+    if (!c) return;
+    c.ai_expanded = !c.ai_expanded;
+    if (!c.ai_expanded && selectedChildRef && selectedChildRef.parentId === clipId) {
+      selectedChildRef = null;
+    }
+    renderInspector();
+  };
+
+  window.seqUnwrapAiClip = function (clipId) {
+    if (!project) return;
+    const idx = (project.clips || []).findIndex((c) => c.id === clipId);
+    if (idx < 0) return;
+    const parent = project.clips[idx];
+    const children = parent.ai_children || [];
+    if (!children.length) return toast("No nested effects to unwrap");
+    pushUndo();
+    const promoted = children.map((ch) => {
+      const cp = JSON.parse(JSON.stringify(ch));
+      cp.id = uid("clip");
+      if (!cp.track_id) cp.track_id = parent.track_id;
+      cp.ai_children = [];
+      cp.ai_expanded = false;
+      return cp;
+    });
+    project.clips.splice(idx, 1, ...promoted);
+    selectedChildRef = null;
+    selectedClipIds = new Set(promoted.map((p) => p.id));
+    syncHotProject(true, true);
+    renderInspector();
+    toast(`Unwrapped ${promoted.length} standalone effects (outer AI prompt removed — Undo supported!)`);
+  };
+
+  window.seqOpenClipInStudio = function () {
+    const clip = getPrimarySelectedClip();
+    if (!clip) return;
+    window.EffectStudio?.openFromShaderClip(clip);
   };
 
   window.seqGenerateAiShader = async function () {
     const clip = getPrimarySelectedClip();
     if (!clip || !project) return;
     const prompt = document.getElementById("seqAiPromptInput")?.value.trim() || "";
-    if (!prompt) return toast("Describe what you want the AI Shader to do first!");
+    if (!prompt) return toast("Describe what you want the AI to create first!");
+    const mode = document.getElementById("seqAiGenMode")?.value || "single_shader";
+    const provider_override = document.getElementById("seqAiProviderOverride")?.value || null;
+    const model_tier = document.getElementById("seqAiTierOverride")?.value || "flash";
+    const preserve_tweaks = document.getElementById("seqAiPreserveTweaks")?.checked ?? true;
+
     aiGenerating = true;
     clip.ai_prompt = prompt;
     renderInspector();
@@ -975,24 +1232,33 @@
       const res = await api("/api/sequencer/ai-shader/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project, clip_id: clip.id, prompt }),
+        body: JSON.stringify({
+          project,
+          clip_id: clip.id,
+          prompt,
+          mode,
+          provider_override,
+          model_tier,
+          preserve_tweaks,
+        }),
       });
-      pushUndo();
-      clip.effect_type = "ai_shader";
-      clip.label = clip.label && clip.label !== "AI Shader" ? clip.label : prompt.slice(0, 22);
-      clip.ai_prompt = prompt;
-      clip.ai_code = res.code || "";
-      clip.ai_sliders = res.sliders || [];
-      clip.ai_slider_values = { ...(res.slider_values || {}), ...(clip.ai_slider_values || {}) };
-      for (const s of clip.ai_sliders) {
-        if (!(s.id in clip.ai_slider_values)) clip.ai_slider_values[s.id] = s.default;
+      if (res.queued) {
+        pendingSeqAiJobs.set(res.job_id, {
+          clipId: clip.id,
+          prompt,
+          mode,
+          triggerText: res.trigger_text,
+          relayStatus: res.relay_status,
+        });
+        if (navigator.clipboard && res.trigger_text) {
+          navigator.clipboard.writeText(res.trigger_text).catch(() => {});
+        }
+        toast(res.dispatched ? `Triggered Antigravity (${model_tier}) via PC Relay!` : "Copied trigger — paste in Antigravity Chat!");
+      } else {
+        applyAiGenerationResultToClip(clip, res, prompt);
       }
-      clip.ai_summary = res.summary || "";
-      clip.ai_provider = res.provider || "builtin";
-      syncHotProject(true, true);
-      toast(`Generated AI Shader with ${clip.ai_sliders.length} interactive sliders!`);
     } catch (err) {
-      toast("AI Shader generation failed: " + err.message);
+      toast("AI generation failed: " + err.message);
     } finally {
       aiGenerating = false;
       renderInspector();
@@ -1114,8 +1380,19 @@
     for (let ti = 0; ti < (project.tracks || []).length; ti++) {
       const tr = project.tracks[ti];
       const layers = tr.collapsed ? 1 : Math.max(1, tr.layers_count || 2);
-      const h = layers * LAYER_H;
-      rows.push({ ti, tr, y, h, layers });
+      const baseH = layers * LAYER_H;
+      const childRows = [];
+      let cy = y + baseH;
+      for (const cl of project.clips || []) {
+        if (cl.track_id === tr.id && cl.ai_expanded && Array.isArray(cl.ai_children) && cl.ai_children.length) {
+          cl.ai_children.forEach((ch, cIdx) => {
+            childRows.push({ parent: cl, child: ch, childIdx: cIdx, y: cy, h: CHILD_H });
+            cy += CHILD_H;
+          });
+        }
+      }
+      const h = baseH + childRows.length * CHILD_H;
+      rows.push({ ti, tr, y, h, baseH, layers, childRows });
       y += h + TRACK_GAP;
     }
     return rows;
@@ -1138,7 +1415,6 @@
     const cy = my + scrollY;
     for (const r of rows) {
       if (cy >= r.y && cy <= r.y + r.h) {
-        const layer = Math.max(0, Math.min(r.layers - 1, Math.floor((cy - r.y) / LAYER_H)));
         if (mx < HEADER_W) {
           // Track header buttons: Mute / Solo / +Layer
           if (mx >= HEADER_W - 22 && cy < r.y + 22) return { kind: "track_add_layer", row: r };
@@ -1146,6 +1422,22 @@
           if (mx >= HEADER_W - 66 && mx < HEADER_W - 46 && cy < r.y + 22) return { kind: "track_mute", row: r };
           return { kind: "track_header", row: r };
         }
+        // Check expanded nested AI child sub-lanes first if cursor is below regular layers
+        if (cy >= r.y + r.baseH && r.childRows.length) {
+          for (const cr of r.childRows) {
+            if (cy >= cr.y && cy < cr.y + cr.h) {
+              const x0 = msToX(cr.child.start_ms);
+              const x1 = msToX(cr.child.end_ms);
+              if (mx >= x0 - 5 && mx <= x1 + 5) {
+                if (mx <= x0 + 7) return { kind: "child_left", parent: cr.parent, child: cr.child, childIdx: cr.childIdx, row: r };
+                if (mx >= x1 - 7) return { kind: "child_right", parent: cr.parent, child: cr.child, childIdx: cr.childIdx, row: r };
+                return { kind: "child_body", parent: cr.parent, child: cr.child, childIdx: cr.childIdx, row: r };
+              }
+              return { kind: "lane_empty", row: r, layer: 0, ms: Math.max(0, xToMs(mx)) };
+            }
+          }
+        }
+        const layer = Math.max(0, Math.min(r.layers - 1, Math.floor((cy - r.y) / LAYER_H)));
         // Check clips on this track+layer (topmost first)
         for (let i = project.clips.length - 1; i >= 0; i--) {
           const c = project.clips[i];
@@ -1153,6 +1445,10 @@
           const x0 = msToX(c.start_ms);
           const x1 = msToX(c.end_ms);
           if (mx >= x0 - 5 && mx <= x1 + 5) {
+            const hasKids = Array.isArray(c.ai_children) && c.ai_children.length > 0;
+            if (hasKids && mx >= x0 + 4 && mx <= x0 + 24 && x1 - x0 >= 32) {
+              return { kind: "clip_expand", clip: c, row: r, layer };
+            }
             if (mx <= x0 + 7) return { kind: "clip_left", clip: c, row: r, layer };
             if (mx >= x1 - 7) return { kind: "clip_right", clip: c, row: r, layer };
             return { kind: "clip_body", clip: c, row: r, layer };
@@ -1290,10 +1586,51 @@
         ctx.beginPath(); ctx.rect(x0 + 4, ry, w - 8, rh - 3); ctx.clip();
         ctx.font = "600 11px system-ui, sans-serif";
         ctx.fillStyle = "#f1f5fc";
-        const tag = isAi ? "✦ " : "";
+        const kids = Array.isArray(clip.ai_children) ? clip.ai_children : [];
+        const chev = kids.length ? (clip.ai_expanded ? "▾ " : "▸ ") : "";
+        const tag = isAi ? "✦ " : (clip.effect_type === "custom_effect" ? "★ " : "");
+        const kidTag = kids.length ? ` (${kids.length} fx)` : "";
         const bmTag = ls.blend_mode && ls.blend_mode !== "normal" ? ` [${ls.blend_mode.toUpperCase()}]` : "";
-        ctx.fillText(`${tag}${clip.label || meta.name}${bmTag}`, x0 + 6, ry + 15);
+        ctx.fillText(`${chev}${tag}${clip.label || meta.name}${kidTag}${bmTag}`, x0 + 6, ry + 15);
         ctx.restore();
+      }
+    }
+
+    // Expanded nested AI child sub-lanes (draggable boundaries & individual selection!)
+    for (const r of rows) {
+      for (const cr of r.childRows || []) {
+        const cy = cr.y - scrollY;
+        if (cy + cr.h < RULER_H + WAVE_H || cy > ch) continue;
+        ctx.fillStyle = "rgba(185, 131, 255, 0.05)";
+        ctx.fillRect(HEADER_W, cy, cw - HEADER_W, cr.h - 1);
+        const chClip = cr.child;
+        const x0 = msToX(chClip.start_ms);
+        const x1 = msToX(chClip.end_ms);
+        if (x1 < HEADER_W || x0 > cw) continue;
+        const w = Math.max(8, x1 - x0);
+        const cSel = !!(selectedChildRef && selectedChildRef.parentId === cr.parent.id && selectedChildRef.childIdx === cr.childIdx);
+        const cMeta = effMeta(chClip.effect_type);
+        ctx.fillStyle = cSel ? "rgba(56, 228, 255, 0.30)" : "rgba(110, 86, 255, 0.24)";
+        drawRoundRectPath(ctx, x0, cy + 2, w, cr.h - 4, 4);
+        ctx.fill();
+        const pal = chClip.palette || defaultPalette();
+        const actCols = (pal.active || [0]).map((i) => pal.colors?.[i] || cMeta.color || "#b983ff");
+        const cg = ctx.createLinearGradient(x0, 0, x0 + w, 0);
+        actCols.forEach((col, ci) => cg.addColorStop(ci / Math.max(1, actCols.length - 1), col));
+        ctx.fillStyle = cg;
+        ctx.fillRect(x0 + 2, cy + cr.h - 5, Math.max(4, w - 4), 2.5);
+        ctx.strokeStyle = cSel ? "#ffffff" : "rgba(185, 131, 255, 0.7)";
+        ctx.lineWidth = cSel ? 1.6 : 1;
+        drawRoundRectPath(ctx, x0, cy + 2, w, cr.h - 4, 4);
+        ctx.stroke();
+        if (w > 22) {
+          ctx.save();
+          ctx.beginPath(); ctx.rect(x0 + 4, cy + 2, w - 8, cr.h - 4); ctx.clip();
+          ctx.font = "500 10px system-ui, sans-serif";
+          ctx.fillStyle = "#eef4ff";
+          ctx.fillText(`↳ ${chClip.label || cMeta.name}`, x0 + 6, cy + 14);
+          ctx.restore();
+        }
       }
     }
 
@@ -1510,15 +1847,48 @@
         c.setPointerCapture?.(e.pointerId);
         return;
       }
-      if (hit.kind === "clip_left" || hit.kind === "clip_right") {
-        pushUndo();
+      if (hit.kind === "clip_expand") {
+        hit.clip.ai_expanded = !hit.clip.ai_expanded;
+        if (!hit.clip.ai_expanded && selectedChildRef && selectedChildRef.parentId === hit.clip.id) {
+          selectedChildRef = null;
+        }
         selectedClipIds = new Set([hit.clip.id]);
         renderInspector();
-        dragState = { mode: hit.kind, clip: hit.clip, origStart: hit.clip.start_ms, origEnd: hit.clip.end_ms };
+        return;
+      }
+      if (hit.kind === "child_left" || hit.kind === "child_right" || hit.kind === "child_body") {
+        pushUndo();
+        selectedChildRef = { parentId: hit.parent.id, childIdx: hit.childIdx };
+        selectedClipIds = new Set([hit.parent.id]);
+        renderInspector();
+        dragState = {
+          mode: hit.kind,
+          parent: hit.parent,
+          child: hit.child,
+          startMouseMs: xToMs(mx),
+          origStart: hit.child.start_ms,
+          origEnd: hit.child.end_ms,
+        };
+        c.setPointerCapture?.(e.pointerId);
+        return;
+      }
+      if (hit.kind === "clip_left" || hit.kind === "clip_right") {
+        pushUndo();
+        selectedChildRef = null;
+        selectedClipIds = new Set([hit.clip.id]);
+        renderInspector();
+        dragState = {
+          mode: hit.kind,
+          clip: hit.clip,
+          origStart: hit.clip.start_ms,
+          origEnd: hit.clip.end_ms,
+          origKids: (hit.clip.ai_children || []).map((k) => ({ k, start_ms: k.start_ms, end_ms: k.end_ms })),
+        };
         c.setPointerCapture?.(e.pointerId);
         return;
       }
       if (hit.kind === "clip_body") {
+        selectedChildRef = null;
         if (e.shiftKey || e.ctrlKey || e.metaKey) {
           if (selectedClipIds.has(hit.clip.id)) selectedClipIds.delete(hit.clip.id);
           else selectedClipIds.add(hit.clip.id);
@@ -1542,12 +1912,20 @@
         dragState = {
           mode: "move",
           startMouseMs: xToMs(mx),
-          orig: movingClips.map((cl) => ({ clip: cl, start_ms: cl.start_ms, end_ms: cl.end_ms, track_id: cl.track_id, layer: cl.layer || 0 })),
+          orig: movingClips.map((cl) => ({
+            clip: cl,
+            start_ms: cl.start_ms,
+            end_ms: cl.end_ms,
+            track_id: cl.track_id,
+            layer: cl.layer || 0,
+            kids: (cl.ai_children || []).map((k) => ({ k, start_ms: k.start_ms, end_ms: k.end_ms })),
+          })),
         };
         c.setPointerCapture?.(e.pointerId);
         return;
       }
       if (hit.kind === "lane_empty" || hit.kind === "empty") {
+        selectedChildRef = null;
         if (!e.shiftKey) selectedClipIds.clear();
         renderInspector();
         dragState = { mode: "marquee", x0: mx, y0: my, x1: mx, y1: my };
@@ -1563,8 +1941,9 @@
 
       if (!dragState) {
         const h = hitTestTimeline(mx, my);
-        if (h && (h.kind === "clip_left" || h.kind === "clip_right")) c.style.cursor = "ew-resize";
-        else if (h && h.kind === "clip_body") c.style.cursor = "grab";
+        if (h && (h.kind === "clip_left" || h.kind === "clip_right" || h.kind === "child_left" || h.kind === "child_right")) c.style.cursor = "ew-resize";
+        else if (h && h.kind === "clip_expand") c.style.cursor = "pointer";
+        else if (h && (h.kind === "clip_body" || h.kind === "child_body")) c.style.cursor = "grab";
         else if (h && h.kind === "ruler") c.style.cursor = "col-resize";
         else c.style.cursor = "default";
         return;
@@ -1572,13 +1951,47 @@
 
       if (dragState.mode === "scrub") {
         sendScrub(Math.max(0, xToMs(mx)), false);
+      } else if (dragState.mode === "child_left") {
+        const ns = snapMs(xToMs(mx));
+        dragState.child.start_ms = roundMs(Math.max(dragState.parent.start_ms, Math.min(dragState.child.end_ms - 10, ns)));
+        dragState.child.ai_user_modified_timing = true;
+        syncHotProject(false, false);
+      } else if (dragState.mode === "child_right") {
+        const ne = snapMs(xToMs(mx));
+        dragState.child.end_ms = roundMs(Math.max(dragState.child.start_ms + 10, Math.min(dragState.parent.end_ms, ne)));
+        dragState.child.ai_user_modified_timing = true;
+        syncHotProject(false, false);
+      } else if (dragState.mode === "child_body") {
+        const deltaMs = xToMs(mx) - dragState.startMouseMs;
+        const dur = dragState.origEnd - dragState.origStart;
+        const ns = snapMs(dragState.origStart + deltaMs);
+        dragState.child.start_ms = roundMs(Math.max(dragState.parent.start_ms, Math.min(dragState.parent.end_ms - dur, ns)));
+        dragState.child.end_ms = roundMs(dragState.child.start_ms + dur);
+        dragState.child.ai_user_modified_timing = true;
+        syncHotProject(false, false);
       } else if (dragState.mode === "clip_left") {
         const ns = snapMs(xToMs(mx));
         dragState.clip.start_ms = roundMs(Math.max(0, Math.min(dragState.clip.end_ms - 0.5, ns)));
+        if (dragState.origKids && dragState.origKids.length) {
+          const oldSpan = Math.max(1, dragState.origEnd - dragState.origStart);
+          const newSpan = Math.max(1, dragState.clip.end_ms - dragState.clip.start_ms);
+          for (const ok of dragState.origKids) {
+            ok.k.start_ms = roundMs(dragState.clip.start_ms + ((ok.start_ms - dragState.origStart) / oldSpan) * newSpan);
+            ok.k.end_ms = roundMs(dragState.clip.start_ms + ((ok.end_ms - dragState.origStart) / oldSpan) * newSpan);
+          }
+        }
         syncHotProject(false, false);
       } else if (dragState.mode === "clip_right") {
         const ne = snapMs(xToMs(mx));
         dragState.clip.end_ms = roundMs(Math.max(dragState.clip.start_ms + 0.5, Math.min(project.duration_ms, ne)));
+        if (dragState.origKids && dragState.origKids.length) {
+          const oldSpan = Math.max(1, dragState.origEnd - dragState.origStart);
+          const newSpan = Math.max(1, dragState.clip.end_ms - dragState.clip.start_ms);
+          for (const ok of dragState.origKids) {
+            ok.k.start_ms = roundMs(dragState.clip.start_ms + ((ok.start_ms - dragState.origStart) / oldSpan) * newSpan);
+            ok.k.end_ms = roundMs(dragState.clip.start_ms + ((ok.end_ms - dragState.origStart) / oldSpan) * newSpan);
+          }
+        }
         syncHotProject(false, false);
       } else if (dragState.mode === "move") {
         const deltaMs = xToMs(mx) - dragState.startMouseMs;
@@ -1586,7 +1999,7 @@
         const cy = my + scrollY;
         let hoverRow = null, hoverLayer = null;
         for (const r of rows) {
-          if (cy >= r.y && cy <= r.y + r.h) {
+          if (cy >= r.y && cy <= r.y + r.baseH) {
             hoverRow = r;
             hoverLayer = Math.max(0, Math.min(r.layers - 1, Math.floor((cy - r.y) / LAYER_H)));
             break;
@@ -1595,8 +2008,14 @@
         for (const item of dragState.orig) {
           const dur = item.end_ms - item.start_ms;
           const ns = snapMs(item.start_ms + deltaMs);
-          item.clip.start_ms = roundMs(Math.max(0, Math.min(project.duration_ms - dur, ns)));
-          item.clip.end_ms = roundMs(item.clip.start_ms + dur);
+          const clampedStart = roundMs(Math.max(0, Math.min(project.duration_ms - dur, ns)));
+          const shift = clampedStart - item.start_ms;
+          item.clip.start_ms = clampedStart;
+          item.clip.end_ms = roundMs(clampedStart + dur);
+          for (const ok of item.kids || []) {
+            ok.k.start_ms = roundMs(ok.start_ms + shift);
+            ok.k.end_ms = roundMs(ok.end_ms + shift);
+          }
           if (dragState.orig.length === 1 && hoverRow) {
             item.clip.track_id = hoverRow.tr.id;
             item.clip.layer = hoverLayer;
@@ -2642,9 +3061,36 @@
   };
 
   // Bind toolbar button eagerly as soon as DOM is ready
+  function bindAiJobLiveListener() {
+    if (!window.TetraWS) return;
+    window.TetraWS.on("ai_job_completed", (ev) => {
+      if (!ev || ev.kind !== "sequencer_clip" || !ev.result || !project) return;
+      const pend = pendingSeqAiJobs.get(ev.job_id);
+      const targetClipId = ev.target_ref?.clip_id || pend?.clipId;
+      if (!targetClipId) return;
+      const clip = (project.clips || []).find((c) => c.id === targetClipId);
+      pendingSeqAiJobs.delete(ev.job_id);
+      if (!clip) return;
+      applyAiGenerationResultToClip(clip, ev.result, pend?.prompt || clip.ai_prompt || "");
+    });
+    window.TetraWS.on("state_changed", async ({ scope } = {}) => {
+      if (scope === "custom_effects" && seqBooted) {
+        try {
+          const cat = await api("/api/sequencer/catalog");
+          catalog.custom_effects = cat.custom_effects || [];
+          renderEffectLibrary();
+        } catch {}
+      }
+    });
+  }
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bindXlightsImportModalOnce);
+    document.addEventListener("DOMContentLoaded", () => {
+      bindXlightsImportModalOnce();
+      bindAiJobLiveListener();
+    });
   } else {
     bindXlightsImportModalOnce();
+    bindAiJobLiveListener();
   }
 })();

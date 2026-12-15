@@ -26,8 +26,18 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 import numpy as np
 
-from .models import SequenceProject, ShaderParamSpec, TimelineClip
-from .sequencer_effects import ShaderSecurityError, active_palette_array, eval_ai_shader, validate_shader_ast
+from .models import (
+    CustomEffectDef,
+    EffectLayerDef,
+    EffectSegmentConfig,
+    SequenceProject,
+    ShaderParamSpec,
+    TimelineClip,
+    TimelineLayerSettings,
+    TimelinePalette,
+)
+from .ollama_manager import OllamaManager
+from .sequencer_effects import EFFECT_CATALOG, ShaderSecurityError, active_palette_array, eval_ai_shader, validate_shader_ast
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +102,10 @@ def analyze_media_audio(media_path: str, cache_dir: str) -> Dict[str, Any]:
     bass_mask = (freqs >= 25.0) & (freqs < 170.0)
     mid_mask = (freqs >= 170.0) & (freqs < 2200.0)
     high_mask = (freqs >= 2200.0) & (freqs <= 10500.0)
+    # 8 log-spaced FFT bands (30 Hz -> 10.5 kHz) for rich spectrum shaders
+    band_edges = np.geomspace(30.0, 10500.0, 9)
+    band_masks = [(freqs >= band_edges[b]) & (freqs < band_edges[b + 1]) for b in range(8)]
+    freq_norm = (freqs / max(1.0, float(freqs[-1]))).astype(np.float32)
 
     # Strided framing for blazing-fast batched FFT
     stride = samples.strides[0]
@@ -104,6 +118,8 @@ def analyze_media_audio(media_path: str, cache_dir: str) -> Dict[str, Any]:
     mid_arr = np.zeros(n_frames, dtype=np.float32)
     high_arr = np.zeros(n_frames, dtype=np.float32)
     flux_arr = np.zeros(n_frames, dtype=np.float32)
+    cent_arr = np.zeros(n_frames, dtype=np.float32)
+    bands8_arr = np.zeros((n_frames, 8), dtype=np.float32)
     prev_mag = None
     chunk = 2048
     for i0 in range(0, n_frames, chunk):
@@ -112,6 +128,11 @@ def analyze_media_audio(media_path: str, cache_dir: str) -> Dict[str, Any]:
         bass_arr[i0:i1] = np.mean(spec[:, bass_mask], axis=1)
         mid_arr[i0:i1] = np.mean(spec[:, mid_mask], axis=1)
         high_arr[i0:i1] = np.mean(spec[:, high_mask], axis=1)
+        for bi, bmask in enumerate(band_masks):
+            if np.any(bmask):
+                bands8_arr[i0:i1, bi] = np.mean(spec[:, bmask], axis=1)
+        spec_sum = np.maximum(np.sum(spec, axis=1), 1e-6)
+        cent_arr[i0:i1] = np.sum(spec * freq_norm[None, :], axis=1) / spec_sum
         if prev_mag is None:
             diff = np.diff(spec, axis=0, prepend=spec[:1])
         else:
@@ -128,6 +149,9 @@ def analyze_media_audio(media_path: str, cache_dir: str) -> Dict[str, Any]:
     mid_n = _norm98(mid_arr)
     high_n = _norm98(high_arr)
     onset_n = _norm98(flux_arr)
+    cent_n = np.clip(cent_arr * 2.2, 0.0, 1.0)
+    for bi in range(8):
+        bands8_arr[:, bi] = _norm98(bands8_arr[:, bi])
 
     # 3. BPM estimation via autocorrelation of onset flux in 68..185 BPM range
     bpm = 120.0
@@ -188,6 +212,8 @@ def analyze_media_audio(media_path: str, cache_dir: str) -> Dict[str, Any]:
         "mid_u8": _quant_u8(mid_n),
         "high_u8": _quant_u8(high_n),
         "onset_u8": _quant_u8(onset_n),
+        "centroid_u8": _quant_u8(cent_n),
+        "bands8_u8": [[int(round(float(x) * 255.0)) for x in row] for row in bands8_arr],
     }
     try:
         tmp = cache_path + ".tmp"
@@ -213,6 +239,12 @@ class AudioTrackSampler:
         self.mid = np.array(self.analysis.get("mid_u8") or [], dtype=np.float32) / 255.0
         self.high = np.array(self.analysis.get("high_u8") or [], dtype=np.float32) / 255.0
         self.onset = np.array(self.analysis.get("onset_u8") or [], dtype=np.float32) / 255.0
+        self.centroid = np.array(self.analysis.get("centroid_u8") or [], dtype=np.float32) / 255.0
+        raw_b8 = self.analysis.get("bands8_u8")
+        if isinstance(raw_b8, list) and raw_b8:
+            self.bands8 = np.array(raw_b8, dtype=np.float32) / 255.0
+        else:
+            self.bands8 = np.zeros((0, 8), dtype=np.float32)
         self.beats_ms: List[int] = list(self.analysis.get("beats_ms") or [])
         self.onsets_ms: List[int] = list(self.analysis.get("onsets_ms") or [])
         # Stem cues: { "kick": [ms, ...], "snare": [ms, ...], "vocals": [...], ... }
@@ -263,10 +295,19 @@ class AudioTrackSampler:
         mid = self._lerp_arr(self.mid, pos)
         high = self._lerp_arr(self.high, pos)
         onset = self._lerp_arr(self.onset, pos)
+        centroid = self._lerp_arr(self.centroid, pos) if self.centroid.size else 0.5
+        if self.bands8.shape[0] > 0:
+            bi0 = max(0, min(self.bands8.shape[0] - 1, int(pos)))
+            bi1 = min(self.bands8.shape[0] - 1, bi0 + 1)
+            bf = max(0.0, min(1.0, pos - bi0)) if bi1 > bi0 else 0.0
+            fft_bands = (self.bands8[bi0] * (1.0 - bf) + self.bands8[bi1] * bf).tolist()
+        else:
+            fft_bands = [bass, bass * 0.85 + mid * 0.15, bass * 0.5 + mid * 0.5, mid, mid * 0.8 + high * 0.2, mid * 0.5 + high * 0.5, high * 0.85, high]
 
         beat_period = 60000.0 / max(40.0, self.bpm)
         beat_f = ((t_ms - self.beat_offset_ms) / beat_period)
         beat_phase = beat_f - math.floor(beat_f)
+        bar_phase = (beat_f / 4.0) - math.floor(beat_f / 4.0)
         # Smooth exponential beat pulse (1.0 right on beat, silky 160ms decay)
         beat_pulse = math.exp(-beat_phase * 4.5)
 
@@ -293,7 +334,10 @@ class AudioTrackSampler:
             "mid": mid,
             "high": high,
             "onset": onset,
+            "centroid": centroid,
+            "fft_bands": fft_bands,
             "beat_phase": beat_phase,
+            "bar_phase": bar_phase,
             "beat_pulse": beat_pulse,
             "stems": stems,
         }
@@ -311,14 +355,15 @@ CRITICAL REQUIREMENTS:
 2. You MUST define `def shade(ctx):` returning an `(N, 3)` float32 NumPy array or `(r, g, b)` tuple in `[0.0, 1.0]`.
 3. NO imports, NO `while` loops, NO dunder attributes, NO file/network/eval calls.
 4. Available globals inside the sandbox:
-   - `np` (safe math subset: `sin, cos, tan, arctan2, exp, log, sqrt, abs, power, mod, floor, ceil, clip, where, minimum, maximum, zeros, ones, zeros_like, ones_like, stack, interp, pi`)
+   - `np` (safe math subset: `sin, cos, tan, arctan2, exp, log, sqrt, abs, power, mod, floor, ceil, clip, where, minimum, maximum, mean, sum, roll, convolve, zeros, ones, full, zeros_like, ones_like, stack, concatenate, interp, linspace, arange, pi`)
    - Helpers: `sin, cos, tan, atan2, exp, sqrt, abs, clip, clamp, where, floor, ceil, mod, fract, lerp, mix, smoothstep, smootherstep, noise3d(x, y, z), dist3d(x, y, z, cx, cy, cz), hsv(h, s, v), hex_rgb('#rrggbb'), pi, tau`
-5. `ctx` dictionary keys available every frame:
-   - Spatial 3D & 1D arrays (shape `(N,)` float32): `ctx['x']`, `ctx['y']`, `ctx['z']` (calibrated 3D room coordinates in `[-1, 1]`), `ctx['u']` (0..1 along strip), `ctx['v']` (0..1 vertical/secondary), `ctx['idx']` (`0..N-1`), `ctx['count']` (`int N`)
-   - Exact timing: `ctx['t']` (show time in sec), `ctx['local_t']` (clip local sec), `ctx['progress']` (0..1 across clip), `ctx['duration']` (clip sec), `ctx['frame']` (exact integer frame), `ctx['fps']` (e.g. 60 or 100)
-   - Music & Stems: `ctx['bpm']`, `ctx['beat']` (0..1 beat phase), `ctx['beat_pulse']` (0..1 sharp beat decay), `ctx['bass']`, `ctx['mid']`, `ctx['high']`, `ctx['rms']`, `ctx['onset']`, `ctx['stem'](name)` (e.g. `'kick'`, `'snare'`, `'hihat'`, `'vocals'`, `'bass'`, `'synth'`), `ctx['audio']`
-   - Colors: `ctx['palette'](v, cyclic=True)` -> `(N, 3)` float32 sampled from the clip's active 8-color palette; `ctx['colors']` -> `(K, 3)` active swatches
-   - Dynamic user sliders: `ctx['p']` (dict of slider values keyed by your generated slider `id`s! Always read with `.get('id', default)`).
+5. `ctx` dictionary keys available every frame (TOTAL CONTEXT):
+   - Spatial 3D, Spherical & Model arrays (shape `(N,)` float32): `ctx['x']`, `ctx['y']`, `ctx['z']` (3D room coords in `[-1, 1]`), `ctx['u']` (0..1 along strip), `ctx['v']` (0..1 secondary), `ctx['r']`, `ctx['theta']`, `ctx['phi']` (spherical room coords), `ctx['idx']`, `ctx['count']`, `ctx['is_hue']` (1.0 for Hue bulbs), `ctx['led_model_idx']`, `ctx['models']` (dict of model bounds/centers)
+   - Exact timing: `ctx['t']` (show time sec), `ctx['local_t']` (clip local sec), `ctx['dt']`, `ctx['progress']` (0..1), `ctx['duration']`, `ctx['frame']`, `ctx['fps']`
+   - Music, Spectrum & Stems: `ctx['has_audio']`, `ctx['bpm']`, `ctx['beat']` / `ctx['beat_phase']` (0..1), `ctx['beat_pulse']` (0..1 sharp decay), `ctx['bar_phase']` (0..1), `ctx['bass']`, `ctx['mid']`, `ctx['high']`, `ctx['rms']`, `ctx['onset']`, `ctx['centroid']`, `ctx['fft_bands']` (8-band float32 array), `ctx['stem'](name)` (`'kick'`, `'snare'`, `'hihat'`, `'vocals'`, `'bass'`, `'synth'`), `ctx['audio']`
+   - Video Context (pre-analyzed 16x9 @ 20 fps): `ctx['has_video']`, `ctx['video_sample'](u, v)` -> `(N, 3)` float32 RGB, `ctx['video_luma']`, `ctx['video_dom_rgb']` (3,), `ctx['video_motion']`, `ctx['video_edge_rgb'](side)` (`'top'|'bottom'|'left'|'right'`)
+   - Layer & Stateful Context: `ctx['palette'](v, cyclic=True)` -> `(N, 3)`, `ctx['colors']`, `ctx['prev_rgb']` (layers beneath), `ctx['last_rgb']` (previous frame), `ctx['state']` (bounded <=64 KB persistent dict for stateful effects like Fire/Ripples/trails)
+   - Dynamic user sliders: `ctx['p']` (always read with `.get('id', default)`).
    - Model name: `ctx['model']`
 6. Generate 3 to 6 creative, meaningful user-tweakable controls in `sliders` (sliders, toggles, or color pickers) that meaningfully shape the look in real time!
 
@@ -333,6 +378,102 @@ OUTPUT STRICT JSON ONLY with this exact schema:
 }
 """
 
+_BUILTIN_EFFECT_IDS = [e["id"] for e in EFFECT_CATALOG if e["id"] not in ("ai_shader", "custom_effect")]
+
+MULTI_EFFECT_SYSTEM_PROMPT = SHADER_SYSTEM_PROMPT + f"""
+
+COMPOUND MULTI-EFFECT MODE:
+You are authoring a choreographed AI Compound Timeline Clip spanning `[clip_timing.start_ms, clip_timing.end_ms]` that contains 2 to 6 nested editable child clips in `children`.
+- Each child has a stable semantic `ai_child_key` (e.g. `"intro_wash"`, `"build_spirals"`, `"drop_laser"`), `label`, `start_ms`, `end_ms` (within the parent clip window!), `layer` (0..3), `blend_mode` (`"normal"|"add"|"screen"|"max"|"mask"`), `palette` (list of 2-5 hex colors), AND either:
+  * `effect_type`: `"ai_shader"` with its own AST-valid `ai_code`, `ai_sliders`, and `ai_slider_values`, OR
+  * `effect_type`: one of the built-in catalog IDs ({", ".join(_BUILTIN_EFFECT_IDS[:28])}, ...) with `params`.
+- If `preserved_user_tweaks` is present in the JSON context, RESPECT those user-tuned slider values and manually dragged child `start_ms`/`end_ms` boundaries for matching `ai_child_key`s!
+
+OUTPUT STRICT JSON ONLY:
+{{
+  "summary": "1-sentence description of the multi-effect sequence",
+  "sliders": [],
+  "code": "",
+  "children": [
+    {{
+      "ai_child_key": "intro_glow",
+      "label": "Intro Aurora Wash",
+      "start_ms": 0,
+      "end_ms": 4000,
+      "layer": 0,
+      "blend_mode": "normal",
+      "effect_type": "aurora",
+      "params": {{"speed": 1.0, "intensity": 1.8}},
+      "palette": ["#00ff87", "#00d4ff", "#6e56ff"],
+      "ai_code": "",
+      "ai_sliders": []
+    }}
+  ]
+}}
+"""
+
+STUDIO_EFFECT_SYSTEM_PROMPT = SHADER_SYSTEM_PROMPT + """
+
+EFFECT STUDIO MULTI-LAYER MODE:
+You are authoring a reusable WLED-style multi-layer `CustomEffectDef` for BOTH Home ambient lighting and Sequencer shows.
+- Return `name`, `description`, `accent_color`, top-level `sliders` (3-6 sliders), and `layers` (1-3 composited layers).
+- Each layer has: `name`, `source_kind` (`"shader"` or `"builtin"`), `effect_type` (if builtin), `shader_code` (if shader, defining `def shade(ctx):`), `params`, `blend_mode` (`"normal"|"add"|"screen"|"max"`), `opacity` (0..1), `palette` (list of 2-5 hex colors), and optional `segment` (`mirror`, `reverse`, `start_pct`, `end_pct`).
+
+OUTPUT STRICT JSON ONLY:
+{
+  "name": "Creative Effect Name",
+  "description": "Short 1-sentence description",
+  "accent_color": "#00f5ff",
+  "sliders": [...],
+  "layers": [
+    {
+      "name": "Primary Shader",
+      "source_kind": "shader",
+      "shader_code": "def shade(ctx):\\n    ...",
+      "blend_mode": "normal",
+      "opacity": 1.0,
+      "palette": ["#00f5ff", "#6e56ff", "#ff0088"]
+    }
+  ]
+}
+"""
+
+
+def snapshot_clip_user_tweaks(clip: Optional[TimelineClip]) -> Dict[str, Any]:
+    """Capture user-tweaked slider values and child timing bounds so Regenerate preserves them."""
+    if clip is None:
+        return {}
+    tweaks: Dict[str, Any] = {}
+    if clip.ai_user_modified_params:
+        outer_vals = {
+            k: clip.ai_slider_values[k]
+            for k in clip.ai_user_modified_params.keys()
+            if k in clip.ai_slider_values
+        }
+        if outer_vals:
+            tweaks["outer_sliders"] = outer_vals
+    child_tweaks: Dict[str, Any] = {}
+    for ch in clip.ai_children or []:
+        ckey = ch.ai_child_key or ch.id
+        entry: Dict[str, Any] = {}
+        if ch.ai_user_modified_params:
+            vals = {}
+            for k in ch.ai_user_modified_params.keys():
+                if k in ch.ai_slider_values:
+                    vals[k] = ch.ai_slider_values[k]
+                elif k in ch.params:
+                    vals[k] = ch.params[k]
+            if vals:
+                entry["params"] = vals
+        if ch.ai_user_modified_timing:
+            entry["start_ms"] = ch.start_ms
+            entry["end_ms"] = ch.end_ms
+        if entry:
+            child_tweaks[ckey] = entry
+    if child_tweaks:
+        tweaks["children"] = child_tweaks
+    return tweaks
+
 
 def build_shader_llm_context(
     project: SequenceProject,
@@ -340,8 +481,10 @@ def build_shader_llm_context(
     room_models: List[Dict[str, Any]],
     audio_analysis: Optional[Dict[str, Any]] = None,
     has_3d_map: bool = False,
+    video_summary: Optional[Dict[str, Any]] = None,
+    preserve_tweaks: bool = True,
 ) -> Dict[str, Any]:
-    """Assemble full timeline, model, song, beat, stem & spatial context for the LLM."""
+    """Assemble full timeline, model, song, beat, stem, video & preserved-tweak context for the LLM."""
     track = next((t for t in project.tracks if t.id == clip.track_id), None)
     target_model = next((m for m in room_models if m.get("id") == (track.target_id if track else "")), None)
 
@@ -366,8 +509,8 @@ def build_shader_llm_context(
             )
 
     # Extract beats, onsets, markers & stem events specifically inside this clip window
-    beats_in_clip: List[int] = []
-    onsets_in_clip: List[int] = []
+    beats_in_clip: List[float] = []
+    onsets_in_clip: List[float] = []
     if audio_analysis and audio_analysis.get("has_audio"):
         beats_in_clip = [b for b in (audio_analysis.get("beats_ms") or []) if clip.start_ms <= b <= clip.end_ms][:64]
         onsets_in_clip = [o for o in (audio_analysis.get("onsets_ms") or []) if clip.start_ms <= o <= clip.end_ms][:64]
@@ -395,6 +538,20 @@ def build_shader_llm_context(
 
     start_frame = int(round((clip.start_ms / 1000.0) * project.fps))
     end_frame = int(round((clip.end_ms / 1000.0) * project.fps))
+    tweaks = snapshot_clip_user_tweaks(clip) if preserve_tweaks else {}
+
+    existing_children_summary = [
+        {
+            "ai_child_key": ch.ai_child_key or ch.id,
+            "label": ch.label,
+            "start_ms": ch.start_ms,
+            "end_ms": ch.end_ms,
+            "layer": ch.layer,
+            "effect_type": ch.effect_type,
+            "blend_mode": ch.layer_settings.blend_mode,
+        }
+        for ch in (clip.ai_children or [])
+    ]
 
     return {
         "song": {
@@ -404,6 +561,7 @@ def build_shader_llm_context(
             "duration_ms": project.duration_ms,
             "fps": project.fps,
             "has_audio_analysis": bool(audio_analysis and audio_analysis.get("has_audio")),
+            "has_video_analysis": bool(video_summary and video_summary.get("has_video")),
         },
         "clip_timing": {
             "start_ms": clip.start_ms,
@@ -431,13 +589,17 @@ def build_shader_llm_context(
         "beats_in_clip_ms": beats_in_clip,
         "onsets_in_clip_ms": onsets_in_clip,
         "stem_timings_in_clip_ms": stem_summary,
+        "video_summary": video_summary or {"has_video": False},
         "existing_code": clip.ai_code if clip.ai_code else None,
         "existing_sliders": [s.model_dump() for s in clip.ai_sliders] if clip.ai_sliders else None,
+        "existing_children": existing_children_summary if existing_children_summary else None,
+        "preserved_user_tweaks": tweaks if tweaks else None,
     }
 
 
 def _dry_run_validate_shader(code: str, sliders: List[ShaderParamSpec]) -> None:
-    """AST-check + execute shader on synthetic 64-LED 3D geometry at multiple timestamps."""
+    """AST-check + execute shader on synthetic 64-LED 3D geometry with full audio/video/state context."""
+    from .sequencer_effects import ShaderStateBox
     validate_shader_ast(code)
     n = 64
     u = np.linspace(0.0, 1.0, n, dtype=np.float32)
@@ -445,16 +607,33 @@ def _dry_run_validate_shader(code: str, sliders: List[ShaderParamSpec]) -> None:
     xyz = np.stack([np.cos(ang), u * 2.0 - 1.0, np.sin(ang)], axis=-1).astype(np.float32)
     pal = np.array([[1.0, 0.2, 0.4], [0.0, 0.85, 1.0], [1.0, 0.85, 0.2]], dtype=np.float32)
     vals = {s.id: s.default for s in sliders}
-    audio = {"has_audio": True, "bpm": 128.0, "bass": 0.7, "mid": 0.5, "high": 0.6, "rms": 0.65, "beat_phase": 0.15, "beat_pulse": 0.8, "onset": 0.5, "stems": {"kick": 0.8, "snare": 0.4, "vocals": 0.6}}
+    audio = {
+        "has_audio": True, "bpm": 128.0, "bass": 0.7, "mid": 0.5, "high": 0.6, "rms": 0.65,
+        "centroid": 0.55, "fft_bands": [0.8, 0.7, 0.6, 0.5, 0.45, 0.5, 0.6, 0.4],
+        "beat_phase": 0.15, "bar_phase": 0.28, "beat_pulse": 0.8, "onset": 0.5,
+        "stems": {"kick": 0.8, "snare": 0.4, "vocals": 0.6},
+    }
+    video = {
+        "has_video": True,
+        "video_luma": 0.62,
+        "video_dom_rgb": np.array([0.2, 0.7, 0.9], dtype=np.float32),
+        "video_motion": 0.4,
+        "video_sample": lambda su, sv: np.broadcast_to(np.array([0.2, 0.7, 0.9], dtype=np.float32), (np.asarray(su).size, 3)).copy(),
+        "video_edge_rgb": lambda side="top": np.array([0.2, 0.7, 0.9], dtype=np.float32),
+    }
+    sbox = ShaderStateBox()
+    prev = np.zeros((n, 3), dtype=np.float32)
     for prog, lt in ((0.0, 0.0), (0.5, 2.0), (1.0, 4.0)):
         out = eval_ai_shader(
             code=code, x=xyz[:, 0], y=xyz[:, 1], z=xyz[:, 2], u=u, v=u,
             t_sec=lt + 10.0, local_t=lt, progress=prog, duration_sec=4.0,
             frame_idx=int(lt * 60), fps=60, pal_arr=pal, slider_values=vals,
             audio_state=audio, model_name="DryRun",
+            video_state=video, prev_rgb=prev, last_rgb=prev, state_box=sbox,
         )
         if out.shape != (n, 3) or not np.isfinite(out).all():
             raise ShaderSecurityError("Shader output contained NaN/Inf or wrong shape")
+        prev = out
 
 
 def _extract_json_block(text: str) -> Dict[str, Any]:
@@ -640,10 +819,10 @@ def _synthesize_builtin_shader(prompt: str, context: Dict[str, Any]) -> Dict[str
     }
 
 
-async def _call_gemini(api_key: str, model: str, user_msg: str) -> str:
+async def _call_gemini(api_key: str, model: str, user_msg: str, system_prompt: str = SHADER_SYSTEM_PROMPT) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
-        "systemInstruction": {"parts": [{"text": SHADER_SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
         "generationConfig": {
             "temperature": 0.65,
@@ -659,7 +838,7 @@ async def _call_gemini(api_key: str, model: str, user_msg: str) -> str:
     return "".join(str(pt.get("text", "")) for pt in parts)
 
 
-async def _call_openai_compat(api_key: str, model: str, base_url: str, user_msg: str) -> str:
+async def _call_openai_compat(api_key: str, model: str, base_url: str, user_msg: str, system_prompt: str = SHADER_SYSTEM_PROMPT) -> str:
     root = (base_url or "https://api.openai.com/v1").rstrip("/")
     url = f"{root}/chat/completions"
     headers = {"Content-Type": "application/json"}
@@ -669,11 +848,11 @@ async def _call_openai_compat(api_key: str, model: str, base_url: str, user_msg:
         "model": model or "gpt-4o-mini",
         "temperature": 0.65,
         "messages": [
-            {"role": "system", "content": SHADER_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_msg},
         ],
     }
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post(url, headers=headers, json=body)
         resp.raise_for_status()
         data = resp.json()
@@ -681,26 +860,350 @@ async def _call_openai_compat(api_key: str, model: str, base_url: str, user_msg:
     return str(((choices[0].get("message") or {}).get("content", "")) if choices else "")
 
 
+def _palette_from_hex_list(hex_list: Any, fallback: Optional[TimelinePalette] = None) -> TimelinePalette:
+    base = fallback.model_copy(deep=True) if fallback is not None else TimelinePalette()
+    if isinstance(hex_list, list) and hex_list:
+        clean = [str(h).strip() for h in hex_list if isinstance(h, str) and str(h).strip().startswith("#")][:8]
+        if clean:
+            padded = list(clean)
+            for c in base.colors:
+                if len(padded) >= 8:
+                    break
+                if c not in padded:
+                    padded.append(c)
+            base.colors = padded[:8]
+            base.active = list(range(len(clean)))
+    return base
+
+
+def _normalize_ai_children(
+    raw_children: Any,
+    parent_track_id: str,
+    parent_start_ms: float,
+    parent_end_ms: float,
+    parent_palette: Optional[TimelinePalette] = None,
+    preserved_tweaks: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Validate & normalize nested AI child clips (1-level nesting) and re-apply preserved tweaks."""
+    if not isinstance(raw_children, list):
+        return []
+    valid_effects = {e["id"] for e in EFFECT_CATALOG if e["id"] != "custom_effect"}
+    valid_blends = {"normal", "add", "screen", "multiply", "max", "min", "average", "mask", "unmask", "difference", "override"}
+    child_tweaks = (preserved_tweaks or {}).get("children") or {}
+    out: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for idx, item in enumerate(raw_children[:8]):
+        if not isinstance(item, dict):
+            continue
+        raw_key = re.sub(r"[^a-zA-Z0-9_-]", "_", str(item.get("ai_child_key") or item.get("key") or f"part_{idx + 1}").strip())
+        if not raw_key:
+            raw_key = f"part_{idx + 1}"
+        ckey = raw_key
+        suffix = 2
+        while ckey in seen_keys:
+            ckey = f"{raw_key}_{suffix}"
+            suffix += 1
+        seen_keys.add(ckey)
+
+        s_ms = float(item.get("start_ms", parent_start_ms))
+        e_ms = float(item.get("end_ms", parent_end_ms))
+        s_ms = max(parent_start_ms, min(parent_end_ms - 20.0, s_ms))
+        e_ms = max(s_ms + 20.0, min(parent_end_ms, e_ms))
+
+        eff_type = str(item.get("effect_type") or "ai_shader").strip().lower()
+        code = str(item.get("ai_code") or item.get("code") or "").strip()
+        sliders = _normalize_sliders(item.get("ai_sliders") or item.get("sliders"))
+        if code:
+            eff_type = "ai_shader"
+            _dry_run_validate_shader(code, sliders)
+        elif eff_type not in valid_effects or eff_type == "ai_shader":
+            eff_type = "aurora"
+
+        blend = str(item.get("blend_mode") or "normal").strip().lower()
+        if blend not in valid_blends:
+            blend = "normal"
+
+        params = dict(item.get("params") or {}) if isinstance(item.get("params"), dict) else {}
+        slider_vals = {s.id: s.default for s in sliders}
+        if isinstance(item.get("ai_slider_values"), dict):
+            slider_vals.update(item["ai_slider_values"])
+
+        # Deterministically re-apply user-preserved tweaks for matching child key!
+        user_mod_params: Dict[str, Any] = {}
+        user_mod_timing = False
+        tw = child_tweaks.get(ckey)
+        if isinstance(tw, dict):
+            if "start_ms" in tw and "end_ms" in tw:
+                ts = max(parent_start_ms, min(parent_end_ms - 20.0, float(tw["start_ms"])))
+                te = max(ts + 20.0, min(parent_end_ms, float(tw["end_ms"])))
+                s_ms, e_ms = ts, te
+                user_mod_timing = True
+            for pk, pv in (tw.get("params") or {}).items():
+                if eff_type == "ai_shader" and pk in slider_vals:
+                    slider_vals[pk] = pv
+                    user_mod_params[pk] = True
+                elif eff_type != "ai_shader":
+                    params[pk] = pv
+                    user_mod_params[pk] = True
+
+        pal = _palette_from_hex_list(item.get("palette"), parent_palette)
+        child_clip = TimelineClip(
+            id=f"ch_{ckey}_{idx}",
+            track_id=str(item.get("track_id") or parent_track_id),
+            layer=max(0, min(7, int(item.get("layer", idx % 2)))),
+            start_ms=round(s_ms, 2),
+            end_ms=round(e_ms, 2),
+            effect_type=eff_type,
+            label=str(item.get("label") or ckey.replace("_", " ").title()),
+            params=params,
+            palette=pal,
+            layer_settings=TimelineLayerSettings(
+                blend_mode=blend,  # type: ignore[arg-type]
+                opacity=max(0.05, min(1.0, float(item.get("opacity", 1.0)))),
+                fade_in_ms=max(0.0, float(item.get("fade_in_ms", 250.0))),
+                fade_out_ms=max(0.0, float(item.get("fade_out_ms", 250.0))),
+            ),
+            ai_code=code,
+            ai_sliders=sliders,
+            ai_slider_values=slider_vals,
+            ai_child_key=ckey,
+            ai_user_modified_params=user_mod_params,
+            ai_user_modified_timing=user_mod_timing,
+        )
+        out.append(child_clip.model_dump())
+    return out
+
+
+def _synthesize_builtin_multi_effect(prompt: str, context: Dict[str, Any], parent_track_id: str) -> Dict[str, Any]:
+    """Offline 3-act choreographed nested AI multi-effect synthesizer (zero API key needed)."""
+    timing = context.get("clip_timing") or {}
+    s0 = float(timing.get("start_ms", 0.0))
+    e0 = float(timing.get("end_ms", 12000.0))
+    dur = max(600.0, e0 - s0)
+    t1 = s0 + dur * 0.35
+    t2 = s0 + dur * 0.68
+    syn_drop = _synthesize_builtin_shader(prompt + " drop shockwave", context)
+    return {
+        "summary": f"3-stage choreographed AI sequence for '{(prompt or 'Light Show')[:48]}' (Intro -> Build -> Drop).",
+        "code": "",
+        "sliders": [],
+        "children": [
+            {
+                "ai_child_key": "intro_atmosphere",
+                "label": "Intro · Aurora Atmosphere",
+                "track_id": parent_track_id,
+                "start_ms": s0,
+                "end_ms": t1 + dur * 0.08,
+                "layer": 0,
+                "blend_mode": "normal",
+                "effect_type": "aurora",
+                "params": {"speed": 0.9, "intensity": 1.6, "shimmer": 0.35},
+                "palette": ["#00e1ff", "#6e44ff", "#00ff87"],
+                "fade_in_ms": min(600.0, dur * 0.1),
+                "fade_out_ms": min(500.0, dur * 0.08),
+            },
+            {
+                "ai_child_key": "build_spirals",
+                "label": "Build · Rising Spirals",
+                "track_id": parent_track_id,
+                "start_ms": t1,
+                "end_ms": t2 + dur * 0.05,
+                "layer": 1,
+                "blend_mode": "screen",
+                "effect_type": "spirals",
+                "params": {"count": 4, "twist": 3.2, "thickness": 0.42, "speed": 3.4, "blend": True},
+                "palette": ["#ff2e63", "#ff9500", "#ffe600"],
+                "fade_in_ms": min(400.0, dur * 0.06),
+                "fade_out_ms": min(300.0, dur * 0.05),
+            },
+            {
+                "ai_child_key": "climax_shader",
+                "label": "Climax · AI 3D Pulse Shader",
+                "track_id": parent_track_id,
+                "start_ms": t2,
+                "end_ms": e0,
+                "layer": 0,
+                "blend_mode": "normal",
+                "effect_type": "ai_shader",
+                "ai_code": syn_drop["code"],
+                "ai_sliders": syn_drop["sliders"],
+                "palette": ["#00f5ff", "#ff0088", "#ffffff"],
+                "fade_in_ms": min(250.0, dur * 0.04),
+                "fade_out_ms": min(450.0, dur * 0.08),
+            },
+        ],
+    }
+
+
+def _apply_outer_preserved_tweaks(
+    sliders: List[ShaderParamSpec],
+    slider_values: Dict[str, Any],
+    preserved_tweaks: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Re-apply user-tweaked outer slider values onto regenerated sliders."""
+    out_vals = dict(slider_values)
+    out_mod: Dict[str, Any] = {}
+    outer_tw = (preserved_tweaks or {}).get("outer_sliders") or {}
+    valid_ids = {s.id for s in sliders}
+    for k, v in outer_tw.items():
+        if k in valid_ids:
+            out_vals[k] = v
+            out_mod[k] = True
+    return out_vals, out_mod
+
+
+def validate_and_normalize_ai_result(
+    raw: Dict[str, Any],
+    mode: str = "single_shader",
+    parent_track_id: str = "trk_all",
+    parent_start_ms: float = 0.0,
+    parent_end_ms: float = 10000.0,
+    parent_palette: Optional[TimelinePalette] = None,
+    preserved_tweaks: Optional[Dict[str, Any]] = None,
+    provider_label: str = "antigravity_chat",
+) -> Dict[str, Any]:
+    """AST-validate & dry-run test ANY AI output (from LLM, Ollama, or Antigravity skill)."""
+    if mode == "studio_effect":
+        raw_layers = raw.get("layers")
+        sliders = _normalize_sliders(raw.get("sliders"))
+        layers_out: List[Dict[str, Any]] = []
+        valid_blends = {"normal", "add", "screen", "multiply", "max", "min", "average", "mask", "unmask", "difference", "override"}
+        if isinstance(raw_layers, list) and raw_layers:
+            for li, item in enumerate(raw_layers[:6]):
+                if not isinstance(item, dict):
+                    continue
+                sk = str(item.get("source_kind") or ("shader" if item.get("shader_code") or item.get("code") else "builtin")).lower()
+                code = str(item.get("shader_code") or item.get("code") or "").strip()
+                if sk == "shader" or code:
+                    _dry_run_validate_shader(code, sliders)
+                    sk = "shader"
+                bl = str(item.get("blend_mode") or "normal").lower()
+                if bl not in valid_blends:
+                    bl = "normal"
+                seg_raw = item.get("segment") if isinstance(item.get("segment"), dict) else {}
+                seg = EffectSegmentConfig(**{k: v for k, v in seg_raw.items() if k in EffectSegmentConfig.model_fields})
+                lay = EffectLayerDef(
+                    id=f"lay_ai_{li}",
+                    name=str(item.get("name") or f"Layer {li + 1}"),
+                    source_kind=sk,  # type: ignore[arg-type]
+                    effect_type=str(item.get("effect_type") or "aurora"),
+                    params=dict(item.get("params") or {}) if isinstance(item.get("params"), dict) else {},
+                    shader_code=code,
+                    palette=_palette_from_hex_list(item.get("palette"), parent_palette),
+                    blend_mode=bl,  # type: ignore[arg-type]
+                    opacity=max(0.05, min(1.0, float(item.get("opacity", 1.0)))),
+                    speed=max(0.1, min(6.0, float(item.get("speed", 1.0)))),
+                    segment=seg,
+                )
+                layers_out.append(lay.model_dump())
+        elif raw.get("code"):
+            code = str(raw["code"])
+            _dry_run_validate_shader(code, sliders)
+            layers_out.append(
+                EffectLayerDef(
+                    id="lay_ai_0",
+                    name="AI Shader Layer",
+                    source_kind="shader",
+                    shader_code=code,
+                    palette=_palette_from_hex_list(raw.get("palette"), parent_palette),
+                ).model_dump()
+            )
+        if not layers_out:
+            raise ShaderSecurityError("Studio AI result produced no valid layers or shader code")
+        return {
+            "ok": True,
+            "mode": "studio_effect",
+            "provider": provider_label,
+            "name": str(raw.get("name") or "AI Studio Effect")[:64],
+            "description": str(raw.get("description") or raw.get("summary") or "AI-authored multi-layer effect"),
+            "accent_color": str(raw.get("accent_color") or "#d66bff"),
+            "sliders": [s.model_dump() for s in sliders],
+            "slider_values": {s.id: s.default for s in sliders},
+            "layers": layers_out,
+        }
+
+    # Sequencer clip (single_shader or multi_effect)
+    code = str(raw.get("code") or "").strip()
+    sliders = _normalize_sliders(raw.get("sliders"))
+    if code:
+        _dry_run_validate_shader(code, sliders)
+    children = _normalize_ai_children(
+        raw.get("children"),
+        parent_track_id=parent_track_id,
+        parent_start_ms=parent_start_ms,
+        parent_end_ms=parent_end_ms,
+        parent_palette=parent_palette,
+        preserved_tweaks=preserved_tweaks,
+    )
+    if not code and not children:
+        raise ShaderSecurityError("AI response must provide either valid `code` or at least one valid child in `children`")
+
+    base_vals = {s.id: s.default for s in sliders}
+    merged_vals, user_mod = _apply_outer_preserved_tweaks(sliders, base_vals, preserved_tweaks)
+    return {
+        "ok": True,
+        "mode": "multi_effect" if children else "single_shader",
+        "provider": provider_label,
+        "summary": str(raw.get("summary") or "Custom AI Shader"),
+        "code": code,
+        "sliders": [s.model_dump() for s in sliders],
+        "slider_values": merged_vals,
+        "user_modified_params": user_mod,
+        "children": children,
+    }
+
+
 async def generate_ai_shader(
     prompt: str,
     context: Dict[str, Any],
     ai_cfg: Dict[str, Any],
+    mode: str = "single_shader",
+    parent_track_id: str = "trk_all",
+    parent_palette: Optional[TimelinePalette] = None,
 ) -> Dict[str, Any]:
-    """Generate, AST-validate, and dry-run test a custom high-FPS AI Shader."""
+    """Generate, AST-validate, and dry-run test a shader, nested multi-effect clip, or Studio effect."""
     provider = str(ai_cfg.get("provider") or "builtin").lower()
     model = str(ai_cfg.get("model") or "gemini-2.5-flash")
     base_url = str(ai_cfg.get("base_url") or "")
     api_key = str(ai_cfg.get("api_key") or "")
+    ollama_url = str(ai_cfg.get("ollama_url") or "http://127.0.0.1:11434")
+    ollama_model = str(ai_cfg.get("ollama_model") or "qwen2.5-coder:1.5b")
 
-    use_remote = (provider == "gemini" and bool(api_key)) or (
-        provider == "openai_compat" and (bool(api_key) or bool(base_url))
+    if provider == "gemini_flash_lite":
+        provider = "gemini"
+        model = "gemini-2.5-flash-lite"
+        api_key = str(ai_cfg.get("gemini_api_key") or api_key)
+
+    timing = context.get("clip_timing") or {}
+    p_start = float(timing.get("start_ms", 0.0))
+    p_end = float(timing.get("end_ms", 12000.0))
+    preserved = context.get("preserved_user_tweaks")
+
+    if mode == "multi_effect":
+        sys_prompt = MULTI_EFFECT_SYSTEM_PROMPT
+        schema_hint = "Return ONLY valid JSON with `summary`, `sliders`, `code`, and `children`."
+        if provider == "ollama_local":
+            schema_hint += " For fast reliable local output, compose `children` primarily from built-in `effect_type` catalog IDs (e.g. aurora, pacifica, spirals, shockwave, fire2012, strobe, video_ambilight) with rich palettes & params."
+    elif mode == "studio_effect":
+        sys_prompt = STUDIO_EFFECT_SYSTEM_PROMPT
+        schema_hint = "Return ONLY valid JSON with `name`, `description`, `accent_color`, `sliders`, and `layers`."
+    else:
+        sys_prompt = SHADER_SYSTEM_PROMPT
+        schema_hint = "Return ONLY valid JSON with `summary`, `sliders`, and `code`."
+
+    ctx_limit = 5500 if provider == "ollama_local" else 14000
+    user_msg = (
+        f"USER PROMPT:\n{prompt.strip()}\n\n"
+        f"FULL ROOM, TIMELINE, MODEL, AUDIO, VIDEO & STEM CONTEXT (JSON):\n"
+        f"{json.dumps(context, indent=2)[:ctx_limit]}\n\n"
+        f"{schema_hint}"
     )
 
-    user_msg = (
-        f"USER SHADER PROMPT:\n{prompt.strip()}\n\n"
-        f"FULL TIMELINE, MODEL, AUDIO & STEM CONTEXT (JSON):\n"
-        f"{json.dumps(context, indent=2)[:12000]}\n\n"
-        f"Return ONLY valid JSON with `summary`, `sliders`, and `code`."
+    use_remote = (
+        (provider == "gemini" and bool(api_key))
+        or (provider == "openai_compat" and (bool(api_key) or bool(base_url)))
+        or (provider == "ollama_local")
     )
 
     used_provider = "builtin"
@@ -711,40 +1214,71 @@ async def generate_ai_shader(
             try:
                 msg = user_msg if attempt == 0 else (
                     f"{user_msg}\n\nYour previous attempt failed validation with error:\n{last_err}\n"
-                    f"Fix the shader code so it passes AST sandbox validation and returns finite (N,3) float32 RGB in [0,1]."
+                    f"Fix the JSON / shader code so it passes AST sandbox validation and returns finite (N,3) float32 RGB in [0,1]."
                 )
-                if provider == "gemini":
-                    raw_txt = await _call_gemini(api_key, model, msg)
+                if provider == "ollama_local":
+                    raw_txt = await OllamaManager.generate_json(
+                        model=ollama_model,
+                        system_prompt=sys_prompt,
+                        user_msg=msg,
+                        base_url=ollama_url,
+                        num_thread=3,
+                        keep_alive="5m",
+                    )
+                    used_provider = f"ollama_local:{ollama_model}"
+                elif provider == "gemini":
+                    raw_txt = await _call_gemini(api_key, model, msg, system_prompt=sys_prompt)
                     used_provider = f"gemini:{model}"
                 else:
-                    raw_txt = await _call_openai_compat(api_key, model, base_url, msg)
+                    raw_txt = await _call_openai_compat(api_key, model, base_url, msg, system_prompt=sys_prompt)
                     used_provider = f"openai_compat:{model}"
                 parsed = _extract_json_block(raw_txt)
-                code = str(parsed.get("code") or "")
-                sliders = _normalize_sliders(parsed.get("sliders"))
-                _dry_run_validate_shader(code, sliders)
-                return {
-                    "ok": True,
-                    "provider": used_provider,
-                    "summary": str(parsed.get("summary") or "Custom AI Shader"),
-                    "code": code,
-                    "sliders": [s.model_dump() for s in sliders],
-                    "slider_values": {s.id: s.default for s in sliders},
-                }
+                return validate_and_normalize_ai_result(
+                    raw=parsed,
+                    mode=mode,
+                    parent_track_id=parent_track_id,
+                    parent_start_ms=p_start,
+                    parent_end_ms=p_end,
+                    parent_palette=parent_palette,
+                    preserved_tweaks=preserved,
+                    provider_label=used_provider,
+                )
             except Exception as exc:
                 last_err = str(exc)
-                logger.warning("Remote AI shader attempt %d failed (%s): %s", attempt + 1, provider, exc)
+                logger.warning("AI generation attempt %d failed (%s): %s", attempt + 1, provider, exc)
 
     # Fallback / Built-in Procedural Synthesizer (guaranteed valid & silky high-FPS)
-    syn = _synthesize_builtin_shader(prompt, context)
-    sliders = _normalize_sliders(syn.get("sliders"))
-    code = str(syn["code"])
-    _dry_run_validate_shader(code, sliders)
-    return {
-        "ok": True,
-        "provider": "builtin" + (f" (fallback: {last_err[:80]})" if last_err else ""),
-        "summary": str(syn.get("summary") or "Procedural AI Shader"),
-        "code": code,
-        "sliders": [s.model_dump() for s in sliders],
-        "slider_values": {s.id: s.default for s in sliders},
-    }
+    fb_label = "builtin" + (f" (fallback: {last_err[:80]})" if last_err else "")
+    if mode == "multi_effect":
+        syn = _synthesize_builtin_multi_effect(prompt, context, parent_track_id)
+    elif mode == "studio_effect":
+        sh = _synthesize_builtin_shader(prompt, context)
+        syn = {
+            "name": (prompt.strip()[:36] or "AI Studio Effect").title(),
+            "description": sh.get("summary", "Procedural AI Studio Effect"),
+            "accent_color": "#00f5ff",
+            "sliders": sh.get("sliders", []),
+            "layers": [
+                {
+                    "name": "AI Shader Layer",
+                    "source_kind": "shader",
+                    "shader_code": sh["code"],
+                    "blend_mode": "normal",
+                    "opacity": 1.0,
+                    "palette": context.get("active_palette_hex") or ["#00f5ff", "#6e56ff", "#ff0088"],
+                }
+            ],
+        }
+    else:
+        syn = _synthesize_builtin_shader(prompt, context)
+
+    return validate_and_normalize_ai_result(
+        raw=syn,
+        mode=mode,
+        parent_track_id=parent_track_id,
+        parent_start_ms=p_start,
+        parent_end_ms=p_end,
+        parent_palette=parent_palette,
+        preserved_tweaks=preserved,
+        provider_label=fb_label,
+    )

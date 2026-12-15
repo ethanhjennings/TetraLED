@@ -58,6 +58,8 @@ class EffectOverride(BaseModel):
     test_fps: int = Field(default=0, ge=0, le=200)  # 0 = inherit global Framerate slider; 10..200 = exact Hz override
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    custom_effect_id: str = Field(default="")
+    custom_effect_params: Dict[str, object] = Field(default_factory=dict)
 
 
 class TransitionConfig(BaseModel):
@@ -110,6 +112,8 @@ class SceneItem(BaseModel):
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    custom_effect_id: str = Field(default="")
+    custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
     private: bool = False
@@ -466,11 +470,14 @@ class AppConfig(BaseModel):
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing
-    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "off"
+    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "custom_effect" | "off"
+    home_bpm: float = Field(default=120.0, ge=30.0, le=300.0)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    custom_effect_id: str = Field(default="")
+    custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     controllers: List[ControllerConfig] = Field(default_factory=list)
     groups: List[LightGroup] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
@@ -577,8 +584,61 @@ class TimelineLayerSettings(BaseModel):
     strobe_hz: float = Field(default=0.0, ge=0.0, le=60.0)
 
 
+class EffectSegmentConfig(BaseModel):
+    """WLED-style per-layer segment bounds, mirror, reverse, grouping, spacing & offset."""
+    start_pct: float = Field(default=0.0, ge=0.0, le=1.0)
+    end_pct: float = Field(default=1.0, ge=0.0, le=1.0)
+    mirror: bool = False
+    reverse: bool = False
+    grouping: int = Field(default=1, ge=1, le=32)
+    spacing: int = Field(default=0, ge=0, le=16)
+    offset: float = Field(default=0.0, ge=-1.0, le=1.0)
+
+
+class EffectLayerDef(BaseModel):
+    """One composited layer inside a WLED-style CustomEffectDef (built-in OR pure shader)."""
+    id: str = Field(default="")
+    name: str = Field(default="Layer 1")
+    enabled: bool = True
+    source_kind: Literal["builtin", "shader"] = "builtin"
+    effect_type: str = Field(default="plasma")
+    params: Dict[str, object] = Field(default_factory=dict)
+    shader_code: str = Field(default="")
+    palette: TimelinePalette = Field(default_factory=TimelinePalette)
+    blend_mode: Literal[
+        "normal", "add", "screen", "multiply", "max", "min",
+        "average", "mask", "unmask", "difference", "override",
+    ] = "normal"
+    buffer_style: Literal[
+        "default_1d", "per_preview_3d", "proj_xy", "proj_xz",
+        "proj_yz", "radial_3d", "reverse_1d",
+    ] = "default_1d"
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    speed: float = Field(default=1.0, ge=0.05, le=8.0)
+    blur: float = Field(default=0.0, ge=0.0, le=1.0)
+    segment: EffectSegmentConfig = Field(default_factory=EffectSegmentConfig)
+
+
+class CustomEffectDef(BaseModel):
+    """Reusable WLED-style multi-layer & shader effect shared across Home, Groups, Scenes & Sequencer."""
+    id: str = Field(default="")
+    name: str = Field(default="Untitled Effect")
+    description: str = Field(default="")
+    category: str = Field(default="Custom")
+    accent_color: str = Field(default="#38e4ff")
+    layers: List[EffectLayerDef] = Field(default_factory=list)
+    sliders: List[ShaderParamSpec] = Field(default_factory=list)
+    slider_values: Dict[str, object] = Field(default_factory=dict)
+    ai_prompt: str = Field(default="")
+    ai_provider: str = Field(default="")
+    ai_summary: str = Field(default="")
+    private: bool = False
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+
 class TimelineClip(BaseModel):
-    """One effect or AI Shader clip placed on a track layer in the sequencer."""
+    """One effect, Custom Studio Effect, or AI Shader (including nested multi-effect children)."""
     id: str = Field(default="")
     track_id: str
     layer: int = Field(default=0, ge=0, le=15)
@@ -589,15 +649,27 @@ class TimelineClip(BaseModel):
     params: Dict[str, object] = Field(default_factory=dict)
     palette: TimelinePalette = Field(default_factory=TimelinePalette)
     layer_settings: TimelineLayerSettings = Field(default_factory=TimelineLayerSettings)
-    # AI Shader fields (used when effect_type == "ai_shader")
+    # Custom Studio Effect link (used when effect_type == "custom_effect")
+    custom_effect_id: str = Field(default="")
+    # AI Shader & Compound AI Effect fields (used when effect_type == "ai_shader")
     ai_prompt: str = Field(default="")
     ai_code: str = Field(default="")
     ai_sliders: List[ShaderParamSpec] = Field(default_factory=list)
     ai_slider_values: Dict[str, object] = Field(default_factory=dict)
     ai_summary: str = Field(default="")
     ai_provider: str = Field(default="")
+    # 1-level nested editable AI child clips + setting preservation across regenerations
+    ai_children: List["TimelineClip"] = Field(default_factory=list)
+    ai_expanded: bool = False
+    ai_child_key: str = Field(default="")
+    ai_user_modified_params: Dict[str, object] = Field(default_factory=dict)
+    ai_user_modified_timing: bool = False
+    ai_effect_id: str = Field(default="")
     muted: bool = False
     locked: bool = False
+
+
+TimelineClip.model_rebuild()
 
 
 class TimelineTrack(BaseModel):

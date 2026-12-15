@@ -20,6 +20,8 @@ import uuid
 from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+import numpy as np
+
 from .acme_tls import TlsCertificateRouter
 from .controller_mgr import ControllerManager
 from .ddp_bridge import DdpBridgeReceiver
@@ -41,6 +43,7 @@ from .media_player import MpvMediaPlayer, detect_media_type
 from .models import (
     AppConfig,
     ControllerConfig,
+    CustomEffectDef,
     EffectOverride,
     HueChannelConfig,
     HueConfig,
@@ -55,7 +58,9 @@ from .models import (
     StripConfig,
     TransitionConfig,
 )
+from .custom_effects import render_custom_effect
 from .security import SecurityManager, VALID_SEC_MODES
+from .sequencer_effects import ShaderStateBox
 from .sequencer_engine import SequencerManager
 from .time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 
@@ -258,6 +263,18 @@ class ShowEngine:
         self._seq_session_project_id: str = ""
         self._seq_session_media_file: Optional[str] = None
         self._seq_wake = threading.Event()
+        # Effect Studio live room preview + optional Browser Mic / Synthetic BPM audio bridge
+        self._studio_preview_lock = threading.Lock()
+        self._studio_preview_active: bool = False
+        self._studio_preview_effect: Optional[CustomEffectDef] = None
+        self._studio_preview_target: str = "all"
+        self._studio_preview_start_mono: float = 0.0
+        self._studio_preview_last_ws_mono: float = 0.0
+        self._studio_preview_cb: Optional[Callable[[bytes], None]] = None
+        self._home_shader_states: Dict[str, ShaderStateBox] = {}
+        self._mic_lock = threading.Lock()
+        self._mic_audio: Dict[str, Any] = {}
+        self._mic_updated_mono: float = 0.0
         self._idle_wake = threading.Event()
         self._interactive_until_mono: float = 0.0
         self._idle_sent_targets: Deque[int] = deque(maxlen=32)
@@ -1579,6 +1596,8 @@ class ShowEngine:
                 test_speed=float(cfg.test_speed),
                 warm_white=cfg.warm_white.model_copy(deep=True),
                 shimmer=cfg.shimmer.model_copy(deep=True),
+                custom_effect_id=str(cfg.custom_effect_id or ""),
+                custom_effect_params=dict(cfg.custom_effect_params or {}),
                 lights=lights,
                 groups=groups,
                 private=is_private,
@@ -1661,6 +1680,8 @@ class ShowEngine:
             cfg.test_speed = float(sc.test_speed)
             cfg.warm_white = sc.warm_white.model_copy(deep=True)
             cfg.shimmer = sc.shimmer.model_copy(deep=True)
+            cfg.custom_effect_id = str(sc.custom_effect_id or "")
+            cfg.custom_effect_params = dict(sc.custom_effect_params or {})
             if sc.global_brightness is not None:
                 cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))
 
@@ -2059,6 +2080,8 @@ class ShowEngine:
             test_fps=cfg.warm_white.fps,
             warm_white=cfg.warm_white,
             shimmer=cfg.shimmer,
+            custom_effect_id=cfg.custom_effect_id,
+            custom_effect_params=dict(cfg.custom_effect_params or {}),
         )
 
     @staticmethod
@@ -2124,6 +2147,8 @@ class ShowEngine:
     def _effect_required_fps(cls, eff: EffectOverride, base_fps: int) -> int:
         if eff.mode == "shimmer":
             return max(140, min(200, base_fps))
+        if eff.mode == "custom_effect":
+            return max(60, min(120, base_fps))
         if eff.mode in ("fast_chase", "chase_strobe", "sync_strobe"):
             target = eff.test_fps if eff.test_fps >= 10 else base_fps
             return max(10, min(200, int(target)))
@@ -2201,6 +2226,271 @@ class ShowEngine:
                 n += 1
         return n
 
+    # ------------------------------------------------------------------
+    # Live Browser Mic / Synthetic BPM Audio Bridge + Studio Preview
+    # ------------------------------------------------------------------
+    def submit_live_audio_frame(self, payload: Dict[str, Any]) -> None:
+        """Accept 30 Hz spectral frames from browser WebAudio API for Home/Studio shaders."""
+        def _f(k: str, d: float = 0.0) -> float:
+            try:
+                return max(0.0, min(1.0, float(payload.get(k, d))))
+            except Exception:
+                return d
+
+        raw_bands = payload.get("fft_bands") or payload.get("bands")
+        if isinstance(raw_bands, list) and len(raw_bands) >= 8:
+            bands = [max(0.0, min(1.0, float(raw_bands[i]))) for i in range(8)]
+        else:
+            b, m, h = _f("bass"), _f("mid"), _f("high")
+            bands = [b, b * 0.85 + m * 0.15, b * 0.5 + m * 0.5, m, m * 0.8 + h * 0.2, m * 0.5 + h * 0.5, h * 0.85, h]
+
+        with self._mic_lock:
+            self._mic_audio = {
+                "bass": _f("bass"),
+                "mid": _f("mid"),
+                "high": _f("high"),
+                "rms": _f("rms"),
+                "onset": _f("onset"),
+                "centroid": _f("centroid", 0.5),
+                "fft_bands": bands,
+            }
+            self._mic_updated_mono = time.monotonic()
+
+    def _get_live_home_audio(self, t_sec: float, bpm: float = 120.0) -> Dict[str, Any]:
+        """Return live browser mic audio (if active within 1.5s) or smooth synthetic BPM clock."""
+        bpm_c = max(30.0, min(300.0, float(bpm or 120.0)))
+        beat_f = t_sec * (bpm_c / 60.0)
+        beat_phase = beat_f - math.floor(beat_f)
+        bar_phase = (beat_f / 4.0) - math.floor(beat_f / 4.0)
+        beat_pulse = math.exp(-beat_phase * 4.5)
+
+        with self._mic_lock:
+            mic_fresh = (time.monotonic() - self._mic_updated_mono) <= 1.5 and bool(self._mic_audio)
+            mic = dict(self._mic_audio) if mic_fresh else None
+
+        if mic is not None:
+            bass = mic["bass"]
+            mid = mic["mid"]
+            high = mic["high"]
+            rms = mic["rms"]
+            onset = mic["onset"]
+            return {
+                "has_audio": True,
+                "bpm": bpm_c,
+                "beat_phase": beat_phase,
+                "bar_phase": bar_phase,
+                "beat_pulse": max(beat_pulse * 0.4, onset),
+                "bass": bass,
+                "mid": mid,
+                "high": high,
+                "rms": rms,
+                "onset": onset,
+                "centroid": mic["centroid"],
+                "fft_bands": mic["fft_bands"],
+                "stems": {
+                    "kick": bass,
+                    "bass": bass,
+                    "snare": min(1.0, mid * 0.7 + onset * 0.7),
+                    "hihat": high,
+                    "vocals": mid,
+                    "synth": min(1.0, mid * 0.6 + high * 0.5),
+                },
+            }
+
+        # Synthetic musical clock so audio-reactive shaders stay alive on Home without mic hardware
+        syn_bass = 0.15 + 0.55 * beat_pulse
+        syn_mid = 0.20 + 0.35 * (0.5 + 0.5 * math.sin(beat_f * math.pi))
+        syn_high = 0.15 + 0.30 * (0.5 + 0.5 * math.sin(beat_f * math.pi * 2.0 + 0.7))
+        syn_rms = (syn_bass + syn_mid + syn_high) / 3.0
+        return {
+            "has_audio": False,
+            "bpm": bpm_c,
+            "beat_phase": beat_phase,
+            "bar_phase": bar_phase,
+            "beat_pulse": beat_pulse,
+            "bass": syn_bass,
+            "mid": syn_mid,
+            "high": syn_high,
+            "rms": syn_rms,
+            "onset": beat_pulse * 0.6,
+            "centroid": 0.45,
+            "fft_bands": [syn_bass, syn_bass * 0.9, syn_mid, syn_mid, syn_mid * 0.9, syn_high, syn_high, syn_high * 0.8],
+            "stems": {
+                "kick": syn_bass,
+                "bass": syn_bass,
+                "snare": syn_mid,
+                "hihat": syn_high,
+                "vocals": syn_mid,
+                "synth": syn_high,
+            },
+        }
+
+    def set_studio_preview_callback(self, cb: Optional[Callable[[bytes], None]]) -> None:
+        with self._studio_preview_lock:
+            self._studio_preview_cb = cb
+
+    def set_studio_preview(
+        self,
+        active: bool,
+        effect_def: Optional[CustomEffectDef] = None,
+        target_id: str = "all",
+    ) -> Dict[str, Any]:
+        with self._studio_preview_lock:
+            self._studio_preview_active = bool(active and effect_def is not None)
+            self._studio_preview_effect = effect_def.model_copy(deep=True) if effect_def is not None else None
+            self._studio_preview_target = str(target_id or "all")
+            if self._studio_preview_active and self._studio_preview_start_mono <= 0.0:
+                self._studio_preview_start_mono = time.monotonic()
+            elif not self._studio_preview_active:
+                self._studio_preview_start_mono = 0.0
+        self._idle_wake.set()
+        return {"active": self._studio_preview_active, "target_id": self._studio_preview_target}
+
+    @staticmethod
+    def _pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
+        """Pack (count, 3) uint8 RGB into one StripConfig's exact wire channel order (RGB/GRB/RGBW/5ch)."""
+        cnt = strip.count
+        if rgb_u8.shape[0] != cnt:
+            out = np.zeros((cnt, 3), dtype=np.uint8)
+            k = min(cnt, rgb_u8.shape[0])
+            out[:k] = rgb_u8[:k]
+            rgb_u8 = out
+        bpp = strip.ddp_channels_per_led()
+        r = rgb_u8[:, 0]
+        g = rgb_u8[:, 1]
+        b = rgb_u8[:, 2]
+        if bpp >= 5:
+            # Native RGBCCT (FW1906 / 5-channel)
+            w = np.minimum(np.minimum(r, g), b)
+            arr = np.empty((cnt, 5), dtype=np.uint8)
+            arr[:, 0] = r - w
+            arr[:, 1] = g - w
+            arr[:, 2] = b - w
+            arr[:, 3] = w
+            arr[:, 4] = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
+            return arr.tobytes()
+        order = (strip.color_order or "GRB").upper()
+        cmap = {"R": r, "G": g, "B": b}
+        if bpp == 4:
+            w = np.minimum(np.minimum(r, g), b)
+            cmap = {"R": r - w, "G": g - w, "B": b - w, "W": w}
+            if len(order) < 4:
+                order = (order + "W")[:4]
+            arr = np.stack([cmap.get(ch, r) for ch in order[:4]], axis=-1).astype(np.uint8)
+            return arr.tobytes()
+        if len(order) < 3:
+            order = "GRB"
+        arr = np.stack([cmap.get(ch, r) for ch in order[:3]], axis=-1).astype(np.uint8)
+        return arr.tobytes()
+
+    def _render_custom_effect_wire_buffer(
+        self,
+        ctrl: ControllerConfig,
+        eff: EffectOverride,
+        t_sec: float,
+        fps: int,
+    ) -> bytes:
+        """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
+        total_ch = ctrl.total_channels()
+        if total_ch <= 0:
+            return b""
+        eff_def = self.sequencer.custom_effects.get_effect(eff.custom_effect_id)
+        if eff_def is None:
+            return bytes(total_ch)
+
+        cfg = self.config
+        layout = self.sequencer.get_room_layout(cfg)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        out = bytearray(total_ch)
+        cursor = 0
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            span = s.count * bpp
+            end = min(start + span, total_ch)
+            s_key = f"strip:{ctrl.id}:{si}"
+            sl = layout.targets.get(s_key)
+            if sl is not None and sl.indices.size == s.count:
+                u_1d = sl.u_1d
+                pts = layout.xyz[sl.indices]
+                extra_ctx = self.sequencer._build_slice_extra_ctx(layout, sl.indices, fps, self._home_shader_states)
+            else:
+                u_1d = np.linspace(0.0, 1.0, s.count, dtype=np.float32) if s.count > 1 else np.array([0.5], dtype=np.float32)
+                pts = np.stack([u_1d * 2.0 - 1.0, np.zeros(s.count, dtype=np.float32), np.zeros(s.count, dtype=np.float32)], axis=-1)
+                extra_ctx = {"dt": 1.0 / max(10, fps), "models": layout.models_info, "state_store": self._home_shader_states}
+
+            rgb_f, _ = render_custom_effect(
+                effect_def=eff_def,
+                u_1d=u_1d,
+                xyz=pts,
+                t_ms=t_sec * 1000.0,
+                local_t=t_sec,
+                progress=(t_sec % 10.0) / 10.0,
+                duration_sec=10.0,
+                fps=fps,
+                audio=audio,
+                state_store=self._home_shader_states,
+                state_prefix=f"home:{s_key}",
+                extra_ctx=extra_ctx,
+                param_overrides=eff.custom_effect_params,
+                model_name=s.name or ctrl.name,
+            )
+            rgb_u8 = np.clip(np.round(rgb_f * 255.0), 0, 255).astype(np.uint8)
+            packed = self._pack_rgb_u8_for_strip(rgb_u8, s)
+            if start < total_ch:
+                copy_len = min(len(packed), end - start)
+                out[start : start + copy_len] = packed[:copy_len]
+            cursor = max(cursor, start + span)
+
+        return bytes(out)
+
+    def _render_custom_effect_rgb_samples(
+        self,
+        eff: EffectOverride,
+        target_ids: List[str],
+        t_sec: float,
+        fps: int = 50,
+    ) -> np.ndarray:
+        """Render `CustomEffectDef` for a list of 1-pixel targets (Hue bulbs or Kasa devices) -> (M, 3) float32 [0..255]."""
+        m = len(target_ids)
+        if m <= 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        eff_def = self.sequencer.custom_effects.get_effect(eff.custom_effect_id)
+        if eff_def is None:
+            return np.zeros((m, 3), dtype=np.float32)
+        cfg = self.config
+        layout = self.sequencer.get_room_layout(cfg)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        u_1d = np.linspace(0.0, 1.0, m, dtype=np.float32) if m > 1 else np.array([0.5], dtype=np.float32)
+        pts = np.zeros((m, 3), dtype=np.float32)
+        for i, tid in enumerate(target_ids):
+            sl = layout.targets.get(tid)
+            if sl is not None and sl.indices.size > 0:
+                pts[i] = layout.xyz[sl.indices[0]]
+            else:
+                ang = (i / max(1, m)) * math.tau
+                pts[i] = (0.7 * math.cos(ang), 0.7, 0.7 * math.sin(ang))
+        rgb_f, _ = render_custom_effect(
+            effect_def=eff_def,
+            u_1d=u_1d,
+            xyz=pts,
+            t_ms=t_sec * 1000.0,
+            local_t=t_sec,
+            progress=(t_sec % 10.0) / 10.0,
+            duration_sec=10.0,
+            fps=fps,
+            audio=audio,
+            state_store=self._home_shader_states,
+            state_prefix=f"home_pts:{eff_def.id}:{m}",
+            extra_ctx={"dt": 1.0 / max(10, fps), "models": layout.models_info, "state_store": self._home_shader_states},
+            param_overrides=eff.custom_effect_params,
+            model_name=eff_def.name,
+        )
+        return np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.float32)
+
     def _render_effect_wire_buffer(
         self,
         ctrl: ControllerConfig,
@@ -2227,7 +2517,9 @@ class ShowEngine:
         if mode == "off":
             return bytes(ctrl.total_channels())
 
-        if mode == "warm_white_shimmer":
+        if mode == "custom_effect":
+            raw = self._render_custom_effect_wire_buffer(ctrl, eff, t_sec, fps)
+        elif mode == "warm_white_shimmer":
             raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
         elif mode == "fast_chase":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
@@ -2602,7 +2894,45 @@ class ShowEngine:
             elif mode == "show" and show is not None:
                 self._run_show_session(show, cmd_seq)
             else:
-                self._run_idle_step()
+                with self._studio_preview_lock:
+                    sp_active = self._studio_preview_active
+                    sp_eff = self._studio_preview_effect
+                    sp_tgt = self._studio_preview_target
+                if sp_active and sp_eff is not None:
+                    self._run_studio_preview_step(sp_eff, sp_tgt)
+                else:
+                    self._run_idle_step()
+
+    def _run_studio_preview_step(self, eff_def: CustomEffectDef, target_id: str) -> None:
+        """Stream live 60 Hz Effect Studio draft directly to room LEDs + 30 Hz 3D browser preview."""
+        cfg = self.get_config()
+        now_m = time.monotonic()
+        with self._studio_preview_lock:
+            t0 = self._studio_preview_start_mono or now_m
+            self._studio_preview_start_mono = t0
+            cb = self._studio_preview_cb
+            last_ws = self._studio_preview_last_ws_mono
+        t_sec = max(0.0, now_m - t0)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        rgb_u8, fseq_bytes, _ = self.sequencer.render_studio_preview(
+            effect_def=eff_def,
+            target_id=target_id,
+            t_ms=t_sec * 1000.0,
+            fps=60,
+            cfg=cfg,
+            audio=audio,
+        )
+        target_us = master_clock_us() + 45_000
+        self._send_fseq_frame(fseq_bytes, target_us)
+        if cb is not None and (now_m - last_ws) >= 0.032:
+            with self._studio_preview_lock:
+                self._studio_preview_last_ws_mono = now_m
+            try:
+                cb(rgb_u8.tobytes())
+            except Exception:
+                pass
+        self._idle_wake.wait(timeout=1.0 / 60.0)
+        self._idle_wake.clear()
 
     def _run_calibration_step(self, calib_fn: Callable[[float, AppConfig], Optional[bytes]]) -> None:
         cfg = self.get_config()
@@ -3832,6 +4162,23 @@ class ShowEngine:
                     ]
                     continue
 
+                if eff.mode == "custom_effect":
+                    rgb_m = self._render_custom_effect_rgb_samples(
+                        eff, [f"kasa:{d.id}" for d in anim_devs], t_sec, fps=20
+                    )
+                    scale_g = global_brightness / 255.0
+                    rendered[eid] = [
+                        (
+                            float(rgb_m[i, 0]) * scale_g * (d.brightness / 255.0),
+                            float(rgb_m[i, 1]) * scale_g * (d.brightness / 255.0),
+                            float(rgb_m[i, 2]) * scale_g * (d.brightness / 255.0),
+                            0.0,
+                            0.0,
+                        )
+                        for i, d in enumerate(anim_devs)
+                    ]
+                    continue
+
                 if eff.mode == "rainbow":
                     raw = render_rainbow_controller(vctrl, t_sec)
                 elif eff.mode == "fast_chase":
@@ -3943,6 +4290,24 @@ class ShowEngine:
                         (row[0], row[1] * (c.brightness / 255.0), row[2] * (c.brightness / 255.0),
                          row[3] * (c.brightness / 255.0), row[4] * (c.brightness / 255.0), row[5] * (c.brightness / 255.0))
                         for row, c in zip(raw_f, anim_chs)
+                    ]
+                    continue
+
+                if eff.mode == "custom_effect":
+                    rgb_m = self._render_custom_effect_rgb_samples(
+                        eff, [f"hue:{c.channel_id}" for c in anim_chs], t_sec, fps=20
+                    )
+                    scale_g = global_brightness / 255.0
+                    rendered[eid] = [
+                        (
+                            c.channel_id,
+                            float(rgb_m[i, 0]) * scale_g * (c.brightness / 255.0),
+                            float(rgb_m[i, 1]) * scale_g * (c.brightness / 255.0),
+                            float(rgb_m[i, 2]) * scale_g * (c.brightness / 255.0),
+                            0.0,
+                            0.0,
+                        )
+                        for i, c in enumerate(anim_chs)
                     ]
                     continue
 
@@ -4181,6 +4546,24 @@ class ShowEngine:
                 rendered_tables[eid] = [
                     (row[0], row[1] * s, row[2] * s, row[3] * s, row[4] * s, row[5] * s)
                     for row, s in zip(raw_f, bulb_scales)
+                ]
+                continue
+
+            if eff.mode == "custom_effect":
+                rgb_m = self._render_custom_effect_rgb_samples(
+                    eff, [f"hue:{ch.channel_id}" for ch in channels], t_sec, fps=50
+                )
+                scale_g = global_brightness / 255.0
+                rendered_tables[eid] = [
+                    (
+                        ch.channel_id,
+                        float(rgb_m[i, 0]) * scale_g * s,
+                        float(rgb_m[i, 1]) * scale_g * s,
+                        float(rgb_m[i, 2]) * scale_g * s,
+                        0.0,
+                        0.0,
+                    )
+                    for i, (ch, s) in enumerate(zip(channels, bulb_scales))
                 ]
                 continue
 

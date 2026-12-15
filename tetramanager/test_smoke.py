@@ -2776,6 +2776,283 @@ def test_configurable_transitions_and_hue_slider_sync():
     print("test_configurable_transitions_and_hue_slider_sync OK")
 
 
+def test_effect_studio_nested_ai_and_cost_safety_split():
+    """Verify WLED Effect Studio, total-context shaders, video sampler, nested AI clips, unwrap, and Admin/Guest AI split."""
+    import asyncio as _asyncio
+    import hashlib as _hashlib
+    import hmac as _hmac
+    import numpy as _np
+    from fastapi.testclient import TestClient
+    from tetramanager.ai_shader_gen import (
+        _dry_run_validate_shader,
+        build_shader_llm_context,
+        generate_ai_shader,
+    )
+    from tetramanager.custom_effects import apply_segment_modifiers, render_custom_effect
+    from tetramanager.models import (
+        ControllerConfig,
+        CustomEffectDef,
+        EffectLayerDef,
+        EffectOverride,
+        EffectSegmentConfig,
+        SequenceProject,
+        ShaderParamSpec,
+        StripConfig,
+        TimelineClip,
+        TimelineTrack,
+    )
+    from tetramanager.sequencer_effects import (
+        ShaderSecurityError,
+        ShaderStateBox,
+        _render_effect_core,
+        active_palette_array,
+        get_builtin_shader_template,
+    )
+    from tetramanager.server import create_app
+    from tetramanager.video_analyzer import VideoTrackSampler
+
+    # 1. Bounded ShaderStateBox (persistence + 64 KB cap)
+    sbox = ShaderStateBox()
+    sbox["heat"] = _np.ones(64, dtype=_np.float32) * 0.5
+    assert float(sbox["heat"][0]) == 0.5
+    try:
+        sbox["huge"] = _np.zeros(20000, dtype=_np.float32)  # 80 KB > 64 KB cap
+        assert False, "Oversized shader state must raise ShaderSecurityError"
+    except ShaderSecurityError:
+        pass
+
+    # 2. Synthetic 16x9 video sampler + bilinear video_sample + LLM summary
+    frames_u8 = _np.zeros((10, 9, 16, 3), dtype=_np.uint8)
+    frames_u8[:, :, :8, 0] = 240   # Left half bright red
+    frames_u8[:, :, 8:, 2] = 220   # Right half bright blue
+    vid_ana = {
+        "has_video": True,
+        "fps": 20.0,
+        "width": 16,
+        "height": 9,
+        "frame_count": 10,
+        "frames_u8": frames_u8,
+        "luma": _np.full(10, 0.45, dtype=_np.float32),
+        "dom_rgb": _np.tile(_np.array([[0.5, 0.0, 0.5]], dtype=_np.float32), (10, 1)),
+        "motion": _np.linspace(0.0, 0.8, 10, dtype=_np.float32),
+        "edge_rgb": _np.full((10, 4, 3), 0.5, dtype=_np.float32),
+    }
+    vs = VideoTrackSampler(vid_ana)
+    vframe = vs.sample(250.0)
+    assert vframe["has_video"] is True
+    samp = vframe["video_sample"](_np.array([0.1, 0.9], dtype=_np.float32), _np.array([0.5, 0.5], dtype=_np.float32))
+    assert samp.shape == (2, 3) and samp[0, 0] > 0.8 and samp[1, 2] > 0.75
+    vsum = vs.describe_window_for_llm(0.0, 500.0, segments=4)
+    assert vsum["has_video"] is True and len(vsum["segments"]) >= 2
+
+    # 3. All 12 WLED & Video-Reactive effects + shader template conversion
+    n = 48
+    u = _np.linspace(0.0, 1.0, n, dtype=_np.float32)
+    x = _np.cos(u * 6.28318).astype(_np.float32)
+    y = (u * 2.0 - 1.0).astype(_np.float32)
+    z = _np.sin(u * 6.28318).astype(_np.float32)
+    pal_arr = _np.array([[1.0, 0.1, 0.3], [0.0, 0.9, 1.0], [1.0, 0.9, 0.2]], dtype=_np.float32)
+    audio = {"has_audio": True, "bpm": 124.0, "bass": 0.7, "mid": 0.5, "high": 0.6, "rms": 0.6, "onset": 0.5, "beat_pulse": 0.8, "beat_phase": 0.1, "stems": {"kick": 0.7}}
+    for fx_id in (
+        "pacifica", "sinelon", "juggle", "pride_2015", "aurora", "fire2012",
+        "lake", "bouncing_balls", "colortwinkles", "plasma_ripples", "lighthouse", "video_ambilight",
+    ):
+        rgb = _render_effect_core(
+            effect_type=fx_id, params={}, u=u, v=u, x=x, y=y, z=z,
+            t_sec=1.5, local_t=1.5, progress=0.5, duration_sec=3.0,
+            frame_idx=90, fps=60, pal_arr=pal_arr, audio=audio,
+            video=vframe, state_box=sbox,
+        )
+        assert rgb.shape == (n, 3) and _np.isfinite(rgb).all() and float(rgb.max()) > 0.01, f"WLED effect {fx_id} failed"
+
+    for tmpl_id in ("pacifica", "fire2012", "video_ambilight", "aurora", "bars"):
+        tmpl = get_builtin_shader_template(tmpl_id)
+        specs = [ShaderParamSpec.model_validate(s) for s in tmpl["sliders"]]
+        _dry_run_validate_shader(tmpl["code"], specs)
+
+    # 4. WLED Segment Modifiers (bounds, mirror, grouping, spacing)
+    u_mod, seg_m = apply_segment_modifiers(
+        u, EffectSegmentConfig(start_pct=0.2, end_pct=0.8, mirror=True, grouping=2, spacing=1)
+    )
+    assert seg_m[0] == 0.0 and seg_m[-1] == 0.0 and float(seg_m.sum()) > 5.0
+
+    # 5. Full API, Home/Sequencer integration, Nested AI clips + Regenerate preservation + Unwrap + Guest Split
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminStudio!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+        eng.upsert_controller(ControllerConfig(
+            id="st_node",
+            name="Studio Node",
+            ip="127.0.0.1",
+            enabled=True,
+            strips=[StripConfig(pin=16, count=24, strip_type="ws281x", color_order="GRB", start_channel=0)],
+        ))
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminStudio!1"}).status_code == 200
+
+        # Starter Studio effects exist and can be rendered on Home + captured in Scenes
+        r_list = admin.get("/api/effects/custom")
+        assert r_list.status_code == 200 and len(r_list.json()["effects"]) >= 4
+
+        # Create a private custom effect -> hidden from Guest Mode & blocked on settings!
+        priv_eff = CustomEffectDef(
+            id="fx_secret_priv",
+            name="Secret Admin FX",
+            private=True,
+            layers=[EffectLayerDef(id="l0", name="Aurora", source_kind="builtin", effect_type="aurora")],
+        )
+        assert admin.post("/api/effects/custom", json=priv_eff.model_dump()).status_code == 200
+
+        # Render Studio effect through Home engine wire buffer + Scene capture/restore
+        wire = eng._render_effect_wire_buffer(
+            eng.get_config().controllers[0],
+            EffectOverride(mode="custom_effect", custom_effect_id="studio_cyber_pulse", custom_effect_params={"speed": 2.0}),
+            t_sec=1.2, global_brightness=220, gamma=2.2, wire_lut=None, shimmer_frame=1, current_tick=1, fps=60,
+        )
+        assert len(wire) == 24 * 3 and any(b > 0 for b in wire)
+
+        assert admin.patch("/api/settings", json={"idle_mode": "custom_effect", "custom_effect_id": "studio_aurora_ocean"}).status_code == 200
+        sc_res = admin.post("/api/scenes/capture", json={"name": "Ocean Studio Scene"})
+        assert sc_res.status_code == 200 and sc_res.json()["scene"]["custom_effect_id"] == "studio_aurora_ocean"
+
+        # Nested multi-effect AI clip generation + tweak preservation + rendering + unwrap!
+        proj = SequenceProject(
+            id="seq_nested_test",
+            name="Nested AI Test",
+            fps=60,
+            duration_ms=12000.0,
+            tracks=[TimelineTrack(id="trk_all", target_id="all", target_kind="all", name="All Lights", layers_count=2)],
+            clips=[TimelineClip(id="c_ai", track_id="trk_all", layer=0, start_ms=0.0, end_ms=12000.0, effect_type="ai_shader", label="AI Compound")],
+        )
+        assert admin.post("/api/sequencer/projects", json=proj.model_dump()).status_code == 200
+
+        r_gen = admin.post("/api/sequencer/ai-shader/generate", json={
+            "project": proj.model_dump(),
+            "clip_id": "c_ai",
+            "prompt": "Calm ocean intro into rising spirals then bass drop",
+            "mode": "multi_effect",
+            "provider_override": "builtin",
+            "preserve_tweaks": True,
+        })
+        assert r_gen.status_code == 200
+        gdata = r_gen.json()
+        assert gdata["ok"] is True and len(gdata["children"]) == 3
+        proj.clips[0].ai_children = [TimelineClip.model_validate(c) for c in gdata["children"]]
+        proj.clips[0].ai_expanded = True
+
+        # Render frame at intro & climax -> non-black nested child output!
+        rgb_intro, _, _ = eng.sequencer.render_frame(proj, 1200.0, eng.get_config())
+        rgb_drop, _, _ = eng.sequencer.render_frame(proj, 10000.0, eng.get_config())
+        assert rgb_intro.shape == (24, 3) and int(rgb_intro.max()) > 5
+        assert rgb_drop.shape == (24, 3) and int(rgb_drop.max()) > 5
+
+        # Manually tweak child 0 timing & param -> Regenerate MUST preserve both!
+        proj.clips[0].ai_children[0].start_ms = 500.0
+        proj.clips[0].ai_children[0].end_ms = 3200.0
+        proj.clips[0].ai_children[0].ai_user_modified_timing = True
+        proj.clips[0].ai_children[0].params["speed"] = 2.75
+        proj.clips[0].ai_children[0].ai_user_modified_params = {"speed": True}
+
+        r_regen = admin.post("/api/sequencer/ai-shader/generate", json={
+            "project": proj.model_dump(),
+            "clip_id": "c_ai",
+            "prompt": "Calm ocean intro into rising spirals then bass drop (brighter)",
+            "mode": "multi_effect",
+            "provider_override": "builtin",
+            "preserve_tweaks": True,
+        })
+        assert r_regen.status_code == 200
+        ch0_new = r_regen.json()["children"][0]
+        assert abs(ch0_new["start_ms"] - 500.0) < 0.01 and abs(ch0_new["end_ms"] - 3200.0) < 0.01
+        assert abs(float(ch0_new["params"]["speed"]) - 2.75) < 0.01
+
+        # Save & Unwrap outer AI prompt -> leaves 3 standalone clips!
+        assert admin.post("/api/sequencer/projects", json=proj.model_dump()).status_code == 200
+        r_unw = admin.post("/api/sequencer/projects/seq_nested_test/clips/c_ai/unwrap")
+        assert r_unw.status_code == 200
+        unw_clips = r_unw.json()["project"]["clips"]
+        assert len(unw_clips) == 3 and all(c["id"] != "c_ai" for c in unw_clips)
+
+        # Admin-only Antigravity Chat Job Queue + AST-validated completion + Relay secret masking
+        assert admin.post("/api/ai/config", json={
+            "provider": "antigravity_chat",
+            "antigravity_relay_url": "http://192.168.0.84:8765",
+            "antigravity_relay_secret": "TopSecretRelayKey!99",
+            "antigravity_model_tier": "flash_lite",
+            "guest_ai_enabled": True,
+            "guest_ai_provider": "builtin",
+            "guest_ai_per_min": 2,
+            "guest_ai_per_hour": 10,
+        }).status_code == 200
+        ai_cfg_pub = admin.get("/api/ai/config").json()["ai"]
+        assert "TopSecretRelayKey" not in str(ai_cfg_pub)
+        assert ai_cfg_pub["has_relay_secret"] is True and ai_cfg_pub["antigravity_model_tier"] == "flash_lite"
+
+        r_q = admin.post("/api/effects/studio/ai-generate", json={
+            "prompt": "Neon cyan laser grid",
+            "provider_override": "antigravity_chat",
+            "model_tier": "flash",
+        })
+        assert r_q.status_code == 200 and r_q.json()["queued"] is True
+        jid = r_q.json()["job_id"]
+        assert admin.get(f"/api/ai/jobs/{jid}").status_code == 200
+        # Reject unsafe shader on complete
+        assert admin.post(f"/api/ai/jobs/{jid}/complete", json={
+            "result": {"name": "Bad", "layers": [{"name": "L", "source_kind": "shader", "shader_code": "import os\ndef shade(ctx): return (1,0,0)"}]}
+        }).status_code == 400
+        # Accept valid shader on complete
+        assert admin.post(f"/api/ai/jobs/{jid}/complete", json={
+            "result": {"name": "Cyan Grid", "layers": [{"name": "L", "source_kind": "shader", "shader_code": "def shade(ctx):\n    return (0.0, 0.9, 1.0)\n"}]}
+        }).status_code == 200
+        assert admin.get(f"/api/ai/jobs/{jid}").json()["job"]["status"] == "completed"
+
+        # Verify PC Relay HMAC signature check helper
+        import importlib.util as _ilu
+        relay_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "antigravity_relay.py")
+        if os.path.isfile(relay_path):
+            spec_r = _ilu.spec_from_file_location("antigravity_relay", relay_path)
+            mod_r = _ilu.module_from_spec(spec_r)
+            spec_r.loader.exec_module(mod_r)
+            body_b = b'{"job_id":"job_12345678"}'
+            good_sig = _hmac.new(b"sec123", body_b, _hashlib.sha256).hexdigest()
+            assert mod_r.verify_request_auth({"X-TetraLED-Signature": f"sha256={good_sig}"}, body_b, "sec123")
+            assert not mod_r.verify_request_auth({"X-TetraLED-Signature": "sha256=bad"}, body_b, "sec123")
+
+        # STRICT GUEST MODE SAFETY SPLIT VERIFICATION
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        # Private custom effect hidden from Guest list AND 403 on settings activation
+        g_effs = guest.get("/api/effects/custom").json()["effects"]
+        assert all(e["id"] != "fx_secret_priv" for e in g_effs)
+        assert guest.patch("/api/settings", json={"idle_mode": "custom_effect", "custom_effect_id": "fx_secret_priv"}).status_code == 403
+        # Antigravity, Job Queue, Ollama Admin & Studio Edit endpoints MUST ALL return 403 for Guest!
+        assert guest.get("/api/ai/jobs").status_code == 403
+        assert guest.get(f"/api/ai/jobs/{jid}").status_code == 403
+        assert guest.post(f"/api/ai/jobs/{jid}/complete", json={"result": {}}).status_code == 403
+        assert guest.get("/api/ai/config").status_code == 403
+        assert guest.post("/api/ai/config", json={"provider": "builtin"}).status_code == 403
+        assert guest.get("/api/ai/ollama/status").status_code == 403
+        assert guest.post("/api/ai/ollama/pull", json={"model": "qwen2.5-coder:1.5b"}).status_code == 403
+        assert guest.post("/api/effects/studio/ai-generate", json={"prompt": "hi"}).status_code == 403
+        assert guest.post("/api/sequencer/ai-shader/generate", json={"project": proj.model_dump(), "clip_id": "c_ai", "prompt": "hi"}).status_code == 403
+        # Guest AI status leaks ZERO Antigravity or secret fields
+        g_ai_st = guest.get("/api/guest/ai/status").json()["guest_ai"]
+        assert g_ai_st["enabled"] is True and "antigravity" not in str(g_ai_st).lower()
+        # Guest attempting to force Antigravity provider MUST get 403!
+        assert guest.post("/api/guest/ai/generate", json={"prompt": "sunset", "provider": "antigravity_relay"}).status_code == 403
+        assert guest.post("/api/guest/ai/generate", json={"prompt": "sunset", "provider": "antigravity_chat"}).status_code == 403
+        # Normal Guest AI Vibe succeeds up to per_min=2, then rate-limits with 429!
+        assert guest.post("/api/guest/ai/generate", json={"prompt": "calm ocean aurora"}).status_code == 200
+        assert guest.post("/api/guest/ai/generate", json={"prompt": "warm golden campfire"}).status_code == 200
+        assert guest.post("/api/guest/ai/generate", json={"prompt": "third hit exceeds 2/min"}).status_code == 429
+
+        eng.streamer.close()
+    print("test_effect_studio_nested_ai_and_cost_safety_split OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -2797,4 +3074,5 @@ if __name__ == "__main__":
     test_sequencer_realtime_pause_and_freeze()
     test_live_slider_zero_lag_and_coalesced_save()
     test_configurable_transitions_and_hue_slider_sync()
+    test_effect_studio_nested_ai_and_cost_safety_split()
     print("ALL SMOKE TESTS PASSED")
