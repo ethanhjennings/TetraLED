@@ -37,7 +37,7 @@ from .models import (
     TimelinePalette,
 )
 from .ollama_manager import OllamaManager
-from .sequencer_effects import EFFECT_CATALOG, ShaderSecurityError, active_palette_array, eval_ai_shader, validate_shader_ast
+from .sequencer_effects import EFFECT_CATALOG, ShaderSecurityError, eval_ai_shader, validate_shader_ast
 
 logger = logging.getLogger(__name__)
 

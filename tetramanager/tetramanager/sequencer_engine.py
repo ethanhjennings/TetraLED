@@ -33,11 +33,9 @@ from .custom_effects import CustomEffectStore, render_custom_effect
 from .media_player import detect_media_type
 from .models import (
     AppConfig,
-    ControllerConfig,
     CustomEffectDef,
     SequenceProject,
     SpatialMapConfig,
-    SpatialPoint3D,
     TimelineClip,
     TimelineTrack,
 )

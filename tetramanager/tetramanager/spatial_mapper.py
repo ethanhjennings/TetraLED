@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .models import AppConfig, SpatialCameraPose, SpatialMapConfig, SpatialPoint3D
-from .sequencer_engine import RoomLayout, build_room_layout, pack_rgb_to_fseq_frame
+from .sequencer_engine import RoomLayout, pack_rgb_to_fseq_frame
 
 logger = logging.getLogger(__name__)
 

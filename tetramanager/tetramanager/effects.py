@@ -14,23 +14,7 @@ from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 
 class WarmWhiteShimmerEffect:
-    """Smooth organic warm white with gentle per-pixel shimmer."""
-
-    def __init__(self) -> None:
-        self._phase_cache: Dict[int, List[tuple[float, float, float]]] = {}
-
-    def _get_pixel_phases(self, count: int) -> List[tuple[float, float, float]]:
-        cached = self._phase_cache.get(count)
-        if cached is not None:
-            return cached
-        phases: List[tuple[float, float, float]] = []
-        for i in range(count):
-            h1 = ((i * 2654435761) & 0xFFFF) / 65535.0 * math.tau
-            h2 = ((i * 2246822519 + 1337) & 0xFFFF) / 65535.0 * math.tau
-            spd = 0.78 + (((i * 3266489917) & 0xFF) / 255.0) * 0.44
-            phases.append((h1, h2, spd))
-        self._phase_cache[count] = phases
-        return phases
+    """Steady, optically balanced warm-to-cool white generator across RGB, RGBW, RGBCCT, and WWA strips."""
 
     def render_controller(
         self, controller: ControllerConfig, t_sec: float, cfg: WarmWhiteConfig, gamma: float = 2.2
@@ -58,41 +42,48 @@ class WarmWhiteShimmerEffect:
         cct_amber_r = max(0.0, (w - 0.65) / 0.35) * 0.28
         cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
 
+        pix_5 = bytes((
+            _encode_linear(cct_amber_r * level, lut),
+            _encode_linear(cct_amber_g * level, lut),
+            0,
+            _encode_linear(cct_ww * level, lut),
+            _encode_linear(cct_cw * level, lut),
+        ))
+        pix_4 = bytes((
+            _encode_linear(base_r * 0.35 * level, lut),
+            _encode_linear(base_g * 0.25 * level, lut),
+            _encode_linear(base_b * 0.08 * level, lut),
+            _encode_linear(level, lut),
+        ))
+        pix_wwa = bytes((
+            _encode_linear(cct_cw * level, lut),
+            _encode_linear(cct_ww * level, lut),
+            _encode_linear(0.55 * w * level, lut),
+        ))
+        pix_rgb = bytes((
+            _encode_linear(base_r * level, lut),
+            _encode_linear(base_g * level, lut),
+            _encode_linear(base_b * level, lut),
+        ))
+
         cursor = 0
         for strip in controller.strips:
             if not strip.enabled or strip.count <= 0:
                 continue
             bpp = strip.ddp_channels_per_led()
             start = strip.start_channel if strip.start_channel >= 0 else cursor
-            stype = strip.strip_type
-
-            for p in range(strip.count):
-                off = start + p * bpp
-                if off + bpp > total_ch:
-                    break
-
-                if bpp >= 5:
-                    # FW1906 / WS2805 RGBCCT: dedicated Warm White + Cool White diodes
-                    buf[off]     = _encode_linear(cct_amber_r * level, lut)
-                    buf[off + 1] = _encode_linear(cct_amber_g * level, lut)
-                    buf[off + 2] = 0
-                    buf[off + 3] = _encode_linear(cct_ww * level, lut)
-                    buf[off + 4] = _encode_linear(cct_cw * level, lut)
-                elif bpp == 4:
-                    # SK6812 / TM1814 RGBW: dedicated W channel + warm amber RGB tint
-                    buf[off]     = _encode_linear(base_r * 0.35 * level, lut)
-                    buf[off + 1] = _encode_linear(base_g * 0.25 * level, lut)
-                    buf[off + 2] = _encode_linear(base_b * 0.08 * level, lut)
-                    buf[off + 3] = _encode_linear(level, lut)
-                elif stype == "ws2812_wwa":
-                    buf[off]     = _encode_linear(cct_cw * level, lut)
-                    buf[off + 1] = _encode_linear(cct_ww * level, lut)
-                    buf[off + 2] = _encode_linear(0.55 * w * level, lut)
-                else:
-                    # Standard RGB (WS281x / WS2811 400kHz)
-                    buf[off]     = _encode_linear(base_r * level, lut)
-                    buf[off + 1] = _encode_linear(base_g * level, lut)
-                    buf[off + 2] = _encode_linear(base_b * level, lut)
+            if start < total_ch:
+                n_pix = min(strip.count, (total_ch - start) // bpp)
+                if n_pix > 0:
+                    if bpp >= 5:
+                        pix = pix_5 if bpp == 5 else (pix_5 + bytes(bpp - 5))
+                    elif bpp == 4:
+                        pix = pix_4
+                    elif strip.strip_type == "ws2812_wwa":
+                        pix = pix_wwa
+                    else:
+                        pix = pix_rgb
+                    buf[start : start + n_pix * bpp] = pix * n_pix
 
             cursor = start + strip.count * bpp
 

@@ -581,12 +581,6 @@ async def list_hue_areas_and_lights(
         return areas, all_lights
 
 
-async def list_hue_entertainment_areas(bridge_ip: str, username: str) -> List[Dict[str, Any]]:
-    """Fetch Entertainment Areas and resolve human-friendly light names for each channel."""
-    areas, _ = await list_hue_areas_and_lights(bridge_ip, username)
-    return areas
-
-
 def merge_hue_channels_with_bridge(
     existing_channels: List[HueChannelConfig],
     area_obj: Optional[Dict[str, Any]],
@@ -1101,12 +1095,7 @@ class HueEntertainmentStreamer:
 
     def notify_config_changed(self) -> None:
         """Wake both Entertainment and Extra-Light workers and refresh Bridge group topology."""
-        with self._topo_lock:
-            self._bridge_topo_key = ("", "")
-            self._bridge_caps = {}
-            self._bridge_groups = []
-            self._bridge_unreachable = frozenset()
-            self._runtime_unreachable.clear()
+        self._invalidate_bridge_topology_cache()
         self._channel_lights_key = ("", "")
         self._channel_lights = {}
         self._wake.set()
@@ -1792,6 +1781,65 @@ class HueEntertainmentStreamer:
             return (max(0, on_ms), False)
         return (fallback_dur_ms, False)
 
+    def _invalidate_bridge_topology_cache(self) -> None:
+        with self._topo_lock:
+            self._bridge_topo_key = ("", "")
+            self._bridge_caps = {}
+            self._bridge_groups = []
+            self._bridge_unreachable = frozenset()
+            self._runtime_unreachable.clear()
+
+    def _collect_extra_native_changes(
+        self,
+        extra_channels: List[HueChannelConfig],
+        extra_targets: Dict[int, Dict[str, Any]],
+        extra_tr_map: Dict[int, Tuple[int, int]],
+        lead_ms: int,
+        fallback_duration_ms: int,
+        caps_map: Dict[str, Tuple[int, int, bool, bool, bool]],
+        all_targets: Dict[str, Dict[str, Any]],
+        changed_lids: set[str],
+        durations_by_lid: Dict[str, int],
+        off_dynamics_lids: set[str],
+        only_ch_ids: Optional[set[int]] = None,
+        claimed_lids: Optional[set[str]] = None,
+    ) -> Dict[int, str]:
+        """Merge extra non-Entertainment Hue targets & transition durations into a CLIP v2 batch."""
+        ch_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
+        extra_ch_lid: Dict[int, str] = {}
+        skip_lids = claimed_lids or set()
+        for ch_id, target in sorted(extra_targets.items()):
+            ch = ch_by_id.get(ch_id)
+            if ch is None or not ch.light_id or ch.light_id in skip_lids:
+                continue
+            lid = ch.light_id
+            if lid not in caps_map:
+                caps_map[lid] = (
+                    153,
+                    500,
+                    bool(ch.supports_color),
+                    bool(ch.supports_ct),
+                    bool(ch.supports_dimming),
+                )
+            all_targets[lid] = target
+            extra_ch_lid[ch_id] = lid
+            if only_ch_ids is not None and ch_id not in only_ch_ids:
+                continue
+            prev = self._last_applied_extra.get(ch_id)
+            if prev == target:
+                continue
+            prev_on = bool(prev.get("on", False)) if prev is not None else None
+            new_on = bool(target.get("on", False))
+            on_ms, off_ms = extra_tr_map.get(ch_id, (400, 550))
+            ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
+                prev_on, new_on, on_ms, off_ms, lead_ms, fallback_duration_ms, came_from_dtls=False
+            )
+            changed_lids.add(lid)
+            durations_by_lid[lid] = ch_dur_ms
+            if use_off_dyn:
+                off_dynamics_lids.add(lid)
+        return extra_ch_lid
+
     def _sync_unified_native(
         self,
         cfg: HueConfig,
@@ -1840,7 +1888,7 @@ class HueEntertainmentStreamer:
                 changed = prev != target
                 prev_on = bool(prev.get("on", False)) if prev is not None else None
                 new_on = bool(target.get("on", False))
-                on_ms, off_ms = ent_tr_map.get(ch_id, (420, 550))
+                on_ms, off_ms = ent_tr_map.get(ch_id, (400, 550))
                 ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
                     prev_on, new_on, on_ms, off_ms, lead_ms, duration_ms, came_from_dtls=came_from_dtls
                 )
@@ -1868,37 +1916,20 @@ class HueEntertainmentStreamer:
                         self._last_lit_by_lid.pop(lid, None)
 
             # 2. Extra non-Entertainment Hue bulbs (merged into the same multicast batch!)
-            ch_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
-            for ch_id, target in sorted(extra_targets.items()):
-                ch = ch_by_id.get(ch_id)
-                if ch is None or not ch.light_id or ch.light_id in claimed_lids:
-                    continue
-                lid = ch.light_id
-                if lid not in caps_map:
-                    caps_map[lid] = (
-                        153,
-                        500,
-                        bool(ch.supports_color),
-                        bool(ch.supports_ct),
-                        bool(ch.supports_dimming),
-                    )
-                all_targets[lid] = target
-                extra_ch_lid[ch_id] = lid
-                if extra_only_ch_ids is not None and ch_id not in extra_only_ch_ids:
-                    continue
-                prev = self._last_applied_extra.get(ch_id)
-                if prev == target:
-                    continue
-                prev_on = bool(prev.get("on", False)) if prev is not None else None
-                new_on = bool(target.get("on", False))
-                on_ms, off_ms = extra_tr_map.get(ch_id, (420, 550))
-                ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
-                    prev_on, new_on, on_ms, off_ms, lead_ms, extra_duration_ms, came_from_dtls=False
-                )
-                changed_lids.add(lid)
-                durations_by_lid[lid] = ch_dur_ms
-                if use_off_dyn:
-                    off_dynamics_lids.add(lid)
+            extra_ch_lid = self._collect_extra_native_changes(
+                extra_channels=extra_channels,
+                extra_targets=extra_targets,
+                extra_tr_map=extra_tr_map,
+                lead_ms=lead_ms,
+                fallback_duration_ms=extra_duration_ms,
+                caps_map=caps_map,
+                all_targets=all_targets,
+                changed_lids=changed_lids,
+                durations_by_lid=durations_by_lid,
+                off_dynamics_lids=off_dynamics_lids,
+                only_ch_ids=extra_only_ch_ids,
+                claimed_lids=claimed_lids,
+            )
 
             def _abort() -> bool:
                 if self._stop.is_set():
@@ -1951,12 +1982,7 @@ class HueEntertainmentStreamer:
             self._close_http()
             self._channel_lights_key = ("", "")
             self._channel_lights = {}
-            with self._topo_lock:
-                self._bridge_topo_key = ("", "")
-                self._bridge_caps = {}
-                self._bridge_groups = []
-                self._bridge_unreachable = frozenset()
-                self._runtime_unreachable.clear()
+            self._invalidate_bridge_topology_cache()
             return False
 
     def _sync_extra_native(
@@ -1978,7 +2004,6 @@ class HueEntertainmentStreamer:
 
             base = f"https://{cfg.bridge_ip}"
             headers = {"hue-application-key": cfg.username}
-            ch_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
 
             with self._lock:
                 extra_tr_map = dict(self._extra_transitions)
@@ -1988,38 +2013,19 @@ class HueEntertainmentStreamer:
             changed_lids: set[str] = set()
             durations_by_lid: Dict[str, int] = {}
             off_dynamics_lids: set[str] = set()
-            ch_lid_map: Dict[int, str] = {}
-
-            for ch_id, target in sorted(targets.items()):
-                ch = ch_by_id.get(ch_id)
-                if ch is None or not ch.light_id:
-                    continue
-                lid = ch.light_id
-                if lid not in caps_map:
-                    caps_map[lid] = (
-                        153,
-                        500,
-                        bool(ch.supports_color),
-                        bool(ch.supports_ct),
-                        bool(ch.supports_dimming),
-                    )
-                all_targets[lid] = target
-                ch_lid_map[ch_id] = lid
-                if only_ch_ids is not None and ch_id not in only_ch_ids:
-                    continue
-                prev = self._last_applied_extra.get(ch_id)
-                if prev == target:
-                    continue
-                prev_on = bool(prev.get("on", False)) if prev is not None else None
-                new_on = bool(target.get("on", False))
-                on_ms, off_ms = extra_tr_map.get(ch_id, (420, 550))
-                ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
-                    prev_on, new_on, on_ms, off_ms, lead_ms, duration_ms, came_from_dtls=False
-                )
-                changed_lids.add(lid)
-                durations_by_lid[lid] = ch_dur_ms
-                if use_off_dyn:
-                    off_dynamics_lids.add(lid)
+            ch_lid_map = self._collect_extra_native_changes(
+                extra_channels=extra_channels,
+                extra_targets=targets,
+                extra_tr_map=extra_tr_map,
+                lead_ms=lead_ms,
+                fallback_duration_ms=duration_ms,
+                caps_map=caps_map,
+                all_targets=all_targets,
+                changed_lids=changed_lids,
+                durations_by_lid=durations_by_lid,
+                off_dynamics_lids=off_dynamics_lids,
+                only_ch_ids=only_ch_ids,
+            )
 
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
@@ -2048,12 +2054,7 @@ class HueEntertainmentStreamer:
             self.extra_last_error = f"Extra Hue CLIP v2 sync failed: {exc}"
             logger.warning("Hue extra lights sync failed: %s", exc)
             self._close_extra_http()
-            with self._topo_lock:
-                self._bridge_topo_key = ("", "")
-                self._bridge_caps = {}
-                self._bridge_groups = []
-                self._bridge_unreachable = frozenset()
-                self._runtime_unreachable.clear()
+            self._invalidate_bridge_topology_cache()
             self.extra_connected = False
             return False
 

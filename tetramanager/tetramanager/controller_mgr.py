@@ -584,14 +584,6 @@ class ControllerManager:
             resp.raise_for_status()
             return resp.json()
 
-    async def get_node_security_info(self, ip: str, node_id: str = "") -> dict:
-        try:
-            return await self._signed_get(ip, "/api/security", node_id=node_id, timeout=3.5)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return {"legacy": True, "sec_mode": "open", "sec_paired": False}
-            raise
-
     async def configure_node_security(
         self,
         ctrl: ControllerConfig,

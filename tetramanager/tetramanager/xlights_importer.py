@@ -34,7 +34,6 @@ from .models import (
     ControllerConfig,
     LightGroup,
     SequenceProject,
-    SpatialMapConfig,
     SpatialPoint3D,
     StripConfig,
     StripZone,

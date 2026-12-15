@@ -782,10 +782,6 @@ class ShowEngine:
         rev, payload = self._next_config_payload_unlocked(cfg)
         self._persist_config_payload(rev, payload, defer_save=defer_save)
 
-    def save_config(self) -> None:
-        with self._cfg_lock:
-            self._save_config_obj(self.config)
-
     def get_config(self) -> AppConfig:
         with self._cfg_lock:
             return self.config.model_copy(deep=True)
@@ -1521,66 +1517,47 @@ class ShowEngine:
             if applied and touched_plugins is not None:
                 touched_plugins.add(plugin)
             return
-        if len(parts) == 3 and parts[0] == "strip":
-            cid = parts[1]
-            try:
-                si = int(parts[2])
-            except ValueError:
-                return
-            ctrl = next((c for c in self.config.controllers if c.id == cid), None)
-            if ctrl is None or si < 0 or si >= len(ctrl.strips):
-                return
-            strip = ctrl.strips[si]
-            if power is not None:
-                single_logical = sum(
-                    len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
-                ) == 1
-                if power:
-                    ctrl.enabled = True
-                    strip.power = True
-                elif single_logical:
-                    ctrl.enabled = False
-                    blackout_targets.append(ctrl.model_copy(deep=True))
-                else:
-                    strip.power = False
-            if brightness is not None:
-                strip.brightness = max(0, min(255, int(brightness)))
-            if clear_member_effect:
-                strip.effect = None
-            if clear_member_transition:
-                strip.transition = None
-        elif len(parts) == 4 and parts[0] == "zone":
-            cid = parts[1]
-            try:
-                si, zi = int(parts[2]), int(parts[3])
-            except ValueError:
-                return
-            ctrl = next((c for c in self.config.controllers if c.id == cid), None)
-            if ctrl is None or si < 0 or si >= len(ctrl.strips):
-                return
-            strip = ctrl.strips[si]
+        if parts[0] not in ("strip", "zone"):
+            return
+        want_zone = parts[0] == "zone"
+        if len(parts) != (4 if want_zone else 3):
+            return
+        cid = parts[1]
+        try:
+            si = int(parts[2])
+            zi = int(parts[3]) if want_zone else -1
+        except ValueError:
+            return
+        ctrl = next((c for c in self.config.controllers if c.id == cid), None)
+        if ctrl is None or si < 0 or si >= len(ctrl.strips):
+            return
+        strip = ctrl.strips[si]
+        if want_zone:
             if zi < 0 or zi >= len(strip.zones):
                 return
-            zone = strip.zones[zi]
-            if power is not None:
-                single_logical = sum(
-                    len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
-                ) == 1
-                if power:
-                    ctrl.enabled = True
-                    strip.power = True
-                    zone.power = True
-                elif single_logical:
-                    ctrl.enabled = False
-                    blackout_targets.append(ctrl.model_copy(deep=True))
-                else:
-                    zone.power = False
-            if brightness is not None:
-                zone.brightness = max(0, min(255, int(brightness)))
-            if clear_member_effect:
-                zone.effect = None
-            if clear_member_transition:
-                zone.transition = None
+            target_obj: Any = strip.zones[zi]
+        else:
+            target_obj = strip
+
+        if power is not None:
+            single_logical = sum(
+                len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
+            ) == 1
+            if power:
+                ctrl.enabled = True
+                strip.power = True
+                target_obj.power = True
+            elif single_logical:
+                ctrl.enabled = False
+                blackout_targets.append(ctrl.model_copy(deep=True))
+            else:
+                target_obj.power = False
+        if brightness is not None:
+            target_obj.brightness = max(0, min(255, int(brightness)))
+        if clear_member_effect:
+            target_obj.effect = None
+        if clear_member_transition:
+            target_obj.transition = None
 
     @staticmethod
     def _snapshot_led_power_states(cfg: AppConfig) -> Dict[str, bool]:
@@ -2910,6 +2887,59 @@ class ShowEngine:
             return raw.translate(wire_lut)
         return raw
 
+    def _step_single_target_fade(
+        self,
+        tid: str,
+        raw_power: bool,
+        target_bri: float,
+        own_effect: Optional[EffectOverride],
+        own_transition: Optional[TransitionConfig],
+        dt_sec: float,
+        group_map: Optional[Dict[str, EffectOverride]],
+        global_eff: Optional[EffectOverride],
+        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]],
+        global_on_ms: int,
+        global_off_ms: int,
+        now_mono: Optional[float],
+        scale_map: Dict[str, int],
+        render_eff_map: Dict[str, EffectOverride],
+    ) -> Tuple[bool, bool]:
+        """Step power + slider fade for one strip or zone target; returns `(is_lit, is_fading)`."""
+        if group_map is not None and global_eff is not None:
+            eff = self._resolve_effect(own_effect, tid, group_map, global_eff)
+            is_on = bool(raw_power and eff.mode != "off")
+            if eff.mode != "off":
+                self._last_active_eff[tid] = eff
+        else:
+            eff = None
+            is_on = bool(raw_power)
+        on_ms, off_ms = self._resolve_transition(
+            own_transition, tid, group_tr_map, global_on_ms, global_off_ms
+        )
+        pwr_key = f"pwr:{tid}"
+        bri_key = f"bri:{tid}"
+        pwr_gain = self._fader.step_power(
+            pwr_key,
+            is_on,
+            dt_sec,
+            on_sec=on_ms / 1000.0,
+            off_sec=off_ms / 1000.0,
+            now_mono=now_mono,
+        )
+        smooth_bri = self._fader.step_slider(bri_key, target_bri, dt_sec)
+        is_fading = (
+            self._fader.has_active_power_fade(pwr_key, is_on)
+            or self._fader.has_active_slider_fade(bri_key, target_bri)
+        )
+        eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
+        scale_map[tid] = eff_scale
+        if eff is not None:
+            if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
+                render_eff_map[tid] = self._last_active_eff[tid]
+            else:
+                render_eff_map[tid] = eff
+        return (eff_scale > 0, is_fading)
+
     def _step_controller_fades(
         self,
         ctrl: ControllerConfig,
@@ -2935,79 +2965,43 @@ class ShowEngine:
                 continue
             if s.zones:
                 for zi, z in enumerate(s.zones):
-                    tid = f"zone:{ctrl.id}:{si}:{zi}"
-                    if group_map is not None and global_eff is not None:
-                        eff = self._resolve_effect(z.effect, tid, group_map, global_eff)
-                        is_on = bool(ctrl.enabled and s.power and z.power and eff.mode != "off")
-                        if eff.mode != "off":
-                            self._last_active_eff[tid] = eff
-                    else:
-                        eff = None
-                        is_on = bool(ctrl.enabled and s.power and z.power)
-                    on_ms, off_ms = self._resolve_transition(
-                        z.transition, tid, group_tr_map, global_on_ms, global_off_ms
-                    )
-                    pwr_gain = self._fader.step_power(
-                        f"pwr:{tid}",
-                        is_on,
-                        dt_sec,
-                        on_sec=on_ms / 1000.0,
-                        off_sec=off_ms / 1000.0,
+                    lit, fading = self._step_single_target_fade(
+                        tid=f"zone:{ctrl.id}:{si}:{zi}",
+                        raw_power=bool(ctrl.enabled and s.power and z.power),
+                        target_bri=(z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0),
+                        own_effect=z.effect,
+                        own_transition=z.transition,
+                        dt_sec=dt_sec,
+                        group_map=group_map,
+                        global_eff=global_eff,
+                        group_tr_map=group_tr_map,
+                        global_on_ms=global_on_ms,
+                        global_off_ms=global_off_ms,
                         now_mono=now_mono,
+                        scale_map=scale_map,
+                        render_eff_map=render_eff_map,
                     )
-                    target_bri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
-                    smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
-                    if (
-                        self._fader.has_active_power_fade(f"pwr:{tid}", is_on)
-                        or self._fader.has_active_slider_fade(f"bri:{tid}", target_bri)
-                    ):
-                        any_fading = True
-                    eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
-                    scale_map[tid] = eff_scale
-                    if eff is not None:
-                        if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
-                            render_eff_map[tid] = self._last_active_eff[tid]
-                        else:
-                            render_eff_map[tid] = eff
-                    if eff_scale > 0:
-                        any_lit = True
+                    any_lit = any_lit or lit
+                    any_fading = any_fading or fading
             else:
-                tid = f"strip:{ctrl.id}:{si}"
-                if group_map is not None and global_eff is not None:
-                    eff = self._resolve_effect(s.effect, tid, group_map, global_eff)
-                    is_on = bool(ctrl.enabled and s.power and eff.mode != "off")
-                    if eff.mode != "off":
-                        self._last_active_eff[tid] = eff
-                else:
-                    eff = None
-                    is_on = bool(ctrl.enabled and s.power)
-                on_ms, off_ms = self._resolve_transition(
-                    s.transition, tid, group_tr_map, global_on_ms, global_off_ms
-                )
-                pwr_gain = self._fader.step_power(
-                    f"pwr:{tid}",
-                    is_on,
-                    dt_sec,
-                    on_sec=on_ms / 1000.0,
-                    off_sec=off_ms / 1000.0,
+                lit, fading = self._step_single_target_fade(
+                    tid=f"strip:{ctrl.id}:{si}",
+                    raw_power=bool(ctrl.enabled and s.power),
+                    target_bri=(s.brightness * ctrl.brightness) / 255.0,
+                    own_effect=s.effect,
+                    own_transition=s.transition,
+                    dt_sec=dt_sec,
+                    group_map=group_map,
+                    global_eff=global_eff,
+                    group_tr_map=group_tr_map,
+                    global_on_ms=global_on_ms,
+                    global_off_ms=global_off_ms,
                     now_mono=now_mono,
+                    scale_map=scale_map,
+                    render_eff_map=render_eff_map,
                 )
-                target_bri = (s.brightness * ctrl.brightness) / 255.0
-                smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
-                if (
-                    self._fader.has_active_power_fade(f"pwr:{tid}", is_on)
-                    or self._fader.has_active_slider_fade(f"bri:{tid}", target_bri)
-                ):
-                    any_fading = True
-                eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
-                scale_map[tid] = eff_scale
-                if eff is not None:
-                    if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
-                        render_eff_map[tid] = self._last_active_eff[tid]
-                    else:
-                        render_eff_map[tid] = eff
-                if eff_scale > 0:
-                    any_lit = True
+                any_lit = any_lit or lit
+                any_fading = any_fading or fading
 
         if ctrl.enabled:
             self._ctrl_blackout_tail.pop(ctrl.id, None)

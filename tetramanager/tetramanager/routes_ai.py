@@ -1,0 +1,382 @@
+"""Local Pi Ollama, Antigravity Chat Job Queue, Effect Studio & Guest Sandboxed AI routes."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
+
+from .ai_jobs import GuestAiRateLimiter, dispatch_antigravity_relay
+from .ai_shader_gen import (
+    _dry_run_validate_shader,
+    generate_ai_shader,
+    validate_and_normalize_ai_result,
+)
+from .engine import ShowEngine
+from .models import CustomEffectDef, EffectLayerDef, ShaderParamSpec
+from .ollama_manager import validate_ollama_model_name
+from .sequencer_effects import get_builtin_shader_template
+from .ws_hub import WebSocketHub
+
+logger = logging.getLogger(__name__)
+
+
+class StudioPreviewRequest(BaseModel):
+    active: bool = True
+    effect: Optional[CustomEffectDef] = None
+    target_id: str = "all"
+
+
+class StudioAiGenerateRequest(BaseModel):
+    prompt: str
+    effect_id: str = ""
+    provider_override: Optional[str] = None
+    model_tier: Optional[str] = None
+    active_palette_hex: List[str] = []
+
+
+class GuestAiGenerateRequest(BaseModel):
+    prompt: str
+    provider: Optional[str] = None  # Ignored / 403 if attempting Antigravity!
+    apply_global: bool = True
+
+
+class OllamaPullRequest(BaseModel):
+    model: str
+
+
+class AiJobCompleteRequest(BaseModel):
+    result: Dict[str, Any]
+    provider: str = "antigravity_chat"
+
+
+class AiJobFailRequest(BaseModel):
+    error: str = "Failed"
+
+
+
+def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
+    router = APIRouter()
+    guest_ai_limiter = GuestAiRateLimiter()
+
+    # ------------------------------------------------------------------
+    @router.get("/api/ai/ollama/status")
+    async def api_ollama_status():
+        ai_cfg = engine.security.get_ai_config(include_secret=False)
+        st = await engine.sequencer.ollama.get_status(ai_cfg.get("ollama_url") or "http://127.0.0.1:11434")
+        return {"ok": True, **st}
+
+    @router.post("/api/ai/ollama/pull")
+    async def api_ollama_pull(req: OllamaPullRequest):
+        ai_cfg = engine.security.get_ai_config(include_secret=False)
+        url = ai_cfg.get("ollama_url") or "http://127.0.0.1:11434"
+        try:
+            from .ollama_manager import validate_ollama_model_name
+            clean_model = validate_ollama_model_name(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        def _emit(ev: Dict[str, Any]) -> None:
+            ws_hub.push_event_from_thread("ollama_pull_progress", ev, admin_only=True)
+
+        async def _bg_pull() -> None:
+            try:
+                await engine.sequencer.ollama.pull_model(clean_model, base_url=url, progress_cb=_emit)
+            except Exception as exc:
+                logger.warning("Background Ollama pull failed: %s", exc)
+
+        if engine.sequencer.ollama.get_pull_state().get("active"):
+            raise HTTPException(status_code=409, detail="Another Ollama model download is already in progress")
+        asyncio.create_task(_bg_pull())
+        return {"ok": True, "started": True, "model": clean_model}
+
+    @router.delete("/api/ai/ollama/models/{model_name:path}")
+    async def api_ollama_delete(model_name: str):
+        ai_cfg = engine.security.get_ai_config(include_secret=False)
+        url = ai_cfg.get("ollama_url") or "http://127.0.0.1:11434"
+        try:
+            await engine.sequencer.ollama.delete_model(model_name, base_url=url)
+            return {"ok": True}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed deleting Ollama model: {exc}")
+
+    # ------------------------------------------------------------------
+    # Admin-Only Antigravity Chat Job Queue & PC CreateConversation Relay
+    # (STRICTLY Admin-Only: Guests NEVER have access — 403 enforced!)
+    # ------------------------------------------------------------------
+    @router.get("/api/ai/jobs")
+    async def api_list_ai_jobs(status: Optional[str] = Query(default=None), limit: int = Query(default=30, ge=1, le=100)):
+        return {"ok": True, "jobs": engine.sequencer.ai_jobs.list_jobs(status=status, limit=limit)}
+
+    @router.get("/api/ai/jobs/{job_id}")
+    async def api_get_ai_job(job_id: str):
+        try:
+            job = engine.sequencer.ai_jobs.get_job(job_id)
+            return {"ok": True, "job": job}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.post("/api/ai/jobs/{job_id}/complete")
+    async def api_complete_ai_job(job_id: str, req: AiJobCompleteRequest):
+        try:
+            job = engine.sequencer.ai_jobs.get_job(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        ctx = job.get("context") or {}
+        timing = ctx.get("clip_timing") or {}
+        target_ref = job.get("target_ref") or {}
+        try:
+            validated = validate_and_normalize_ai_result(
+                raw=req.result,
+                mode=str(job.get("mode") or "single_shader"),
+                parent_track_id=str(target_ref.get("track_id") or "trk_all"),
+                parent_start_ms=float(timing.get("start_ms", 0.0)),
+                parent_end_ms=float(timing.get("end_ms", 12000.0)),
+                preserved_tweaks=ctx.get("preserved_user_tweaks") if job.get("preserve_tweaks", True) else None,
+                provider_label=req.provider or "antigravity_chat",
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"AI result failed AST/dry-run validation: {exc}")
+
+        completed = engine.sequencer.ai_jobs.complete_job(job_id, validated, provider=req.provider or "antigravity_chat")
+        await ws_hub.broadcast_event(
+            "ai_job_completed",
+            {
+                "job_id": completed["id"],
+                "kind": completed.get("kind"),
+                "mode": completed.get("mode"),
+                "target_ref": completed.get("target_ref"),
+                "result": validated,
+            },
+            admin_only=True,
+        )
+        return {"ok": True, "job": completed, "result": validated}
+
+    @router.post("/api/ai/jobs/{job_id}/fail")
+    async def api_fail_ai_job(job_id: str, req: AiJobFailRequest):
+        try:
+            job = engine.sequencer.ai_jobs.fail_job(job_id, req.error)
+            await ws_hub.broadcast_event("ai_job_failed", {"job_id": job["id"], "error": req.error}, admin_only=True)
+            return {"ok": True, "job": job}
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.post("/api/ai/jobs/{job_id}/cancel")
+    async def api_cancel_ai_job(job_id: str):
+        try:
+            job = engine.sequencer.ai_jobs.cancel_job(job_id)
+            return {"ok": True, "job": job}
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.post("/api/ai/relay/test")
+    async def api_test_antigravity_relay():
+        ai_cfg = engine.security.get_ai_config(include_secret=True)
+        relay_url = str(ai_cfg.get("antigravity_relay_url") or "").strip().rstrip("/")
+        if not relay_url:
+            raise HTTPException(status_code=400, detail="Antigravity PC Relay URL is not configured")
+        headers = {}
+        sec = str(ai_cfg.get("antigravity_relay_secret") or "")
+        if sec:
+            headers["Authorization"] = f"Bearer {sec}"
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{relay_url}/health", headers=headers)
+                r.raise_for_status()
+                return {"ok": True, "relay": r.json() if r.content else {"status": "ok"}}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"PC Relay health check failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # WLED-Style Effect Studio & Unified Custom Effects Library
+    # ------------------------------------------------------------------
+    @router.get("/api/effects/custom")
+    async def api_list_custom_effects(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        effs = engine.sequencer.custom_effects.list_effects(include_private=not is_guest)
+        return {"ok": True, "effects": [e.model_dump() for e in effs]}
+
+    @router.post("/api/effects/custom")
+    async def api_save_custom_effect(eff: CustomEffectDef):
+        # Validate any custom shader layers before saving
+        for lay in eff.layers:
+            if lay.source_kind == "shader" and lay.shader_code.strip():
+                try:
+                    _dry_run_validate_shader(lay.shader_code, eff.sliders)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Layer '{lay.name}' shader error: {exc}")
+        saved = engine.sequencer.custom_effects.upsert_effect(eff)
+        await ws_hub.broadcast_event("state_changed", {"scope": "custom_effects"})
+        return {"ok": True, "effect": saved.model_dump()}
+
+    @router.delete("/api/effects/custom/{effect_id}")
+    async def api_delete_custom_effect(effect_id: str):
+        if not engine.sequencer.custom_effects.delete_effect(effect_id):
+            raise HTTPException(status_code=404, detail="Custom effect not found")
+        await ws_hub.broadcast_event("state_changed", {"scope": "custom_effects"})
+        return {"ok": True}
+
+    @router.post("/api/effects/custom/preview")
+    async def api_studio_preview(req: StudioPreviewRequest):
+        if req.active and req.effect is not None:
+            for lay in req.effect.layers:
+                if lay.source_kind == "shader" and lay.shader_code.strip():
+                    try:
+                        _dry_run_validate_shader(lay.shader_code, req.effect.sliders)
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"Shader preview error: {exc}")
+        st = engine.set_studio_preview(active=req.active, effect_def=req.effect, target_id=req.target_id)
+        return {"ok": True, **st}
+
+    @router.get("/api/effects/shader-template/{effect_type}")
+    async def api_get_shader_template(effect_type: str):
+        return {"ok": True, **get_builtin_shader_template(effect_type)}
+
+    @router.post("/api/effects/studio/ai-generate")
+    async def api_studio_ai_generate(req: StudioAiGenerateRequest, request: Request):
+        prompt_txt = (req.prompt or "").strip()
+        if not prompt_txt:
+            raise HTTPException(status_code=400, detail="Prompt is required")
+        ai_cfg = engine.security.get_ai_config(include_secret=True)
+        prov = (req.provider_override or ai_cfg.get("provider") or "builtin").strip().lower()
+        tier = (req.model_tier or ai_cfg.get("antigravity_model_tier") or "flash").strip().lower()
+        cfg = engine.get_config()
+        models = engine.sequencer.describe_room_models(cfg)
+        layout = engine.sequencer.get_room_layout(cfg)
+        ctx = {
+            "song": {"project_name": "Effect Studio Live", "bpm": cfg.home_bpm, "fps": 60, "has_audio_analysis": False, "has_video_analysis": False},
+            "has_calibrated_3d_map": layout.has_calibrated_3d,
+            "room_models": models[:24],
+            "active_palette_hex": req.active_palette_hex or ["#00f5ff", "#6e56ff", "#ff0088"],
+            "effect_id": req.effect_id,
+        }
+        if prov in ("antigravity_chat", "antigravity_relay"):
+            job = engine.sequencer.ai_jobs.create_job(
+                kind="studio_effect",
+                mode="studio_effect",
+                prompt=prompt_txt,
+                context=ctx,
+                target_ref={"effect_id": req.effect_id},
+                model_tier=tier,
+                dispatch_mode=prov,
+            )
+            dispatched = False
+            relay_msg = "Job queued — paste trigger into Antigravity Chat"
+            conv_id = ""
+            if prov == "antigravity_relay":
+                pi_url = f"{request.url.scheme}://{request.headers.get('host', '')}"
+                dispatched, relay_msg, conv_id = await dispatch_antigravity_relay(
+                    relay_url=str(ai_cfg.get("antigravity_relay_url") or ""),
+                    relay_secret=str(ai_cfg.get("antigravity_relay_secret") or ""),
+                    job=job,
+                    pi_base_url=pi_url,
+                )
+                if dispatched:
+                    job = engine.sequencer.ai_jobs.mark_dispatched(job["id"], relay_msg, conv_id)
+            await ws_hub.broadcast_event("ai_job_created", {"job_id": job["id"], "kind": "studio_effect"}, admin_only=True)
+            return {
+                "ok": True,
+                "queued": True,
+                "dispatched": dispatched,
+                "relay_status": relay_msg,
+                "conversation_id": conv_id,
+                "job_id": job["id"],
+                "trigger_text": job["trigger_text"],
+            }
+
+        run_cfg = {**ai_cfg, "provider": prov}
+        res = await generate_ai_shader(prompt_txt, ctx, run_cfg, mode="studio_effect")
+        return res
+
+    # ------------------------------------------------------------------
+    # Sandboxed Guest Mode AI Effect Generation (Best Cost & Safety Split)
+    # NEVER offers or routes to Antigravity Chat / CreateConversation!
+    # ------------------------------------------------------------------
+    @router.get("/api/guest/ai/status")
+    async def api_guest_ai_status():
+        return {"ok": True, "guest_ai": engine.security.get_guest_ai_public_config()}
+
+    @router.post("/api/guest/ai/generate")
+    async def api_guest_ai_generate(req: GuestAiGenerateRequest, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        req_prov = (req.provider or "").strip().lower()
+        if req_prov in ("antigravity_chat", "antigravity_relay", "antigravity"):
+            raise HTTPException(status_code=403, detail="Antigravity integration is not available in Guest Mode")
+
+        g_cfg = engine.security.get_guest_ai_public_config()
+        if is_guest and not g_cfg.get("enabled", True):
+            raise HTTPException(status_code=403, detail="Guest AI generation is disabled by the administrator")
+
+        prompt_txt = (req.prompt or "").strip()[:320]
+        if not prompt_txt:
+            raise HTTPException(status_code=400, detail="Please describe the lighting effect you want")
+
+        client_ip = request.client.host if request.client else "guest"
+        allowed, retry_s = guest_ai_limiter.check_and_record(
+            client_key=f"{client_ip}:guest",
+            per_min=int(g_cfg.get("per_min", 3)),
+            per_hour=int(g_cfg.get("per_hour", 15)),
+        )
+        if not allowed:
+            raise HTTPException(status_code=429, detail=f"Guest AI rate limit reached — try again in {retry_s}s")
+
+        ai_cfg = engine.security.get_ai_config(include_secret=True)
+        # Strictly force safe, low-cost sandboxed provider (Local Pi Ollama $0 / Gemini Flash-Lite / Built-in)
+        safe_prov = str(g_cfg.get("provider") or "ollama_local")
+        if safe_prov not in ("ollama_local", "gemini_flash_lite", "builtin"):
+            safe_prov = "ollama_local"
+
+        cfg = engine.get_config()
+        ctx = {
+            "song": {"project_name": "Guest Room Vibe", "bpm": cfg.home_bpm, "fps": 60, "has_audio_analysis": False, "has_video_analysis": False},
+            "active_palette_hex": ["#00f5ff", "#ff5cc8", "#ffe600", "#2ee6a6"],
+        }
+        run_cfg = {
+            "provider": safe_prov,
+            "ollama_url": ai_cfg.get("ollama_url") or "http://127.0.0.1:11434",
+            "ollama_model": ai_cfg.get("ollama_model") or "qwen2.5-coder:1.5b",
+            "gemini_api_key": ai_cfg.get("gemini_api_key") or "",
+            "api_key": ai_cfg.get("gemini_api_key") or "",
+        }
+        res = await generate_ai_shader(prompt_txt, ctx, run_cfg, mode="studio_effect")
+
+        # Save into a dedicated rolling Guest slot (so guests cannot bloat the Admin's library)
+        from .models import EffectLayerDef, ShaderParamSpec
+        guest_eff = CustomEffectDef(
+            id="guest_ai_live",
+            name=f"Guest AI · {str(res.get('name') or prompt_txt[:24])[:32]}",
+            description=str(res.get("description") or prompt_txt),
+            category="Guest AI",
+            accent_color=str(res.get("accent_color") or "#d66bff"),
+            layers=[EffectLayerDef.model_validate(l) for l in (res.get("layers") or [])],
+            sliders=[ShaderParamSpec.model_validate(s) for s in (res.get("sliders") or [])],
+            slider_values=dict(res.get("slider_values") or {}),
+            ai_prompt=prompt_txt,
+            ai_provider=str(res.get("provider") or safe_prov),
+            private=False,
+        )
+        saved_eff = engine.sequencer.custom_effects.upsert_effect(guest_eff)
+        if req.apply_global:
+            await asyncio.to_thread(
+                engine.update_settings,
+                {
+                    "idle_mode": "custom_effect",
+                    "custom_effect_id": saved_eff.id,
+                    "custom_effect_params": dict(saved_eff.slider_values),
+                },
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "effect": saved_eff.model_dump(), "provider": res.get("provider", safe_prov)}
+
+    return router

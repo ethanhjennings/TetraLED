@@ -29,7 +29,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -1045,10 +1045,6 @@ class SecurityManager:
         with self._lock:
             return dict(self._plugin_secrets.get(str(plugin_id), {}))
 
-    def get_plugin_secret(self, plugin_id: str, key: str, default: str = "") -> str:
-        with self._lock:
-            return str(self._plugin_secrets.get(str(plugin_id), {}).get(key, default))
-
     def set_plugin_secrets(
         self,
         plugin_id: str,
@@ -1084,24 +1080,6 @@ class SecurityManager:
             "has_password": bool(p),
             "has_credentials": bool(u and p),
         }
-
-    def set_kasa_credentials(
-        self,
-        username: Optional[str] = None,
-        password: Optional[str] = None,
-        clear: bool = False,
-    ) -> Dict[str, Any]:
-        if clear:
-            self.clear_plugin_secrets("kasa")
-        else:
-            upd: Dict[str, Optional[str]] = {}
-            if username is not None:
-                upd["username"] = str(username).strip()
-            if password is not None and str(password) != "":
-                upd["password"] = str(password)
-            if upd:
-                self.set_plugin_secrets("kasa", upd)
-        return self.get_kasa_public_status()
 
     # ------------------------------------------------------------------
     # Custom Domain & Let's Encrypt DNS-01 Config (0600 secrets only)
@@ -1147,14 +1125,6 @@ class SecurityManager:
                     self._domain_cfg[sec_k] = str(updates[sec_k]).strip()
             self._save()
         return self.get_domain_config(include_secrets=False)
-
-    def clear_fleet_key(self) -> None:
-        with self._lock:
-            self._prev_fleet_key = self._fleet_key
-            self._prev_bundle_cache.clear()
-            self._fleet_key = None
-            self._bundle_cache.clear()
-            self._save()
 
     # ------------------------------------------------------------------
     # Web UI Authentication & Session Cookies
@@ -1268,9 +1238,6 @@ class SecurityManager:
         if not hmac.compare_digest(expected, sig):
             return None
         return role
-
-    def verify_session_cookie(self, cookie_val: str) -> bool:
-        return self.verify_session_role(cookie_val) == "admin"
 
     def get_public_status(self) -> Dict[str, Any]:
         with self._lock:

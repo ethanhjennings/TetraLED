@@ -70,11 +70,6 @@ class DdpStreamer:
         self.packets_sent: int = 0
         self.frames_sent: int = 0
 
-    def set_security(self, security: Optional[SecurityManager], epoch_id: Optional[int] = None) -> None:
-        self._security = security
-        if epoch_id is not None:
-            self._epoch_id = int(epoch_id) & 0xFFFFFFFF
-
     def _next_ctrl_counter(self, controller_id: str) -> int:
         c = self._ctrl_counters.get(controller_id, 0) + 1
         self._ctrl_counters[controller_id] = c
@@ -221,7 +216,3 @@ class DdpStreamer:
                     time.sleep(sleep_time)
 
         self.frames_sent += 1
-
-    def send_blackout(self, controllers: List[ControllerConfig], target_ms: int) -> None:
-        frames = [(c, bytes(c.total_channels())) for c in controllers if c.enabled and c.total_channels() > 0]
-        self.send_paced_frames(frames, target_ms=target_ms, brightness=255, gamma=1.0, pace_window_sec=0.005)
