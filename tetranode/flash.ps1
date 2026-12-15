@@ -19,9 +19,9 @@ $ErrorActionPreference = "Stop"
 
 $ArduinoCli = "C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
 $Esptool = "C:\Users\ethan\AppData\Local\Arduino15\packages\esp32\tools\esptool_py\5.1.0\esptool.exe"
-$SketchDir = Join-Path $PSScriptRoot "tetranode"
+$SketchDir = Join-Path $PSScriptRoot "esp32"
 $BuildDir = Join-Path $PSScriptRoot "build"
-$FirmwareBin = Join-Path $BuildDir "tetranode.ino.bin"
+$FirmwareBin = Join-Path $BuildDir "esp32.ino.bin"
 
 if ($Action -eq "save-wifi") {
     Write-Host "==> Saving DPAPI-encrypted Wi-Fi credentials to $WifiCredFile" -ForegroundColor Cyan
@@ -62,7 +62,7 @@ function Invoke-ProvisionWifi {
         [string]$OptionalName
     )
     if (-not (Test-Path $CredPath)) {
-        throw "No saved Wi-Fi credentials found at $CredPath. Run '.\esp32\flash.ps1 -Action save-wifi' first."
+        throw "No saved Wi-Fi credentials found at $CredPath. Run '.\tetranode\flash.ps1 -Action save-wifi' first."
     }
     $cred = Import-Clixml -Path $CredPath
     $ssid = $cred.UserName
@@ -163,7 +163,7 @@ if ($Action -in @("flash", "all")) {
 
 if ($Action -eq "ota") {
     if (-not $Targets -or $Targets.Count -eq 0) {
-        throw "Provide one or more TetraNode IPs via -Targets, e.g.: .\esp32\flash.ps1 -Action ota -Targets 192.168.0.146"
+        throw "Provide one or more TetraNode IPs via -Targets, e.g.: .\tetranode\flash.ps1 -Action ota -Targets 192.168.0.146"
     }
     if (-not (Test-Path $FirmwareBin)) {
         throw "Compiled firmware binary not found at $FirmwareBin"

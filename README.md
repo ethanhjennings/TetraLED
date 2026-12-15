@@ -31,19 +31,19 @@ Requires `arduino-cli` with the `esp32:esp32` core (no IDE required).
 
 ```powershell
 # Detect ESP32 chip on COM4
-.\esp32\flash.ps1 -Action chip -Port COM4
+.\tetranode\flash.ps1 -Action chip -Port COM4
 
 # Compile & flash over USB (classic ESP32; for S3 use -Fqbn esp32:esp32:esp32s3)
-.\esp32\flash.ps1 -Action all -Port COM4
+.\tetranode\flash.ps1 -Action all -Port COM4
 
 # Open USB serial monitor (115200 baud)
-.\esp32\flash.ps1 -Action monitor -Port COM4
+.\tetranode\flash.ps1 -Action monitor -Port COM4
 
 # Optional: save Wi-Fi credentials once (Windows DPAPI-encrypted outside git at ~\.tetraled-wifi.xml)
-.\esp32\flash.ps1 -Action save-wifi
+.\tetranode\flash.ps1 -Action save-wifi
 
 # Provision saved Wi-Fi credentials silently to a connected TetraNode (or pass -Provision to -Action all/flash)
-.\esp32\flash.ps1 -Action provision -Port COM4
+.\tetranode\flash.ps1 -Action provision -Port COM4
 ```
 
 Configure Wi-Fi once over USB serial (persisted in NVS flash):
@@ -62,12 +62,12 @@ Useful serial commands:
 Once TetraNode is on Wi-Fi, you never need to unmount it:
 ```powershell
 # Compile & push OTA directly to specific TetraNode IPs
-.\esp32\flash.ps1 -Action ota -Targets 192.168.0.146
+.\tetranode\flash.ps1 -Action ota -Targets 192.168.0.146
 
 # Or compile & update ALL online TetraNodes in one command via TetraManager
-.\esp32\flash.ps1 -Action ota-fleet -PiUrl http://<raspberry-pi-ip>:8080
+.\tetranode\flash.ps1 -Action ota-fleet -PiUrl http://<raspberry-pi-ip>:8080
 ```
-You can also upload `esp32/build/tetranode.ino.bin` directly inside the TetraManager Web UI (**Controllers & LED Strips -> OTA Update All Online**).
+You can also upload `tetranode/build/esp32.ino.bin` directly inside the TetraManager Web UI (**Controllers & LED Strips -> OTA Update All Online**).
 
 ---
 

@@ -1916,11 +1916,11 @@
         <div class="sec-hw-note">
           If your ESP32 is plugged into Windows (e.g. <code>COM4</code>) and you're accessing TetraManager over LAN HTTP, run these commands in PowerShell (passwords are encrypted with Windows DPAPI and never saved in git):
         </div>
-        <pre class="usb-log" style="margin-top:10px; min-height:auto;">.\esp32\flash.ps1 -Action save-wifi
-.\esp32\flash.ps1 -Action save-security
-.\esp32\flash.ps1 -Action all -Port COM4 -Provision -NodeName "MyNode"</pre>
+        <pre class="usb-log" style="margin-top:10px; min-height:auto;">.\tetranode\flash.ps1 -Action save-wifi
+.\tetranode\flash.ps1 -Action save-security
+.\tetranode\flash.ps1 -Action all -Port COM4 -Provision -NodeName "MyNode"</pre>
         <div class="muted" style="margin-top:8px;">
-          Or to provision an already-flashed ESP32 without reflashing: <code>.\esp32\flash.ps1 -Action provision -Port COM4 -NodeName "MyNode"</code>
+          Or to provision an already-flashed ESP32 without reflashing: <code>.\tetranode\flash.ps1 -Action provision -Port COM4 -NodeName "MyNode"</code>
         </div>
       </div>
 

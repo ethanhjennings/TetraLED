@@ -1,7 +1,7 @@
 """TetraLED Security Manager, Hardware-Matched Crypto, Web UI Auth & USB Provisioning.
 
 Implements byte-for-byte compatible cryptography with ESP32 TetraNode v1.5.0
-(esp32/tetranode/security.h):
+(tetranode/esp32/security.h):
   - PBKDF2-HMAC-SHA256 (20,000 iterations) Fleet Password -> 256-bit Fleet Key
   - Per-node HKDF-style key isolation: node_key = HMAC-SHA256(fleet_key, "TetraNode-v1|" + mac)
   - Domain-separated subkeys for HTTP, HTTP AES-GCM, OTA AES-CTR, DDP, Clock Sync, Discovery
@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 TETRA_PBKDF2_ITERS = 20000
 TETRA_FLEET_SALT = b"TetraLED-Fleet-v1"
 
-# TetraSecure DDP (TSDP) wire format constants (matches esp32/tetranode/security.h)
+# TetraSecure DDP (TSDP) wire format constants (matches tetranode/esp32/security.h)
 TSDP_MAGIC = b"\xD4\x53"
 TSDP_VER_AUTH = 0x10
 TSDP_VER_ENCRYPTED = 0x11
