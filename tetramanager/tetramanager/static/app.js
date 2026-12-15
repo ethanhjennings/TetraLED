@@ -2661,8 +2661,8 @@ window.openLightEffectEditor = function (targetId) {
   if (!light) return;
   const grpOv = findGroupOverrideForLight(targetId);
   const grpTr = findGroupTransitionForLight(targetId);
-  const gOn = appConfig?.power_on_ms ?? 420;
-  const gOff = appConfig?.power_off_ms ?? 550;
+  const gOn = appConfig?.power_on_ms ?? 650;
+  const gOff = appConfig?.power_off_ms ?? 800;
   const inhOn = grpTr?.transition?.on_ms ?? gOn;
   const inhOff = grpTr?.transition?.off_ms ?? gOff;
   effModalTarget = {
@@ -2705,8 +2705,8 @@ window.openLightEffectEditor = function (targetId) {
 window.openGroupEffectEditor = function (groupId) {
   const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === groupId);
   if (!grp) return;
-  const gOn = appConfig?.power_on_ms ?? 420;
-  const gOff = appConfig?.power_off_ms ?? 550;
+  const gOn = appConfig?.power_on_ms ?? 650;
+  const gOff = appConfig?.power_off_ms ?? 800;
   effModalTarget = { kind: "group", groupId: grp.id, name: grp.name };
   effModalDraft = mergeEffectDraft(grp.effect);
   effModalTransition = {

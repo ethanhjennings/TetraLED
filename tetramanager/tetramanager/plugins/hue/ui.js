@@ -115,8 +115,8 @@
       el.dataset.pluginFade = "hue";
       el.title = "Head-start given to Philips Hue before ESP32 LED strips begin on joint On/Off toggles (+ delays LEDs so Hue and LEDs trigger together; 0 = instant LEDs; - slows Hue).";
       el.innerHTML = `
-        <span>Hue Trigger Head-Start (<strong id="hueTurnOnLeadVal">+90 ms</strong>)</span>
-        <input id="hueTurnOnLeadSlider" type="range" min="-150" max="250" step="5" value="90" />
+        <span>Hue Trigger Head-Start (<strong id="hueTurnOnLeadVal">+120 ms</strong>)</span>
+        <input id="hueTurnOnLeadSlider" type="range" min="-150" max="250" step="5" value="120" />
       `;
       slotEl.appendChild(el);
       wiredFade = false;
@@ -146,7 +146,7 @@
     if (!fadeSlotRoot) return;
     const cfg = host.getAppConfig();
     if (!cfg) return;
-    const lead = Math.max(-150, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 90))));
+    const lead = Math.max(-150, Math.min(250, Math.round(Number(cfg.hue_turn_on_lead_ms ?? 120))));
     host.setSliderIfIdle(
       fadeSlotRoot.querySelector("#hueTurnOnLeadSlider"),
       lead,

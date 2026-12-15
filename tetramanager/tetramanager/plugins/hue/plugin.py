@@ -254,8 +254,8 @@ class HuePlugin(LightProviderPlugin):
         lead = max(0, int(self.engine.config.hue_turn_on_lead_ms))
         if lead <= 0:
             return 0
-        # Hue bulbs wake from dark standby slightly slower on ON than dimming from awake on OFF
-        return lead if turning_on else int(round(lead * 0.65))
+        # Hue Bridge HTTP + Zigbee radio flight applies on both ON and OFF (slightly shorter on OFF)
+        return lead if turning_on else int(round(lead * 0.85))
 
     def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
         if not self.config.enabled or not self.config.channels:

@@ -2681,18 +2681,18 @@ def test_configurable_transitions_and_hue_slider_sync():
     assert fader.step_power("k_rev", False, 0.01, off_sec=0.40, now_mono=20.020) == 0.0
 
     # 2. Hue CLIP v2 dynamics & bidirectional trigger head-start lead
-    d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 400, 550, 90, 100)
-    assert d_on == 400 and off_dyn is False  # positive lead holds LED onset, keeping Hue at full 400ms speed!
-    d_on_neg, _ = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 400, 550, -40, 100)
-    assert d_on_neg == 440  # negative lead slows Hue relative to LEDs
-    d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 90, 100)
+    d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 650, 800, 120, 100)
+    assert d_on == 500 and off_dyn is False  # subtracts 150ms Hue ignition/easing overhead so Hue matches LEDs!
+    d_on_neg, _ = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 650, 800, -40, 100)
+    assert d_on_neg == 540  # negative lead stretches Hue slower relative to LEDs
+    d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 120, 100)
     assert d_inst == 0 and off_dyn_inst is False
-    d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 550, 90, 100)
-    assert off_dyn_nat is False  # 350..650ms uses safe plain `on: false`
-    d_off_cut, off_dyn_cut = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 0, 90, 100)
+    d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 650, 800, 120, 100)
+    assert off_dyn_nat is False  # 250..900ms uses safe brightness-preserving plain `on: false`
+    d_off_cut, off_dyn_cut = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 650, 0, 120, 100)
     assert d_off_cut == 0 and off_dyn_cut is True
-    d_off_slow, off_dyn_slow = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 400, 2000, 90, 100)
-    assert d_off_slow == 1940 and off_dyn_slow is True
+    d_off_slow, off_dyn_slow = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 650, 2000, 120, 100)
+    assert d_off_slow == 1860 and off_dyn_slow is True
 
     assert build_clip_v2_light_payload({"on": False}, duration_ms=0, send_off_dynamics=False) == {"on": {"on": False}}
     assert build_clip_v2_light_payload({"on": False}, duration_ms=0, send_off_dynamics=True) == {

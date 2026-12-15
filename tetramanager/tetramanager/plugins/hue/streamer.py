@@ -1811,21 +1811,28 @@ class HueEntertainmentStreamer:
         fallback_dur_ms: int,
         came_from_dtls: bool = False,
     ) -> Tuple[int, bool]:
-        """Compute Hue CLIP v2 dynamics duration (ms) and whether OFF should send custom dynamics."""
+        """Compute Hue CLIP v2 dynamics duration (ms) and whether OFF should send custom dynamics.
+
+        Philips Hue Zigbee bulbs add ~150 ms of cold-start ignition / logarithmic ramp overhead
+        beyond the nominal `dynamics.duration`, so subtracting that overhead lets Hue match the
+        LED strips' actual optical ramp completion time across Instant, Snappy, Match, and Cinema.
+        """
         if not new_on:
             if came_from_dtls or prev_on is True:
-                # Native Hue plain `on: false` (~400ms) is safest in the 250..650ms Snappy/Incandescent band;
-                # outside that band (e.g. 0ms instant cut or >650ms cinema dim), send explicit dynamics.
-                if off_ms < 250 or off_ms > 650:
-                    return (max(0, off_ms - 60) if off_ms > 0 else 0, True)
+                # Native Hue plain `on: false` (~700-800ms visual fade-out) preserves each bulb's
+                # hardware brightness so the next ON stays a single Home/Room multicast. Use it
+                # across the 250..900ms Snappy/Match band; outside that band send explicit dynamics.
+                if off_ms < 250 or off_ms > 900:
+                    return (max(0, off_ms - 140) if off_ms > 0 else 0, True)
                 return (off_ms, False)
             return (fallback_dur_ms, False)
         if prev_on is False or came_from_dtls:
-            # Positive `turn_on_lead_ms` aligns trigger onset via ESP32 LED holdoff while keeping
-            # Hue at the exact matched `on_ms` ramp speed; negative values stretch Hue slower.
+            # Subtract ~150 ms Hue hardware wake/easing overhead so Hue finishes brightening
+            # right alongside the LED strips; negative `turn_on_lead_ms` stretches Hue slower.
+            base_on = max(0, on_ms - 150) if on_ms > 0 else 0
             if turn_on_lead_ms < 0:
-                return (max(0, on_ms - turn_on_lead_ms), False)
-            return (max(0, on_ms), False)
+                return (max(0, base_on - turn_on_lead_ms), False)
+            return (base_on, False)
         return (fallback_dur_ms, False)
 
     def _invalidate_bridge_topology_cache(self) -> None:
@@ -1877,7 +1884,7 @@ class HueEntertainmentStreamer:
                 continue
             prev_on = bool(prev.get("on", False)) if prev is not None else None
             new_on = bool(target.get("on", False))
-            on_ms, off_ms = extra_tr_map.get(ch_id, (400, 550))
+            on_ms, off_ms = extra_tr_map.get(ch_id, (650, 800))
             ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
                 prev_on, new_on, on_ms, off_ms, lead_ms, fallback_duration_ms, came_from_dtls=False
             )
@@ -1935,7 +1942,7 @@ class HueEntertainmentStreamer:
                 changed = prev != target
                 prev_on = bool(prev.get("on", False)) if prev is not None else None
                 new_on = bool(target.get("on", False))
-                on_ms, off_ms = ent_tr_map.get(ch_id, (400, 550))
+                on_ms, off_ms = ent_tr_map.get(ch_id, (650, 800))
                 ch_dur_ms, use_off_dyn = self._calc_power_transition_ms(
                     prev_on, new_on, on_ms, off_ms, lead_ms, duration_ms, came_from_dtls=came_from_dtls
                 )

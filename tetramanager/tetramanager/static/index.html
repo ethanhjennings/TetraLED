@@ -368,18 +368,18 @@
                     <div class="btn-row" style="gap:4px;">
                       <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(0, 0)">Instant</button>
                       <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(220, 320)">Snappy</button>
-                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(400, 550, 90)">Match</button>
+                      <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(650, 800, 120)">Match</button>
                       <button type="button" class="btn btn-sm" onclick="applyGlobalFadePreset(1200, 1800)">Cinema</button>
                     </div>
                   </div>
                   <div id="globalFadeSettingsGrid" class="form-grid">
                     <label>
-                      <span>Turn-On Fade (<strong id="powerOnMsVal">420 ms</strong>)</span>
-                      <input id="powerOnMsSlider" type="range" min="0" max="5000" step="10" value="420" />
+                      <span>Turn-On Fade (<strong id="powerOnMsVal">650 ms</strong>)</span>
+                      <input id="powerOnMsSlider" type="range" min="0" max="5000" step="10" value="650" />
                     </label>
                     <label>
-                      <span>Turn-Off Fade (<strong id="powerOffMsVal">550 ms</strong>)</span>
-                      <input id="powerOffMsSlider" type="range" min="0" max="5000" step="10" value="550" />
+                      <span>Turn-Off Fade (<strong id="powerOffMsVal">800 ms</strong>)</span>
+                      <input id="powerOffMsSlider" type="range" min="0" max="5000" step="10" value="800" />
                     </label>
                   </div>
                   <div id="pluginFadeSettingsSlot" class="form-grid" style="margin-top:8px;"></div>
@@ -1805,25 +1805,25 @@
           </div>
         </div>
         <div id="effTrInheritNote" class="muted" style="font-size:0.8rem;">
-          Inherits 420 ms on / 550 ms off from Global settings.
+          Inherits 650 ms on / 800 ms off from Global settings.
         </div>
         <div id="effTrCustomControls" class="hidden">
           <div class="btn-row" style="gap:4px; margin-bottom:8px; flex-wrap:wrap;">
             <span class="muted" style="font-size:0.78rem; margin-right:2px;">Presets:</span>
             <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(0, 0)">Instant</button>
             <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(220, 320)">Snappy</button>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(420, 550)">Match</button>
+            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(650, 800)">Match</button>
             <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(1200, 1800)">Cinema</button>
             <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(3000, 3500)">Slow</button>
           </div>
           <div class="inline-sliders" style="margin-top:0; padding-top:4px; border-top:none;">
             <label>
-              <span>Turn-On Fade <strong id="effTrOnVal">420 ms</strong></span>
-              <input id="effTrOnSlider" type="range" min="0" max="5000" step="10" value="420" />
+              <span>Turn-On Fade <strong id="effTrOnVal">650 ms</strong></span>
+              <input id="effTrOnSlider" type="range" min="0" max="5000" step="10" value="650" />
             </label>
             <label>
-              <span>Turn-Off Fade <strong id="effTrOffVal">550 ms</strong></span>
-              <input id="effTrOffSlider" type="range" min="0" max="5000" step="10" value="550" />
+              <span>Turn-Off Fade <strong id="effTrOffVal">800 ms</strong></span>
+              <input id="effTrOffSlider" type="range" min="0" max="5000" step="10" value="800" />
             </label>
           </div>
         </div>

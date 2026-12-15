@@ -40,7 +40,7 @@ class IncandescentFader:
     POWER_ON_SEC: float = 0.28
     SLIDER_TAU_SEC: float = 0.010
     OPTICAL_GAMMA: float = 2.2
-    OPTICAL_GAMMA_ON: float = 1.50
+    OPTICAL_GAMMA_ON: float = 2.05
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -94,10 +94,10 @@ class IncandescentFader:
     ) -> float:
         """Advance power state for `key` and return linear optical gain in [0.0, 1.0].
 
-        Uses `OPTICAL_GAMMA_ON` (1.50) when warming up so LED strips lift cleanly off black
-        right alongside Philips Hue's Zigbee hardware ignition curve, and `OPTICAL_GAMMA` (2.2)
-        when cooling down for a natural incandescent tungsten decay tail, remapping `cur`
-        continuously on mid-fade reversals so there is zero jump.
+        Uses `OPTICAL_GAMMA_ON` (2.05) when warming up so LED strips rise along the same
+        perceptual curve as Philips Hue's CIE-L* hardware ramp instead of surging ahead, and
+        `OPTICAL_GAMMA` (2.2) when cooling down for a natural incandescent decay tail, remapping
+        `cur` continuously on mid-fade reversals so there is zero jump.
         """
         target = 1.0 if is_on else 0.0
         dt = max(0.0, min(0.15, float(dt_sec)))

@@ -178,13 +178,13 @@ def test_security_envelopes_ota_and_controller_telemetry():
 
 def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
     """Verify zero-jump mid-fade curve reversal and directional Hue+LED holdoff inside activate_scene."""
-    # 1. IncandescentFader mid-fade reversal between OPTICAL_GAMMA_ON (1.50) and OPTICAL_GAMMA (2.20)
+    # 1. IncandescentFader mid-fade reversal between OPTICAL_GAMMA_ON (2.05) and OPTICAL_GAMMA (2.20)
     fader = IncandescentFader()
     assert fader.step_power("k", False, 0.01, now_mono=0.0) == 0.0
     # Ramp halfway ON (two 100ms steps = 200ms of 400ms; single step clamps dt <= 150ms)
     fader.step_power("k", True, 0.10, on_sec=0.40, off_sec=0.55, now_mono=0.10)
     g_up = fader.step_power("k", True, 0.10, on_sec=0.40, off_sec=0.55, now_mono=0.20)
-    assert 0.30 < g_up < 0.42  # 0.5 ** 1.50 == ~0.3536
+    assert 0.20 < g_up < 0.28  # 0.5 ** 2.05 == ~0.2415
     # Immediately reverse to OFF with dt=0.0001 -> optical brightness MUST remain continuous (no jump!)
     g_rev = fader.step_power("k", False, 0.0001, on_sec=0.40, off_sec=0.55, now_mono=0.2001)
     assert abs(g_rev - g_up) < 0.01, f"Optical brightness jumped on reversal: {g_up} -> {g_rev}"
@@ -251,9 +251,9 @@ def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
             h_off = eng._fader._power_hold.get("pwr:strip:sc_node:1")
             h_same = eng._fader._power_hold.get("pwr:zone:sc_node:2:0")
 
-        # Fixed-offset Hue head-start: ON gets 90ms, OFF gets round(90*0.65)=58ms, unchanged gets ZERO
+        # Fixed-offset Hue head-start: ON gets 90ms, OFF gets round(90*0.85)=76ms, unchanged gets ZERO
         assert h_on is not None and h_on[0] is True and 0.06 <= (h_on[1] - t_before) <= 0.14
-        assert h_off is not None and h_off[0] is False and 0.03 <= (h_off[1] - t_before) <= 0.10
+        assert h_off is not None and h_off[0] is False and 0.05 <= (h_off[1] - t_before) <= 0.12
         assert h_same is None
 
         # Setting hue_turn_on_lead_ms <= 0 disables LED holdoff completely (0 ms)
