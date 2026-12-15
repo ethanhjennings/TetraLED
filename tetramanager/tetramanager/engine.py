@@ -157,6 +157,9 @@ class ShowEngine:
         os.makedirs(self.media_dir, exist_ok=True)
 
         self._cfg_lock = threading.RLock()
+        self._disk_save_lock = threading.Lock()
+        self._cfg_rev: int = 0
+        self._disk_rev_written: int = 0
         self.config: AppConfig = self._load_config()
         self.security = SecurityManager(base_dir=base_dir)
         self.tls_router = TlsCertificateRouter(
@@ -521,49 +524,60 @@ class ShowEngine:
         self._save_config_obj(cfg)
         return cfg
 
+    def _next_config_payload_unlocked(self, cfg: AppConfig) -> Tuple[int, str]:
+        self._cfg_rev += 1
+        return self._cfg_rev, cfg.model_dump_json(indent=2)
+
+    def _write_config_payload(self, rev: int, payload: str) -> None:
+        with self._disk_save_lock:
+            if rev < self._disk_rev_written:
+                return
+            tmp = self.config_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.config_path)
+            try:
+                os.chmod(self.config_path, 0o600)
+            except OSError:
+                pass
+            # Keep a fsynced backup copy so a mid-write power cut can never wipe saved light states
+            bak_tmp = self.config_path + ".bak.tmp"
+            try:
+                with open(bak_tmp, "w", encoding="utf-8") as bf:
+                    bf.write(payload)
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                try:
+                    os.chmod(bak_tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(bak_tmp, self.config_path + ".bak")
+                try:
+                    os.chmod(self.config_path + ".bak", 0o600)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            # Fsync directory entry so the atomic rename is durable across sudden power cuts
+            try:
+                dir_fd = os.open(os.path.dirname(self.config_path) or ".", os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            self._disk_rev_written = rev
+
     def _save_config_obj(self, cfg: AppConfig) -> None:
-        payload = cfg.model_dump_json(indent=2)
-        tmp = self.config_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.config_path)
-        try:
-            os.chmod(self.config_path, 0o600)
-        except OSError:
-            pass
-        # Keep a fsynced backup copy so a mid-write power cut can never wipe saved light states
-        bak_tmp = self.config_path + ".bak.tmp"
-        try:
-            with open(bak_tmp, "w", encoding="utf-8") as bf:
-                bf.write(payload)
-                bf.flush()
-                os.fsync(bf.fileno())
-            try:
-                os.chmod(bak_tmp, 0o600)
-            except OSError:
-                pass
-            os.replace(bak_tmp, self.config_path + ".bak")
-            try:
-                os.chmod(self.config_path + ".bak", 0o600)
-            except OSError:
-                pass
-        except OSError:
-            pass
-        # Fsync directory entry so the atomic rename is durable across sudden power cuts
-        try:
-            dir_fd = os.open(os.path.dirname(self.config_path) or ".", os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
+        rev, payload = self._next_config_payload_unlocked(cfg)
+        self._write_config_payload(rev, payload)
 
     def save_config(self) -> None:
         with self._cfg_lock:
@@ -636,9 +650,10 @@ class ShowEngine:
                 ch.effect = self._normalize_effect(effect, clear_effect)
             if private is not None:
                 ch.private = bool(private)
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.hue.model_copy(deep=True)
         self._sync_extra_hue_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     def get_kasa_config_snapshot(self) -> KasaConfig:
@@ -727,10 +742,11 @@ class ShowEngine:
                 self._was_bridge_active = False
                 self._idle_fade_start_mono = 0.0
                 self._active_scene_id = ""
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     def upsert_controller(
@@ -1156,10 +1172,11 @@ class ShowEngine:
                         clear_member_effect=apply_to_members,
                         blackout_targets=blackout_targets,
                     )
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = grp.model_copy(deep=True)
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     def reset_all_effect_overrides(self, guest_mode: bool = False) -> AppConfig:
@@ -1192,10 +1209,11 @@ class ShowEngine:
                 if guest_mode and g.private:
                     continue
                 g.effect = None
-            self._save_config_obj(self.config)
+            rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     def set_master_power(self, power: bool, guest_mode: bool = False) -> AppConfig:
@@ -1298,11 +1316,12 @@ class ShowEngine:
                 g.power = target_on
 
             self._active_scene_id = ""
-            self._save_config_obj(cfg)
+            rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     # ------------------------------------------------------------------
@@ -1564,11 +1583,12 @@ class ShowEngine:
             self._was_bridge_active = False
             self._idle_fade_start_mono = 0.0
             self._active_scene_id = sc.id
-            self._save_config_obj(cfg)
+            rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
+        self._write_config_payload(rev, payload)
         return saved
 
     def blackout_controller(self, ctrl: ControllerConfig) -> None:

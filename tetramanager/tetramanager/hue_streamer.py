@@ -757,12 +757,13 @@ def build_clip_v2_light_payload(
 ) -> Dict[str, Any]:
     """Build a capability-safe Hue CLIP v2 PUT /resource/light/{id} JSON payload."""
     if not target.get("on", False):
-        payload: Dict[str, Any] = {"on": {"on": False}}
-        if supports_dimming:
-            payload["dynamics"] = {"duration": max(0, int(duration_ms))}
-        return payload
+        # Omit `dynamics` when turning OFF: on Philips Hue CLIP v2, `on: false` + `dynamics`
+        # issues Zigbee MoveToLevelWithOnOff(0) which overwrites the bulb's stored brightness
+        # to 0.0% (leaving subsequent power-only ON calls stuck dark/frozen). Plain `on: false`
+        # uses Hue's native smooth ~400 ms fade-out while 100% preserving hardware brightness.
+        return {"on": {"on": False}}
 
-    payload = {"on": {"on": True}}
+    payload: Dict[str, Any] = {"on": {"on": True}}
     if supports_dimming:
         payload["dimming"] = {"brightness": max(1.0, min(100.0, float(target.get("brightness", 100.0))))}
         payload["dynamics"] = {"duration": max(0, int(duration_ms))}
@@ -787,6 +788,15 @@ def _lit_appearance(target: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in target.items() if k != "on"}
 
 
+def _same_chromaticity(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Return True when two lit quantized targets share the exact same color/mirek mode & value."""
+    if ("mirek" in a) != ("mirek" in b):
+        return False
+    if "mirek" in a:
+        return a["mirek"] == b["mirek"]
+    return a.get("xy") == b.get("xy")
+
+
 def build_clip_v2_grouped_light_payload(
     target: Optional[Dict[str, Any]],
     duration_ms: int,
@@ -797,10 +807,9 @@ def build_clip_v2_grouped_light_payload(
 ) -> Dict[str, Any]:
     """Build a Hue CLIP v2 PUT /resource/grouped_light/{id} multicast JSON payload."""
     if power_only_on:
-        payload: Dict[str, Any] = {"on": {"on": True}}
-        if supports_dimming:
-            payload["dynamics"] = {"duration": max(0, int(duration_ms))}
-        return payload
+        # Omit `dynamics` on power-only ON so Hue uses its native smooth ~300 ms fade-in
+        # directly to each bulb's preserved Zigbee hardware brightness & color.
+        return {"on": {"on": True}}
     assert target is not None
     return build_clip_v2_light_payload(
         target,
@@ -817,27 +826,31 @@ def plan_hue_grouped_sync(
     durations_by_lid: Dict[str, int],
     bridge_groups: List[Tuple[str, frozenset[str], str]],
     last_lit_by_lid: Optional[Dict[str, Dict[str, Any]]] = None,
+    unreachable_lids: Optional[frozenset[str]] = None,
 ) -> Tuple[
     List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]],
     List[str],
 ]:
-    """Plan synchronized Hue CLIP v2 updates using greedy exact-set-cover over Bridge groups.
+    """Plan synchronized Hue CLIP v2 updates using disjoint largest-first Bridge multicasts.
 
-    Selects the largest Hue `grouped_light` resources (`bridge_home` -> `room` -> `zone`)
-    that safely match every member bulb so bulbs turn on/off/change in a single Zigbee
-    multicast frame (<5 ms spread) instead of sequential ~100 ms unicast "popcorn" delays.
+    Selects strictly non-overlapping Hue `grouped_light` resources (`bridge_home` -> `room` ->
+    `zone`) so bulbs turn on/off/change in ONE single Zigbee groupcast frame instead of
+    overlapping group collisions or sequential unicast "popcorn" delays.
 
-    Safety invariants:
+    Safety & synchronization invariants:
     - Never fires a `grouped_light` unless EVERY light belonging to that Bridge group is
       present in `all_targets` (never touches unmanaged/unknown Hue bulbs).
-    - Pass 1 (full-target match): fires a full `grouped_light` payload only when EVERY member
-      of the group has the exact same quantized target (e.g. all OFF, or all ON at the same
-      brightness & color/mirek) and at least 2 members actually changed.
-    - Pass 2 (preserved-appearance power-ON): when turning ON bulbs that have different
-      per-bulb brightnesses/colors which already match their last applied lit state on the
-      Bridge (`last_lit_by_lid`), fires a single `{"on": {"on": True}}` multicast so every
-      bulb ignites simultaneously at its own preserved brightness/color with zero flash.
-    - Any remaining changed lights are returned in `individual_lids` for concurrent dispatch.
+    - Never emits overlapping `grouped_light` ops on the same bulb (avoids Hue Bridge's
+      1 Hz `grouped_light` Zigbee rate limit and colliding groupcasts).
+    - Largest-first unified selection checks each group in order:
+      1) Exact full-target match (all members identical, e.g. all OFF or all ON same bri+color).
+      2) Preserved-appearance power-ON (all members ON and matching `last_lit_by_lid` -> ONE
+         `{"on": {"on": true}}` multicast across the whole home/room, checked BEFORE chopping
+         into smaller sub-groups!).
+      3) Same-color majority-target ON (cold/post-DTLS/brightness-edit fallback when 100% of
+         group members are ON, >=75% share one modal target, and only <=3 connected outliers
+         differ slightly in brightness with the same chromaticity -> fires ONE simultaneous
+         multicast for the whole group, leaving only the minority outliers for individual trims).
 
     Returns:
         (group_ops, individual_lids) where each `group_op` is:
@@ -849,44 +862,81 @@ def plan_hue_grouped_sync(
 
     sorted_groups = sorted(bridge_groups, key=lambda item: len(item[1]), reverse=True)
     managed_keys = all_targets.keys()
+    unreach = unreachable_lids or frozenset()
+    touched_lids: set[str] = set()
     group_ops: List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]] = []
 
-    # Pass 1: exact full-target match across all members of a Bridge group
+    # Unified largest-first disjoint selection: exact match -> preserved-ON -> same-color majority-ON
     for gid, members, label in sorted_groups:
         if len(members) < 2 or len(remaining) < 2:
+            continue
+        if members & touched_lids:
             continue
         hit = members & remaining
         if len(hit) < 2:
             continue
         if not members.issubset(managed_keys):
             continue
+
+        # 1A. Exact full-target match across all members of this Bridge group
         it = iter(members)
         first_target = all_targets[next(it)]
-        if not all(all_targets[m] == first_target for m in it):
+        if all(all_targets[m] == first_target for m in it):
+            dur = max((durations_by_lid.get(m, 100) for m in hit), default=100)
+            group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
+            remaining -= hit
+            touched_lids |= members
             continue
-        dur = max((durations_by_lid.get(m, 100) for m in hit), default=100)
-        group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
-        remaining -= hit
 
-    # Pass 2: simultaneous power-ON for groups whose members have distinct but unchanged lit states
-    if len(remaining) >= 2 and last_lit_by_lid:
-        for gid, members, label in sorted_groups:
-            if len(members) < 2 or len(remaining) < 2:
-                continue
-            hit = members & remaining
-            if len(hit) < 2:
-                continue
-            if not members.issubset(managed_keys):
-                continue
-            if not all(
-                bool(all_targets[m].get("on", False))
-                and last_lit_by_lid.get(m) == _lit_appearance(all_targets[m])
-                for m in members
-            ):
-                continue
+        # Remaining strategies strictly require 100% of group members to be ON (never flash OFF bulbs!)
+        if not all(bool(all_targets[m].get("on", False)) for m in members):
+            continue
+
+        # 1B. Preserved-appearance simultaneous power-ON (all members already hold their target in hardware)
+        if last_lit_by_lid and all(
+            last_lit_by_lid.get(m) == _lit_appearance(all_targets[m])
+            for m in members
+        ):
             dur = max((durations_by_lid.get(m, 280) for m in hit), default=280)
             group_ops.append((gid, frozenset(hit), None, dur, True, label))
             remaining -= hit
+            touched_lids |= members
+            continue
+
+        # 1C. Same-color majority-target simultaneous ON (cold boot / post-DTLS / edited while off)
+        counts: Dict[Tuple[Any, ...], List[str]] = {}
+        target_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        for m in members:
+            tm = all_targets[m]
+            tkey = (tm.get("brightness"), tm.get("mirek"), tm.get("xy"))
+            counts.setdefault(tkey, []).append(m)
+            target_by_key[tkey] = tm
+        best_key = max(
+            counts.keys(),
+            key=lambda k: (len(counts[k]), sum(1 for m in counts[k] if m in remaining)),
+        )
+        mode_members = frozenset(counts[best_key])
+        mode_target = target_by_key[best_key]
+        outliers = members - mode_members
+        mode_hit = mode_members & remaining
+
+        if (
+            len(mode_members) * 4 >= len(members) * 3  # >= 75% majority
+            and len(mode_hit) >= 3
+            and outliers.issubset(remaining)  # Never disturb an already-lit undisturbed bulb
+        ):
+            conn_outliers = outliers - unreach
+            mode_bri = float(mode_target.get("brightness", 100.0))
+            if len(conn_outliers) <= 3 and all(
+                _same_chromaticity(all_targets[m], mode_target)
+                and abs(float(all_targets[m].get("brightness", 100.0)) - mode_bri) <= 45.0
+                for m in conn_outliers
+            ):
+                dur = max((durations_by_lid.get(m, 280) for m in mode_hit), default=280)
+                group_ops.append((gid, frozenset(mode_hit), mode_target, dur, False, label))
+                remaining -= mode_hit
+                touched_lids |= members
+                continue
 
     return (group_ops, sorted(remaining))
 
@@ -940,7 +990,9 @@ class HueEntertainmentStreamer:
         self._bridge_caps: Dict[str, Tuple[int, int, bool, bool, bool]] = {}
         # [(grouped_light_id, frozenset[light_id], label)] sorted largest-first
         self._bridge_groups: List[Tuple[str, frozenset[str], str]] = []
-        # Last known lit appearance per light_id (persists across OFF so Pass-2 ON multicast works)
+        # Light IDs currently reporting Zigbee connectivity_issue (deprioritized so they never stall live bulbs)
+        self._bridge_unreachable: frozenset[str] = frozenset()
+        # Last known lit appearance per light_id (persists across OFF so preserved-ON multicast works)
         self._last_lit_by_lid: Dict[str, Dict[str, Any]] = {}
 
         # Independent CLIP v2 worker state for extra non-Entertainment Hue lights
@@ -999,6 +1051,7 @@ class HueEntertainmentStreamer:
             self._bridge_topo_key = ("", "")
             self._bridge_caps = {}
             self._bridge_groups = []
+            self._bridge_unreachable = frozenset()
         self._channel_lights_key = ("", "")
         self._channel_lights = {}
         self._wake.set()
@@ -1203,7 +1256,7 @@ class HueEntertainmentStreamer:
             self._http = httpx.Client(
                 verify=False,
                 timeout=4.0,
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
             )
         return self._http
 
@@ -1220,7 +1273,7 @@ class HueEntertainmentStreamer:
             self._extra_http = httpx.Client(
                 verify=False,
                 timeout=4.0,
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
             )
         return self._extra_http
 
@@ -1401,20 +1454,37 @@ class HueEntertainmentStreamer:
         except Exception as exc:
             logger.debug("Hue zone discovery skipped: %s", exc)
 
+        # 4. Zigbee connectivity status (deprioritize offline bulbs so they never stall live lights)
+        unreachable_set: set[str] = set()
+        try:
+            zc_resp = client.get(f"{base}/clip/v2/resource/zigbee_connectivity", headers=headers)
+            if zc_resp.status_code == 200:
+                for zc in zc_resp.json().get("data") or []:
+                    st = str(zc.get("status") or "")
+                    owner_rid = (zc.get("owner") or {}).get("rid") or ""
+                    if st and st != "connected" and owner_rid:
+                        for mlid in owner_to_lights.get(str(owner_rid), []):
+                            unreachable_set.add(mlid)
+        except Exception as exc:
+            logger.debug("Hue zigbee_connectivity discovery skipped: %s", exc)
+
         bridge_groups = sorted(
             [(gid, members, label) for gid, (members, label) in groups_by_gid.items()],
             key=lambda item: len(item[1]),
             reverse=True,
         )
+        unreach_frozen = frozenset(unreachable_set)
 
         with self._topo_lock:
             self._bridge_topo_key = key
             self._bridge_caps = caps
             self._bridge_groups = bridge_groups
+            self._bridge_unreachable = unreach_frozen
         self.bridge_groups_count = len(bridge_groups)
         logger.info(
-            "Resolved %d Hue CLIP v2 lights and %d grouped_light multicast groups (%s)",
+            "Resolved %d Hue CLIP v2 lights (%d unreachable) and %d grouped_light multicast groups (%s)",
             len(caps),
+            len(unreach_frozen),
             len(bridge_groups),
             ", ".join(f"{lbl}[{len(m)}]" for _, m, lbl in bridge_groups[:8]),
         )
@@ -1438,6 +1508,8 @@ class HueEntertainmentStreamer:
 
         with self._lock:
             last_lit_snapshot = dict(self._last_lit_by_lid)
+        with self._topo_lock:
+            unreachable_lids = self._bridge_unreachable
 
         group_ops, individual_lids = plan_hue_grouped_sync(
             all_targets=all_targets,
@@ -1445,6 +1517,7 @@ class HueEntertainmentStreamer:
             durations_by_lid=durations_by_lid,
             bridge_groups=bridge_groups,
             last_lit_by_lid=last_lit_snapshot,
+            unreachable_lids=unreachable_lids,
         )
 
         group_members_by_gid = {gid: members for gid, members, _ in bridge_groups}
@@ -1487,36 +1560,27 @@ class HueEntertainmentStreamer:
                 )
                 return (False, covered_lids, f"Group {label} HTTP {exc.response.status_code}")
 
-        # 1. Fire grouped_light Zigbee multicasts first (1 frame = all bulbs in lockstep!)
-        if group_ops:
+        # 1. Fire disjoint grouped_light Zigbee multicasts cleanly over the warm persistent TLS
+        # connection (sequential avoids Hue Bridge BSB002's TLS handshake stalls & Zigbee bursts).
+        for op in group_ops:
             if abort_check and abort_check():
                 return (succeeded, any_err)
-            if len(group_ops) == 1:
-                ok, covered, err = _do_group_put(group_ops[0])
-                if ok:
-                    succeeded |= covered
-                    native_calls += 1
-                    group_calls += 1
-                else:
-                    fallback_lids |= covered
-                    if err:
-                        any_err = err
+            ok, covered, err = _do_group_put(op)
+            if ok:
+                succeeded |= covered
+                native_calls += 1
+                group_calls += 1
             else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(group_ops))) as pool:
-                    futures = [pool.submit(_do_group_put, op) for op in group_ops]
-                    for fut in concurrent.futures.as_completed(futures):
-                        ok, covered, err = fut.result()
-                        if ok:
-                            succeeded |= covered
-                            native_calls += 1
-                            group_calls += 1
-                        else:
-                            fallback_lids |= covered
-                            if err:
-                                any_err = err
+                fallback_lids |= covered
+                if err:
+                    any_err = err
 
-        # 2. Dispatch remaining / fallback individual lights concurrently
-        indiv_list = sorted((set(individual_lids) | fallback_lids) - succeeded)
+        # 2. Dispatch remaining / fallback individual lights (connected bulbs FIRST so offline
+        # bulbs returning 207 Multi-Status never stall live connected lights!)
+        indiv_list = sorted(
+            (set(individual_lids) | fallback_lids) - succeeded,
+            key=lambda lid: (lid in unreachable_lids, lid),
+        )
         if indiv_list and not (abort_check and abort_check()):
             def _do_light_put(lid: str) -> Tuple[bool, str, str]:
                 if abort_check and abort_check():
@@ -1546,23 +1610,29 @@ class HueEntertainmentStreamer:
                     logger.warning("Hue native PUT failed for light %s: %s", lid, exc)
                     return (False, lid, f"Light {lid[:8]} HTTP {exc.response.status_code}")
 
-            if len(indiv_list) == 1:
-                ok, lid, err = _do_light_put(indiv_list[0])
-                if ok:
-                    succeeded.add(lid)
-                    native_calls += 1
-                elif err:
-                    any_err = err
-            else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(indiv_list))) as pool:
-                    futures = [pool.submit(_do_light_put, lid) for lid in indiv_list]
-                    for fut in concurrent.futures.as_completed(futures):
-                        ok, lid, err = fut.result()
-                        if ok:
-                            succeeded.add(lid)
-                            native_calls += 1
-                        elif err:
-                            any_err = err
+            conn_indiv = [lid for lid in indiv_list if lid not in unreachable_lids]
+            unreach_indiv = [lid for lid in indiv_list if lid in unreachable_lids]
+            for batch in (conn_indiv, unreach_indiv):
+                if not batch or (abort_check and abort_check()):
+                    continue
+                if len(batch) == 1:
+                    ok, lid, err = _do_light_put(batch[0])
+                    if ok:
+                        succeeded.add(lid)
+                        native_calls += 1
+                    elif err:
+                        any_err = err
+                else:
+                    # Cap concurrency at 3 to stay comfortably within Hue Bridge BSB002's TLS limits
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
+                        futures = [pool.submit(_do_light_put, lid) for lid in batch]
+                        for fut in concurrent.futures.as_completed(futures):
+                            ok, lid, err = fut.result()
+                            if ok:
+                                succeeded.add(lid)
+                                native_calls += 1
+                            elif err:
+                                any_err = err
 
         if native_calls:
             self.native_updates_sent += native_calls
@@ -1733,6 +1803,7 @@ class HueEntertainmentStreamer:
                 self._bridge_topo_key = ("", "")
                 self._bridge_caps = {}
                 self._bridge_groups = []
+                self._bridge_unreachable = frozenset()
             return False
 
     def _sync_extra_native(
@@ -1820,6 +1891,7 @@ class HueEntertainmentStreamer:
                 self._bridge_topo_key = ("", "")
                 self._bridge_caps = {}
                 self._bridge_groups = []
+                self._bridge_unreachable = frozenset()
             self.extra_connected = False
             return False
 

@@ -1795,6 +1795,8 @@ def test_hue_grouped_multicast_sync_and_master_power():
         "dynamics": {"duration": 280},
         "color_temperature": {"mirek": 340},
     }
+    # Turning OFF MUST omit `dynamics` so Hue bulbs never get corrupted to brightness=0.0%!
+    assert build_clip_v2_grouped_light_payload(off_t, 550) == {"on": {"on": False}}
 
     # B. Guest toggles Living Room ON while private Bedroom stays OFF -> ONE Living Room multicast, Bedroom untouched!
     guest_targets = {lid: (ww_100 if lid in lr_12 else off_t) for lid in all_16}
@@ -1808,16 +1810,41 @@ def test_hue_grouped_multicast_sync_and_master_power():
     assert {op[0] for op in g_ops_sub} == {"gid_lounge", "gid_fan"}
     assert set(indiv_sub) == {"lr_ent_0", "lr_ent_5", "lr_ent_6"}
 
-    # D. Pass-2 preserved-appearance power-ON: every bulb has a DIFFERENT brightness, all previously lit
-    # at those same brightnesses -> ONE single bridge_home power-only ON multicast!
-    varied_targets = {lid: {"on": True, "brightness": float(40 + idx * 3), "mirek": 340} for idx, lid in enumerate(sorted(all_16))}
-    last_lit = {lid: {"brightness": t["brightness"], "mirek": t["mirek"]} for lid, t in varied_targets.items()}
-    g_ops_p2, indiv_p2 = plan_hue_grouped_sync(varied_targets, set(all_16), durs, bridge_groups, last_lit_by_lid=last_lit)
-    assert len(g_ops_p2) == 1 and g_ops_p2[0][0] == "gid_home" and g_ops_p2[0][4] is True and indiv_p2 == []
-    assert build_clip_v2_grouped_light_payload(None, 280, power_only_on=True) == {
-        "on": {"on": True},
-        "dynamics": {"duration": 280},
+    # D. Preserved-appearance power-ON: 14 bulbs at 100% + 2 desk bulbs at 73.5%/75.5% (Ethan's exact home!)
+    # MUST emit ONE SINGLE gid_home power-only ON multicast (NEVER 4 overlapping sub-groups!),
+    # and MUST omit `dynamics` on power_only_on!
+    house_mixed = {
+        lid: (
+            {"on": True, "brightness": 73.5, "mirek": 278}
+            if lid == "lr_ext_1"
+            else ({"on": True, "brightness": 75.5, "mirek": 278} if lid == "lr_ext_2" else {"on": True, "brightness": 100.0, "mirek": 278})
+        )
+        for lid in all_16
     }
+    last_lit_mixed = {lid: {"brightness": t["brightness"], "mirek": t["mirek"]} for lid, t in house_mixed.items()}
+    g_ops_p2, indiv_p2 = plan_hue_grouped_sync(house_mixed, set(all_16), durs, bridge_groups, last_lit_by_lid=last_lit_mixed)
+    assert len(g_ops_p2) == 1 and g_ops_p2[0][0] == "gid_home" and g_ops_p2[0][4] is True and indiv_p2 == []
+    assert build_clip_v2_grouped_light_payload(None, 280, power_only_on=True) == {"on": {"on": True}}
+
+    # D2. Cold / post-DTLS turn-ON with 14 bulbs at 100% + 2 same-mirek desk bulbs at 73.5%/75.5%:
+    # MUST emit ONE SINGLE gid_home majority-target multicast (all 16 ignite in lockstep!) + ONLY 2 outlier trims!
+    g_ops_maj, indiv_maj = plan_hue_grouped_sync(house_mixed, set(all_16), durs, bridge_groups, last_lit_by_lid={})
+    assert len(g_ops_maj) == 1 and g_ops_maj[0][0] == "gid_home" and g_ops_maj[0][4] is False
+    assert g_ops_maj[0][2] == {"on": True, "brightness": 100.0, "mirek": 278}
+    assert set(indiv_maj) == {"lr_ext_1", "lr_ext_2"}
+
+    # D3. Different-color rooms (Bedroom dim Red 10% + Living Room warm white 100%, cold):
+    # MUST skip gid_home (no wrong-color flash!) and fire strictly disjoint Living Room + Bedroom multicasts!
+    red_dim = {"on": True, "brightness": 10.0, "xy": (0.68, 0.31)}
+    two_room = {lid: (red_dim if lid in bed_4 else ww_100) for lid in all_16}
+    g_ops_2r, indiv_2r = plan_hue_grouped_sync(two_room, set(all_16), durs, bridge_groups, last_lit_by_lid={})
+    assert {op[0] for op in g_ops_2r} == {"gid_lr", "gid_bed"} and indiv_2r == []
+    # Verify strict disjointness across all planned group ops
+    seen_grp_members: set[str] = set()
+    grp_mem_map = {gid: mem for gid, mem, _ in bridge_groups}
+    for op in g_ops_2r:
+        assert not (seen_grp_members & grp_mem_map[op[0]]), "Overlapping grouped_light ops emitted!"
+        seen_grp_members |= grp_mem_map[op[0]]
 
     # E. Unmanaged 17th light on Bridge -> NEVER fires bridge_home!
     groups_with_unmanaged = [("gid_home", all_16 | {"unmanaged_bulb"}, "Home")] + bridge_groups[1:]
