@@ -645,7 +645,7 @@ def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
             ip="192.168.0.39",
             strips=[StripConfig(pin=16, count=16, strip_type="fw1906", color_order="RGB", brightness=63)],
         )
-        eff_solid = EffectOverride(mode="solid", solid_color="#ff0000")
+        eff_solid = EffectOverride(mode="solid", solid_color=[255, 0, 0])
         b_even = eng._render_effect_wire_buffer(c_wall, eff_solid, 0.0, 10, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0)
         b_odd = eng._render_effect_wire_buffer(c_wall, eff_solid, 0.0, 10, 1.0, None, 1, 1, 140, ctrl_eff_fps=140.0)
         assert b_even == b_odd, "Dithering OFF must produce zero temporal oscillation across even/odd frames"
