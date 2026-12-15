@@ -626,6 +626,7 @@ def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
 
     # 5. O(1) cached home room layout reuses object on unchanged config and invalidates on _cfg_rev bump
     from tetramanager.engine import ShowEngine
+    from tetramanager.models import EffectOverride
 
     with tempfile.TemporaryDirectory() as tmp:
         eng = ShowEngine(base_dir=tmp)

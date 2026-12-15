@@ -19,6 +19,23 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+# Pre-warm NumPy 2.x lazy `_core._methods` imports under normal __builtins__ so
+# sandboxed AI/Effect Studio shaders calling `.max()/.min()/.mean()/.sum()/.std()`
+# on fresh boot never fail with `KeyError: '__import__'`.
+_NP_WARM = np.zeros(2, dtype=np.float32)
+_ = (
+    _NP_WARM.max(),
+    _NP_WARM.min(),
+    _NP_WARM.mean(),
+    _NP_WARM.sum(),
+    _NP_WARM.std(),
+    _NP_WARM.var(),
+    _NP_WARM.any(),
+    _NP_WARM.all(),
+    _NP_WARM.clip(0.0, 1.0),
+)
+del _NP_WARM
+
 from .models import TimelineClip, TimelineLayerSettings, TimelinePalette
 
 TAU = math.tau
