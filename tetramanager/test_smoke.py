@@ -364,7 +364,7 @@ def test_show_av_offset_persistence() -> None:
         assert eng2.get_config().shows[0].av_offset_ms == -85
         assert eng2.get_config().shows[0].fseq_file == "demo_final.fseq"
         assert eng2.get_config().shows[0].media_file == "Song.mp4"
-        assert HueConfig().max_fps == 50
+        assert HueConfig().max_fps == 40
         eng.streamer.close()
         eng2.streamer.close()
 
@@ -1486,9 +1486,33 @@ def test_hue_extra_lights_and_show_exclusion():
             global_on_ms=420,
             global_off_ms=550,
         )
-        # Extra targets captured in _extra_targets (both Edison & Bedroom)
+        # Extra targets captured in _extra_targets as constant static color/temp (NEVER animated!)
         assert edison.channel_id in hue_plug.streamer._extra_targets and old_bed_id in hue_plug.streamer._extra_targets
         assert 0 not in hue_plug.streamer._extra_targets and 1 not in hue_plug.streamer._extra_targets
+        assert hue_plug.streamer._extra_animated_channels == set(), (
+            f"Extra non-Entertainment Hue bulbs must never animate: {hue_plug.streamer._extra_animated_channels}"
+        )
+        edison_t1 = dict(hue_plug.streamer._extra_targets[edison.channel_id])
+        assert edison_t1.get("on") is True and "mirek" in edison_t1
+        # Even at a later timestamp in Rainbow mode, extra bulb target stays constant & un-animated
+        hue_plug.on_idle_tick(
+            cfg=cfg_now,
+            t_sec=4.2,
+            target_us=5_000_000,
+            fps=50,
+            interactive=False,
+            global_eff=EffectOverride(mode="rainbow"),
+            group_map={},
+            group_tr_map={},
+            global_brightness=220,
+            raw_global_brightness=220,
+            gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
+        )
+        assert hue_plug.streamer._extra_animated_channels == set()
+        assert hue_plug.streamer._extra_targets[edison.channel_id] == edison_t1
         # DTLS queue still contains ONLY Entertainment channels (0, 1)
         assert [row[0] for row in hue_plug.streamer._queue[-1][1]] == [0, 1]
 

@@ -9,6 +9,7 @@ Zero-overhead hot-path design:
 
 from __future__ import annotations
 
+import colorsys
 import os
 import re
 import time
@@ -20,7 +21,6 @@ from ...ddp_streamer import build_brightness_gamma_lut
 from ...effects import (
     render_chase_strobe_controller,
     render_fast_chase_controller,
-    render_rainbow_controller,
     render_solid_controller,
     render_sync_strobe_controller,
 )
@@ -454,15 +454,7 @@ class HuePlugin(LightProviderPlugin):
                     ch.transition, tid, group_tr_map, global_on_ms, global_off_ms
                 )
                 eff = eng._resolve_effect(ch.effect, tid, group_map, global_eff)
-                if eff.mode in ("off", "solid", "warm_white_shimmer") or not ch.power or ch.brightness <= 0 or native_gb <= 0:
-                    extra_targets[ch.channel_id] = self._compute_static_native_target(ch, eff, native_gb, lut)
-                else:
-                    eff_bri = (native_gb / 255.0) * (ch.brightness / 255.0)
-                    extra_targets[ch.channel_id] = {
-                        "on": True,
-                        "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-                        "mirek": warmth_to_mirek(eff.warm_white.warmth),
-                    }
+                extra_targets[ch.channel_id] = self._compute_extra_static_target(ch, eff, native_gb, lut)
 
         ent_targets: Optional[Dict[int, Dict[str, Any]]] = None
         ent_transitions: Dict[int, Tuple[int, int]] = {}
@@ -494,6 +486,35 @@ class HuePlugin(LightProviderPlugin):
     # ------------------------------------------------------------------
     # Zero-Overhead 50 Hz Idle & Extra-Light Rendering
     # ------------------------------------------------------------------
+    @staticmethod
+    def _compute_extra_static_target(
+        ch: HueChannelConfig, eff: EffectOverride, global_bri: int, lut: bytes
+    ) -> Dict[str, Any]:
+        """Always resolve non-Entertainment extra Hue lights to a constant static color/temp (never animated)."""
+        if not ch.power or ch.brightness <= 0 or global_bri <= 0 or eff.mode == "off":
+            return {"on": False}
+        if eff.mode in ("solid", "warm_white_shimmer"):
+            return HuePlugin._compute_static_native_target(ch, eff, global_bri, lut)
+        eff_bri = (global_bri / 255.0) * (ch.brightness / 255.0)
+        bri_pct = max(1.0, min(100.0, eff_bri * 100.0))
+        if eff.mode == "shimmer":
+            pal = (eff.shimmer.palette or "warm_gold").lower()
+            if pal == "cool_ice":
+                return {"on": True, "brightness": bri_pct, "mirek": 200}
+            if pal == "custom" and eff.shimmer.base_color:
+                rgb = eff.shimmer.base_color
+                r0 = max(0, min(255, int(rgb[0]) if len(rgb) > 0 else 255))
+                g0 = max(0, min(255, int(rgb[1]) if len(rgb) > 1 else 185))
+                b0 = max(0, min(255, int(rgb[2]) if len(rgb) > 2 else 110))
+                x, y, _ = rgbcct_to_hue_xy_bri(r0, g0, b0, 0.0, 0.0)
+                return {"on": True, "brightness": bri_pct, "xy": (x, y)}
+        # Default constant color temp for any animated room effect (Rainbow, Chase, Shimmer, Custom)
+        return {
+            "on": True,
+            "brightness": bri_pct,
+            "mirek": warmth_to_mirek(eff.warm_white.warmth),
+        }
+
     def _compute_extra_idle_targets(
         self,
         hue_cfg: HueConfig,
@@ -505,128 +526,21 @@ class HuePlugin(LightProviderPlugin):
         raw_global_brightness: int,
         gamma: float,
     ) -> Tuple[Dict[int, Dict[str, Any]], set[int]]:
+        """Resolve all extra (non-Entertainment) Hue lights to constant static color/temp.
+
+        Extra lights outside the Entertainment Area are NEVER animated over Zigbee CLIP v2,
+        keeping their color/temp rock-steady and leaving 100% of Zigbee airtime for shows.
+        """
         if not extra_channels:
             return ({}, set())
         eng = self.engine
         native_gb = raw_global_brightness
         static_lut = build_brightness_gamma_lut(native_gb, gamma)
-
-        bulb_effs: List[EffectOverride] = [
-            eng._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-            for ch in extra_channels
-        ]
         targets: Dict[int, Dict[str, Any]] = {}
-        animated_items: List[Tuple[int, HueChannelConfig, EffectOverride]] = []
-
-        for idx, (ch, eff) in enumerate(zip(extra_channels, bulb_effs)):
-            is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
-            if (not is_on) or eff.mode in ("off", "solid", "warm_white_shimmer"):
-                targets[ch.channel_id] = self._compute_static_native_target(ch, eff, native_gb, static_lut)
-            else:
-                animated_items.append((idx, ch, eff))
-
-        animated_ids: set[int] = set()
-        if animated_items:
-            n_anim = len(animated_items)
-            anim_chs = [item[1] for item in animated_items]
-            full_anim = [c.model_copy(update={"power": True, "brightness": 255}) for c in anim_chs]
-            vctrl = ControllerConfig(
-                id="hue-extra-virtual",
-                name="Hue Extra",
-                ip="127.0.0.1",
-                fseq_start_channel=hue_cfg.fseq_start_channel + 100,
-                strips=[StripConfig(pin=16, count=n_anim, strip_type="fw1906", color_order="RGB", start_channel=0)],
-            )
-            anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
-            rendered: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
-            unique_anim_effs = {id(item[2]): item[2] for item in animated_items}
-
-            for eid, eff in unique_anim_effs.items():
-                if eff.mode == "shimmer":
-                    raw_f = eng.rich_shimmer_effect.render_hue_channels(
-                        full_anim,
-                        hue_cfg.fseq_start_channel + 100,
-                        t_sec,
-                        eff.shimmer,
-                        global_brightness=global_brightness,
-                    )
-                    rendered[eid] = [
-                        (
-                            row[0],
-                            row[1] * (c.brightness / 255.0),
-                            row[2] * (c.brightness / 255.0),
-                            row[3] * (c.brightness / 255.0),
-                            row[4] * (c.brightness / 255.0),
-                            row[5] * (c.brightness / 255.0),
-                        )
-                        for row, c in zip(raw_f, anim_chs)
-                    ]
-                    continue
-
-                if eff.mode == "custom_effect":
-                    rgb_m = eng._render_custom_effect_rgb_samples(
-                        eff, [f"hue:{c.channel_id}" for c in anim_chs], t_sec, fps=20
-                    )
-                    scale_g = global_brightness / 255.0
-                    rendered[eid] = [
-                        (
-                            c.channel_id,
-                            float(rgb_m[i, 0]) * scale_g * (c.brightness / 255.0),
-                            float(rgb_m[i, 1]) * scale_g * (c.brightness / 255.0),
-                            float(rgb_m[i, 2]) * scale_g * (c.brightness / 255.0),
-                            0.0,
-                            0.0,
-                        )
-                        for i, c in enumerate(anim_chs)
-                    ]
-                    continue
-
-                if eff.mode == "fast_chase":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else eng.config.warm_white.fps)
-                    raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                elif eff.mode == "sync_strobe":
-                    raw = render_sync_strobe_controller(vctrl, t_sec, eff.test_speed)
-                elif eff.mode == "chase_strobe":
-                    chase_fps = float(eff.test_fps if eff.test_fps >= 10 else eng.config.warm_white.fps)
-                    raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
-                elif eff.mode == "rainbow":
-                    raw = render_rainbow_controller(vctrl, t_sec)
-                else:
-                    raw = render_solid_controller(vctrl, eff.solid_color)
-
-                scaled = raw.translate(anim_lut)
-                rows: List[Tuple[int, float, float, float, float, float]] = []
-                for a_idx, c in enumerate(anim_chs):
-                    cb = c.brightness / 255.0
-                    off = a_idx * 5
-                    rows.append((
-                        c.channel_id,
-                        scaled[off] * cb,
-                        scaled[off + 1] * cb,
-                        scaled[off + 2] * cb,
-                        scaled[off + 3] * cb,
-                        scaled[off + 4] * cb,
-                    ))
-                rendered[eid] = rows
-
-            for a_idx, (_, ch, eff) in enumerate(animated_items):
-                animated_ids.add(ch.channel_id)
-                table = rendered.get(id(eff))
-                if table is None:
-                    targets[ch.channel_id] = {"on": False}
-                    continue
-                _, r, g, b, ww, cw = table[a_idx]
-                x, y, bri = rgbcct_to_hue_xy_bri(r, g, b, ww, cw)
-                if bri <= 0.002:
-                    targets[ch.channel_id] = {"on": False}
-                else:
-                    targets[ch.channel_id] = {
-                        "on": True,
-                        "brightness": max(1.0, min(100.0, bri * 100.0)),
-                        "xy": (x, y),
-                    }
-
-        return (targets, animated_ids)
+        for ch in extra_channels:
+            eff = eng._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
+            targets[ch.channel_id] = self._compute_extra_static_target(ch, eff, native_gb, static_lut)
+        return (targets, set())
 
     def on_idle_tick(
         self,
@@ -866,6 +780,27 @@ class HuePlugin(LightProviderPlugin):
                 ]
                 continue
 
+            if eff.mode == "rainbow":
+                # Direct float HSV -> 16-bit CIE xy+bri (eliminates 8-bit rainbow color stepping!)
+                bri_g = float(global_brightness)
+                gam = float(gamma)
+                denom = max(1, n)
+                rows_rb: List[Tuple[int, float, float, float, float, float]] = []
+                for idx, (ch, s) in enumerate(zip(channels, bulb_scales)):
+                    if s <= 0.001 or bri_g <= 0.0:
+                        rows_rb.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        continue
+                    hue = (idx / denom + t_sec * 0.18) % 1.0
+                    rf, gf, bf = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                    if gam > 1.01:
+                        rf = rf ** gam
+                        gf = gf ** gam
+                        bf = bf ** gam
+                    sc = bri_g * s
+                    rows_rb.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
+                rendered_tables[eid] = rows_rb
+                continue
+
             if eff.mode == "warm_white_shimmer":
                 raw = eng.shimmer_effect.render_controller(vctrl, t_sec, eff.warm_white, gamma)
             elif eff.mode == "fast_chase":
@@ -878,8 +813,6 @@ class HuePlugin(LightProviderPlugin):
                 raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
             elif eff.mode == "solid":
                 raw = render_solid_controller(vctrl, eff.solid_color)
-            elif eff.mode == "rainbow":
-                raw = render_rainbow_controller(vctrl, t_sec)
             else:
                 raw = bytes(n * 5)
 
@@ -944,11 +877,12 @@ class HuePlugin(LightProviderPlugin):
         fseq_bpp = hue_cfg.fseq_channels_per_bulb()
         auto_w = hue_cfg.fseq_mode == "rgb_auto_white"
         native_cct = hue_cfg.fseq_mode == "native"
-        out: List[Tuple[int, int, int, int, int, int]] = []
+        out: List[Tuple[int, float, float, float, float, float]] = []
         for idx, ch in enumerate(ent_channels):
             if not ch.power or ch.brightness <= 0:
-                out.append((ch.channel_id, 0, 0, 0, 0, 0))
+                out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
                 continue
+            cb = ch.brightness / 255.0
             start_1b = (
                 ch.fseq_start_channel
                 if ch.fseq_start_channel > 0
@@ -956,11 +890,11 @@ class HuePlugin(LightProviderPlugin):
             )
             off = max(0, start_1b - 1)
             if native_cct and off + 4 < raw_len:
-                r = (lut[raw_frame[off]] * ch.brightness) // 255
-                g = (lut[raw_frame[off + 1]] * ch.brightness) // 255
-                b = (lut[raw_frame[off + 2]] * ch.brightness) // 255
-                ww = (lut[raw_frame[off + 3]] * ch.brightness) // 255
-                cw = (lut[raw_frame[off + 4]] * ch.brightness) // 255
+                r = lut[raw_frame[off]] * cb
+                g = lut[raw_frame[off + 1]] * cb
+                b = lut[raw_frame[off + 2]] * cb
+                ww = lut[raw_frame[off + 3]] * cb
+                cw = lut[raw_frame[off + 4]] * cb
                 out.append((ch.channel_id, r, g, b, ww, cw))
             elif (not native_cct) and off + 2 < raw_len:
                 r0 = raw_frame[off]
@@ -970,20 +904,20 @@ class HuePlugin(LightProviderPlugin):
                     w0 = r0 if r0 < g0 else g0
                     if b0 < w0:
                         w0 = b0
-                    r = (lut[r0 - w0] * ch.brightness) // 255
-                    g = (lut[g0 - w0] * ch.brightness) // 255
-                    b = (lut[b0 - w0] * ch.brightness) // 255
-                    ww = (lut[w0] * ch.brightness) // 255
-                    cw = (lut[int(w0 * 0.65)] * ch.brightness) // 255
+                    r = lut[r0 - w0] * cb
+                    g = lut[g0 - w0] * cb
+                    b = lut[b0 - w0] * cb
+                    ww = lut[w0] * cb
+                    cw = lut[int(w0 * 0.65)] * cb
                 else:
-                    r = (lut[r0] * ch.brightness) // 255
-                    g = (lut[g0] * ch.brightness) // 255
-                    b = (lut[b0] * ch.brightness) // 255
-                    ww = 0
-                    cw = 0
+                    r = lut[r0] * cb
+                    g = lut[g0] * cb
+                    b = lut[b0] * cb
+                    ww = 0.0
+                    cw = 0.0
                 out.append((ch.channel_id, r, g, b, ww, cw))
             else:
-                out.append((ch.channel_id, 0, 0, 0, 0, 0))
+                out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
         if flush_immediate:
             self.streamer.flush_and_hold(out)
         else:

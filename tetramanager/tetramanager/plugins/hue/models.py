@@ -43,7 +43,7 @@ class HueConfig(BaseModel):
     fseq_start_channel: int = Field(default=2601, ge=1)
     fseq_mode: Literal["rgb_auto_white", "rgb_only", "native"] = "rgb_auto_white"
     latency_offset_ms: int = Field(default=40, ge=0, le=300)
-    max_fps: int = Field(default=50, ge=5, le=50)
+    max_fps: int = Field(default=40, ge=5, le=50)
     smoothing_ms: int = Field(default=35, ge=0, le=200)
     native_static_idle: bool = True
     include_extra_lights: bool = True

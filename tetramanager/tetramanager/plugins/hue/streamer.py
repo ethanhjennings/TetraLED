@@ -1301,10 +1301,13 @@ class HueEntertainmentStreamer:
         with self._lock:
             mode_changed = self._desired_mode != "entertainment"
             self._desired_mode = "entertainment"
-            # Keep timestamps monotonic in case mode/bridge switches
-            if self._queue and target_us < self._queue[-1][0]:
-                self._queue.clear()
-                self._prev_frame = None
+            # Keep timestamps monotonic on seek/PLL re-anchor without discarding `_prev_frame`
+            # (prevents a blanked DTLS tick during small media-clock PLL adjustments!)
+            if self._queue and target_us <= self._queue[-1][0]:
+                while self._queue and self._queue[-1][0] >= target_us:
+                    self._queue.pop()
+                if self._prev_frame is not None and self._prev_frame[0] > target_us:
+                    self._prev_frame = None
             self._queue.append((target_us, norm))
         if mode_changed or not self.connected:
             self._wake.set()

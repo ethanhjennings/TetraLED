@@ -324,7 +324,7 @@
           fseq_start_channel: +settingsCardRoot.querySelector("#hueStartCh").value || 2601,
           fseq_mode: settingsCardRoot.querySelector("#hueFseqMode").value || "rgb_auto_white",
           latency_offset_ms: +settingsCardRoot.querySelector("#hueLatencyMs").value || 0,
-          max_fps: Math.min(50, +settingsCardRoot.querySelector("#hueMaxFps").value || 50),
+          max_fps: Math.min(50, +settingsCardRoot.querySelector("#hueMaxFps").value || 40),
           smoothing_ms: Math.max(0, +settingsCardRoot.querySelector("#hueSmoothingMs").value || 0),
           native_static_idle: settingsCardRoot.querySelector("#hueNativeStaticIdle").checked,
           include_extra_lights: includeExtra,
@@ -369,11 +369,11 @@
       dot.className = "status-dot on";
       badge.className = "badge badge-ok";
       badge.textContent = "NATIVE IDLE · Full Brightness";
-      sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · Native Hue CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches show bulbs to ${c.max_fps || 50} Hz DTLS`;
+      sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · Native Hue CLIP v2 (${(st.native_updates_sent || 0).toLocaleString()} syncs) · Auto-switches show bulbs to ${c.max_fps || 40} Hz DTLS`;
     } else if (st.connected) {
       dot.className = "status-dot on";
       badge.className = "badge badge-ok";
-      badge.textContent = `STREAMING · ${c.max_fps || 50} Hz`;
+      badge.textContent = `STREAMING · ${c.max_fps || 40} Hz`;
       sub.textContent = `${c.area_name || c.area_id} (${entChs.length} show bulbs${extraSummary}) · ${(st.packets_sent || 0).toLocaleString()} DTLS packets · Pre-fire ${c.latency_offset_ms} ms`;
     } else if (c.paired) {
       dot.className = "status-dot off";
@@ -402,7 +402,7 @@
       if (startChEl && !startChEl.matches(":focus")) startChEl.value = c.fseq_start_channel || 2601;
       if (modeEl && !modeEl.matches(":focus")) modeEl.value = c.fseq_mode || "rgb_auto_white";
       if (latEl && !latEl.matches(":focus")) latEl.value = c.latency_offset_ms ?? 40;
-      if (fpsEl && !fpsEl.matches(":focus")) fpsEl.value = c.max_fps || 50;
+      if (fpsEl && !fpsEl.matches(":focus")) fpsEl.value = c.max_fps || 40;
       if (smEl && !smEl.matches(":focus")) smEl.value = c.smoothing_ms ?? 35;
       if (nativeCb && !nativeCb.matches(":focus")) nativeCb.checked = c.native_static_idle !== false;
       if (extraCb && !extraCb.matches(":focus")) extraCb.checked = c.include_extra_lights !== false;
