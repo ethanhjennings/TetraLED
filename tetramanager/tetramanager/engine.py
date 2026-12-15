@@ -82,7 +82,8 @@ class IncandescentFader:
         self._lock = threading.Lock()
         self._power: Dict[str, float] = {}
         self._power_dir: Dict[str, int] = {}
-        self._power_hold: Dict[str, Tuple[bool, float]] = {}
+        # key -> (target_is_on, release_mono, sync_token)
+        self._power_hold: Dict[str, Tuple[bool, float, int]] = {}
         self._slider: Dict[str, float] = {}
 
     def arm_power_holdoff(
@@ -91,8 +92,9 @@ class IncandescentFader:
         target_is_on: bool,
         delay_sec: float,
         now_mono: Optional[float] = None,
+        sync_token: int = 0,
     ) -> bool:
-        """Hold `key`'s power transition onset until `now_mono + delay_sec` (aligns fast LEDs with Hue)."""
+        """Hold `key`'s power transition onset until `now_mono + delay_sec` (or earlier on `sync_token` ACK)."""
         d = max(0.0, float(delay_sec))
         if d <= 0.001:
             return False
@@ -108,15 +110,40 @@ class IncandescentFader:
             if (want_on and cur >= 0.999) or ((not want_on) and cur <= 0.001):
                 self._power_hold.pop(key, None)
                 return False
-            self._power_hold[key] = (want_on, t_now + d)
+            self._power_hold[key] = (want_on, t_now + d, int(sync_token))
             return True
+
+    def release_power_holdoff_by_token(
+        self,
+        sync_token: int,
+        post_ack_on_sec: float = 0.0,
+        post_ack_off_sec: Optional[float] = None,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        """Trim/release all holdoffs armed under `sync_token` to `now + post_ack_{on|off}_sec`."""
+        tok = int(sync_token)
+        if tok <= 0:
+            return False
+        t_now = time.monotonic() if now_mono is None else float(now_mono)
+        d_on = max(0.0, float(post_ack_on_sec))
+        d_off = d_on if post_ack_off_sec is None else max(0.0, float(post_ack_off_sec))
+        changed = False
+        with self._lock:
+            for k, (want_on, cur_rel, cur_tok) in list(self._power_hold.items()):
+                if cur_tok != tok:
+                    continue
+                target_rel = t_now + (d_on if want_on else d_off)
+                new_rel = min(cur_rel, target_rel)
+                self._power_hold[k] = (want_on, new_rel, tok)
+                changed = True
+        return changed
 
     def next_hold_release_mono(self) -> float:
         """Return earliest pending holdoff release monotonic timestamp (0.0 if none)."""
         with self._lock:
             if not self._power_hold:
                 return 0.0
-            return min(rel for _, rel in self._power_hold.values())
+            return min(rel for _, rel, _ in self._power_hold.values())
 
     def step_power(
         self,
@@ -148,7 +175,7 @@ class IncandescentFader:
 
             hold = self._power_hold.get(key)
             if hold is not None:
-                hold_on, release_mono = hold
+                hold_on, release_mono, _ = hold
                 if hold_on != bool(is_on):
                     # User reversed toggle mid-holdoff: cancel stale hold immediately
                     self._power_hold.pop(key, None)
@@ -325,6 +352,8 @@ class ShowEngine:
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
         self._fader = IncandescentFader()
+        self._power_sync_lock = threading.Lock()
+        self._power_sync_seq: int = 0
         self._last_idle_fade_mono: float = 0.0
         self._last_active_eff: Dict[str, EffectOverride] = {}
         self._ctrl_blackout_tail: Dict[str, int] = {}
@@ -802,9 +831,33 @@ class ShowEngine:
     def clear_plugin_data(self, plugin_id: str) -> Dict[str, Any]:
         return self.plugins.clear_data(plugin_id)
 
-    def sync_plugin_static_snapshots(self) -> None:
+    def sync_plugin_static_snapshots(self, sync_token: int = 0) -> None:
         for plugin in self.plugins.active_plugins:
-            plugin.sync_static_snapshot()
+            try:
+                plugin.sync_static_snapshot(sync_token=sync_token)
+            except TypeError:
+                plugin.sync_static_snapshot()
+
+    def _next_power_sync_token(self) -> int:
+        with self._power_sync_lock:
+            self._power_sync_seq += 1
+            return self._power_sync_seq
+
+    def on_plugin_power_ack(
+        self,
+        sync_token: int,
+        post_ack_on_ms: int = 0,
+        post_ack_off_ms: Optional[int] = None,
+    ) -> None:
+        """Called by slower plugins (e.g. Hue) the instant their Bridge command ACKs so LEDs launch in lockstep."""
+        if sync_token <= 0:
+            return
+        on_s = max(0.0, float(post_ack_on_ms) / 1000.0)
+        off_s = on_s if post_ack_off_ms is None else max(0.0, float(post_ack_off_ms) / 1000.0)
+        if self._fader.release_power_holdoff_by_token(
+            sync_token, post_ack_on_sec=on_s, post_ack_off_sec=off_s
+        ):
+            self._notify_interactive_control(0.65 + max(on_s, off_s))
 
     def get_plugin_show_layout_lights(self) -> List[ShowLayoutLight]:
         out: List[ShowLayoutLight] = []
@@ -1590,43 +1643,56 @@ class ShowEngine:
         after_led: Dict[str, bool],
         before_plugins: List[Tuple[Any, Dict[str, bool]]],
         guest_mode: bool = False,
-    ) -> Tuple[List[str], List[str], int, int]:
+    ) -> Tuple[List[str], List[str], int, int, bool]:
         """Determine LED targets needing onset holdoff so they trigger in lockstep with slower plugins."""
         if not before_plugins:
-            return ([], [], 0, 0)
+            return ([], [], 0, 0, False)
         hold_on_ms = 0
         hold_off_ms = 0
+        uses_ack = False
         for plugin, prev_map in before_plugins:
             after_map = plugin.get_member_power_states(guest_mode=guest_mode)
-            if any((not prev_map.get(k, False)) and v for k, v in after_map.items()):
+            changed_on = any((not prev_map.get(k, False)) and v for k, v in after_map.items())
+            changed_off = any(prev_map.get(k, False) and (not v) for k, v in after_map.items())
+            if changed_on:
                 hold_on_ms = max(hold_on_ms, int(plugin.get_power_sync_holdoff_ms(True)))
-            if any(prev_map.get(k, False) and (not v) for k, v in after_map.items()):
+                if plugin.uses_power_ack_sync():
+                    uses_ack = True
+            if changed_off:
                 hold_off_ms = max(hold_off_ms, int(plugin.get_power_sync_holdoff_ms(False)))
+                if plugin.uses_power_ack_sync():
+                    uses_ack = True
         if hold_on_ms <= 0 and hold_off_ms <= 0:
-            return ([], [], 0, 0)
+            return ([], [], 0, 0, False)
         turning_on = [tid for tid, now_on in after_led.items() if now_on and not before_led.get(tid, False)]
         turning_off = [tid for tid, now_on in after_led.items() if (not now_on) and before_led.get(tid, False)]
-        return (turning_on, turning_off, hold_on_ms, hold_off_ms)
+        return (turning_on, turning_off, hold_on_ms, hold_off_ms, uses_ack)
 
     def _arm_led_sync_plan(
         self,
-        plan: Tuple[List[str], List[str], int, int],
-    ) -> float:
-        """Arm per-LED onset holdoffs from `_compute_led_sync_plan_unlocked`; return max hold (sec)."""
-        turning_on, turning_off, hold_on_ms, hold_off_ms = plan
+        plan: Tuple[List[str], List[str], int, int, bool],
+    ) -> Tuple[float, int]:
+        """Arm per-LED onset holdoffs from `_compute_led_sync_plan_unlocked`; return `(max_hold_sec, sync_token)`."""
+        turning_on, turning_off, hold_on_ms, hold_off_ms, uses_ack = plan
+        has_work = bool((hold_on_ms > 0 and turning_on) or (hold_off_ms > 0 and turning_off))
+        if not has_work:
+            return (0.0, 0)
+        sync_token = self._next_power_sync_token() if uses_ack else 0
         max_hold_s = 0.0
         now_m = time.monotonic()
         if hold_on_ms > 0 and turning_on:
             d_on = hold_on_ms / 1000.0
             for tid in turning_on:
-                if self._fader.arm_power_holdoff(f"pwr:{tid}", True, d_on, now_mono=now_m):
+                if self._fader.arm_power_holdoff(f"pwr:{tid}", True, d_on, now_mono=now_m, sync_token=sync_token):
                     max_hold_s = max(max_hold_s, d_on)
         if hold_off_ms > 0 and turning_off:
             d_off = hold_off_ms / 1000.0
             for tid in turning_off:
-                if self._fader.arm_power_holdoff(f"pwr:{tid}", False, d_off, now_mono=now_m):
+                if self._fader.arm_power_holdoff(f"pwr:{tid}", False, d_off, now_mono=now_m, sync_token=sync_token):
                     max_hold_s = max(max_hold_s, d_off)
-        return max_hold_s
+        if max_hold_s <= 0.0:
+            return (0.0, 0)
+        return (max_hold_s, sync_token)
 
     def update_group_state(
         self,
@@ -1642,7 +1708,7 @@ class ShowEngine:
         defer_save: bool = False,
     ) -> LightGroup:
         blackout_targets: List[ControllerConfig] = []
-        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
+        sync_plan: Tuple[List[str], List[str], int, int, bool] = ([], [], 0, 0, False)
         with self._cfg_lock:
             grp = next((g for g in self.config.groups if g.id == group_id), None)
             if grp is None:
@@ -1688,10 +1754,10 @@ class ShowEngine:
                 )
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = grp.model_copy(deep=True)
-        # Dispatch slower plugins (Hue) FIRST so their warm TLS PUT leaves the NIC immediately,
-        # then arm LED onset holdoff and wake the ESP32 immediate-DDP loop in lockstep!
-        self.sync_plugin_static_snapshots()
-        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        # Arm LED onset barrier BEFORE dispatching Hue (eliminates fast-ACK race), then fire Hue
+        # immediately so Bridge HTTP 200 OK dynamically releases LEDs in tight lockstep!
+        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
+        self.sync_plugin_static_snapshots(sync_token=sync_token)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control(max(0.25, 0.65 + max_hold_s) if max_hold_s > 0 else 0.25)
         elif power is not None:
@@ -1749,7 +1815,7 @@ class ShowEngine:
             if should_stop_show:
                 self.stop_show()
 
-        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
+        sync_plan: Tuple[List[str], List[str], int, int, bool] = ([], [], 0, 0, False)
         with self._cfg_lock:
             cfg = self.config
             before_led = self._snapshot_led_power_states(cfg)
@@ -1834,8 +1900,8 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self.sync_plugin_static_snapshots()
-        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
+        self.sync_plugin_static_snapshots(sync_token=sync_token)
         self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
         return saved
@@ -1976,7 +2042,7 @@ class ShowEngine:
             self.stop_show()
 
         blackout_targets: List[ControllerConfig] = []
-        sync_plan: Tuple[List[str], List[str], int, int] = ([], [], 0, 0)
+        sync_plan: Tuple[List[str], List[str], int, int, bool] = ([], [], 0, 0, False)
         with self._cfg_lock:
             sc = next((s for s in self.config.scenes if s.id == scene_id), None)
             if sc is None:
@@ -2085,8 +2151,8 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        self.sync_plugin_static_snapshots()
-        max_hold_s = self._arm_led_sync_plan(sync_plan)
+        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
+        self.sync_plugin_static_snapshots(sync_token=sync_token)
         self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
         return saved

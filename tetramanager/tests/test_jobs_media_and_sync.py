@@ -228,7 +228,7 @@ def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
                 HueChannelConfig(channel_id=1, name="HueB", light_id="lb", power=False),
             ],
         ).model_dump())
-        eng.update_settings({"hue_turn_on_lead_ms": 100})
+        eng.update_settings({"hue_turn_on_lead_ms": 25})
 
         # Capture Scene "Mixed" (strip0=ON, strip1=OFF, zone2=ON, hue0=ON, hue1=OFF)
         sc = eng.capture_scene("Mixed")
@@ -251,11 +251,141 @@ def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
             h_off = eng._fader._power_hold.get("pwr:strip:sc_node:1")
             h_same = eng._fader._power_hold.get("pwr:zone:sc_node:2:0")
 
-        assert h_on is not None and h_on[0] is True and (h_on[1] - t_before) >= 0.085  # ~100ms ON holdoff
-        assert h_off is not None and h_off[0] is False and 0.050 <= (h_off[1] - t_before) <= 0.090  # ~65ms OFF holdoff
-        assert h_same is None  # unchanged zone gets ZERO holdoff!
+        # Armed with closed-loop sync_token at 400ms safety ceiling; unchanged zone gets ZERO holdoff
+        assert h_on is not None and h_on[0] is True and h_on[2] > 0 and (h_on[1] - t_before) >= 0.35
+        assert h_off is not None and h_off[0] is False and h_off[2] == h_on[2]
+        assert h_same is None
+        tok = h_on[2]
+
+        # Stale token ACK must NEVER release the active sync barrier
+        eng.on_plugin_power_ack(tok - 1, post_ack_on_ms=0, post_ack_off_ms=0)
+        with eng._fader._lock:
+            assert eng._fader._power_hold["pwr:strip:sc_node:0"][1] == h_on[1]
+
+        # Matching Bridge HTTP 200 ACK dynamically trims ON -> +25ms and OFF -> +10ms!
+        t_ack = time.monotonic()
+        eng.on_plugin_power_ack(tok, post_ack_on_ms=25, post_ack_off_ms=10)
+        with eng._fader._lock:
+            h_on2 = eng._fader._power_hold["pwr:strip:sc_node:0"]
+            h_off2 = eng._fader._power_hold["pwr:strip:sc_node:1"]
+        assert 0.015 <= (h_on2[1] - t_ack) <= 0.045
+        assert 0.002 <= (h_off2[1] - t_ack) <= 0.025
 
         eng.streamer.close()
+
+
+def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
+    """Verify primary groupcast fires on_power_ack BEFORE follow-ups, and offline bulbs never stall toggles."""
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer, plan_hue_grouped_sync
+
+    # 1. Strategy 1B preserves single-frame Home/Room multicast even when offline bulbs lack last_lit_by_lid
+    t_ent = {"on": True, "brightness": 74.0, "mirek": 454}
+    t_ext = {"on": True, "brightness": 85.0, "mirek": 454}
+    all_t = {"l1": t_ent, "l2": t_ent, "l3": t_ext, "l_offline": t_ext}
+    g_ops, indiv = plan_hue_grouped_sync(
+        all_targets=all_t,
+        changed_lids={"l1", "l2", "l3", "l_offline"},
+        durations_by_lid={k: 400 for k in all_t},
+        bridge_groups=[("g_home", frozenset(all_t.keys()), "Home")],
+        last_lit_by_lid={"l1": {"brightness": 74.0, "mirek": 454}, "l2": {"brightness": 74.0, "mirek": 454}, "l3": {"brightness": 85.0, "mirek": 454}},
+        unreachable_lids=frozenset({"l_offline"}),
+    )
+    assert len(g_ops) == 1 and g_ops[0][0] == "g_home" and g_ops[0][4] is True
+    assert indiv == []  # ZERO follow-up individual PUTs!
+
+    # 2. Strategy 1C absorbs offline room outliers so unplugged desk lamps don't spawn individual 207 PUTs
+    all_t2 = {"e1": t_ent, "e2": t_ent, "e3": t_ent, "edison": t_ext, "desk_off": t_ext}
+    g_ops2, indiv2 = plan_hue_grouped_sync(
+        all_targets=all_t2,
+        changed_lids=set(all_t2.keys()),
+        durations_by_lid={k: 400 for k in all_t2},
+        bridge_groups=[("g_lr", frozenset(all_t2.keys()), "Room:Living Room")],
+        last_lit_by_lid={},
+        unreachable_lids=frozenset({"desk_off"}),
+    )
+    # 3/5 < 75%, add 4th ent bulb to hit >=75% majority (4/6 = 67%, 5/6 = 83%)
+    all_t3 = {f"e{i}": t_ent for i in range(6)}
+    all_t3["edison"] = t_ext
+    all_t3["desk_off"] = t_ext
+    g_ops3, indiv3 = plan_hue_grouped_sync(
+        all_targets=all_t3,
+        changed_lids=set(all_t3.keys()),
+        durations_by_lid={k: 400 for k in all_t3},
+        bridge_groups=[("g_lr", frozenset(all_t3.keys()), "Room:Living Room")],
+        last_lit_by_lid={},
+        unreachable_lids=frozenset({"desk_off"}),
+    )
+    assert len(g_ops3) == 1 and "desk_off" not in indiv3 and indiv3 == ["edison"]
+
+    # 3. _execute_grouped_clip_v2_batch fires on_power_ack IMMEDIATELY after primary grouped_light PUT
+    #    (BEFORE secondary individual PUTs) and throttles repeat offline 207 PUTs for 60s!
+    events: list[str] = []
+    streamer = HueEntertainmentStreamer(
+        get_hue_config=lambda: HueConfig(),
+        on_power_ack=lambda tok, disp: events.append(f"ack:{tok}:{disp}"),
+    )
+    streamer._bridge_unreachable = frozenset({"desk_off"})
+
+    class _FakeResp:
+        def __init__(self, code=200):
+            self.status_code = code
+
+        def raise_for_status(self):
+            pass
+
+    class _FakeClient:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            events.append(f"put:{short}")
+            return _FakeResp(207 if "offline" in url else 200)
+
+    streamer._execute_grouped_clip_v2_batch(
+        client=_FakeClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=all_t3,
+        changed_lids=set(all_t3.keys()),
+        durations_by_lid={k: 400 for k in all_t3},
+        caps_map={},
+        bridge_groups=[("g_lr", frozenset(all_t3.keys()), "Room:Living Room")],
+        sync_token=77,
+    )
+    # Primary group PUT fires -> ack:77:True fires IMMEDIATELY -> THEN edison follow-up runs!
+    assert events[0] == "put:grouped_light/g_lr"
+    assert events[1] == "ack:77:True"
+    assert events[2] == "put:light/edison"
+
+    # Standalone unreachable bulb returning 207 is throttled for 60s on subsequent toggles!
+    events.clear()
+    streamer._execute_grouped_clip_v2_batch(
+        client=_FakeClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets={"l_ok": t_ent, "l_offline": t_ent},
+        changed_lids={"l_ok", "l_offline"},
+        durations_by_lid={"l_ok": 400, "l_offline": 400},
+        caps_map={},
+        bridge_groups=[],
+        defer_unreachable=False,
+        sync_token=88,
+    )
+    assert "put:light/l_offline" in events
+    events.clear()
+    # Second toggle 10ms later skips l_offline completely (60s throttle) while still syncing l_ok & acking!
+    succ, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_FakeClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets={"l_ok": t_ext, "l_offline": t_ext},
+        changed_lids={"l_ok", "l_offline"},
+        durations_by_lid={"l_ok": 400, "l_offline": 400},
+        caps_map={},
+        bridge_groups=[],
+        defer_unreachable=False,
+        sync_token=89,
+    )
+    assert "put:light/l_ok" in events and "ack:89:True" in events
+    assert "put:light/l_offline" not in events and "l_offline" in succ
 
 
 def run_all() -> None:
@@ -264,7 +394,8 @@ def run_all() -> None:
     test_media_player_detection_and_state_clamping()
     test_security_envelopes_ota_and_controller_telemetry()
     test_fader_reversal_continuity_and_mixed_scene_hue_sync()
-    print("tests/test_jobs_media_and_sync.py OK (5 tests)")
+    test_hue_closed_loop_ack_and_offline_bulb_stall_prevention()
+    print("tests/test_jobs_media_and_sync.py OK (6 tests)")
 
 
 if __name__ == "__main__":

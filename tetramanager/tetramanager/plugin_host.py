@@ -187,12 +187,16 @@ class LightProviderPlugin(ABC):
     ) -> None:
         pass
 
-    def sync_static_snapshot(self) -> None:
+    def sync_static_snapshot(self, sync_token: int = 0) -> None:
         """Immediately push static state after interactive API mutations (toggle/scene/group)."""
         pass
 
+    def uses_power_ack_sync(self) -> bool:
+        """Whether this plugin calls `engine.on_plugin_power_ack(sync_token, post_ack_ms)` after dispatch."""
+        return False
+
     def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
-        """Optional LED fade-onset holdoff (ms) to align fast ESP32 strips with slower external lights."""
+        """Optional LED fade-onset holdoff (ms) — or safety ceiling when `uses_power_ack_sync()` is True."""
         return 0
 
     def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
