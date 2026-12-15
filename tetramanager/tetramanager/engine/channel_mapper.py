@@ -2,25 +2,69 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..dither import dither_float_to_u8, get_dither_threshold, quantize_dithered_u8
+from ..dither import (
+    DITHER_MIN_FPS,
+    MIN_LIT_PWM,
+    dither_float_to_u8,
+    get_dither_threshold,
+    quantize_dithered_u8,
+    quantize_rgb_float_to_u8,
+    round_pwm_u8,
+)
 from ..models import ControllerConfig, StripConfig
 
 _STRIP_LUT_CACHE: Dict[int, bytes] = {}
+_IDENTITY_LUT: bytes = bytes(range(256))
+_ZERO_LUT: bytes = bytes(256)
+
+
+@functools.lru_cache(maxsize=1024)
+def _float_scale_lut_cached(scale_q: int) -> bytes:
+    if scale_q <= 0:
+        return _ZERO_LUT
+    if scale_q >= 65536:
+        return _IDENTITY_LUT
+    sc = scale_q / 65536.0
+    return bytes(0 if v == 0 else round_pwm_u8(v * sc) for v in range(256))
+
+
+def get_float_scale_lut(scale_f: float) -> bytes:
+    """Return a cached 256-byte floating-point linear scaling LUT for `scale_f` in [0.0, 1.0].
+
+    Uses 16-bit scale precision and half-up float rounding with `MIN_LIT_PWM` (0.1) floor
+    so scaled colors never truncate to black until the actual floating-point value falls below 0.1.
+    """
+    if scale_f <= 0.0:
+        return _ZERO_LUT
+    if scale_f >= 0.99999:
+        return _IDENTITY_LUT
+    q = int(round(scale_f * 65536.0))
+    if q <= 0:
+        return _ZERO_LUT
+    return _float_scale_lut_cached(min(65536, q))
 
 
 def get_strip_bri_lut(brightness: int, dither_frame_idx: Optional[int] = None) -> bytes:
     """Return a cached 256-byte linear scaling lookup table for `brightness` (0..255).
 
-    Uses clean nearest-integer rounding (never double-dithers already-quantized frames).
+    Uses non-integer floating-point half-up rounding with `MIN_LIT_PWM` (0.1) floor
+    (never double-dithers already-quantized frames).
     """
     b = max(0, min(255, int(brightness)))
     lut = _STRIP_LUT_CACHE.get(b)
     if lut is None:
-        lut = bytes(0 if v == 0 else min(255, (v * b + 127) // 255) for v in range(256))
+        if b <= 0:
+            lut = _ZERO_LUT
+        elif b >= 255:
+            lut = _IDENTITY_LUT
+        else:
+            sc = b / 255.0
+            lut = bytes(0 if v == 0 else round_pwm_u8(v * sc) for v in range(256))
         _STRIP_LUT_CACHE[b] = lut
     return lut
 
@@ -41,11 +85,11 @@ def apply_white_balance_to_strip_bytes(
         f = factors[ch]
         if f >= 0.999:
             continue
-        if f <= 0.0005:
+        if f <= 0.0002:
             sl = buf[start + ch : end : bpp]
             buf[start + ch : end : bpp] = bytes(len(sl))
         else:
-            lut = get_strip_bri_lut(int(round(f * 255.0)))
+            lut = get_float_scale_lut(f)
             buf[start + ch : end : bpp] = bytes(buf[start + ch : end : bpp]).translate(lut)
 
 
@@ -146,13 +190,14 @@ def pack_rgb_float_dithered(
     bpp = strip.ddp_channels_per_led()
     wb = strip.white_balance_factors()
     has_wb = not strip.is_white_balance_identity()
+    use_dither = bool(enable_dither and float(eff_fps) >= DITHER_MIN_FPS)
     if bpp == 3:
         if has_wb:
             pwm = pwm * np.asarray(wb[:3], dtype=np.float32)[None, :]
         u8 = (
             dither_float_to_u8(pwm, frame_idx, eff_fps=eff_fps)
-            if enable_dither
-            else np.clip(np.round(pwm), 0.0, 255.0).astype(np.uint8)
+            if use_dither
+            else quantize_rgb_float_to_u8(pwm)
         )
         return np.ascontiguousarray(u8, dtype=np.uint8).tobytes()
 
@@ -177,15 +222,23 @@ def pack_rgb_float_dithered(
         out_f[:, 3] = w
         if has_wb:
             out_f *= np.asarray(wb[:4], dtype=np.float32)[None, :]
-    if enable_dither:
+    if use_dither:
         u8 = dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
         # Suppress visible 0<->1 twinkle on high-output dedicated WW/CW white channels (<1.0 PWM)
         w_part = out_f[:, 3:]
         sub1 = w_part < 1.0
         if np.any(sub1):
             u8[:, 3:] = np.where(sub1, (w_part >= 0.5).astype(np.uint8), u8[:, 3:])
+        # Keep pure-white pixels lit down to MIN_LIT_PWM (0.1) without 0<->1 twinkle
+        rgb_dark = out_f[:, :3].max(axis=1) < np.float32(MIN_LIT_PWM)
+        w_max = w_part.max(axis=1)
+        need_w_floor = rgb_dark & (u8.max(axis=1) == 0) & (w_max >= np.float32(MIN_LIT_PWM))
+        if np.any(need_w_floor):
+            sub_w = w_part[need_w_floor]
+            sub_half = w_max[need_w_floor, None] * np.float32(0.5)
+            u8[need_w_floor, 3:] = ((sub_w >= sub_half) & (sub_w >= np.float32(MIN_LIT_PWM))).astype(np.uint8)
     else:
-        u8 = np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
+        u8 = quantize_rgb_float_to_u8(out_f)
     return u8.tobytes()
 
 
@@ -216,7 +269,7 @@ def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
         arr[:, 1] = g - w
         arr[:, 2] = b - w
         arr[:, 3] = w
-        arr[:, 4] = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
+        arr[:, 4] = np.clip(np.floor(w.astype(np.float32) * np.float32(165.0 / 255.0) + np.float32(0.5)), 0, 255).astype(np.uint8)
         return arr.tobytes()
     # Standardized logical RGBW (4-channel); ESP32 firmware maps to physical GRBW/RGBW/etc.
     arr = np.empty((cnt, 4), dtype=np.uint8)
@@ -319,20 +372,35 @@ def apply_strip_postprocess(
                     continue
 
                 # 2. Apply logical strips (zones) on this GPIO output if any are defined
+                #    Combine zone × strip × controller brightness × white-balance into ONE float multiplier!
+                apply_wb = (not skip_white_balance) and (not s.is_white_balance_identity())
+                wb_factors = s.white_balance_factors() if apply_wb else None
                 if s.zones:
                     masked = bytearray(end - start)  # Uncovered pixels stay strictly black (0)
+                    parent_scale_f = (
+                        1.0
+                        if scale_map is not None
+                        else ((float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0))
+                    )
                     for zi, zone in enumerate(s.zones):
                         if scale_map is not None:
-                            z_scale = int(round(scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0)))
+                            z_scale_f = max(0.0, min(1.0, float(scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0.0)) / 255.0))
                         else:
-                            z_scale = zone.brightness if zone.power else 0
-                        if z_scale <= 0:
+                            z_scale_f = (float(zone.brightness) / 255.0) * parent_scale_f if zone.power else 0.0
+                        if z_scale_f <= 0.0:
                             continue
                         z_start = max(0, min(s.count, zone.start_led))
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        z_lut = get_strip_bri_lut(z_scale) if z_scale < 255 else None
+                        if wb_factors is not None:
+                            ch_luts = [
+                                None if (z_scale_f * wb_factors[ch]) >= 0.9999 else get_float_scale_lut(z_scale_f * wb_factors[ch])
+                                for ch in range(bpp)
+                            ]
+                        else:
+                            z_lut = get_float_scale_lut(z_scale_f) if z_scale_f < 0.9999 else None
+                            ch_luts = [z_lut] * bpp
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -343,31 +411,32 @@ def apply_strip_postprocess(
                                 continue
                             for ch in range(bpp):
                                 val = out[src_off + ch]
-                                if z_lut is not None:
-                                    val = z_lut[val]
+                                lut_c = ch_luts[ch]
+                                if lut_c is not None:
+                                    val = lut_c[val]
                                 if val > masked[dst_off + ch]:
                                     masked[dst_off + ch] = val
                     out[start:end] = masked
-                    if scale_map is None:
-                        eff_bri = (s.brightness * ctrl.brightness) // 255
-                        if eff_bri < 255:
-                            lut = get_strip_bri_lut(eff_bri)
-                            out[start:end] = bytes(out[start:end]).translate(lut)
                 else:
-                    # 3. Apply output-level and node-level brightness / incandescent fade scaling
+                    # 3. Apply output-level × node-level brightness × white balance in ONE float pass
                     if scale_map is not None:
-                        eff_bri = int(round(scale_map.get(f"strip:{ctrl.id}:{si}", 0)))
+                        eff_scale_f = max(0.0, min(1.0, float(scale_map.get(f"strip:{ctrl.id}:{si}", 0.0)) / 255.0))
                     else:
-                        eff_bri = (s.brightness * ctrl.brightness) // 255
-                    if eff_bri <= 0:
+                        eff_scale_f = (float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0)
+                    if eff_scale_f <= 0.0:
                         out[start:end] = bytes(end - start)
-                    elif eff_bri < 255:
-                        lut = get_strip_bri_lut(eff_bri)
+                    elif wb_factors is not None:
+                        for ch in range(bpp):
+                            ch_f = eff_scale_f * wb_factors[ch]
+                            if ch_f <= 0.0:
+                                sl = out[start + ch : end : bpp]
+                                out[start + ch : end : bpp] = bytes(len(sl))
+                            elif ch_f < 0.9999:
+                                lut_c = get_float_scale_lut(ch_f)
+                                out[start + ch : end : bpp] = bytes(out[start + ch : end : bpp]).translate(lut_c)
+                    elif eff_scale_f < 0.9999:
+                        lut = get_float_scale_lut(eff_scale_f)
                         out[start:end] = bytes(out[start:end]).translate(lut)
-
-                # 4. Apply per-GPIO white balance channel trims (RGB / RGBW / RGBCCT / WWA)
-                if (not skip_white_balance) and (not s.is_white_balance_identity()):
-                    apply_white_balance_to_strip_bytes(out, start, end, bpp, s.white_balance_factors())
 
         cursor = start + span
 
@@ -432,7 +501,7 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
                     out[do + 2] = b - w
                     out[do + 3] = w
                     if ddp_bpp >= 5:
-                        out[do + 4] = int(w * 0.65)
+                        out[do + 4] = round_pwm_u8(w * 0.65)
                 else:
                     out[do] = r
                     out[do + 1] = g

@@ -10,7 +10,14 @@ import colorsys
 import math
 from typing import Dict, List, Optional, Tuple
 
-from .dither import get_dither_threshold, get_wash_dither_thresholds
+from .dither import (
+    DITHER_MIN_FPS,
+    MIN_LIT_PWM,
+    get_dither_threshold,
+    get_wash_dither_thresholds,
+    quantize_pixel_u8,
+    round_pwm_u8,
+)
 from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 KELVIN_MIN: int = 1500
@@ -176,6 +183,7 @@ class WarmWhiteShimmerEffect:
             # Single-stage float brightness + per-GPIO white balance + optional dithering
             base_scale255 = level * 255.0
             fidx = int(frame_idx)
+            dither_on = float(eff_fps) >= DITHER_MIN_FPS
             thresh_1 = get_dither_threshold(fidx, eff_fps)
             thresh_4 = get_wash_dither_thresholds(fidx, eff_fps)
             cursor = 0
@@ -202,18 +210,23 @@ class WarmWhiteShimmerEffect:
                         if (strip_scales is not None and si < len(strip_scales))
                         else (1.0, None)
                     )
-                    use_wash4 = n_pix >= 8
+                    use_wash4 = dither_on and n_pix >= 8
                     white_ch_start = 0 if strip.strip_type == "ws2812_wwa" else (3 if bpp >= 4 else 99)
                     if px_s is None:
                         sc = base_scale255 * (1.0 if uni_s is None else uni_s)
                         if sc > 0.0:
                             if use_wash4:
                                 tile = bytearray(4 * bpp)
+                                scaled_vals = tuple(c * sc for c in ch_base)
                                 for p_i in range(4):
-                                    t_p = thresh_4[p_i]
                                     poff = p_i * bpp
-                                    for c_i, c in enumerate(ch_base):
-                                        tile[poff + c_i] = _quant_wash_ch(c * sc, t_p, c_i >= white_ch_start)
+                                    qpix = quantize_pixel_u8(
+                                        scaled_vals,
+                                        thresh_4[p_i],
+                                        white_ch_start=white_ch_start,
+                                        dither_on=True,
+                                    )
+                                    tile[poff : poff + len(qpix)] = bytes(qpix)
                                 tile_b = bytes(tile)
                                 full_reps = n_pix // 4
                                 rem_pix = n_pix & 3
@@ -223,20 +236,28 @@ class WarmWhiteShimmerEffect:
                                     buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
                             else:
                                 pix = bytes(
-                                    _quant_wash_ch(c * sc, thresh_1, c_i >= white_ch_start)
-                                    for c_i, c in enumerate(ch_base)
+                                    quantize_pixel_u8(
+                                        tuple(c * sc for c in ch_base),
+                                        thresh_1,
+                                        white_ch_start=white_ch_start,
+                                        dither_on=dither_on,
+                                    )
                                 )
                                 buf[start : start + n_pix * bpp] = pix * n_pix
                     else:
-                        n_ch = len(ch_base)
                         for p in range(n_pix):
                             sc = base_scale255 * px_s[p]
                             if sc <= 0.0:
                                 continue
                             t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                             poff = start + p * bpp
-                            for c_i in range(n_ch):
-                                buf[poff + c_i] = _quant_wash_ch(ch_base[c_i] * sc, t_p, c_i >= white_ch_start)
+                            qpix = quantize_pixel_u8(
+                                tuple(c * sc for c in ch_base),
+                                t_p,
+                                white_ch_start=white_ch_start,
+                                dither_on=dither_on,
+                            )
+                            buf[poff : poff + len(qpix)] = bytes(qpix)
                 cursor = start + strip.count * bpp
             return bytes(buf)
 
@@ -396,6 +417,7 @@ class ShimmerEffect:
         brightness: int = 255,
         frame_idx: Optional[int] = None,
         enable_dither: bool = True,
+        strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -461,6 +483,18 @@ class ShimmerEffect:
             bpp = strip.ddp_channels_per_led()
             start = strip.start_channel if strip.start_channel >= 0 else cursor
             n = strip.count
+            uni_s, px_s = (
+                strip_scales[strip_idx]
+                if (strip_scales is not None and strip_idx < len(strip_scales))
+                else (1.0, None)
+            )
+            uni_scale = scale255_f * (1.0 if uni_s is None else uni_s)
+            if px_s is None and uni_scale <= 0.0:
+                cursor = start + n * bpp
+                continue
+            has_wb = not strip.is_white_balance_identity()
+            wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
+            wb_r, wb_g, wb_b, wb_ww, wb_cw = wb[0], wb[1], wb[2], wb[3], wb[4]
             inv_n = 1.0 / max(1, n - 1)
             hashes = self._get_pixel_hashes(n + global_pixel_offset)
             # Spatial error accumulators (reset per strip, alternating 70 Hz phase per frame)
@@ -472,6 +506,10 @@ class ShimmerEffect:
                 off = start + p * bpp
                 if off + bpp > total_ch:
                     break
+                p_scale = (scale255_f * px_s[p]) if px_s is not None else uni_scale
+                if p_scale <= 0.0:
+                    er = eg = eb = eww = ecw = 0.0
+                    continue
 
                 p1, p2, p3, pspd, col_off = hashes[p + global_pixel_offset]
                 u = p * inv_n
@@ -546,27 +584,111 @@ class ShimmerEffect:
                         b_v = bf * lvl * sat_scale
                         ww_v = lvl * white_kiss * 0.85
                         cw_v = lvl * white_kiss * 1.00
-                    qr, er = qe(r_v, scale255_f, er * diff_gain if diff_gain else er)
-                    qg, eg = qe(g_v, scale255_f, eg * diff_gain if diff_gain else eg)
-                    qb, eb = qe(b_v, scale255_f, eb * diff_gain if diff_gain else eb)
-                    qww, eww = qe(ww_v, scale255_f, eww * diff_gain if diff_gain else eww)
-                    qcw, ecw = qe(cw_v, scale255_f, ecw * diff_gain if diff_gain else ecw)
+                    if has_wb:
+                        r_v *= wb_r
+                        g_v *= wb_g
+                        b_v *= wb_b
+                        ww_v *= wb_ww
+                        cw_v *= wb_cw
+                    if enable_dither:
+                        qr, er = qe(r_v, p_scale, er * diff_gain if diff_gain else er)
+                        qg, eg = qe(g_v, p_scale, eg * diff_gain if diff_gain else eg)
+                        qb, eb = qe(b_v, p_scale, eb * diff_gain if diff_gain else eb)
+                        qww, eww = qe(ww_v, p_scale, eww * diff_gain if diff_gain else eww)
+                        qcw, ecw = qe(cw_v, p_scale, ecw * diff_gain if diff_gain else ecw)
+                    else:
+                        fr = r_v * p_scale
+                        fg = g_v * p_scale
+                        fb = b_v * p_scale
+                        fww = ww_v * p_scale
+                        fcw = cw_v * p_scale
+                        qr = 0 if fr <= 0.0 else (255 if fr >= 254.5 else int(fr + 0.5))
+                        qg = 0 if fg <= 0.0 else (255 if fg >= 254.5 else int(fg + 0.5))
+                        qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
+                        qww = 0 if fww <= 0.0 else (255 if fww >= 254.5 else int(fww + 0.5))
+                        qcw = 0 if fcw <= 0.0 else (255 if fcw >= 254.5 else int(fcw + 0.5))
+                        if (qr | qg | qb | qww | qcw) == 0:
+                            mx = max(fr, fg, fb, fww, fcw)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
+                                if fww >= hm:
+                                    qww = 1
+                                if fcw >= hm:
+                                    qcw = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                 elif bpp == 4:
                     sat_scale = 1.0 - 0.55 * white_kiss
+                    r_v = rf * lvl * (0.35 if is_white_family else sat_scale)
+                    g_v = gf * lvl * (0.25 if is_white_family else sat_scale)
+                    b_v = bf * lvl * (0.20 if is_white_family else sat_scale)
                     w_out = lvl * (0.90 if is_white_family else white_kiss)
-                    qr, er = qe(rf * lvl * (0.35 if is_white_family else sat_scale), scale255_f, er * diff_gain if diff_gain else er)
-                    qg, eg = qe(gf * lvl * (0.25 if is_white_family else sat_scale), scale255_f, eg * diff_gain if diff_gain else eg)
-                    qb, eb = qe(bf * lvl * (0.20 if is_white_family else sat_scale), scale255_f, eb * diff_gain if diff_gain else eb)
-                    qw, eww = qe(w_out, scale255_f, eww * diff_gain if diff_gain else eww)
+                    if has_wb:
+                        r_v *= wb_r
+                        g_v *= wb_g
+                        b_v *= wb_b
+                        w_out *= wb_ww
+                    if enable_dither:
+                        qr, er = qe(r_v, p_scale, er * diff_gain if diff_gain else er)
+                        qg, eg = qe(g_v, p_scale, eg * diff_gain if diff_gain else eg)
+                        qb, eb = qe(b_v, p_scale, eb * diff_gain if diff_gain else eb)
+                        qw, eww = qe(w_out, p_scale, eww * diff_gain if diff_gain else eww)
+                    else:
+                        fr = r_v * p_scale
+                        fg = g_v * p_scale
+                        fb = b_v * p_scale
+                        fw = w_out * p_scale
+                        qr = 0 if fr <= 0.0 else (255 if fr >= 254.5 else int(fr + 0.5))
+                        qg = 0 if fg <= 0.0 else (255 if fg >= 254.5 else int(fg + 0.5))
+                        qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
+                        qw = 0 if fw <= 0.0 else (255 if fw >= 254.5 else int(fw + 0.5))
+                        if (qr | qg | qb | qw) == 0:
+                            mx = max(fr, fg, fb, fw)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
+                                if fw >= hm:
+                                    qw = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb, qw)
                 else:
                     r_v = (rf * (1.0 - white_kiss) + white_kiss) * lvl
                     g_v = (gf * (1.0 - white_kiss) + white_kiss) * lvl
                     b_v = (bf * (1.0 - white_kiss) + white_kiss) * lvl
-                    qr, er = qe(r_v, scale255_f, er * diff_gain if diff_gain else er)
-                    qg, eg = qe(g_v, scale255_f, eg * diff_gain if diff_gain else eg)
-                    qb, eb = qe(b_v, scale255_f, eb * diff_gain if diff_gain else eb)
+                    if has_wb:
+                        r_v *= wb_r
+                        g_v *= wb_g
+                        b_v *= wb_b
+                    if enable_dither:
+                        qr, er = qe(r_v, p_scale, er * diff_gain if diff_gain else er)
+                        qg, eg = qe(g_v, p_scale, eg * diff_gain if diff_gain else eg)
+                        qb, eb = qe(b_v, p_scale, eb * diff_gain if diff_gain else eb)
+                    else:
+                        fr = r_v * p_scale
+                        fg = g_v * p_scale
+                        fb = b_v * p_scale
+                        qr = 0 if fr <= 0.0 else (255 if fr >= 254.5 else int(fr + 0.5))
+                        qg = 0 if fg <= 0.0 else (255 if fg >= 254.5 else int(fg + 0.5))
+                        qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
+                        if (qr | qg | qb) == 0:
+                            mx = max(fr, fg, fb)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb)
 
             cursor = start + n * bpp
@@ -723,6 +845,7 @@ def render_solid_controller(
         wf = min(rf, gf, bf)
         base_scale = bri_f * 255.0
         fidx = int(frame_idx)
+        dither_on = float(eff_fps) >= DITHER_MIN_FPS
         thresh_1 = get_dither_threshold(fidx, eff_fps)
         thresh_4 = get_wash_dither_thresholds(fidx, eff_fps)
         cursor = 0
@@ -747,18 +870,23 @@ def render_solid_controller(
                     if (strip_scales is not None and si < len(strip_scales))
                     else (1.0, None)
                 )
-                use_wash4 = n_pix >= 8
+                use_wash4 = dither_on and n_pix >= 8
                 white_ch_start = 3 if bpp >= 4 else 99
                 if px_s is None:
                     sc = base_scale * (1.0 if uni_s is None else uni_s)
                     if sc > 0.0:
                         if use_wash4:
                             tile = bytearray(4 * bpp)
+                            scaled_vals = tuple(c * sc for c in ch_base)
                             for p_i in range(4):
-                                t_p = thresh_4[p_i]
                                 poff = p_i * bpp
-                                for c_i, c in enumerate(ch_base):
-                                    tile[poff + c_i] = _quant_wash_ch(c * sc, t_p, c_i >= white_ch_start)
+                                qpix = quantize_pixel_u8(
+                                    scaled_vals,
+                                    thresh_4[p_i],
+                                    white_ch_start=white_ch_start,
+                                    dither_on=True,
+                                )
+                                tile[poff : poff + len(qpix)] = bytes(qpix)
                             tile_b = bytes(tile)
                             full_reps = n_pix // 4
                             rem_pix = n_pix & 3
@@ -768,20 +896,28 @@ def render_solid_controller(
                                 buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
                         else:
                             pix = bytes(
-                                _quant_wash_ch(c * sc, thresh_1, c_i >= white_ch_start)
-                                for c_i, c in enumerate(ch_base)
+                                quantize_pixel_u8(
+                                    tuple(c * sc for c in ch_base),
+                                    thresh_1,
+                                    white_ch_start=white_ch_start,
+                                    dither_on=dither_on,
+                                )
                             )
                             buf[start : start + n_pix * bpp] = pix * n_pix
                 else:
-                    n_ch = len(ch_base)
                     for p in range(n_pix):
                         sc = base_scale * px_s[p]
                         if sc <= 0.0:
                             continue
                         t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                         poff = start + p * bpp
-                        for c_i in range(n_ch):
-                            buf[poff + c_i] = _quant_wash_ch(ch_base[c_i] * sc, t_p, c_i >= white_ch_start)
+                        qpix = quantize_pixel_u8(
+                            tuple(c * sc for c in ch_base),
+                            t_p,
+                            white_ch_start=white_ch_start,
+                            dither_on=dither_on,
+                        )
+                        buf[poff : poff + len(qpix)] = bytes(qpix)
             cursor = start + strip.count * bpp
         return bytes(buf)
 
@@ -801,7 +937,7 @@ def render_solid_controller(
                 buf[off + 1] = g - w_auto
                 buf[off + 2] = b - w_auto
                 buf[off + 3] = w_auto
-                buf[off + 4] = int(w_auto * 0.65)
+                buf[off + 4] = round_pwm_u8(w_auto * 0.65)
             elif bpp == 4:
                 buf[off]     = r - w_auto
                 buf[off + 1] = g - w_auto
@@ -832,8 +968,8 @@ def render_rainbow_controller(
     buf = bytearray(total_ch)
     bri = max(0.0, min(255.0, float(brightness)))
     gam = float(gamma)
-    use_dither = frame_idx is not None
-    thresh = get_dither_threshold(int(frame_idx), eff_fps) if use_dither else 0.0
+    dither_on = bool(frame_idx is not None and float(eff_fps) >= DITHER_MIN_FPS)
+    thresh = get_dither_threshold(int(frame_idx), eff_fps) if dither_on else 0.5
     cursor = 0
     for si, strip in enumerate(controller.strips):
         if not strip.enabled or strip.count <= 0:
@@ -847,6 +983,9 @@ def render_rainbow_controller(
             else (1.0, None)
         )
         uni_bri = bri * (1.0 if uni_s is None else uni_s)
+        has_wb = not strip.is_white_balance_identity()
+        wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
+        wb_r, wb_g, wb_b = wb[0], wb[1], wb[2]
         for p in range(strip.count):
             off = start + p * bpp
             if off + bpp > total_ch:
@@ -860,14 +999,25 @@ def render_rainbow_controller(
                 rf = rf ** gam
                 gf = gf ** gam
                 bf = bf ** gam
-            if use_dither:
-                buf[off]     = 0 if rf <= 0.0 else min(255, int(rf * p_bri + thresh))
-                buf[off + 1] = 0 if gf <= 0.0 else min(255, int(gf * p_bri + thresh))
-                buf[off + 2] = 0 if bf <= 0.0 else min(255, int(bf * p_bri + thresh))
-            else:
-                buf[off]     = int(rf * p_bri)
-                buf[off + 1] = int(gf * p_bri)
-                buf[off + 2] = int(bf * p_bri)
+            fr = rf * p_bri * wb_r
+            fg = gf * p_bri * wb_g
+            fb = bf * p_bri * wb_b
+            qr = 0 if fr <= 0.0 else (255 if fr >= 255.0 else min(255, int(fr + thresh)))
+            qg = 0 if fg <= 0.0 else (255 if fg >= 255.0 else min(255, int(fg + thresh)))
+            qb = 0 if fb <= 0.0 else (255 if fb >= 255.0 else min(255, int(fb + thresh)))
+            if (not dither_on) and (qr | qg | qb) == 0:
+                mx = max(fr, fg, fb)
+                if mx >= MIN_LIT_PWM:
+                    hm = mx * 0.5
+                    if fr >= hm:
+                        qr = 1
+                    if fg >= hm:
+                        qg = 1
+                    if fb >= hm:
+                        qb = 1
+            buf[off] = qr
+            buf[off + 1] = qg
+            buf[off + 2] = qb
             if bpp >= 4:
                 buf[off + 3] = 0
             if bpp >= 5:
@@ -946,6 +1096,7 @@ def render_fast_chase_controller(
     pixels_per_sec = 72.0 * spd
     exp = math.exp
     base_scale255 = max(0.0, min(255.0, float(brightness)))
+    dither_on = float(eff_fps) >= DITHER_MIN_FPS
     thresh = get_dither_threshold(int(frame_idx), eff_fps)
     lut = None if wire_ready else _get_inv_gamma_lut(gamma)
 
@@ -965,6 +1116,9 @@ def render_fast_chase_controller(
         if wire_ready and px_s is None and uni_scale255 <= 0.0:
             cursor = start + n * bpp
             continue
+        has_wb = wire_ready and (not strip.is_white_balance_identity())
+        wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
+        wb_r, wb_g, wb_b, wb_ww, wb_cw = wb[0], wb[1], wb[2], wb[3], wb[4]
 
         # Wide zero-cliff windows (capped cleanly for very short strips like 10-LED Periodic Table)
         front_width = min(4.5, max(2.2, n * 0.30))
@@ -1046,17 +1200,59 @@ def render_fast_chase_controller(
             if r_lin > 1e-6 or g_lin > 1e-6 or b_lin > 1e-6 or ww_lin > 1e-6 or cw_lin > 1e-6:
                 if wire_ready:
                     # Single chroma-locked threshold across ALL channels of this pixel
-                    qr = 0 if r_lin <= 0.0 else (255 if r_lin * scale255 >= 255.0 else min(255, int(r_lin * scale255 + thresh)))
-                    qg = 0 if g_lin <= 0.0 else (255 if g_lin * scale255 >= 255.0 else min(255, int(g_lin * scale255 + thresh)))
-                    qb = 0 if b_lin <= 0.0 else (255 if b_lin * scale255 >= 255.0 else min(255, int(b_lin * scale255 + thresh)))
+                    fr = r_lin * scale255 * wb_r
+                    fg = g_lin * scale255 * wb_g
+                    fb = b_lin * scale255 * wb_b
+                    qr = 0 if fr <= 0.0 else (255 if fr >= 255.0 else min(255, int(fr + thresh)))
+                    qg = 0 if fg <= 0.0 else (255 if fg >= 255.0 else min(255, int(fg + thresh)))
+                    qb = 0 if fb <= 0.0 else (255 if fb >= 255.0 else min(255, int(fb + thresh)))
                     if bpp >= 5:
-                        qww = 0 if ww_lin <= 0.0 else (255 if ww_lin * scale255 >= 255.0 else min(255, int(ww_lin * scale255 + thresh)))
-                        qcw = 0 if cw_lin <= 0.0 else (255 if cw_lin * scale255 >= 255.0 else min(255, int(cw_lin * scale255 + thresh)))
+                        fww = ww_lin * scale255 * wb_ww
+                        fcw = cw_lin * scale255 * wb_cw
+                        qww = 0 if fww <= 0.0 else (255 if fww >= 255.0 else min(255, int(fww + thresh)))
+                        qcw = 0 if fcw <= 0.0 else (255 if fcw >= 255.0 else min(255, int(fcw + thresh)))
+                        if (not dither_on) and (qr | qg | qb | qww | qcw) == 0:
+                            mx = max(fr, fg, fb, fww, fcw)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
+                                if fww >= hm:
+                                    qww = 1
+                                if fcw >= hm:
+                                    qcw = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                     elif bpp == 4:
-                        qww = 0 if ww_lin <= 0.0 else (255 if ww_lin * scale255 >= 255.0 else min(255, int(ww_lin * scale255 + thresh)))
+                        fww = ww_lin * scale255 * wb_ww
+                        qww = 0 if fww <= 0.0 else (255 if fww >= 255.0 else min(255, int(fww + thresh)))
+                        if (not dither_on) and (qr | qg | qb | qww) == 0:
+                            mx = max(fr, fg, fb, fww)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
+                                if fww >= hm:
+                                    qww = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb, qww)
                     else:
+                        if (not dither_on) and (qr | qg | qb) == 0:
+                            mx = max(fr, fg, fb)
+                            if mx >= MIN_LIT_PWM:
+                                hm = mx * 0.5
+                                if fr >= hm:
+                                    qr = 1
+                                if fg >= hm:
+                                    qg = 1
+                                if fb >= hm:
+                                    qb = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb)
                 else:
                     assert lut is not None
@@ -1168,22 +1364,30 @@ def render_chase_strobe_controller(
                 else (1.0, None)
             )
             uni_bri = base_bri * (1.0 if uni_s is None else uni_s)
+            has_wb = wire_ready and (not strip.is_white_balance_identity())
+            wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
             for p in range(strip.count):
                 off = start + p * bpp
                 if off + bpp > total_ch:
                     break
-                bri = int(round((base_bri * px_s[p]) if px_s is not None else uni_bri))
-                if bri <= 0:
+                bri_f = (base_bri * px_s[p]) if px_s is not None else uni_bri
+                if bri_f < MIN_LIT_PWM:
                     continue
-                if bri > 255:
-                    bri = 255
-                ww_flash = (200 * bri) // 255
                 if bpp >= 5:
-                    _set_pixel(buf, off, bpp, 0, 0, 0, ww_flash, bri)
+                    qww = round_pwm_u8(bri_f * (200.0 / 255.0) * wb[3])
+                    qcw = round_pwm_u8(bri_f * wb[4])
+                    _set_pixel(buf, off, bpp, 0, 0, 0, qww, qcw)
                 elif bpp == 4:
-                    _set_pixel(buf, off, bpp, 0, 0, 0, bri)
+                    _set_pixel(buf, off, bpp, 0, 0, 0, round_pwm_u8(bri_f * wb[3]))
                 else:
-                    _set_pixel(buf, off, bpp, bri, bri, bri)
+                    _set_pixel(
+                        buf,
+                        off,
+                        bpp,
+                        round_pwm_u8(bri_f * wb[0]),
+                        round_pwm_u8(bri_f * wb[1]),
+                        round_pwm_u8(bri_f * wb[2]),
+                    )
             cursor = start + strip.count * bpp
         return bytes(buf)
 

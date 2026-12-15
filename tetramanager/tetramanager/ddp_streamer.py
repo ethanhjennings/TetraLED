@@ -16,6 +16,7 @@ import struct
 import time
 from typing import Dict, List, Optional, Tuple
 
+from .dither import round_pwm_u8
 from .models import ControllerConfig
 from .security import SecurityManager, wrap_secure_ddp
 
@@ -34,12 +35,16 @@ DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
 
 @functools.lru_cache(maxsize=512)
 def _build_brightness_gamma_lut_cached(bri_int: int, gam_hundredths: int) -> bytes:
+    if bri_int <= 0:
+        return bytes(256)
+    if bri_int >= 255 and gam_hundredths <= 100:
+        return bytes(range(256))
     bri = bri_int / 255.0
     gam = gam_hundredths / 100.0
     table = bytearray(256)
-    for v in range(256):
+    for v in range(1, 256):
         scaled = ((v / 255.0) ** gam) * bri
-        table[v] = max(0, min(255, int(round(scaled * 255.0))))
+        table[v] = round_pwm_u8(scaled * 255.0)
     return bytes(table)
 
 

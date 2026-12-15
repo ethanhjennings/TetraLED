@@ -29,6 +29,7 @@ from ..time_sync import master_clock_us
 from .channel_mapper import (
     apply_strip_postprocess,
     apply_white_balance_to_strip_bytes,
+    get_float_scale_lut,
     get_strip_bri_lut,
     pack_rgb_float_dithered,
     pack_rgb_u8_for_strip,
@@ -505,6 +506,7 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
                 enable_dither=dither_on,
+                strip_scales=strip_scales,
             )
         if mode == "off":
             return bytes(ctrl.total_channels())
@@ -670,6 +672,7 @@ class AmbientRendererMixin:
             float_scaled = False
             strip_scales = None
             if sole_eff.mode in (
+                "shimmer",
                 "fast_chase",
                 "chase_strobe",
                 "custom_effect",
@@ -715,7 +718,16 @@ class AmbientRendererMixin:
                 ctrl_eff_fps=ctrl_eff_fps,
                 strip_scales=strip_scales,
             )
-            wb_applied_in_float = sole_eff.mode in ("warm_white_shimmer", "solid", "custom_effect")
+            _FLOAT_WB_MODES = (
+                "warm_white_shimmer",
+                "solid",
+                "custom_effect",
+                "shimmer",
+                "rainbow",
+                "fast_chase",
+                "chase_strobe",
+            )
+            wb_applied_in_float = sole_eff.mode in _FLOAT_WB_MODES
             return apply_strip_postprocess(
                 ctrl,
                 wire,
@@ -725,6 +737,15 @@ class AmbientRendererMixin:
             )
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
+        _FLOAT_WB_MODES = (
+            "warm_white_shimmer",
+            "solid",
+            "custom_effect",
+            "shimmer",
+            "rainbow",
+            "fast_chase",
+            "chase_strobe",
+        )
         rendered_by_id: Dict[int, bytes] = {
             eid: self._render_effect_wire_buffer(
                 ctrl,
@@ -754,14 +775,16 @@ class AmbientRendererMixin:
             end = min(start + span, total_ch)
 
             if start < total_ch:
+                has_wb = not s.is_white_balance_identity()
+                wb_factors = s.white_balance_factors() if has_wb else None
                 if not s.zones:
                     tid = f"strip:{ctrl.id}:{si}"
-                    eff_bri = (
-                        int(round(scale_map.get(tid, 0)))
+                    eff_scale_f = (
+                        max(0.0, min(1.0, float(scale_map.get(tid, 0.0)) / 255.0))
                         if scale_map is not None
-                        else ((s.brightness * ctrl.brightness) // 255 if s.power else 0)
+                        else ((float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0) if s.power else 0.0)
                     )
-                    if eff_bri > 0:
+                    if eff_scale_f > 0.0:
                         eff = strip_effs[si]
                         src_full = rendered_by_id.get(id(eff)) if eff is not None else None
                         if src_full is not None:
@@ -773,41 +796,36 @@ class AmbientRendererMixin:
                                     do = p * bpp
                                     rev[do : do + bpp] = seg[so : so + bpp]
                                 seg = rev
-                            if eff_bri < 255:
-                                seg = bytearray(bytes(seg).translate(get_strip_bri_lut(eff_bri)))
-                            if (
-                                eff is not None
-                                and eff.mode not in ("warm_white_shimmer", "solid", "custom_effect")
-                                and not s.is_white_balance_identity()
-                            ):
-                                apply_white_balance_to_strip_bytes(seg, 0, len(seg), bpp, s.white_balance_factors())
+                            apply_wb = wb_factors is not None and eff is not None and eff.mode not in _FLOAT_WB_MODES
+                            if apply_wb and wb_factors is not None:
+                                for ch in range(bpp):
+                                    ch_f = eff_scale_f * wb_factors[ch]
+                                    if ch_f <= 0.0:
+                                        sl = seg[ch::bpp]
+                                        seg[ch::bpp] = bytes(len(sl))
+                                    elif ch_f < 0.9999:
+                                        seg[ch::bpp] = bytes(seg[ch::bpp]).translate(get_float_scale_lut(ch_f))
+                            elif eff_scale_f < 0.9999:
+                                seg = bytearray(bytes(seg).translate(get_float_scale_lut(eff_scale_f)))
                             out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
                     zlist = zone_effs_by_strip.get(si, [])
                     rev_shared = s.reversed and s.pin in shared and (end - start == span)
-                    has_wb = not s.is_white_balance_identity()
-                    wb_luts = (
-                        [
-                            None if f >= 0.999 else get_strip_bri_lut(int(round(f * 255.0)))
-                            for f in s.white_balance_factors()[:bpp]
-                        ]
-                        if has_wb
-                        else None
-                    )
+                    parent_scale_f = (float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0)
                     for zi, zone in enumerate(s.zones):
                         if zi >= len(zlist):
                             continue
                         tid = f"zone:{ctrl.id}:{si}:{zi}"
                         if scale_map is not None:
-                            z_eff_bri = int(round(scale_map.get(tid, 0)))
+                            z_scale_f = max(0.0, min(1.0, float(scale_map.get(tid, 0.0)) / 255.0))
                         else:
-                            z_eff_bri = (
-                                (zone.brightness * s.brightness * ctrl.brightness) // (255 * 255)
+                            z_scale_f = (
+                                (float(zone.brightness) / 255.0) * parent_scale_f
                                 if (s.power and zone.power)
-                                else 0
+                                else 0.0
                             )
-                        if z_eff_bri <= 0:
+                        if z_scale_f <= 0.0:
                             continue
                         z_eff = zlist[zi]
                         src_full = rendered_by_id.get(id(z_eff))
@@ -817,12 +835,15 @@ class AmbientRendererMixin:
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        z_lut = get_strip_bri_lut(z_eff_bri) if z_eff_bri < 255 else None
-                        apply_z_wb = wb_luts is not None and z_eff.mode not in (
-                            "warm_white_shimmer",
-                            "solid",
-                            "custom_effect",
-                        )
+                        apply_z_wb = wb_factors is not None and z_eff.mode not in _FLOAT_WB_MODES
+                        if apply_z_wb and wb_factors is not None:
+                            ch_luts = [
+                                None if (z_scale_f * wb_factors[ch]) >= 0.9999 else get_float_scale_lut(z_scale_f * wb_factors[ch])
+                                for ch in range(bpp)
+                            ]
+                        else:
+                            z_lut = get_float_scale_lut(z_scale_f) if z_scale_f < 0.9999 else None
+                            ch_luts = [z_lut] * bpp
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -835,12 +856,9 @@ class AmbientRendererMixin:
                                 continue
                             for ch in range(bpp):
                                 val = src_full[src_off + ch]
-                                if z_lut is not None:
-                                    val = z_lut[val]
-                                if apply_z_wb:
-                                    wl = wb_luts[ch]
-                                    if wl is not None:
-                                        val = wl[val]
+                                lut_c = ch_luts[ch]
+                                if lut_c is not None:
+                                    val = lut_c[val]
                                 if val > masked[dst_off + ch]:
                                     masked[dst_off + ch] = val
                     out[start:end] = masked
