@@ -1054,10 +1054,14 @@ class HueEntertainmentStreamer:
         self._bridge_groups: List[Tuple[str, frozenset[str], str]] = []
         # Light IDs currently reporting Zigbee connectivity_issue (deprioritized so they never stall live bulbs)
         self._bridge_unreachable: frozenset[str] = frozenset()
+        # light_id -> owner device rid (for zero-Zigbee connectivity reconciliation)
+        self._lid_to_owner: Dict[str, str] = {}
         # Bulbs that recently returned HTTP 207 Multi-Status (unreachable over Zigbee -> skip during active slider drags!)
         self._runtime_unreachable: Dict[str, float] = {}
         # Per-offline-bulb retry throttle so unplugged bulbs never stall live toggles (max 1 check / 60s)
         self._last_unreach_retry_mono: Dict[str, float] = {}
+        # Previously unreachable/207 bulbs whose desired state has NOT yet been confirmed applied (lid -> next_retry_mono)
+        self._unconfirmed_unreachable: Dict[str, float] = {}
         # Last known lit appearance per light_id (persists across OFF so preserved-ON multicast works)
         self._last_lit_by_lid: Dict[str, Dict[str, Any]] = {}
         # Per-channel On/Off transition overrides (ms) + trigger sync head-start lead (ms)
@@ -1498,6 +1502,7 @@ class HueEntertainmentStreamer:
         light_resp.raise_for_status()
         caps: Dict[str, Tuple[int, int, bool, bool, bool]] = {}
         owner_to_lights: Dict[str, List[str]] = {}
+        lid_to_owner: Dict[str, str] = {}
         for light in light_resp.json().get("data") or []:
             lid = light.get("id")
             if not lid:
@@ -1510,6 +1515,7 @@ class HueEntertainmentStreamer:
             caps[lid] = (min_m, max_m, "color" in light, ct_obj is not None, "dimming" in light)
             if owner:
                 owner_to_lights.setdefault(owner, []).append(lid)
+                lid_to_owner[lid] = owner
 
         all_bridge_lids = frozenset(caps.keys())
         groups_by_gid: Dict[str, Tuple[frozenset[str], str]] = {}
@@ -1602,6 +1608,7 @@ class HueEntertainmentStreamer:
             self._bridge_caps = caps
             self._bridge_groups = bridge_groups
             self._bridge_unreachable = unreach_frozen
+            self._lid_to_owner = lid_to_owner
         self.bridge_groups_count = len(bridge_groups)
         logger.info(
             "Resolved %d Hue CLIP v2 lights (%d unreachable) and %d grouped_light multicast groups (%s)",
@@ -1821,6 +1828,14 @@ class HueEntertainmentStreamer:
                 succeeded |= covered
                 native_calls += 1
                 group_calls += 1
+                unreach_in_group = covered & unreachable_lids
+                if unreach_in_group:
+                    now_g = time.monotonic()
+                    with self._topo_lock:
+                        for ulid in unreach_in_group:
+                            self._unconfirmed_unreachable[ulid] = max(
+                                self._unconfirmed_unreachable.get(ulid, 0.0), now_g + 60.0
+                            )
             else:
                 # Always fall back to acknowledged per-light unicast on persistent group failure
                 # (including persistent 429) so an OFF/ON toggle is NEVER silently dropped!
@@ -1877,12 +1892,17 @@ class HueEntertainmentStreamer:
                             with self._topo_lock:
                                 self._runtime_unreachable.pop(lid, None)
                                 self._last_unreach_retry_mono.pop(lid, None)
+                                self._unconfirmed_unreachable.pop(lid, None)
+                                if lid in self._bridge_unreachable:
+                                    self._bridge_unreachable = self._bridge_unreachable - {lid}
                         elif resp.status_code == 207:
-                            # Offline/unreachable Zigbee bulb: cache & throttle retries to <=1/60s!
+                            # Offline/unreachable Zigbee bulb: throttle live retries to <=1/60s AND
+                            # track as unconfirmed so periodic reconciliation syncs it once it recovers!
                             now_207 = time.monotonic()
                             with self._topo_lock:
                                 self._runtime_unreachable[lid] = now_207 + 60.0
                                 self._last_unreach_retry_mono[lid] = now_207
+                                self._unconfirmed_unreachable[lid] = now_207 + 60.0
                         if use_off_dyn:
                             cleared_lit_lids.add(lid)
                         return (True, lid, "")
@@ -1917,7 +1937,12 @@ class HueEntertainmentStreamer:
                     with self._topo_lock:
                         last_try = self._last_unreach_retry_mono.get(lid, 0.0)
                     if (now_m - last_try) < 60.0:
-                        # Recently failed/known offline: mark applied without blocking live bulbs!
+                        # Recently failed/known offline: defer without blocking live bulbs,
+                        # and ensure reconciliation re-checks once the 60s cooldown expires!
+                        with self._topo_lock:
+                            self._unconfirmed_unreachable[lid] = max(
+                                self._unconfirmed_unreachable.get(lid, 0.0), last_try + 60.0
+                            )
                         succeeded.add(lid)
                     else:
                         with self._topo_lock:
@@ -2010,6 +2035,7 @@ class HueEntertainmentStreamer:
             self._bridge_caps = {}
             self._bridge_groups = []
             self._bridge_unreachable = frozenset()
+            self._lid_to_owner = {}
             self._runtime_unreachable.clear()
 
     def _collect_extra_native_changes(
@@ -2431,6 +2457,7 @@ class HueEntertainmentStreamer:
                         with self._topo_lock:
                             self._runtime_unreachable[lid] = now_207 + 60.0
                             self._last_unreach_retry_mono[lid] = now_207
+                            self._unconfirmed_unreachable[lid] = now_207 + 60.0
                     else:
                         repaired += 1
                         self.retries_sent += 1
@@ -2441,6 +2468,143 @@ class HueEntertainmentStreamer:
         except Exception as exc:
             logger.debug("Hue closed-loop verify skipped: %s", exc)
             return 0
+
+    def _has_due_unconfirmed_unreachable(self, candidate_lids: Optional[set[str]] = None) -> bool:
+        now_m = time.monotonic()
+        with self._topo_lock:
+            for lid, due_m in self._unconfirmed_unreachable.items():
+                if candidate_lids is not None and lid not in candidate_lids:
+                    continue
+                if now_m >= due_m:
+                    return True
+        return False
+
+    def _reconcile_recovered_unreachable(
+        self,
+        cfg: HueConfig,
+        client: httpx.Client,
+        ent_targets: Dict[int, Dict[str, Any]],
+        extra_channels: List[HueChannelConfig],
+        extra_targets: Dict[int, Dict[str, Any]],
+        abort_check=None,
+    ) -> int:
+        """Periodically reconcile previously unreachable/207 bulbs after their 60s cooldown expires.
+
+        Uses a single zero-Zigbee `zigbee_connectivity` check when available to skip still-offline
+        bulbs without Zigbee traffic, and immediately syncs any bulb that has come back online.
+        """
+        if abort_check and abort_check():
+            return 0
+        now_m = time.monotonic()
+        with self._topo_lock:
+            due_lids = [lid for lid, due_m in self._unconfirmed_unreachable.items() if now_m >= due_m]
+            caps_map = dict(self._bridge_caps)
+            lid_to_owner = dict(self._lid_to_owner)
+        if not due_lids:
+            return 0
+
+        # Map desired targets & channel IDs for all managed bulbs
+        desired_by_lid: Dict[str, Tuple[str, int, Dict[str, Any]]] = {}
+        if ent_targets:
+            try:
+                mapping = self._resolve_channel_lights(cfg)
+            except Exception:
+                mapping = {}
+            for ch_id, target in ent_targets.items():
+                for lid, min_m, max_m, has_col, has_ct, has_dim in mapping.get(ch_id, []):
+                    if lid not in caps_map:
+                        caps_map[lid] = (min_m, max_m, has_col, has_ct, has_dim)
+                    desired_by_lid[lid] = ("ent", ch_id, target)
+
+        extra_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
+        for ch_id, target in extra_targets.items():
+            ch = extra_by_id.get(ch_id)
+            if ch is not None and ch.light_id and ch.light_id not in desired_by_lid:
+                desired_by_lid[ch.light_id] = ("extra", ch_id, target)
+
+        active_due = [lid for lid in due_lids if lid in desired_by_lid]
+        if not active_due:
+            return 0
+
+        base = f"https://{cfg.bridge_ip}"
+        headers = {"hue-application-key": cfg.username}
+
+        # Zero-Zigbee connectivity pre-check: skip bulbs the Bridge still reports offline
+        owner_status: Dict[str, str] = {}
+        try:
+            zc_resp = client.get(f"{base}/clip/v2/resource/zigbee_connectivity", headers=headers)
+            if getattr(zc_resp, "status_code", 0) == 200 and callable(getattr(zc_resp, "json", None)):
+                for zc in (zc_resp.json() or {}).get("data") or []:
+                    st = str(zc.get("status") or "")
+                    owner_rid = (zc.get("owner") or {}).get("rid") or ""
+                    if owner_rid and st:
+                        owner_status[str(owner_rid)] = st
+        except Exception:
+            pass
+
+        repaired = 0
+        for lid in active_due:
+            if abort_check and abort_check():
+                break
+            owner_rid = lid_to_owner.get(lid, "")
+            if owner_rid and owner_rid in owner_status and owner_status[owner_rid] != "connected":
+                # Still offline per Bridge Zigbee status -> extend 60s cooldown with ZERO Zigbee traffic
+                next_m = time.monotonic() + 60.0
+                with self._topo_lock:
+                    self._unconfirmed_unreachable[lid] = next_m
+                    self._runtime_unreachable[lid] = next_m
+                continue
+
+            kind, ch_id, target = desired_by_lid[lid]
+            min_m, max_m, has_col, has_ct, has_dim = caps_map.get(lid, (153, 500, True, True, True))
+            payload = build_clip_v2_light_payload(
+                target,
+                duration_ms=200 if target.get("on", False) else 0,
+                min_m=min_m,
+                max_m=max_m,
+                supports_color=has_col,
+                supports_ct=has_ct,
+                supports_dimming=has_dim,
+                send_off_dynamics=False,
+            )
+            try:
+                r_put = client.put(
+                    f"{base}/clip/v2/resource/light/{lid}",
+                    headers=headers,
+                    json=payload,
+                )
+                r_put.raise_for_status()
+                if getattr(r_put, "status_code", 200) == 207:
+                    now_207 = time.monotonic()
+                    with self._topo_lock:
+                        self._runtime_unreachable[lid] = now_207 + 60.0
+                        self._last_unreach_retry_mono[lid] = now_207
+                        self._unconfirmed_unreachable[lid] = now_207 + 60.0
+                else:
+                    with self._topo_lock:
+                        self._unconfirmed_unreachable.pop(lid, None)
+                        self._runtime_unreachable.pop(lid, None)
+                        self._last_unreach_retry_mono.pop(lid, None)
+                        if lid in self._bridge_unreachable:
+                            self._bridge_unreachable = self._bridge_unreachable - {lid}
+                    if kind == "ent":
+                        self._last_applied_native[ch_id] = dict(target)
+                    else:
+                        self._last_applied_extra[ch_id] = dict(target)
+                    if target.get("on", False):
+                        with self._lock:
+                            self._last_lit_by_lid[lid] = _lit_appearance(target)
+                    repaired += 1
+                    self.retries_sent += 1
+                    self.native_updates_sent += 1
+                    logger.info("Hue recovered offline bulb %s synced to desired state (on=%s)", lid[:8], bool(target.get("on", False)))
+            except Exception as exc:
+                next_m = time.monotonic() + 60.0
+                with self._topo_lock:
+                    self._unconfirmed_unreachable[lid] = next_m
+                    self._runtime_unreachable[lid] = next_m
+                logger.debug("Hue offline bulb reconciliation retry failed for %s: %s", lid[:8], exc)
+        return repaired
 
     def _sync_extra_native(
         self,
@@ -2571,6 +2735,19 @@ class HueEntertainmentStreamer:
 
             changed_ids = {k for k, v in targets.items() if self._last_applied_extra.get(k) != v}
             if not changed_ids and self.extra_connected:
+                extra_lids = {c.light_id for c in extra_chs if c.light_id}
+                if self._has_due_unconfirmed_unreachable(extra_lids):
+                    try:
+                        self._reconcile_recovered_unreachable(
+                            cfg,
+                            self._get_extra_http(),
+                            {},
+                            extra_chs,
+                            targets,
+                            abort_check=self._stop.is_set,
+                        )
+                    except Exception:
+                        pass
                 self._extra_wake.wait(timeout=0.5)
                 continue
 
@@ -3049,6 +3226,24 @@ class HueEntertainmentStreamer:
                                         v_ent,
                                         v_ext,
                                     )
+
+                        # 3. Periodic reconciliation for previously unreachable/207 bulbs after 60s cooldown
+                        if (
+                            self.mode == "native_idle"
+                            and self._pending_group_confirm is None
+                            and self._has_due_unconfirmed_unreachable()
+                        ):
+                            try:
+                                self._reconcile_recovered_unreachable(
+                                    cfg,
+                                    self._get_http(),
+                                    native_targets,
+                                    extra_chs,
+                                    extra_targets,
+                                    abort_check=lambda: self._stop.is_set() or self._desired_mode != "native_idle",
+                                )
+                            except Exception:
+                                pass
 
                         if (
                             self.mode == "native_idle"

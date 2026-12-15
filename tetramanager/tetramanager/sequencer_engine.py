@@ -387,6 +387,10 @@ def write_fseq_v2_zlib(
         written_frames = 0
         with open(tmp_blocks, "wb") as bf:
             for frame_bytes in frames_bytes_iter():
+                if len(frame_bytes) != channel_count:
+                    raise ValueError(
+                        f"FSEQ frame {written_frames} length ({len(frame_bytes)}) != channel_count ({channel_count})"
+                    )
                 buf.extend(frame_bytes)
                 written_frames += 1
                 if (written_frames - block_start) >= block_frames:
@@ -708,6 +712,7 @@ class SequencerManager:
         proj: SequenceProject,
         cfg: Optional[AppConfig] = None,
         expected_revision: Optional[int] = None,
+        force: bool = False,
     ) -> SequenceProject:
         if not proj.id:
             proj.id = f"seq_{uuid.uuid4().hex[:10]}"
@@ -727,11 +732,19 @@ class SequencerManager:
                         cur_rev = max(1, int(json.load(rf).get("revision", 1)))
                 except Exception:
                     cur_rev = 1
-                if expected_revision is not None and int(expected_revision) != cur_rev:
-                    raise ProjectRevisionConflictError(int(expected_revision), cur_rev)
+                if not force:
+                    # Always enforce optimistic concurrency against disk revision on persisted updates
+                    # (using explicit `expected_revision` when provided, or the submitted project's own revision).
+                    exp_rev = (
+                        int(expected_revision)
+                        if expected_revision is not None
+                        else int(proj.revision or 0)
+                    )
+                    if exp_rev != cur_rev:
+                        raise ProjectRevisionConflictError(exp_rev, cur_rev)
                 proj.revision = cur_rev + 1
             else:
-                if expected_revision is not None and int(expected_revision) not in (0, 1):
+                if not force and expected_revision is not None and int(expected_revision) not in (0, 1):
                     raise ProjectRevisionConflictError(int(expected_revision), 0)
                 proj.revision = max(1, int(proj.revision or 1))
             proj.updated_at = time.time()
@@ -873,16 +886,21 @@ class SequencerManager:
         self,
         layout: RoomLayout,
         indices: np.ndarray,
-        fps: int,
+        fps: float,
         state_store: Dict[str, ShaderStateBox],
+        dt_sec: Optional[float] = None,
+        frame_index: Optional[int] = None,
     ) -> Dict[str, Any]:
-        return {
-            "dt": 1.0 / max(10, int(fps)),
+        ctx: Dict[str, Any] = {
+            "dt": float(dt_sec) if dt_sec is not None else (1.0 / max(10.0, float(fps))),
             "is_hue": layout.is_hue[indices] if layout.is_hue.size == layout.total_leds else np.zeros(indices.size, dtype=np.float32),
             "led_model_idx": layout.led_model_idx[indices] if layout.led_model_idx.size == layout.total_leds else np.zeros(indices.size, dtype=np.float32),
             "models": layout.models_info,
             "state_store": state_store,
         }
+        if frame_index is not None:
+            ctx["frame_idx_override"] = int(frame_index)
+        return ctx
 
     def render_studio_preview(
         self,
@@ -937,6 +955,10 @@ class SequencerManager:
         frame_step_ms: Optional[float] = None,
         video_sampler: Optional[VideoTrackSampler] = None,
         state_store: Optional[Dict[str, ShaderStateBox]] = None,
+        layout: Optional[RoomLayout] = None,
+        last_rgb_store: Optional[Dict[str, np.ndarray]] = None,
+        render_fps: Optional[float] = None,
+        frame_index: Optional[int] = None,
     ) -> Tuple[np.ndarray, bytes, RoomLayout]:
         """Render complete room RGB frame at `t_ms` -> (rgb_u8 (N,3), fseq_bytes, layout).
 
@@ -945,8 +967,9 @@ class SequencerManager:
         - Total shader context (3D/spherical/model coords, 50 Hz audio + 8-band FFT, 16x9 video, prev_rgb, stateful ctx['state'])
         - Reusable Effect Studio `custom_effect` clips
         - 1-level nested editable AI child clips (`clip.ai_children`)
+        - Isolated per-export layout, shader state, previous-frame RGB history, and exact encoded `dt`
         """
-        layout = self.get_room_layout(cfg)
+        layout = layout if layout is not None else self.get_room_layout(cfg)
         n = layout.total_leds
         if n <= 0:
             return np.zeros((0, 3), dtype=np.uint8), bytes(layout.fseq_channel_count), layout
@@ -966,6 +989,7 @@ class SequencerManager:
                     video_sampler = VideoTrackSampler(None)
 
         s_store = state_store if state_store is not None else self._shader_states
+        lrgb_store = last_rgb_store if last_rgb_store is not None else self._last_clip_rgb
         audio = sampler.sample(t_ms)
         video = video_sampler.sample(t_ms)
         canvas = np.zeros((n, 3), dtype=np.float32)
@@ -974,7 +998,14 @@ class SequencerManager:
         track_order = {tr.id: idx for idx, tr in enumerate(proj.tracks)}
         track_map = {tr.id: tr for tr in proj.tracks}
 
-        step_ms = float(frame_step_ms) if frame_step_ms is not None else (1000.0 / max(10, proj.fps))
+        step_ms = (
+            float(frame_step_ms)
+            if frame_step_ms is not None
+            else (1000.0 / max(10.0, float(render_fps or proj.fps)))
+        )
+        eff_dt_sec = step_ms / 1000.0
+        eff_fps = float(render_fps) if render_fps is not None else (1000.0 / max(1.0, step_ms))
+        eff_fps_int = max(1, int(round(eff_fps)))
         win_lo = t_ms - 0.5 * step_ms
         win_hi = t_ms + 0.5 * step_ms
 
@@ -1022,16 +1053,23 @@ class SequencerManager:
             if sbox is None:
                 sbox = ShaderStateBox()
                 s_store[state_key] = sbox
-            last_rgb = self._last_clip_rgb.get(state_key)
+            last_rgb = lrgb_store.get(state_key)
             if last_rgb is not None and last_rgb.shape != (sl.indices.size, 3):
                 last_rgb = None
-            extra_ctx = self._build_slice_extra_ctx(layout, sl.indices, proj.fps, s_store)
+            extra_ctx = self._build_slice_extra_ctx(
+                layout,
+                sl.indices,
+                eff_fps,
+                s_store,
+                dt_sec=eff_dt_sec,
+                frame_index=frame_index,
+            )
             rgb, alpha = render_clip_on_leds(
                 clip=c_obj,
                 u_1d=sl.u_1d,
                 xyz=pts,
                 t_ms=eval_t,
-                fps=proj.fps,
+                fps=eff_fps_int,
                 audio=audio,
                 model_name=tr_obj.name,
                 video=video,
@@ -1041,7 +1079,7 @@ class SequencerManager:
                 extra_ctx=extra_ctx,
                 custom_effect_resolver=self.custom_effects.get_effect,
             )
-            self._last_clip_rgb[state_key] = rgb
+            lrgb_store[state_key] = rgb
             eff_mult = cov * alpha_mult
             if eff_mult < 0.999:
                 alpha = alpha * eff_mult
@@ -1090,12 +1128,15 @@ class SequencerManager:
         target_fps: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Bake full SequenceProject to standard xLights .fseq v2 zlib file at `target_fps` (or project.fps)."""
-        layout = self.get_room_layout(cfg)
+        # Freeze complete room layout & isolated per-export render state upfront so live config edits
+        # or prior exports can NEVER corrupt channel alignment or leak stateful shader history!
+        frozen_layout = self.get_room_layout(cfg)
         fps = max(10, min(250, int(target_fps or proj.fps)))
         # FSEQ v2 stores `step_ms` as an integer uint8 (5..250 ms): compute the exact representable
         # integer step BEFORE rendering so exported cues never drift against music!
         actual_step_ms = compute_fseq_step_ms(fps)
         step_ms = float(actual_step_ms)
+        actual_fps = 1000.0 / step_ms
         total_frames = max(1, int(math.ceil(proj.duration_ms / step_ms)))
 
         analysis = self.analyze_project_media(proj.media_file) if proj.media_file else {"has_audio": False, "bpm": proj.bpm}
@@ -1103,6 +1144,7 @@ class SequencerManager:
         video_ana = self.analyze_project_video(proj.media_file) if proj.media_file else {"has_video": False}
         video_sampler = VideoTrackSampler(video_ana)
         bake_states: Dict[str, ShaderStateBox] = {}
+        bake_last_rgb: Dict[str, np.ndarray] = {}
 
         safe_base = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", (output_filename or proj.name or "sequence").strip()) or "sequence"
         if not safe_base.lower().endswith(".fseq"):
@@ -1122,6 +1164,10 @@ class SequencerManager:
                     frame_step_ms=step_ms,
                     video_sampler=video_sampler,
                     state_store=bake_states,
+                    layout=frozen_layout,
+                    last_rgb_store=bake_last_rgb,
+                    render_fps=actual_fps,
+                    frame_index=f_idx,
                 )
                 yield fseq_bytes
                 if progress_cb is not None:
@@ -1131,5 +1177,5 @@ class SequencerManager:
                         progress_cb(f_idx + 1, total_frames)
 
         return write_fseq_v2_zlib(
-            dest, layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
+            dest, frozen_layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
         )

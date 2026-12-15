@@ -6,6 +6,40 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .telemetry import TetraLabClient, WindowSummary, collect_window
+from .test_buffer_capacity import evaluate_buffer_and_health
+from .test_clock_sync import evaluate_clock_sync
+
+# Must match TetraManager's SettingsUpdate.lookahead_ms minimum (50 ms)
+API_MIN_LOOKAHEAD_MS = 50
+
+
+def _controller_hw_caps(item: Dict[str, Any]) -> Tuple[int, int]:
+    """Return `(buf_cap, wire_time_us)` for a controller dict from `/api/controllers`."""
+    cfg = item.get("config") or {}
+    telem = item.get("telemetry") or {}
+    total_ch = 0
+    max_pin_us = 0
+    pin_us: Dict[int, int] = {}
+    for s in cfg.get("strips") or []:
+        if not s.get("enabled", True):
+            continue
+        cnt = max(0, int(s.get("count") or 0))
+        st = str(s.get("strip_type") or "ws281x").lower()
+        bpp = 5 if st in ("fw1906", "ws2805") else (4 if st in ("sk6812_rgbw", "tm1814") else 3)
+        total_ch += cnt * bpp
+        pin = int(s.get("pin") or 0)
+        us_per_led = 30 if bpp == 3 else (40 if bpp == 4 else 50)
+        pin_us[pin] = pin_us.get(pin, 0) + cnt * us_per_led
+    if pin_us:
+        max_pin_us = max(pin_us.values()) + 300
+
+    buf_cap = int(telem.get("buf_cap") or 0)
+    if buf_cap < 8:
+        ch = max(64, min(6144, total_ch or 64))
+        buf_cap = max(8, min(64, 73728 // ch))
+
+    wire_us = max(int(telem.get("rmt_duration_us") or 0), int(telem.get("wire_time_us") or 0), max_pin_us, 300)
+    return buf_cap, wire_us
 
 
 def _estimate_safe_sweep_lookahead(
@@ -13,30 +47,50 @@ def _estimate_safe_sweep_lookahead(
     fps: int,
     orig_lookahead: int,
 ) -> int:
-    """Compute a buffer-safe lookahead for `fps` from every enabled controller's real capacity."""
+    """Compute a buffer-safe lookahead for `fps` clamped to API bounds (`>= 50 ms`)."""
     step_ms = 1000.0 / max(1, int(fps))
-    cap_ms = max(20, int(orig_lookahead))
+    cap_ms = max(API_MIN_LOOKAHEAD_MS, int(orig_lookahead))
     for item in controllers:
         cfg = item.get("config") or {}
         if not cfg.get("enabled") or not cfg.get("ip"):
             continue
-        telem = item.get("telemetry") or {}
-        buf_cap = int(telem.get("buf_cap") or 0)
-        if buf_cap < 8:
-            # Mirror ESP32 DdpReceiver::reconfigure(total_channels)
-            total_ch = 0
-            for s in cfg.get("strips") or []:
-                if not s.get("enabled", True):
-                    continue
-                cnt = int(s.get("count") or 0)
-                st = str(s.get("strip_type") or "ws281x").lower()
-                bpp = 5 if st in ("fw1906", "ws2805") else (4 if st in ("sk6812_rgbw", "tm1814") else 3)
-                total_ch += max(0, cnt) * bpp
-            ch = max(64, min(6144, total_ch or 64))
-            buf_cap = max(8, min(64, 73728 // ch))
+        buf_cap, _ = _controller_hw_caps(item)
         safe_slots = max(3, int((buf_cap - 2) * 0.85))
         cap_ms = min(cap_ms, int(safe_slots * step_ms))
-    return max(20, cap_ms)
+    return max(API_MIN_LOOKAHEAD_MS, cap_ms)
+
+
+def _compute_sweep_node_limits(
+    controllers: List[Dict[str, Any]],
+    fps: int,
+    lookahead_ms: int,
+) -> List[Dict[str, Any]]:
+    """Identify any enabled controller whose wire time or buffer slots cap its effective FPS below `fps`."""
+    limited: List[Dict[str, Any]] = []
+    req_fps = max(1.0, float(fps))
+    la_ms = max(API_MIN_LOOKAHEAD_MS, int(lookahead_ms))
+    for item in controllers:
+        cfg = item.get("config") or {}
+        if not cfg.get("enabled") or not cfg.get("ip"):
+            continue
+        buf_cap, wire_us = _controller_hw_caps(item)
+        safe_slots = max(3, int((buf_cap - 2) * 0.85))
+        wire_fps_cap = 1_000_000.0 / float(wire_us + 400)
+        buf_fps_cap = (safe_slots * 1000.0) / float(la_ms)
+        eff_fps = min(req_fps, wire_fps_cap, buf_fps_cap)
+        if eff_fps < req_fps * 0.98:
+            limited.append(
+                {
+                    "id": str(cfg.get("id") or ""),
+                    "name": str(cfg.get("name") or cfg.get("id") or ""),
+                    "target_fps": round(req_fps, 1),
+                    "effective_fps": round(eff_fps, 1),
+                    "wire_fps_cap": round(wire_fps_cap, 1),
+                    "buf_fps_cap": round(buf_fps_cap, 1),
+                    "limiting_factor": "wire_time" if wire_fps_cap <= buf_fps_cap else "buf_cap",
+                }
+            )
+    return limited
 
 
 def evaluate_frame_delivery(
@@ -77,9 +131,52 @@ def evaluate_frame_delivery(
                 )
 
     for n in summary.nodes.values():
+        # Compute this node's sustainable effective FPS (bounded by RMT wire time and buf_cap)
+        node_cap_fps = summary.target_fps if summary.target_fps > 0 else 0.0
+        if n.max_wire_fps > 0 and node_cap_fps > 0:
+            node_cap_fps = min(node_cap_fps, n.max_wire_fps)
+        if n.buf_cap >= 8 and summary.lookahead_ms > 0 and node_cap_fps > 0:
+            safe_slots = max(3, int((n.buf_cap - 2) * 0.85))
+            node_cap_fps = min(node_cap_fps, (safe_slots * 1000.0) / float(max(20, summary.lookahead_ms)))
+
+        node_eff_ratio = (
+            min(1.0, node_cap_fps / summary.target_fps)
+            if (summary.target_fps > 0 and node_cap_fps > 0)
+            else 1.0
+        )
+        expected_rx = float(summary.pi_frames_delta) * node_eff_ratio
+
         if n.rx_frames_delta == 0 and summary.pi_frames_delta > 10:
             failures.append(f"{n.name}: received 0 frames while Pi sent {summary.pi_frames_delta}")
             continue
+
+        # 1. Verify actual node reception rate vs Pi transmitted frames (catches silent packet loss!)
+        if expected_rx > 10.0:
+            rx_ratio = float(n.rx_frames_delta) / expected_rx
+            if rx_ratio < 0.85:
+                failures.append(
+                    f"{n.name}: received only {n.rx_frames_delta}/{int(round(expected_rx))} expected frames "
+                    f"({rx_ratio * 100.0:.1f}% reception)"
+                )
+
+        # 2. Verify actual physical RMT display count (catches stalled RMT / 0 displayed frames!)
+        if n.rx_frames_delta > 10:
+            if n.tx_frames_delta == 0:
+                failures.append(
+                    f"{n.name}: displayed 0 physical frames despite receiving {n.rx_frames_delta}"
+                )
+            else:
+                unexplained = n.rx_frames_delta - n.tx_frames_delta - n.frames_superseded_delta
+                if n.tx_frames_delta < n.rx_frames_delta * 0.80 and unexplained > max(3, int(n.rx_frames_delta * 0.15)):
+                    failures.append(
+                        f"{n.name}: displayed only {n.tx_frames_delta}/{n.rx_frames_delta} received frames "
+                        f"(superseded={n.frames_superseded_delta}, unexplained={unexplained})"
+                    )
+
+        # 3. Verify zero RMT hardware errors during delivery
+        if n.rmt_errors_delta > 0:
+            failures.append(f"{n.name}: {n.rmt_errors_delta} RMT hardware transmit error(s)")
+
         if n.net_loss_pct > max_loss_pct:
             failures.append(
                 f"{n.name}: network loss {n.net_loss_pct:.2f}% > {max_loss_pct:.2f}% "
@@ -142,7 +239,33 @@ def run_fps_sweep(
             time.sleep(settle_sec)
 
             summary = collect_window(client, duration_sec=duration_per_step_sec, sample_interval=sample_interval)
-            eval_res = evaluate_frame_delivery(summary, expected_fps=float(fps))
+            delivery_res = evaluate_frame_delivery(summary, expected_fps=float(fps))
+            health_res = evaluate_buffer_and_health(summary)
+            sync_res = evaluate_clock_sync(summary)
+            hw_limits = _compute_sweep_node_limits(controllers, int(fps), safe_lookahead)
+
+            combined_failures = list(delivery_res["failures"]) + list(health_res["failures"]) + list(sync_res["failures"])
+            combined_warnings = list(delivery_res["warnings"]) + list(health_res["warnings"]) + list(sync_res["warnings"])
+            for lim in hw_limits:
+                combined_warnings.append(
+                    f"{lim['name']}: hardware-capped to {lim['effective_fps']} Hz at {fps} Hz / {safe_lookahead} ms "
+                    f"({lim['limiting_factor']})"
+                )
+            eval_res = {
+                "name": "fps_sweep_step",
+                "passed": len(combined_failures) == 0,
+                "target_fps": summary.target_fps,
+                "pi_effective_fps": summary.pi_effective_fps,
+                "lookahead_ms": safe_lookahead,
+                "hardware_limited_nodes": hw_limits,
+                "failures": combined_failures,
+                "warnings": combined_warnings,
+                "checks": {
+                    "frame_delivery": delivery_res,
+                    "buffer_and_health": health_res,
+                    "clock_sync": sync_res,
+                },
+            }
             results.append((fps, summary, eval_res))
     except BaseException as exc:
         sweep_exc = exc

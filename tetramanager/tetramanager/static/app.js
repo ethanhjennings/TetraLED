@@ -190,7 +190,18 @@ async function api(url, opts = {}) {
     window.location.replace("/");
     throw new Error("Authentication required");
   }
-  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const detailMsg =
+      typeof data.detail === "string"
+        ? data.detail
+        : data.detail && typeof data.detail === "object"
+        ? data.detail.error || JSON.stringify(data.detail)
+        : `HTTP ${res.status}`;
+    const err = new Error(detailMsg || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.detail = data.detail;
+    throw err;
+  }
   return data;
 }
 

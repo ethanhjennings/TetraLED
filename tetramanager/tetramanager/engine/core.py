@@ -155,6 +155,8 @@ class ShowEngine(
         self._last_idle_fade_mono: float = 0.0
         self._last_active_eff: Dict[str, EffectOverride] = {}
         self._ctrl_blackout_tail: Dict[str, int] = {}
+        self._ctrl_prev_enabled: Dict[str, bool] = {c.id: bool(c.enabled) for c in self.config.controllers}
+        self._show_sent_targets: Deque[int] = deque(maxlen=64)
 
         # Live strip/zone visual preview overrides (keyed by controller_id)
         self._preview_lock = threading.Lock()
@@ -464,6 +466,8 @@ class ShowEngine(
                     break
             if not found:
                 self.config.controllers.append(ctrl)
+            if ctrl.enabled:
+                self._ctrl_prev_enabled[ctrl.id] = True
             self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = ctrl.model_copy(deep=True)
@@ -1955,6 +1959,7 @@ class ShowEngine(
             "sync_auth_requests": self.time_sync.auth_requests_handled,
             "sync_auth_errors": self.time_sync.auth_errors,
             "security": self.security.get_public_status(),
+            "rate_limited_controllers": self.scheduler.get_rate_limited_controllers(),
             "master_clock_ms": master_clock_ms(),
         }
 

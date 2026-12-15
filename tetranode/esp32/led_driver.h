@@ -331,76 +331,12 @@ class MultiStripLedDriver {
 
   static inline void orderRgb(uint8_t order, uint8_t r, uint8_t g, uint8_t b,
                               uint8_t& c0, uint8_t& c1, uint8_t& c2) {
-    switch (order) {
-      case ORDER_GRB: c0 = g; c1 = r; c2 = b; break;
-      case ORDER_RGB: c0 = r; c1 = g; c2 = b; break;
-      case ORDER_BRG: c0 = b; c1 = r; c2 = g; break;
-      case ORDER_RBG: c0 = r; c1 = b; c2 = g; break;
-      case ORDER_GBR: c0 = g; c1 = b; c2 = r; break;
-      case ORDER_BGR: c0 = b; c1 = g; c2 = r; break;
-      default:        c0 = g; c1 = r; c2 = b; break;
-    }
+    tetraOrderRgb(order, r, g, b, c0, c1, c2);
   }
 
   static inline void writePixel(uint8_t* dst, uint8_t stripType, uint8_t order, uint8_t swapWhite,
                                 uint8_t r, uint8_t g, uint8_t b, uint8_t ww, uint8_t cw) {
-    uint8_t c0, c1, c2;
-    orderRgb(order, r, g, b, c0, c1, c2);
-
-    switch (stripType) {
-      case STRIP_SK6812_RGBW:
-        if (swapWhite == SWAP_W_FIRST) {
-          dst[0] = ww; dst[1] = c0; dst[2] = c1; dst[3] = c2;
-        } else {
-          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = ww;
-        }
-        break;
-
-      case STRIP_TM1814:
-        // TM1814 native wire order is W + RGB
-        dst[0] = ww; dst[1] = c0; dst[2] = c1; dst[3] = c2;
-        break;
-
-      case STRIP_WS2805: {
-        // WS2805 5-byte RGBCCT: default [C0, C1, C2, WW, CW]
-        uint8_t w1 = (swapWhite == SWAP_WW_CW) ? cw : ww;
-        uint8_t w2 = (swapWhite == SWAP_WW_CW) ? ww : cw;
-        if (swapWhite == SWAP_W_FIRST) {
-          dst[0] = w1; dst[1] = w2; dst[2] = c0; dst[3] = c1; dst[4] = c2;
-        } else {
-          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = w1; dst[4] = w2;
-        }
-        break;
-      }
-
-      case STRIP_FW1906: {
-        // FW1906 / WS2811 RGBCCT 6-byte IC (NeoGrbcwxFeature):
-        // Default: [C0, C1, C2, CW, WW, 0x00] (6th slot unused/pad)
-        uint8_t w1 = (swapWhite == SWAP_WW_CW) ? ww : cw;
-        uint8_t w2 = (swapWhite == SWAP_WW_CW) ? cw : ww;
-        if (swapWhite == SWAP_W_FIRST) {
-          dst[0] = w1; dst[1] = w2; dst[2] = 0; dst[3] = c0; dst[4] = c1; dst[5] = c2;
-        } else {
-          dst[0] = c0; dst[1] = c1; dst[2] = c2; dst[3] = w1; dst[4] = w2; dst[5] = 0;
-        }
-        break;
-      }
-
-      case STRIP_WS2812_WWA:
-        // 3-ch white-only: [CW, WW, Amber] (r=CW, g=WW, b=Amber)
-        if (swapWhite == SWAP_WW_CW) {
-          dst[0] = g; dst[1] = r; dst[2] = b;
-        } else {
-          dst[0] = r; dst[1] = g; dst[2] = b;
-        }
-        break;
-
-      case STRIP_WS281X:
-      case STRIP_WS2811_400K:
-      default:
-        dst[0] = c0; dst[1] = c1; dst[2] = c2;
-        break;
-    }
+    tetraWritePixel(dst, stripType, order, swapWhite, r, g, b, ww, cw);
   }
 
   bool transmitAll() {

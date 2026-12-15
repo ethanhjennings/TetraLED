@@ -116,7 +116,10 @@ def render_custom_effect(
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 1), dtype=np.float32)
 
     t_sec = float(t_ms) / 1000.0
-    frame_idx = int(round(t_sec * fps))
+    if extra_ctx is not None and "frame_idx_override" in extra_ctx:
+        frame_idx = int(extra_ctx["frame_idx_override"])
+    else:
+        frame_idx = int(round(t_sec * float(fps)))
 
     # Resolve top-level exposed slider values: defaults -> effect saved values -> caller overrides
     slider_vals: Dict[str, Any] = {}

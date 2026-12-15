@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import threading
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -66,6 +67,7 @@ class ShowPlayerMixin:
             if self._mode != "show":
                 return
             self._paused = paused
+        self._seq_wake.set()
         self.media.pause(paused)
 
     def seek_show(self: ShowEngine, seconds: float) -> None:
@@ -73,6 +75,7 @@ class ShowPlayerMixin:
             if self._mode != "show":
                 return
             self._pending_seek = max(0.0, float(seconds))
+        self._seq_wake.set()
         self.media.seek(seconds)
 
     def _run_show_session(self: ShowEngine, show: ShowItem, start_cmd_seq: int) -> None:
@@ -97,6 +100,7 @@ class ShowPlayerMixin:
             self._show_duration_sec = duration_sec
             self._show_fps = reader.header.fps
             self._show_pos_sec = 0.0
+            self._show_sent_targets.clear()
 
         # Defer media launch by `init_lookahead_us` so frames 0..N prefill ESP32 jitter buffers
         # BEFORE t=0 and frame 0 latches in lockstep with media t=0.000s (zero skipped intro frames!).
@@ -107,8 +111,13 @@ class ShowPlayerMixin:
             media_is_video = (show.media_type == "video") or (
                 show.media_type == "none" and detect_media_type(show.media_file) == "video"
             )
+        media_lock = threading.Lock()
         media_active = False
         media_launched = False
+        media_launch_gen = 0
+        media_pending_seek: Optional[float] = None
+        was_paused = False
+        exited_naturally = False
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -150,22 +159,71 @@ class ShowPlayerMixin:
                 start_seek_sec: Optional[float] = None,
                 start_paused: bool = False,
             ) -> None:
-                nonlocal media_active, media_launched, last_media_poll
-                if not media_path or media_launched:
+                """Launch HDMI/audio media asynchronously so slow player init never skips LED frames."""
+                nonlocal media_active, media_launched, last_media_poll, media_pending_seek
+                if not media_path:
                     return
-                media_launched = True
-                media_active = self.media.play(
-                    media_path,
-                    is_video=media_is_video,
-                    volume=vol,
-                    audio_delay_ms=audio_delay_ms,
-                )
-                if media_active:
-                    if start_seek_sec is not None and start_seek_sec > 0.05:
+                with media_lock:
+                    if media_launched:
+                        return
+                    media_launched = True
+                    launch_gen = media_launch_gen
+
+                def _worker() -> None:
+                    nonlocal media_active, last_media_poll, media_pending_seek
+                    try:
+                        ok = self.media.play(
+                            media_path,
+                            is_video=media_is_video,
+                            volume=vol,
+                            audio_delay_ms=audio_delay_ms,
+                        )
+                    except Exception as exc:
+                        logger.warning("Async media launch failed: %s", exc)
+                        ok = False
+                    if not ok:
+                        return
+
+                    with self._state_lock:
+                        still_valid = (
+                            (not self._stop.is_set())
+                            and self._command_seq == start_cmd_seq
+                            and self._mode == "show"
+                        )
+                        cur_paused = self._paused
+                    with media_lock:
+                        same_gen = launch_gen == media_launch_gen
+                        queued_seek = media_pending_seek
+                        media_pending_seek = None
+
+                    if not still_valid or not same_gen:
+                        try:
+                            self.media.stop()
+                        except Exception:
+                            pass
+                        return
+
+                    if queued_seek is not None:
+                        self.media.seek(queued_seek)
+                    elif start_seek_sec is not None and start_seek_sec > 0.05:
                         self.media.seek(start_seek_sec)
-                    if start_paused:
+                    elif not (cur_paused or start_paused):
+                        # If HDMI/VLC took >150 ms to initialize while LEDs kept streaming smoothly,
+                        # seek media directly to the live show position before PLL fine-locks.
+                        elapsed_pos = clock.current_position_sec(master_clock_us())
+                        if elapsed_pos > 0.15:
+                            self.media.seek(elapsed_pos)
+                    if cur_paused or start_paused:
                         self.media.pause(True)
-                    last_media_poll = time.monotonic()
+
+                    with media_lock:
+                        if launch_gen == media_launch_gen:
+                            media_active = True
+                            last_media_poll = 0.0
+
+                threading.Thread(
+                    target=_worker, name="TetraMediaLaunch", daemon=True
+                ).start()
 
             while not self._stop.is_set():
                 with self._state_lock:
@@ -206,38 +264,59 @@ class ShowPlayerMixin:
                 lookahead_us = lookahead_ms * 1000
 
                 # Apply live global or per-show A/V offset slider adjustments immediately
-                clock.apply_av_offset(total_av_offset_us)
+                clock.apply_av_offset(total_av_offset_us, now_us=now_us)
 
                 # Process manual seek BEFORE the pause branch so seeking while paused is NEVER discarded!
                 if pending_seek is not None:
                     seek_sec, seek_idx = clock.apply_seek(
                         pending_seek, now_us=now_us, total_av_offset_us=total_av_offset_us, paused=paused
                     )
-                    last_media_poll = time.monotonic()
+                    with media_lock:
+                        last_media_poll = time.monotonic()
+                        is_launched = media_launched
+                        if media_launched and not media_active:
+                            media_pending_seek = seek_sec
                     with self._state_lock:
                         self._show_pos_sec = seek_sec
-                    if media_path and not media_launched:
+                    if media_path and not is_launched:
                         _launch_media_if_needed(
                             volume, media_audio_delay_ms, start_seek_sec=seek_sec, start_paused=paused
                         )
-                    if paused:
-                        try:
-                            preview_raw = reader.read_frame(seek_idx)
-                            self._send_fseq_frame(preview_raw, now_us, immediate=True, flush_hue=True)
-                        except Exception:
-                            pass
+                    # Immediately latch seek frame AND overwrite any stale future queued timestamps
+                    # so previously buffered frames never overwrite a paused or live seek!
+                    try:
+                        preview_raw = reader.read_frame(seek_idx)
+                        self._invalidate_show_queue(preview_raw, now_us, flush_hue=True)
+                    except Exception:
+                        pass
 
                 # Handle pause cleanly without losing position (or pending seeks!)
                 if paused:
+                    if not was_paused and pending_seek is None and frame_count > 0:
+                        cur_idx = min(
+                            frame_count - 1,
+                            max(0, int(max(0, clock.current_show_us(now_us)) // clock.frame_step_us)),
+                        )
+                        try:
+                            freeze_raw = reader.read_frame(cur_idx)
+                            self._invalidate_show_queue(freeze_raw, now_us, flush_hue=True)
+                        except Exception:
+                            pass
+                    was_paused = True
                     clock.on_pause(now_us)
-                    time.sleep(0.05)
+                    self._seq_wake.wait(timeout=0.025)
+                    self._seq_wake.clear()
                     continue
                 else:
+                    was_paused = False
                     clock.on_resume(now_us)
 
                 # Launch deferred media right when frame 0's preroll reaches physical LED latch time
-                if media_path and not media_launched and clock.should_launch_media(now_us):
+                with media_lock:
+                    has_unlaunched_media = bool(media_path and not media_launched)
+                if has_unlaunched_media and clock.should_launch_media(now_us):
                     _launch_media_if_needed(volume, media_audio_delay_ms)
+                    has_unlaunched_media = False
 
                 with self._state_lock:
                     self._show_pos_sec = clock.current_position_sec(now_us)
@@ -245,18 +324,24 @@ class ShowPlayerMixin:
                 decision = clock.next_frame_decision(
                     now_us=now_us,
                     lookahead_us=lookahead_us,
-                    has_unlaunched_media=bool(media_path and not media_launched),
+                    has_unlaunched_media=has_unlaunched_media,
                 )
 
                 if decision.action == "complete":
                     if loop_enabled:
                         clock.reset_for_start(master_clock_us(), lookahead_us, total_av_offset_us)
-                        media_launched = False
-                        media_active = False
+                        with media_lock:
+                            media_launch_gen += 1
+                            media_launched = False
+                            media_active = False
+                            media_pending_seek = None
+                        with self._state_lock:
+                            self._show_sent_targets.clear()
                         if media_path:
                             self.media.stop()
                         continue
                     # Show completed cleanly after all frames physically played
+                    exited_naturally = True
                     break
 
                 if decision.action == "wait_drain":
@@ -279,9 +364,18 @@ class ShowPlayerMixin:
                     round(self._fader.step_slider("global_bri", float(global_brightness), step_sec))
                 )
                 ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+                is_boundary_frame = (send_idx == 0) or (send_idx >= frame_count - 1)
                 for ctrl in controllers:
                     s_map, _, should_send, _ = self._step_controller_fades(ctrl, step_sec)
                     if not should_send:
+                        continue
+                    if (
+                        ctrl.enabled
+                        and (not is_boundary_frame)
+                        and not self.scheduler.should_emit_controller_frame(
+                            ctrl, reader.header.fps, lookahead_ms, telemetry=telem_map.get(ctrl.id)
+                        )
+                    ):
                         continue
                     mapped = extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
@@ -298,6 +392,8 @@ class ShowPlayerMixin:
                         gamma=gamma,
                         pace_window_sec=pace_win,
                     )
+                with self._state_lock:
+                    self._show_sent_targets.append(frame_target_ms)
                 for plugin in self.plugins.show_plugins:
                     plugin.on_fseq_frame(
                         raw_frame=raw_frame,
@@ -309,17 +405,39 @@ class ShowPlayerMixin:
 
                 # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame).
                 poll_interval = clock.poll_interval_sec()
-                if media_active and (time.monotonic() - last_media_poll >= poll_interval):
-                    last_media_poll = time.monotonic()
+                with media_lock:
+                    poll_due = media_active and (time.monotonic() - last_media_poll >= poll_interval)
+                if poll_due:
+                    with media_lock:
+                        last_media_poll = time.monotonic()
                     mpos = self.media.get_position_sec()
                     if mpos is not None:
                         clock.apply_media_pll(mpos, master_clock_us(), total_av_offset_us)
                         with self._state_lock:
                             self._media_synced = True
                     elif not self.media.is_running():
-                        media_active = False
+                        with media_lock:
+                            media_active = False
 
         finally:
+            with media_lock:
+                media_launch_gen += 1
+                media_active = False
+            if not exited_naturally:
+                try:
+                    with self._state_lock:
+                        has_queued = bool(self._show_sent_targets)
+                    if has_queued:
+                        self._invalidate_show_queue(
+                            bytes(reader.header.channel_count),
+                            master_clock_us(),
+                            flush_hue=True,
+                            clear_targets=True,
+                        )
+                except Exception:
+                    pass
+            with self._state_lock:
+                self._show_sent_targets.clear()
             reader.close()
             self.media.stop()
             if gc_was_enabled:
@@ -335,6 +453,75 @@ class ShowPlayerMixin:
                     self._media_synced = False
                     self._idle_fade_start_mono = time.monotonic()
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
+
+    def _invalidate_show_queue(
+        self: ShowEngine,
+        raw_frame: bytes,
+        now_us: int,
+        flush_hue: bool = True,
+        clear_targets: bool = False,
+    ) -> None:
+        """Immediately latch `raw_frame` and overwrite all still-future queued ESP32 timestamps.
+
+        Guarantees paused seeks, pauses, live seeks, and show stops are never overwritten by
+        previously buffered lookahead frames on either v1.6.0 or v1.6.1+ TetraNode firmware.
+        """
+        now_ms = (int(now_us) // 1000) & 0xFFFFFFFF
+        with self._state_lock:
+            sent_targets = list(self._show_sent_targets)
+            future_ts = self.scheduler.collect_live_future_targets(sent_targets, now_ms)
+            self._show_sent_targets.clear()
+            if not clear_targets and future_ts:
+                self._show_sent_targets.extend(future_ts)
+
+        with self._cfg_lock:
+            cfg = self.config
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            global_brightness = cfg.global_brightness
+            gamma = cfg.gamma
+
+        for plugin in self.plugins.show_plugins:
+            plugin.prepare_show()
+
+        ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+        for ctrl in controllers:
+            mapped = extract_controller_fseq_frame(ctrl, raw_frame)
+            if mapped:
+                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
+
+        # 1. Immediate DDP frame (latches instantly AND clears firmware jitter buffer on v1.6.1+)
+        if ctrl_frames:
+            with self._tx_lock:
+                self.streamer.send_paced_frames(
+                    ctrl_frames,
+                    target_ms=now_ms,
+                    brightness=global_brightness,
+                    gamma=gamma,
+                    pace_window_sec=0.0,
+                    immediate=True,
+                )
+
+        for plugin in self.plugins.show_plugins:
+            plugin.on_fseq_frame(
+                raw_frame=raw_frame,
+                target_us=int(now_us),
+                global_brightness=global_brightness,
+                gamma=gamma,
+                flush_immediate=flush_hue,
+            )
+
+        # 2. Overwrite every still-future queued timestamp in-place for full v1.6.0 compatibility
+        if ctrl_frames and future_ts:
+            with self._tx_lock:
+                for ts in future_ts:
+                    self.streamer.send_paced_frames(
+                        ctrl_frames,
+                        target_ms=ts,
+                        brightness=global_brightness,
+                        gamma=gamma,
+                        pace_window_sec=0.0,
+                        immediate=False,
+                    )
 
     def _send_fseq_frame(
         self: ShowEngine,

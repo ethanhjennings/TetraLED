@@ -482,6 +482,9 @@ class TransitionEngineMixin:
                 any_lit = any_lit or lit
                 any_fading = any_fading or fading
 
+        prev_enabled = self._ctrl_prev_enabled.get(ctrl.id, False)
+        self._ctrl_prev_enabled[ctrl.id] = bool(ctrl.enabled)
+
         if ctrl.enabled:
             self._ctrl_blackout_tail.pop(ctrl.id, None)
             should_send = True
@@ -489,8 +492,13 @@ class TransitionEngineMixin:
             # Keep streaming smooth incandescent cool-down frames after controller is switched OFF
             self._ctrl_blackout_tail[ctrl.id] = 3
             should_send = True
+        elif prev_enabled:
+            # Controller switched OFF with 0 ms Instant Off (fade already reached 0 on this tick):
+            # transmit this zero frame immediately and arm 2 more clean blackout frames (3 total).
+            self._ctrl_blackout_tail[ctrl.id] = 2
+            should_send = True
         elif self._ctrl_blackout_tail.get(ctrl.id, 0) > 0:
-            # Send 3 final clean zero frames once fade reaches 0 so ESP32 reliably latches blackout
+            # Send remaining final clean zero frames once fade reaches 0 so ESP32 reliably latches blackout
             self._ctrl_blackout_tail[ctrl.id] -= 1
             if self._ctrl_blackout_tail[ctrl.id] <= 0:
                 self._ctrl_blackout_tail.pop(ctrl.id, None)

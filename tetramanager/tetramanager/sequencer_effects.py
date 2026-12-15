@@ -3195,7 +3195,10 @@ def render_clip_on_leds(
     progress = local_ms / dur_ms
     t_sec = float(t_ms) / 1000.0
     local_t = local_ms / 1000.0
-    frame_idx = int(round(t_sec * fps))
+    if extra_ctx is not None and "frame_idx_override" in extra_ctx:
+        frame_idx = int(extra_ctx["frame_idx_override"])
+    else:
+        frame_idx = int(round(t_sec * float(fps)))
 
     ls: TimelineLayerSettings = clip.layer_settings
     u, v, x, y, z = project_coords(u_1d, xyz, ls.buffer_style)

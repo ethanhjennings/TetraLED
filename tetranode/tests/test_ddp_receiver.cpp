@@ -98,43 +98,40 @@ static void testFragmentRejectionAndReassembly() {
   auto st0 = rx.getStats();
   assert(st0.rxFrames == 1 && st0.framesIncomplete == 0);
 
-  // 2. Drop packet 0 (0..1439); send packets 1 & 2 (1440..2879, 2880..3599 PUSH) at t=120ms -> MUST REJECT!
+  // 2. Drop packet 0 (0..1439); send packets 1 & 2 (1440..2879, 2880..3599 PUSH) at t=120ms -> MUST NOT COMMIT!
   std::vector<uint8_t> f2(3600, 0x55);
   auto p1 = makeDdpPacket(120, 1440, f2.data() + 1440, 1440, false);
   auto p2 = makeDdpPacket(120, 2880, f2.data() + 2880, 720, true);
   rx.processPacket(p1.data(), p1.size(), 10, true);
   rx.processPacket(p2.data(), p2.size(), 10, true);
-  auto st1 = rx.getStats();
-  assert(st1.rxFrames == 1);           // Still 1 (torn frame rejected!)
-  assert(st1.framesIncomplete == 1);   // Incomplete frame counted!
+  assert(rx.getStats().rxFrames == 1);  // Torn frame NEVER committed!
 
-  // 3. Drop middle packet (1440..2879); send packet 0 & packet 2 PUSH at t=140ms -> MUST REJECT!
+  // 3. Drop middle packet (1440..2879); send packet 0 & packet 2 PUSH at t=140ms -> MUST NOT COMMIT!
   auto p0 = makeDdpPacket(140, 0, f2.data(), 1440, false);
   auto p2b = makeDdpPacket(140, 2880, f2.data() + 2880, 720, true);
   rx.processPacket(p0.data(), p0.size(), 20, true);
   rx.processPacket(p2b.data(), p2b.size(), 20, true);
-  auto st2 = rx.getStats();
-  assert(st2.rxFrames == 1 && st2.framesIncomplete == 2);
+  assert(rx.getStats().rxFrames == 1);
 
-  // 4. Truncated early PUSH (only 0..1439 with PUSH for a 3600-ch node) -> MUST REJECT!
+  // 4. Truncated early PUSH (only 0..1439 with PUSH for a 3600-ch node) -> MUST NOT COMMIT!
   auto pTrunc = makeDdpPacket(160, 0, f2.data(), 1440, true);
   rx.processPacket(pTrunc.data(), pTrunc.size(), 30, true);
-  auto st3 = rx.getStats();
-  assert(st3.rxFrames == 1 && st3.framesIncomplete == 3);
+  assert(rx.getStats().rxFrames == 1);
 
-  // 5. Out-of-order + duplicate fragments (1440..2879, 0..1439, dup 0..1439, 2880..3599 PUSH) -> MUST ACCEPT!
+  // 5. Out-of-order + duplicate fragments INCLUDING PUSH arriving BEFORE middle fragment! -> MUST ACCEPT!
   std::vector<uint8_t> f3(3600, 0x77);
-  auto q1 = makeDdpPacket(200, 1440, f3.data() + 1440, 1440, false);
+  auto q2 = makeDdpPacket(200, 2880, f3.data() + 2880, 720, true);   // PUSH arrives FIRST!
   auto q0 = makeDdpPacket(200, 0, f3.data(), 1440, false);
-  auto q2 = makeDdpPacket(200, 2880, f3.data() + 2880, 720, true);
-  rx.processPacket(q1.data(), q1.size(), 40, true);
+  auto q1 = makeDdpPacket(200, 1440, f3.data() + 1440, 1440, false); // Last missing fragment completes frame!
+  rx.processPacket(q2.data(), q2.size(), 40, true);
   rx.processPacket(q0.data(), q0.size(), 40, true);
   rx.processPacket(q0.data(), q0.size(), 40, true);  // duplicate
-  rx.processPacket(q2.data(), q2.size(), 40, true);
+  rx.processPacket(q1.data(), q1.size(), 40, true);
   auto st4 = rx.getStats();
-  assert(st4.rxFrames == 2 && st4.framesIncomplete == 3);
+  assert(st4.rxFrames == 2 && st4.framesIncomplete >= 1);
 
   // Pop frame 1 (t=100ms -> all 0xAA) and frame 3 (t=200ms -> all 0x77); frame 2 (0x55) must NEVER appear!
+  // Advancing popDueFrame past t=120, 140, 160ms expires all 3 incomplete slots -> framesIncomplete == 3!
   std::vector<uint8_t> out(3600, 0);
   int32_t waitUs = 0, errUs = 0;
   uint32_t outTs = 0;
@@ -144,6 +141,7 @@ static void testFragmentRejectionAndReassembly() {
   assert(!rx.popDueFrame(150000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
   assert(rx.popDueFrame(200000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
   assert(outTs == 200 && out[0] == 0x77 && out[3599] == 0x77);
+  assert(rx.getStats().framesIncomplete == 3);
 
   // 6. Small controller (< 64 channels, e.g. 30 channels = 10 RGB LEDs) accepts exact 30-byte PUSH frame!
   DdpReceiver rxSmall;
@@ -218,9 +216,48 @@ static void testHighFpsOverflowNoStarvationAndSafeLookahead() {
   }
 }
 
+static void testImmediatePushClearsStaleQueuedFrames() {
+  DdpReceiver rx;
+  assert(rx.begin(12));
+  rx.setInterpEnabled(false);
+
+  // Queue 5 future timestamped frames (frames 30..34 with red bytes 30..34 at t=1001..1101 ms)
+  for (int k = 0; k < 5; k++) {
+    std::vector<uint8_t> f(12, 0);
+    f[0] = (uint8_t)(30 + k);
+    sendFullFrame(rx, (uint32_t)(1001 + k * 25), f, 950);
+  }
+  assert(rx.getStats().bufDepth == 5);
+
+  // Send immediate (non-timestamped) pause-seek frame 120 at t=997ms!
+  std::vector<uint8_t> immPkt(10 + 12, 0);
+  immPkt[0] = DDP_FLAG1_VER1 | DDP_FLAG1_PUSH;
+  immPkt[2] = 1;
+  immPkt[3] = 1;
+  immPkt[9] = 12;
+  immPkt[10] = 120;
+  rx.processPacket(immPkt.data(), immPkt.size(), 997, true);
+
+  // Stale timestamped slots MUST be flushed immediately!
+  assert(rx.getStats().bufDepth == 0);
+
+  std::vector<uint8_t> out(12, 0);
+  int32_t waitUs = 0, errUs = 0;
+  uint32_t outTs = 0;
+  bool hasTs = false, isInterp = false;
+  assert(rx.popDueFrame(997000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(out[0] == 120 && !hasTs);
+
+  // Advancing across 1001..1150ms MUST NOT emit any stale queued frames 30..34!
+  for (int64_t tUs = 1001000; tUs <= 1150000; tUs += 10000) {
+    assert(!rx.popDueFrame(tUs, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  }
+}
+
 int main() {
   testFragmentRejectionAndReassembly();
   testHighFpsOverflowNoStarvationAndSafeLookahead();
+  testImmediatePushClearsStaleQueuedFrames();
   std::printf("tetranode/tests/test_ddp_receiver.cpp OK (ALL C++ assertions passed)\n");
   return 0;
 }

@@ -415,9 +415,12 @@ class SequencerPlayerMixin:
 
     def _freeze_sequencer_frame(self: ShowEngine, raw_frame: bytes) -> None:
         """Freeze ESP32 TetraNodes and real-time show plugins onto `raw_frame` in <5 ms."""
+        now_us = master_clock_us()
+        now_ms = (now_us // 1000) & 0xFFFFFFFF
         with self._state_lock:
             sent_targets = list(self._seq_sent_targets)
             self._seq_sent_targets.clear()
+        future_ts = self.scheduler.collect_live_future_targets(sent_targets, now_ms) if sent_targets else []
 
         with self._cfg_lock:
             cfg = self.config
@@ -433,9 +436,6 @@ class SequencerPlayerMixin:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
                 ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
-
-        now_us = master_clock_us()
-        now_ms = (now_us // 1000) & 0xFFFFFFFF
 
         # 1. Instant latch on ESP32s (immediate DDP) + instant flush on show plugins
         if ctrl_frames:
@@ -459,16 +459,14 @@ class SequencerPlayerMixin:
             )
 
         # 2. Overwrite any still-future queued ESP32 timestamps in-place with the frozen frame
-        if ctrl_frames and sent_targets:
-            future_ts = self.scheduler.collect_live_future_targets(sent_targets, now_ms)
-            if future_ts:
-                with self._tx_lock:
-                    for ts in future_ts:
-                        self.streamer.send_paced_frames(
-                            ctrl_frames,
-                            target_ms=ts,
-                            brightness=global_brightness,
-                            gamma=gamma,
-                            pace_window_sec=0.0,
-                            immediate=False,
-                        )
+        if ctrl_frames and future_ts:
+            with self._tx_lock:
+                for ts in future_ts:
+                    self.streamer.send_paced_frames(
+                        ctrl_frames,
+                        target_ms=ts,
+                        brightness=global_brightness,
+                        gamma=gamma,
+                        pace_window_sec=0.0,
+                        immediate=False,
+                    )

@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <soc/soc_caps.h>
+#include "pixel_codec.h"
 
 #define TETRANODE_FW_VERSION "1.6.0"
 
@@ -16,59 +17,6 @@
 #define MAX_TOTAL_CHANNELS 6144
 #define DEFAULT_DATA1_PIN  16    // Default DATA1 pin (GPIO 16)
 #define DEFAULT_LED_COUNT  300
-
-enum ColorOrder : uint8_t {
-  ORDER_GRB = 0,  // Default for WS2812B / SK6812 / FW1906
-  ORDER_RGB = 1,
-  ORDER_BRG = 2,
-  ORDER_RBG = 3,
-  ORDER_GBR = 4,
-  ORDER_BGR = 5
-};
-
-// Supported addressable strip protocols
-enum StripType : uint8_t {
-  STRIP_WS281X      = 0,  // WS2812B / WS2811 (800kHz) / WS2813 / WS2815 / SK6812 RGB (3 wire bytes)
-  STRIP_WS2811_400K = 1,  // Legacy WS2811 400kHz RGB (3 wire bytes)
-  STRIP_SK6812_RGBW = 2,  // SK6812 / WS2814 RGBW (4 wire bytes)
-  STRIP_TM1814      = 3,  // TM1814 RGBW (4 wire bytes, inverted signal + 8-byte current header)
-  STRIP_WS2805      = 4,  // WS2805 RGBCCT (5 wire bytes: RGB + WW + CW)
-  STRIP_FW1906      = 5,  // FW1906 / WS2811 RGBCCT (6 wire bytes: RGB + CW + WW + 0x00 pad)
-  STRIP_WS2812_WWA  = 6   // WS2812 WWA (3 wire bytes: CW + WW + Amber)
-};
-
-enum WhiteSwap : uint8_t {
-  SWAP_NONE    = 0,  // Standard channel order for strip type
-  SWAP_WW_CW   = 1,  // Swap Warm White & Cool White (common on FW1906/WS2811 RGBCCT & WS2805)
-  SWAP_W_FIRST = 2   // Place white channel(s) before RGB on wire
-};
-
-inline uint8_t stripDdpChannels(uint8_t stripType) {
-  switch (stripType) {
-    case STRIP_SK6812_RGBW:
-    case STRIP_TM1814:
-      return 4;  // R, G, B, W
-    case STRIP_WS2805:
-    case STRIP_FW1906:
-      return 5;  // R, G, B, WW, CW (FW1906 appends 6th pad byte on wire automatically)
-    default:
-      return 3;  // R, G, B (or CW, WW, A)
-  }
-}
-
-inline uint8_t stripWireBytes(uint8_t stripType) {
-  switch (stripType) {
-    case STRIP_SK6812_RGBW:
-    case STRIP_TM1814:
-      return 4;
-    case STRIP_WS2805:
-      return 5;
-    case STRIP_FW1906:
-      return 6;  // 6-channel IC (RGB + CW + WW + unused 6th slot)
-    default:
-      return 3;
-  }
-}
 
 inline const char* stripTypeName(uint8_t stripType) {
   switch (stripType) {

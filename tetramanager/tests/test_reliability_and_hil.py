@@ -496,13 +496,536 @@ def test_hardware_validation_suite_fixes():
         assert len(c_fail_restore.patches) == 3  # 1 sweep patch + 2 restore attempts
 
 
+def test_av_offset_and_pll_never_replay_frame_zero():
+    """Verify positive A/V offset and PLL corrections mid-show never reset to frame 0 or past timestamps."""
+    from tetramanager.engine import ShowPlaybackClock
+
+    t0 = 10_000_000
+    la = 250_000
+    clk = ShowPlaybackClock(
+        step_time_ms=25,  # 40 FPS
+        frame_count=1000,
+        duration_sec=25.0,
+        t0_us=t0,
+        init_lookahead_us=la,
+        init_total_av_offset_us=0,
+    )
+    # Advance to t = 5.0 s (frame 200 displayed, frame 209 queued at lookahead +250 ms)
+    now_5s = clk.show_origin_us + 5_000_000
+    clk.mark_frame_sent(209)
+
+    # Apply +10 ms A/V offset at t = 5.0 s -> MUST schedule frame 200 at +10 ms (NEVER frame 0 at -4990 ms!)
+    assert clk.apply_av_offset(10_000, now_us=now_5s) is True
+    dec = clk.next_frame_decision(now_5s, lookahead_us=la)
+    assert dec.action == "send"
+    assert dec.frame_idx == 200, f"Positive A/V offset replayed wrong frame: {dec.frame_idx}"
+    assert dec.target_pi_us >= now_5s, f"Positive A/V offset scheduled past timestamp: {dec.target_pi_us - now_5s} us"
+
+    # Also test positive media PLL snap mid-show -> MUST stay near current timeline frame, NEVER frame 0!
+    clk.mark_frame_sent(209)
+    now_6s = clk.show_origin_us + 6_000_000
+    # Simulate media reporting 5.95s (+50 ms positive origin shift on initial lock snap)
+    clk.apply_media_pll(media_pos_sec=5.95, poll_now_us=now_6s, total_av_offset_us=10_000)
+    dec2 = clk.next_frame_decision(now_6s, lookahead_us=la)
+    assert dec2.action == "send"
+    assert 235 <= dec2.frame_idx <= 245, f"Positive PLL snap replayed wrong frame: {dec2.frame_idx}"
+    assert dec2.target_pi_us >= now_6s
+
+
+def test_async_media_startup_zero_skipped_frames():
+    """Verify slow (220 ms) blocking HDMI/video media launch NEVER stalls or skips show LED frames."""
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        ctrl = ControllerConfig(
+            id="am1",
+            name="AsyncMediaNode",
+            ip="192.168.0.79",
+            enabled=True,
+            fseq_start_channel=1,
+            strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+        )
+        eng.upsert_controller(ctrl)
+        eng.update_settings({"lookahead_ms": 200, "av_offset_ms": 0, "global_brightness": 255, "gamma": 1.0})
+
+        # Create dummy media file + 40 FPS 40-frame (1.0 s) FSEQ where pixel 0 red = frame index (1..40)
+        media_file = "slow_hdmi.mp4"
+        with open(os.path.join(eng.media_dir, media_file), "wb") as mf:
+            mf.write(b"dummy")
+        fseq_path = os.path.join(eng.fseq_dir, "async_media.fseq")
+        write_fseq_v2_zlib(
+            fseq_path,
+            12,
+            40,
+            lambda: (bytes([i + 1, 0, 0]) * 4 for i in range(40)),
+            frame_count=40,
+            step_ms=25,
+        )
+        eng.upsert_show(
+            ShowItem(id="sh_am", name="AsyncMediaShow", fseq_file="async_media.fseq", media_file=media_file, media_type="video")
+        )
+
+        play_started = threading.Event()
+        play_finished = threading.Event()
+        orig_play = eng.media.play
+        orig_get_pos = eng.media.get_position_sec
+        orig_is_run = eng.media.is_running
+        orig_seek = eng.media.seek
+
+        def _slow_media_play(*args, **kwargs):
+            play_started.set()
+            time.sleep(0.22)  # Simulate slow 220 ms Raspberry Pi HDMI video init!
+            play_finished.set()
+            return True
+
+        eng.media.play = _slow_media_play  # type: ignore[assignment]
+        eng.media.get_position_sec = lambda: None  # type: ignore[assignment]
+        eng.media.is_running = lambda: play_finished.is_set()  # type: ignore[assignment]
+        eng.media.seek = lambda _s: None  # type: ignore[assignment]
+
+        sent_indices: list[int] = []
+        orig_send = eng.streamer.send_paced_frames
+
+        def _cap_send(frames, target_ms, brightness=255, gamma=1.0, pace_window_sec=0.0, immediate=False):
+            if immediate:
+                return
+            for _c, payload in frames:
+                if payload and payload[0] > 0:
+                    sent_indices.append(payload[0] - 1)
+
+        eng.streamer.send_paced_frames = _cap_send  # type: ignore[assignment]
+        eng.start()
+        try:
+            eng.start_show("sh_am", loop=False)
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and eng.get_status()["mode"] == "show":
+                time.sleep(0.02)
+            assert play_started.is_set(), "Media launcher never started"
+            assert play_finished.wait(timeout=1.0), "Async media launcher never finished"
+            # Frames 0..25 MUST ALL have been emitted across the 220 ms media startup window!
+            missing_early = [i for i in range(25) if i not in sent_indices]
+            assert not missing_early, f"Slow media startup skipped frames {missing_early}; sent={sent_indices}"
+        finally:
+            eng.streamer.send_paced_frames = orig_send  # type: ignore[assignment]
+            eng.media.play = orig_play  # type: ignore[assignment]
+            eng.media.get_position_sec = orig_get_pos  # type: ignore[assignment]
+            eng.media.is_running = orig_is_run  # type: ignore[assignment]
+            eng.media.seek = orig_seek  # type: ignore[assignment]
+            eng.stop()
+
+
+def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
+    """Verify frozen export layout, strict frame length check, deterministic last_rgb, and FPS-accurate dt."""
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        c1 = ControllerConfig(
+            id="s1",
+            name="Node1",
+            ip="192.168.0.81",
+            enabled=True,
+            fseq_start_channel=1,
+            strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+        )
+        c2 = ControllerConfig(
+            id="s2",
+            name="Node2",
+            ip="192.168.0.82",
+            enabled=True,
+            fseq_start_channel=13,
+            strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+        )
+        eng.upsert_controller(c1)
+        eng.upsert_controller(c2)
+
+        # 1. Strict write_fseq_v2_zlib length validation raises ValueError on mismatched frame size
+        try:
+            write_fseq_v2_zlib(
+                os.path.join(tmp, "bad_len.fseq"),
+                24,
+                40,
+                lambda: iter([bytes(24), bytes(12)]),
+                frame_count=2,
+                step_ms=25,
+            )
+            assert False, "Expected ValueError on mismatched FSEQ frame channel count"
+        except ValueError:
+            pass
+
+        # 2. Mutating live config mid-bake MUST NOT corrupt channel alignment or truncate frames!
+        proj_layout = SequenceProject(
+            id="lay_freeze",
+            name="LayoutFreeze",
+            fps=40,
+            duration_ms=500.0,
+            tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all", name="All")],
+            clips=[
+                TimelineClip(
+                    id="c_solid",
+                    track_id="t_all",
+                    layer=0,
+                    start_ms=0.0,
+                    end_ms=500.0,
+                    effect_type="solid",
+                    palette=TimelinePalette(colors=["#ff8040"] * 8, active=[0]),
+                )
+            ],
+        )
+        cfg_live = eng.get_config()
+        orig_render = eng.sequencer.render_frame
+        calls = [0]
+
+        def _mutating_render(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 2:
+                # Disable second controller MID-EXPORT!
+                cfg_live.controllers[1].enabled = False
+            return orig_render(*args, **kwargs)
+
+        eng.sequencer.render_frame = _mutating_render  # type: ignore[assignment]
+        try:
+            info_f = eng.sequencer.bake_project_to_fseq(proj_layout, cfg_live, output_filename="frozen.fseq", target_fps=40)
+            assert info_f["frames"] == 20
+            rd = FseqReader(os.path.join(eng.fseq_dir, "frozen.fseq"))
+            try:
+                assert rd.header.channel_count == 24 and rd.header.frame_count == 20
+                for fi in range(20):
+                    fr = rd.read_frame(fi)
+                    assert len(fr) == 24 and fr[0] == 255 and fr[12] == 255
+            finally:
+                rd.close()
+        finally:
+            eng.sequencer.render_frame = orig_render  # type: ignore[assignment]
+
+        # Re-enable c2 for deterministic shader checks
+        cfg_clean = eng.get_config()
+        cfg_clean.controllers[1].enabled = True
+
+        # 3. Deterministic exports for stateful `last_rgb` trail shader (zero state leakage across exports!)
+        trail_code = (
+            "def shade(ctx):\n"
+            "    prev = ctx['last_rgb']\n"
+            "    out = np.clip(prev + 1.0 / 255.0, 0.0, 1.0)\n"
+            "    return out\n"
+        )
+        proj_trail = SequenceProject(
+            id="det_trail",
+            name="DetTrail",
+            fps=50,
+            duration_ms=1000.0,
+            tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all", name="All")],
+            clips=[
+                TimelineClip(
+                    id="c_trail",
+                    track_id="t_all",
+                    layer=0,
+                    start_ms=0.0,
+                    end_ms=1000.0,
+                    effect_type="ai_shader",
+                    ai_code=trail_code,
+                )
+            ],
+        )
+        eng.sequencer.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_a.fseq", target_fps=50)
+        eng.sequencer.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_b.fseq", target_fps=50)
+        r_a = FseqReader(os.path.join(eng.fseq_dir, "trail_a.fseq"))
+        r_b = FseqReader(os.path.join(eng.fseq_dir, "trail_b.fseq"))
+        try:
+            assert r_a.read_frame(0) == r_b.read_frame(0), "Second export leaked last_rgb into frame 0!"
+            assert r_a.read_frame(0)[0] == 1
+            assert r_a.read_frame(r_a.header.frame_count - 1) == r_b.read_frame(r_b.header.frame_count - 1)
+            assert r_a.read_frame(r_a.header.frame_count - 1)[0] == 50
+        finally:
+            r_a.close()
+            r_b.close()
+
+        # 4. Stateful `ctx['dt']` ramp runs at IDENTICAL physical speed at 40 FPS and 200 FPS on a 60 FPS project!
+        ramp_code = (
+            "def shade(ctx):\n"
+            "    st = ctx['state']\n"
+            "    r = float(st.get('r', 0.0)) + 0.25 * float(ctx['dt'])\n"
+            "    st['r'] = r\n"
+            "    return (r, 0.0, 0.0)\n"
+        )
+        proj_ramp = SequenceProject(
+            id="dt_ramp",
+            name="DtRamp",
+            fps=60,
+            duration_ms=1000.0,
+            tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all", name="All")],
+            clips=[
+                TimelineClip(
+                    id="c_ramp",
+                    track_id="t_all",
+                    layer=0,
+                    start_ms=0.0,
+                    end_ms=1000.0,
+                    effect_type="ai_shader",
+                    ai_code=ramp_code,
+                )
+            ],
+        )
+        eng.sequencer.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_40.fseq", target_fps=40)
+        eng.sequencer.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_200.fseq", target_fps=200)
+        r40 = FseqReader(os.path.join(eng.fseq_dir, "ramp_40.fseq"))
+        r200 = FseqReader(os.path.join(eng.fseq_dir, "ramp_200.fseq"))
+        try:
+            final_40 = r40.read_frame(r40.header.frame_count - 1)[0]
+            final_200 = r200.read_frame(r200.header.frame_count - 1)[0]
+            assert abs(final_40 - 64) <= 1, f"40 FPS ramp expected ~64, got {final_40}"
+            assert abs(final_200 - 64) <= 1, f"200 FPS ramp expected ~64, got {final_200}"
+        finally:
+            r40.close()
+            r200.close()
+
+        eng.streamer.close()
+
+
+def test_server_enforces_project_revisions_on_http_and_ws_and_ui_bake_guard():
+    """Verify normal HTTP and WS saves enforce revision conflicts (409) and UI guards project switches during bake."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        client = TestClient(app)
+
+        p0 = SequenceProject(
+            id="rev_strict",
+            name="StrictRev",
+            fps=50,
+            duration_ms=2000.0,
+            tracks=[TimelineTrack(id="t1", target_id="all", target_kind="all", name="All")],
+            clips=[TimelineClip(id="c_v1", track_id="t1", layer=0, start_ms=0.0, end_ms=500.0, effect_type="solid")],
+        )
+        r1 = client.post("/api/sequencer/projects", json=p0.model_dump())
+        assert r1.status_code == 200
+        stale_v1 = r1.json()["project"]
+        assert stale_v1["revision"] == 1
+
+        # Save v2 with a new clip
+        v2_body = dict(stale_v1)
+        v2_body["clips"] = list(stale_v1["clips"]) + [
+            TimelineClip(id="c_v2", track_id="t1", layer=0, start_ms=500.0, end_ms=1000.0, effect_type="rainbow").model_dump()
+        ]
+        r2 = client.post("/api/sequencer/projects", json=v2_body)
+        assert r2.status_code == 200
+        assert r2.json()["project"]["revision"] == 2
+
+        # 1. Normal HTTP POST with stale rev=1 (NO query param, NO header!) MUST return 409 Conflict!
+        r_stale_http = client.post("/api/sequencer/projects", json=stale_v1)
+        assert r_stale_http.status_code == 409, f"Expected 409 on stale HTTP save, got {r_stale_http.status_code}"
+        assert r_stale_http.json()["detail"]["error"] == "revision_conflict"
+        assert r_stale_http.json()["detail"]["current_revision"] == 2
+
+        # 2. WebSocket `seq.patch_project` (persist=True) with stale rev=1 MUST return 409 revision_conflict!
+        with client.websocket_connect("/ws") as ws:
+            _ = ws.receive_json()  # initial status snapshot
+            ws.send_json({"id": "w1", "type": "seq.patch_project", "payload": {"project": stale_v1, "persist": True}})
+            resp_ws = ws.receive_json()
+            assert resp_ws["id"] == "w1" and resp_ws["ok"] is False
+            assert resp_ws["status"] == 409 and resp_ws["error"] == "revision_conflict"
+            assert resp_ws["current_revision"] == 2
+
+        # Verify v2 clip was NEVER erased!
+        reloaded = eng.sequencer.load_project("rev_strict")
+        assert {c.id for c in reloaded.clips} == {"c_v1", "c_v2"} and reloaded.revision == 2
+
+        # 3. Explicit force=true overwrite works when user intentionally chooses Overwrite
+        r_force = client.post("/api/sequencer/projects?force=true", json=stale_v1)
+        assert r_force.status_code == 200 and r_force.json()["project"]["revision"] == 3
+
+        # 4. Verify static/sequencer_ui.js captures originating project ID before bake `await`
+        ui_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tetramanager", "static", "sequencer_ui.js")
+        with open(ui_path, "r", encoding="utf-8") as uf:
+            js_src = uf.read()
+        assert "const bakingProjectId = bakingProject.id;" in js_src
+        assert "if (project && project.id === bakingProjectId)" in js_src
+        eng.streamer.close()
+
+
+def test_per_controller_fps_scheduling_and_hil_strict_validation():
+    """Verify combined wire/buffer/lookahead per-controller FPS capping and strict HIL false-positive checks."""
+    from tetramanager.engine import FrameScheduler, compute_controller_schedule_limits
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from hardware_tests.telemetry import NodeWindowSummary, WindowSummary
+    from hardware_tests.test_frame_delivery import (
+        API_MIN_LOOKAHEAD_MS,
+        _compute_sweep_node_limits,
+        _estimate_safe_sweep_lookahead,
+        evaluate_frame_delivery,
+    )
+
+    # 1. Combined wire + buffer + lookahead per-controller FPS limits
+    sched = FrameScheduler()
+    c_fast = ControllerConfig(
+        id="fast", name="Fast", ip="10.0.0.1", enabled=True,
+        strips=[StripConfig(pin=16, count=100, strip_type="ws281x", start_channel=0)],
+    )
+    c_huge = ControllerConfig(
+        id="huge", name="Huge6144", ip="10.0.0.2", enabled=True,
+        strips=[StripConfig(pin=16, count=2048, strip_type="ws281x", start_channel=0)],  # 6,144 ch, wire ~61.7ms
+    )
+    lim_fast = compute_controller_schedule_limits(c_fast, target_fps=140, lookahead_ms=60)
+    lim_huge = compute_controller_schedule_limits(c_huge, target_fps=200, lookahead_ms=50)
+    assert lim_fast["limited"] is False and lim_fast["effective_fps"] == 140.0
+    assert lim_huge["limited"] is True and lim_huge["limiting_factor"] == "wire_time"
+    assert lim_huge["effective_fps"] < 20.0
+
+    # Buffer-limited case: short strip (fast wire) with tiny buf_cap=12 @ lookahead=100ms, target=140Hz -> capped at 80Hz!
+    telem_small_buf = ControllerTelemetry(id="fast", online=True, buf_cap=12, wire_time_us=1000, last_seen=time.time())
+    lim_buf = compute_controller_schedule_limits(c_fast, target_fps=140, lookahead_ms=100, telemetry=telem_small_buf)
+    assert lim_buf["limited"] is True and lim_buf["limiting_factor"] == "buf_cap"
+    assert abs(lim_buf["effective_fps"] - 80.0) < 0.1
+
+    # Decimation emits ~80 frames out of 140 ticks for the buffer-capped node, 140/140 for uncapped!
+    emitted_buf = sum(1 for _ in range(140) if sched.should_emit_controller_frame(c_fast, 140, 100, telemetry=telem_small_buf))
+    assert 78 <= emitted_buf <= 82, f"Expected ~80 decimated frames, got {emitted_buf}"
+    assert "fast" in sched.get_rate_limited_controllers()
+
+    # 2. HIL sweep lookahead clamp >= 50 ms on 6,144-ch controller @ 200 Hz (no HTTP 500!)
+    huge_ctrl_dicts = [{"config": c_huge.model_dump(), "telemetry": {"buf_cap": 12}}]
+    safe_la = _estimate_safe_sweep_lookahead(huge_ctrl_dicts, fps=200, orig_lookahead=250)
+    assert safe_la >= API_MIN_LOOKAHEAD_MS == 50
+    hw_lims = _compute_sweep_node_limits(huge_ctrl_dicts, fps=200, lookahead_ms=safe_la)
+    assert len(hw_lims) == 1 and hw_lims[0]["id"] == "huge"
+
+    # 3. HIL evaluate_frame_delivery MUST FAIL on 300->3->3, 300->300->0, and 300 RMT errors!
+    def _make_summary(rx: int, tx: int, rmt_err: int = 0) -> WindowSummary:
+        node = NodeWindowSummary(
+            id="n1", name="TestNode", ip="10.0.0.5", fw="1.6.0", samples=5,
+            total_leds=100, total_channels=300, wire_time_us=3300, max_wire_fps=270.0,
+            rmt_duration_us_avg=3300.0, rmt_errors_delta=rmt_err, rssi_avg=-55.0,
+            rtt_us_avg=1500.0, min_rtt_us=1200, skew_ppm_avg=1.0, skew_ppm_span=2.0,
+            synced_all=True, buf_cap=64, buf_depth_avg=5.0, buf_depth_max=8, lead_ms_avg=60.0,
+            rx_frames_delta=rx, tx_frames_delta=tx, effective_tx_fps=tx / 3.0,
+            dropped_late_delta=0, dropped_full_delta=0, frames_incomplete_delta=0,
+            frames_superseded_delta=0, net_loss_pct=0.0, playout_error_p99_us_max=120,
+            playout_error_us_last=50, free_heap_min=150000, min_free_heap_hw=140000,
+            wifi_reconnects_delta=0, reset_reason="POWERON", boot_partition="ota_0",
+            ota_state="VALID", reboots_detected=0, uptime_s_last=120,
+        )
+        return WindowSummary(
+            duration_sec=3.0, sample_count=5, target_fps=100.0, lookahead_ms=60,
+            pi_frames_delta=300, pi_effective_fps=100.0, hue_enabled=False,
+            hue_connected_all=True, hue_mode="disabled", hue_packets_delta=0,
+            hue_effective_fps=0.0, hue_native_updates_delta=0, hue_last_error="",
+            mpv_available=True, media_backend="vlc", inter_node_frame_ts_spread_ms_max=0,
+            nodes={"n1": node}, expected_node_ids=["n1"], missing_nodes=[],
+        )
+
+    assert evaluate_frame_delivery(_make_summary(300, 300, 0))["passed"] is True
+    assert evaluate_frame_delivery(_make_summary(3, 3, 0))["passed"] is False, "300->3->3 MUST FAIL!"
+    assert evaluate_frame_delivery(_make_summary(300, 0, 0))["passed"] is False, "300->300->0 MUST FAIL!"
+    assert evaluate_frame_delivery(_make_summary(300, 300, 300))["passed"] is False, "300 RMT errors MUST FAIL!"
+
+
+def test_hue_unreachable_bulb_recovery_after_cooldown():
+    """Verify a Hue bulb returning HTTP 207 at t=0 is automatically reconciled & synced after 60s cooldown."""
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+
+    cfg = HueConfig(
+        enabled=True,
+        bridge_ip="192.168.0.50",
+        username="user123",
+        channels=[
+            HueChannelConfig(
+                channel_id=100,
+                name="Desk Lamp",
+                light_id="lid-offline-1",
+                in_entertainment=False,
+                power=True,
+                brightness=200,
+            )
+        ],
+    )
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: cfg)
+
+    class _FakeResp:
+        def __init__(self, status_code=200, data=None):
+            self.status_code = status_code
+            self._data = data if data is not None else {"data": [], "errors": []}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._data
+
+    bulb_reachable = [False]
+    put_log: list[tuple[str, dict, int]] = []
+
+    class _MockBridgeClient:
+        def get(self, url, headers=None):
+            if url.endswith("/light"):
+                return _FakeResp(
+                    200,
+                    {
+                        "data": [
+                            {
+                                "id": "lid-offline-1",
+                                "owner": {"rid": "dev-1"},
+                                "color": {},
+                                "dimming": {"brightness": 100.0},
+                                "on": {"on": False},
+                            }
+                        ]
+                    },
+                )
+            if url.endswith("/zigbee_connectivity"):
+                st = "connected" if bulb_reachable[0] else "connectivity_issue"
+                return _FakeResp(200, {"data": [{"owner": {"rid": "dev-1"}, "status": st}]})
+            return _FakeResp(200, {"data": []})
+
+        def put(self, url, headers=None, json=None):
+            code = 200 if bulb_reachable[0] else 207
+            put_log.append((url, dict(json or {}), code))
+            return _FakeResp(code, {"data": [], "errors": [] if code == 200 else [{"description": "unreachable"}]})
+
+        def close(self):
+            pass
+
+    mock_cli = _MockBridgeClient()
+    streamer._extra_http = mock_cli  # type: ignore[assignment]
+    desired = {100: {"on": True, "xy": (0.3127, 0.3290), "brightness": 80.0}}
+
+    # t = 0s: bulb is unreachable -> PUT returns HTTP 207 -> recorded as unconfirmed with 60s cooldown!
+    ok0 = streamer._sync_extra_native(cfg, cfg.channels, desired)
+    assert ok0 is True
+    assert len(put_log) == 1 and put_log[0][2] == 207
+    assert "lid-offline-1" in streamer._unconfirmed_unreachable
+    assert streamer._has_due_unconfirmed_unreachable({"lid-offline-1"}) is False  # cooldown active!
+
+    # Simulate bulb still offline when cooldown expires -> zero-Zigbee GET skips PUT and extends cooldown!
+    streamer._unconfirmed_unreachable["lid-offline-1"] = time.monotonic() - 1.0
+    rep_still_off = streamer._reconcile_recovered_unreachable(cfg, mock_cli, {}, cfg.channels, desired)
+    assert rep_still_off == 0 and len(put_log) == 1  # ZERO wasted Zigbee PUTs while offline!
+    assert streamer._unconfirmed_unreachable["lid-offline-1"] > time.monotonic() + 30.0
+
+    # t = 60s+: bulb comes back online AND cooldown expires -> reconciliation IMMEDIATELY syncs it!
+    bulb_reachable[0] = True
+    streamer._unconfirmed_unreachable["lid-offline-1"] = time.monotonic() - 1.0
+    assert streamer._has_due_unconfirmed_unreachable({"lid-offline-1"}) is True
+    rep_online = streamer._reconcile_recovered_unreachable(cfg, mock_cli, {}, cfg.channels, desired)
+    assert rep_online == 1
+    assert len(put_log) == 2 and put_log[1][2] == 200 and put_log[1][1]["on"]["on"] is True
+    assert "lid-offline-1" not in streamer._unconfirmed_unreachable
+    assert "lid-offline-1" not in streamer._runtime_unreachable
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
     test_bake_preserves_concurrent_project_edits_and_enforces_revisions()
     test_capacity_aware_lookahead_show_prefill_and_pause_seek()
     test_hardware_validation_suite_fixes()
-    print("tests/test_reliability_and_hil.py OK (5 tests)")
+    test_av_offset_and_pll_never_replay_frame_zero()
+    test_async_media_startup_zero_skipped_frames()
+    test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt()
+    test_server_enforces_project_revisions_on_http_and_ws_and_ui_bake_guard()
+    test_per_controller_fps_scheduling_and_hil_strict_validation()
+    test_hue_unreachable_bulb_recovery_after_cooldown()
+    print("tests/test_reliability_and_hil.py OK (11 tests)")
 
 
 if __name__ == "__main__":

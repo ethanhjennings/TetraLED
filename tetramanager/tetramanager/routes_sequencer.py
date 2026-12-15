@@ -188,6 +188,7 @@ def create_sequencer_router(
         proj: SequenceProject,
         request: Request,
         expected_revision: Optional[int] = Query(default=None),
+        force: bool = Query(default=False),
     ):
         if expected_revision is None:
             hdr_rev = request.headers.get("X-Project-Revision")
@@ -195,7 +196,9 @@ def create_sequencer_router(
                 expected_revision = int(hdr_rev.strip())
         cfg = engine.get_config()
         try:
-            saved = engine.sequencer.save_project(proj, cfg=cfg, expected_revision=expected_revision)
+            saved = engine.sequencer.save_project(
+                proj, cfg=cfg, expected_revision=expected_revision, force=force
+            )
         except ProjectRevisionConflictError as exc:
             raise HTTPException(
                 status_code=409,

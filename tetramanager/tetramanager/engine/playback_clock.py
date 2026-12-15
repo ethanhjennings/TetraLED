@@ -47,6 +47,7 @@ class ShowPlaybackClock:
         self.media_launch_pi_us: int = 0
         self.prev_total_av_offset_us: int = int(init_total_av_offset_us)
         self.last_sent_frame: int = -1
+        self._is_startup: bool = True
         self._prefilling: bool = True
         self.pause_started_us: Optional[int] = None
 
@@ -62,13 +63,35 @@ class ShowPlaybackClock:
         self.show_origin_us = int(t0_us) + int(lookahead_us) + self.prev_total_av_offset_us
         self.media_launch_pi_us = int(t0_us) + int(lookahead_us)
         self.last_sent_frame = -1
+        self._is_startup = True
         self._prefilling = True
         self.pause_started_us = None
         self.pll_lock_snaps = 0
         self.pll_err_ema_us = 0.0
         self.pll_big_err_streak = 0
 
-    def apply_av_offset(self, total_av_offset_us: int) -> bool:
+    def _reanchor_after_positive_origin_shift(self, delta_us: int, now_us: Optional[int]) -> None:
+        """Re-anchor `last_sent_frame` to the current shifted timeline frame (never frame 0 mid-show!)."""
+        if self._is_startup and self.last_sent_frame < 0:
+            return
+        if now_us is not None:
+            cur_show_us = int(now_us) - self.show_origin_us
+            if cur_show_us <= 0:
+                self.last_sent_frame = -1
+                self._prefilling = True
+                return
+            # Next frame at or after cur_show_us so its target timestamp is never in the past
+            next_idx = int((cur_show_us + self.frame_step_us - 1) // self.frame_step_us)
+            if self.frame_count > 0:
+                next_idx = min(self.frame_count - 1, max(0, next_idx))
+            self.last_sent_frame = min(self.last_sent_frame, next_idx - 1)
+            self._prefilling = True
+        elif self.last_sent_frame >= 0:
+            shift_frames = max(1, (int(delta_us) + self.frame_step_us - 1) // self.frame_step_us)
+            self.last_sent_frame = max(0, self.last_sent_frame - shift_frames)
+            self._prefilling = True
+
+    def apply_av_offset(self, total_av_offset_us: int, now_us: Optional[int] = None) -> bool:
         """Apply live global or per-show A/V offset adjustment; returns True if changed."""
         new_off = int(total_av_offset_us)
         if new_off == self.prev_total_av_offset_us:
@@ -79,7 +102,7 @@ class ShowPlaybackClock:
         self.pll_err_ema_us = 0.0
         self.pll_big_err_streak = 0
         if delta_us > 0:
-            self.last_sent_frame = -1
+            self._reanchor_after_positive_origin_shift(delta_us, now_us)
         return True
 
     def apply_seek(
@@ -97,6 +120,7 @@ class ShowPlaybackClock:
         else:
             seek_idx = 0
         self.last_sent_frame = seek_idx - 1
+        self._is_startup = False
         self._prefilling = True
         self.pll_lock_snaps = 0
         self.pll_err_ema_us = 0.0
@@ -157,16 +181,21 @@ class ShowPlaybackClock:
                 wait_us = min(wait_us, max(0, self.media_launch_pi_us - int(now_us)))
             return FrameDecision(action="wait_next", wait_us=max(0, wait_us))
 
-        # Prefill sequentially from frame 0 at startup (or from seek_idx after seek) while
+        # Prefill sequentially from frame 0 at startup (or from seek/re-anchor index) while
         # jumping forward if we ever fall behind mid-show to prevent burst catch-up storms.
-        if self.last_sent_frame < 0:
+        if self._is_startup and self.last_sent_frame < 0:
             send_idx = 0
         elif capped_target_idx == self.last_sent_frame + 1:
             send_idx = capped_target_idx
             self._prefilling = False
         elif cur_show_us < 0 or self._prefilling:
-            # Startup preroll or post-seek prefill: emit frames sequentially from current timeline point
-            floor_idx = int(max(0, cur_show_us) // self.frame_step_us)
+            # Startup preroll or post-seek / post-clock-correction prefill: emit sequentially
+            # starting at the first frame whose timestamp is >= now_us (never in the past!)
+            floor_idx = (
+                int((cur_show_us + self.frame_step_us - 1) // self.frame_step_us)
+                if cur_show_us > 0
+                else 0
+            )
             send_idx = min(capped_target_idx, max(self.last_sent_frame + 1, floor_idx))
             if send_idx >= capped_target_idx:
                 self._prefilling = False
@@ -178,6 +207,7 @@ class ShowPlaybackClock:
 
     def mark_frame_sent(self, frame_idx: int) -> None:
         self.last_sent_frame = int(frame_idx)
+        self._is_startup = False
 
     def poll_interval_sec(self) -> float:
         return 0.5 if self.pll_lock_snaps >= 2 else (0.55 if self.pll_lock_snaps == 1 else 0.10)
@@ -192,9 +222,9 @@ class ShowPlaybackClock:
         observed_origin_us = int(poll_now_us) - int(float(media_pos_sec) * 1_000_000) + int(total_av_offset_us)
         err_us = observed_origin_us - self.show_origin_us
         if self.pll_lock_snaps < 2:
-            if err_us > 0:
-                self.last_sent_frame = -1
             self.show_origin_us = observed_origin_us
+            if err_us > 0:
+                self._reanchor_after_positive_origin_shift(err_us, poll_now_us)
             self.pll_lock_snaps += 1
             self.pll_err_ema_us = 0.0
             self.pll_big_err_streak = 0
@@ -203,9 +233,9 @@ class ShowPlaybackClock:
             # Require 2 consecutive large-error reads before snapping mid-show
             self.pll_big_err_streak += 1
             if self.pll_big_err_streak >= 2:
-                if err_us > 0:
-                    self.last_sent_frame = -1
                 self.show_origin_us = observed_origin_us
+                if err_us > 0:
+                    self._reanchor_after_positive_origin_shift(err_us, poll_now_us)
                 self.pll_err_ema_us = 0.0
                 self.pll_big_err_streak = 0
                 return err_us

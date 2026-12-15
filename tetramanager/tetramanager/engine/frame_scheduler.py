@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from typing import Any, Deque, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..models import ControllerConfig
 from ..time_sync import master_clock_us
@@ -42,6 +42,66 @@ def max_controller_fps(ctrl: ControllerConfig, telemetry: Optional[Any] = None) 
     return 1_000_000.0 / float(wire_us + 400)
 
 
+def compute_controller_schedule_limits(
+    ctrl: ControllerConfig,
+    target_fps: float,
+    lookahead_ms: int,
+    telemetry: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Evaluate buffer capacity, physical RMT wire time, and jitter lookahead together for `ctrl`.
+
+    Returns effective sustainable FPS and the exact limiting factor (`none`, `wire_time`, or `buf_cap`).
+    """
+    req_fps = max(1.0, float(target_fps))
+    la_ms = max(20, int(lookahead_ms))
+    wire_us = max(250, estimate_controller_wire_time_us(ctrl, telemetry=telemetry))
+    wire_fps_cap = 1_000_000.0 / float(wire_us + 400)
+
+    est_cap = estimate_controller_buf_cap(ctrl)
+    if telemetry is not None and int(getattr(telemetry, "buf_cap", 0) or 0) >= 8:
+        buf_cap = min(int(telemetry.buf_cap), 64)
+    else:
+        buf_cap = est_cap
+    safe_slots = max(3, int((buf_cap - 2) * 0.85))
+    buf_fps_cap = (safe_slots * 1000.0) / float(la_ms)
+
+    cap_fps = min(wire_fps_cap, buf_fps_cap)
+    effective_fps = min(req_fps, cap_fps)
+    limited = effective_fps < req_fps * 0.98
+    limiting_factor = "none"
+    if limited:
+        limiting_factor = "wire_time" if wire_fps_cap <= buf_fps_cap else "buf_cap"
+
+    return {
+        "controller_id": ctrl.id,
+        "name": ctrl.name,
+        "target_fps": round(req_fps, 2),
+        "effective_fps": round(effective_fps, 2),
+        "wire_fps_cap": round(wire_fps_cap, 2),
+        "buf_fps_cap": round(buf_fps_cap, 2),
+        "buf_cap": buf_cap,
+        "safe_slots": safe_slots,
+        "wire_time_us": wire_us,
+        "lookahead_ms": la_ms,
+        "limited": limited,
+        "limiting_factor": limiting_factor,
+    }
+
+
+def compute_controller_effective_fps(
+    ctrl: ControllerConfig,
+    target_fps: float,
+    lookahead_ms: int,
+    telemetry: Optional[Any] = None,
+) -> float:
+    """Return sustainable per-controller FPS bounded by both RMT wire duration and jitter buffer slots."""
+    return float(
+        compute_controller_schedule_limits(
+            ctrl, target_fps=target_fps, lookahead_ms=lookahead_ms, telemetry=telemetry
+        )["effective_fps"]
+    )
+
+
 class FrameScheduler:
     """Common capacity-aware timing & pacing engine shared by all TetraManager playback modes."""
 
@@ -50,6 +110,42 @@ class FrameScheduler:
         self._idle_last_fps: int = 0
         self._idle_tick_256: int = 0
         self._idle_256_origin_us: int = 0
+        self._ctrl_rate_accum: Dict[str, float] = {}
+        self._ctrl_rate_limits: Dict[str, Dict[str, Any]] = {}
+
+    def should_emit_controller_frame(
+        self,
+        ctrl: ControllerConfig,
+        target_fps: float,
+        lookahead_ms: int,
+        telemetry: Optional[Any] = None,
+    ) -> bool:
+        """Return True if `ctrl` should receive this tick without exceeding its wire or buffer limit.
+
+        Uncapped controllers return True immediately; hardware-capped controllers are smoothly
+        decimated via a phase accumulator and recorded in `get_rate_limited_controllers()`.
+        """
+        lim = compute_controller_schedule_limits(
+            ctrl, target_fps=target_fps, lookahead_ms=lookahead_ms, telemetry=telemetry
+        )
+        if not lim["limited"]:
+            self._ctrl_rate_limits.pop(ctrl.id, None)
+            self._ctrl_rate_accum.pop(ctrl.id, None)
+            return True
+
+        self._ctrl_rate_limits[ctrl.id] = lim
+        ratio = max(0.05, min(1.0, float(lim["effective_fps"]) / max(1.0, float(target_fps))))
+        # Start accumulator at 1.0 - ratio so the very first frame for this node always emits
+        acc = self._ctrl_rate_accum.get(ctrl.id, 1.0 - ratio) + ratio
+        if acc >= 1.0 - 1e-9:
+            self._ctrl_rate_accum[ctrl.id] = acc - 1.0
+            return True
+        self._ctrl_rate_accum[ctrl.id] = acc
+        return False
+
+    def get_rate_limited_controllers(self) -> Dict[str, Dict[str, Any]]:
+        """Return active per-controller hardware FPS limitation diagnostics."""
+        return {cid: dict(info) for cid, info in self._ctrl_rate_limits.items()}
 
     @property
     def next_idle_target_us(self) -> int:

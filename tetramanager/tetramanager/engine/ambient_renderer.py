@@ -853,6 +853,16 @@ class AmbientRendererMixin:
                 # In 256 Hz mode, keep long strips (wire_time >= 3.4 ms) on even ticks (128 Hz) -> 0 RMT drops!
                 if fps == 256 and ctrl.estimated_wire_time_us() >= 3400 and ((current_tick & 1) == 1):
                     continue
+                # Respect per-controller wire time + buffer capacity + lookahead limits (never skip blackout tails!)
+                if (
+                    (not interactive)
+                    and ctrl.enabled
+                    and fps != 256
+                    and not self.scheduler.should_emit_controller_frame(
+                        ctrl, fps, lookahead_ms, telemetry=telem_map.get(ctrl.id)
+                    )
+                ):
+                    continue
                 s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl,

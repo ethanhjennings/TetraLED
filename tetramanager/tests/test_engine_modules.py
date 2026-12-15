@@ -198,12 +198,13 @@ def test_channel_mapper_rgb_rgbw_5ch_and_postprocess():
     """Verify ChannelMapper RGB/RGBW/5-ch packing, FSEQ white extraction, and zone reversal."""
     rgb = np.array([[255, 255, 255], [200, 100, 50]], dtype=np.uint8)
 
+    # DDP wire format is standardized on logical RGB / RGBW / RGBCCT (firmware applies physical color_order once)
     s_grb = StripConfig(pin=16, count=2, strip_type="ws281x", color_order="GRB")
-    assert pack_rgb_u8_for_strip(rgb, s_grb) == bytes([255, 255, 255, 100, 200, 50])
+    assert pack_rgb_u8_for_strip(rgb, s_grb) == bytes([255, 255, 255, 200, 100, 50])
 
     s_rgbw = StripConfig(pin=16, count=2, strip_type="sk6812_rgbw", color_order="GRBW")
-    # Pixel 0 white (255,255,255) -> (0,0,0,255); Pixel 1 (200,100,50) -> w=50, r=150, g=50, b=0 -> GRBW (50,150,0,50)
-    assert pack_rgb_u8_for_strip(rgb, s_rgbw) == bytes([0, 0, 0, 255, 50, 150, 0, 50])
+    # Pixel 0 white (255,255,255) -> (0,0,0,255); Pixel 1 (200,100,50) -> w=50, logical RGBW (150,50,0,50)
+    assert pack_rgb_u8_for_strip(rgb, s_rgbw) == bytes([0, 0, 0, 255, 150, 50, 0, 50])
 
     s_5ch = StripConfig(pin=16, count=2, strip_type="fw1906")
     packed5 = pack_rgb_u8_for_strip(rgb, s_5ch)

@@ -16,6 +16,8 @@ from .configuration_store import ConfigurationStore
 from .core import ShowEngine
 from .frame_scheduler import (
     FrameScheduler,
+    compute_controller_effective_fps,
+    compute_controller_schedule_limits,
     estimate_controller_buf_cap,
     estimate_controller_wire_time_us,
     max_controller_fps,
@@ -27,6 +29,8 @@ __all__ = [
     "ShowEngine",
     "IncandescentFader",
     "FrameScheduler",
+    "compute_controller_schedule_limits",
+    "compute_controller_effective_fps",
     "estimate_controller_buf_cap",
     "estimate_controller_wire_time_us",
     "max_controller_fps",

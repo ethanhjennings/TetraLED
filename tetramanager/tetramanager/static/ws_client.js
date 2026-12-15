@@ -76,7 +76,13 @@
               this.pending.delete(msg.id);
               clearTimeout(entry.timer);
               if (msg.ok) entry.resolve(msg.data ?? {});
-              else entry.reject(new Error(msg.error || `WS error (${msg.status || 500})`));
+              else {
+                const err = new Error(msg.error || `WS error (${msg.status || 500})`);
+                err.status = msg.status || 500;
+                err.code = msg.error || "";
+                err.detail = msg;
+                entry.reject(err);
+              }
               return;
             }
             if (msg.event) {

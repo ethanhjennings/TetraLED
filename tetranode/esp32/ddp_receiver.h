@@ -48,11 +48,7 @@ class DdpReceiver {
         _slotCount(0),
         _slotPool(nullptr),
         _slots(nullptr),
-        _stagingBuf(nullptr),
-        _stagingTs(0),
-        _stagingValid(false),
-        _stagingRangeCount(0),
-        _stagingOverflowed(false),
+        _stagingPool(nullptr),
         _immStaging(nullptr),
         _immFrame(nullptr),
         _immPending(false),
@@ -137,21 +133,26 @@ class DdpReceiver {
 
     _slotPool = static_cast<uint8_t*>(calloc(_slotCount, _frameBytes));
     _slots = static_cast<FrameSlot*>(calloc(_slotCount, sizeof(FrameSlot)));
-    _stagingBuf = static_cast<uint8_t*>(calloc(1, _frameBytes));
+    _stagingPool = static_cast<uint8_t*>(calloc(REASSEMBLY_SLOTS, _frameBytes));
     _immStaging = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _immFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _lastFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
 
-    bool ok = (_slotPool && _slots && _stagingBuf && _immStaging && _immFrame && _lastFrame);
+    bool ok = (_slotPool && _slots && _stagingPool && _immStaging && _immFrame && _lastFrame);
     if (ok) {
       for (size_t i = 0; i < _slotCount; i++) {
         _slots[i].occupied = false;
         _slots[i].targetMs = 0;
         _slots[i].data = _slotPool + (i * _frameBytes);
       }
-      _stagingValid = false;
-      _stagingRangeCount = 0;
-      _stagingOverflowed = false;
+      for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+        _reasm[i].valid = false;
+        _reasm[i].pushSeen = false;
+        _reasm[i].overflowed = false;
+        _reasm[i].rangeCount = 0;
+        _reasm[i].targetMs = 0;
+        _reasm[i].buf = _stagingPool + (i * _frameBytes);
+      }
       _immPending = false;
       _lastFrameValid = false;
       _interpSubIdx = 0;
@@ -180,7 +181,7 @@ class DdpReceiver {
   // Process one raw UDP DDP (or TSDP-wrapped) datagram into the staging/jitter buffer.
   // Exposed publicly so both Core-0 socket polling and host-side C++ simulation tests run identical code.
   void processPacket(uint8_t* pkt, size_t n, uint32_t currentPiMs, bool isSynced) {
-    if (!pkt || n < 10 || !_stagingBuf) return;
+    if (!pkt || n < 10 || !_stagingPool) return;
 
     const uint8_t* ddpPtr = pkt;
     size_t ddpLen = n;
@@ -219,39 +220,71 @@ class DdpReceiver {
       uint32_t targetMs = ((uint32_t)ddpPtr[10] << 24) | ((uint32_t)ddpPtr[11] << 16) |
                           ((uint32_t)ddpPtr[12] << 8)  | (uint32_t)ddpPtr[13];
 
-      if (_stagingValid && targetMs != _stagingTs) {
-        // Previous timestamped frame started arriving but never got PUSH before a newer frame arrived
-        _framesIncomplete++;
-      }
-      if (!_stagingValid || targetMs != _stagingTs) {
-        _stagingTs = targetMs;
-        _stagingValid = true;
-        _stagingRangeCount = 0;
-        _stagingOverflowed = false;
+      if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
+
+      // Expire any stale incomplete reassembly slots whose display time already passed
+      if (isSynced) {
+        expireReassemblyLocked(currentPiMs);
       }
 
+      // Locate matching reassembly slot (handles out-of-order fragments & jitter-interleaved frames!)
+      int rIdx = -1;
+      int freeR = -1;
+      int oldestR = -1;
+      uint32_t oldestTs = 0;
+      for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+        if (_reasm[i].valid) {
+          if (_reasm[i].targetMs == targetMs) {
+            rIdx = (int)i;
+            break;
+          }
+          if (oldestR < 0 || (int32_t)(_reasm[i].targetMs - oldestTs) < 0) {
+            oldestR = (int)i;
+            oldestTs = _reasm[i].targetMs;
+          }
+        } else if (freeR < 0) {
+          freeR = (int)i;
+        }
+      }
+
+      if (rIdx < 0) {
+        if (freeR >= 0) {
+          rIdx = freeR;
+        } else {
+          // Evict oldest incomplete reassembly slot and record packet loss
+          rIdx = oldestR;
+          _framesIncomplete++;
+        }
+        _reasm[rIdx].valid = true;
+        _reasm[rIdx].pushSeen = false;
+        _reasm[rIdx].overflowed = false;
+        _reasm[rIdx].rangeCount = 0;
+        _reasm[rIdx].targetMs = targetMs;
+      }
+
+      ReassemblySlot& rs = _reasm[rIdx];
       if (offset < _frameBytes && dataLen > 0) {
         size_t copyLen = dataLen;
         if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
-        memcpy(_stagingBuf + offset, payload, copyLen);
-        addStagingRange((uint32_t)offset, (uint32_t)(offset + copyLen));
+        memcpy(rs.buf + offset, payload, copyLen);
+        addStagingRange(rs, (uint32_t)offset, (uint32_t)(offset + copyLen));
+      }
+      if (isPush) {
+        rs.pushSeen = true;
       }
 
-      if (isPush) {
-        if (isStagingComplete()) {
-          if (isSynced) {
-            _lastLeadMs = (int32_t)(targetMs - currentPiMs);
-          }
-          commitTimestampedFrame(targetMs, _stagingBuf);
-          _rxFrames++;
-        } else {
-          // One or more UDP fragments were dropped before PUSH: reject torn frame & count packet loss!
-          _framesIncomplete++;
+      if (rs.pushSeen && isStagingComplete(rs)) {
+        if (isSynced) {
+          _lastLeadMs = (int32_t)(targetMs - currentPiMs);
         }
-        _stagingValid = false;
-        _stagingRangeCount = 0;
-        _stagingOverflowed = false;
+        commitTimestampedFrameLocked(targetMs, rs.buf);
+        _rxFrames++;
+        rs.valid = false;
+        rs.pushSeen = false;
+        rs.rangeCount = 0;
+        rs.overflowed = false;
       }
+      xSemaphoreGive(_mutex);
     } else {
       // Legacy immediate DDP (backwards compatible with vanilla xLights)
       if (offset < _frameBytes && dataLen > 0) {
@@ -263,6 +296,19 @@ class DdpReceiver {
         if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
           memcpy(_immFrame, _immStaging, _frameBytes);
           _immPending = true;
+          // Flush any previously queued future timestamped frames & in-flight reassembly slots
+          // so immediate pause/seek/stop output is never overwritten by stale buffered frames.
+          for (size_t i = 0; i < _slotCount; i++) {
+            _slots[i].occupied = false;
+          }
+          for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+            _reasm[i].valid = false;
+            _reasm[i].pushSeen = false;
+            _reasm[i].rangeCount = 0;
+            _reasm[i].overflowed = false;
+          }
+          _lastFrameValid = false;
+          _interpFps = 0;
           xSemaphoreGive(_mutex);
         }
         _rxFrames++;
@@ -350,6 +396,7 @@ class DdpReceiver {
     // 3. Synced microsecond scheduler with RMT wire-time latch pre-fire:
     //    Start RMT at (targetMs * 1000 - wireTimeUs) so the LED reset latch occurs at targetMs.
     uint32_t nowMs = (uint32_t)(nowPiUs / 1000LL);
+    expireReassemblyLocked(nowMs);
     int64_t subMsUs = nowPiUs % 1000LL;
     if (subMsUs < 0) subMsUs += 1000LL;
 
@@ -554,6 +601,12 @@ class DdpReceiver {
       for (size_t i = 0; i < _slotCount; i++) {
         _slots[i].occupied = false;
       }
+      for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+        _reasm[i].valid = false;
+        _reasm[i].pushSeen = false;
+        _reasm[i].rangeCount = 0;
+        _reasm[i].overflowed = false;
+      }
       _immPending = false;
       _lastFrameValid = false;
       _interpSubIdx = 0;
@@ -574,6 +627,17 @@ class DdpReceiver {
     uint16_t end;
   };
   static const size_t MAX_STAGING_RANGES = 32;
+  static const size_t REASSEMBLY_SLOTS = 3;
+
+  struct ReassemblySlot {
+    bool      valid;
+    bool      pushSeen;
+    bool      overflowed;
+    uint8_t   rangeCount;
+    uint32_t  targetMs;
+    uint8_t*  buf;
+    ByteRange ranges[MAX_STAGING_RANGES];
+  };
 
   int _sock;
   TetraSecurity* _sec;
@@ -583,12 +647,8 @@ class DdpReceiver {
   size_t _slotCount;
   uint8_t* _slotPool;
   FrameSlot* _slots;
-  uint8_t* _stagingBuf;
-  uint32_t _stagingTs;
-  bool _stagingValid;
-  ByteRange _stagingRanges[MAX_STAGING_RANGES];
-  uint8_t _stagingRangeCount;
-  bool _stagingOverflowed;
+  uint8_t* _stagingPool;
+  ReassemblySlot _reasm[REASSEMBLY_SLOTS];
   uint8_t* _immStaging;
   uint8_t* _immFrame;
   bool _immPending;
@@ -642,10 +702,14 @@ class DdpReceiver {
   }
 
   void freeBuffers() {
-    free(_slotPool);   _slotPool = nullptr;
-    free(_slots);      _slots = nullptr;
-    free(_stagingBuf); _stagingBuf = nullptr;
-    free(_immStaging); _immStaging = nullptr;
+    free(_slotPool);    _slotPool = nullptr;
+    free(_slots);       _slots = nullptr;
+    free(_stagingPool); _stagingPool = nullptr;
+    for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+      _reasm[i].valid = false;
+      _reasm[i].buf = nullptr;
+    }
+    free(_immStaging);  _immStaging = nullptr;
     free(_immFrame);   _immFrame = nullptr;
     free(_lastFrame);  _lastFrame = nullptr;
     _lastFrameValid = false;
@@ -683,56 +747,67 @@ class DdpReceiver {
     return true;
   }
 
-  void addStagingRange(uint32_t start, uint32_t end) {
-    if (end <= start || _stagingOverflowed) return;
+  void expireReassemblyLocked(uint32_t nowMs) {
+    for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+      if (_reasm[i].valid && (int32_t)(_reasm[i].targetMs - nowMs) < 0) {
+        _reasm[i].valid = false;
+        _reasm[i].pushSeen = false;
+        _reasm[i].rangeCount = 0;
+        _reasm[i].overflowed = false;
+        _framesIncomplete++;
+      }
+    }
+  }
+
+  void addStagingRange(ReassemblySlot& rs, uint32_t start, uint32_t end) {
+    if (end <= start || rs.overflowed) return;
     uint16_t s = (uint16_t)start;
     uint16_t e = (uint16_t)end;
 
     // Insert sorted by `start` and merge any overlapping or directly adjacent intervals in-place
     size_t pos = 0;
-    while (pos < _stagingRangeCount && _stagingRanges[pos].end < s) {
+    while (pos < rs.rangeCount && rs.ranges[pos].end < s) {
       pos++;
     }
-    if (pos < _stagingRangeCount && _stagingRanges[pos].start <= e) {
-      if (s < _stagingRanges[pos].start) _stagingRanges[pos].start = s;
-      if (e > _stagingRanges[pos].end) _stagingRanges[pos].end = e;
+    if (pos < rs.rangeCount && rs.ranges[pos].start <= e) {
+      if (s < rs.ranges[pos].start) rs.ranges[pos].start = s;
+      if (e > rs.ranges[pos].end) rs.ranges[pos].end = e;
       size_t nxt = pos + 1;
-      while (nxt < _stagingRangeCount && _stagingRanges[nxt].start <= _stagingRanges[pos].end) {
-        if (_stagingRanges[nxt].end > _stagingRanges[pos].end) {
-          _stagingRanges[pos].end = _stagingRanges[nxt].end;
+      while (nxt < rs.rangeCount && rs.ranges[nxt].start <= rs.ranges[pos].end) {
+        if (rs.ranges[nxt].end > rs.ranges[pos].end) {
+          rs.ranges[pos].end = rs.ranges[nxt].end;
         }
         nxt++;
       }
       size_t removed = nxt - (pos + 1);
       if (removed > 0) {
-        for (size_t k = nxt; k < _stagingRangeCount; k++) {
-          _stagingRanges[k - removed] = _stagingRanges[k];
+        for (size_t k = nxt; k < rs.rangeCount; k++) {
+          rs.ranges[k - removed] = rs.ranges[k];
         }
-        _stagingRangeCount = (uint8_t)(_stagingRangeCount - removed);
+        rs.rangeCount = (uint8_t)(rs.rangeCount - removed);
       }
       return;
     }
-    if (_stagingRangeCount >= MAX_STAGING_RANGES) {
-      _stagingOverflowed = true;
+    if (rs.rangeCount >= MAX_STAGING_RANGES) {
+      rs.overflowed = true;
       return;
     }
-    for (size_t k = _stagingRangeCount; k > pos; k--) {
-      _stagingRanges[k] = _stagingRanges[k - 1];
+    for (size_t k = rs.rangeCount; k > pos; k--) {
+      rs.ranges[k] = rs.ranges[k - 1];
     }
-    _stagingRanges[pos] = {s, e};
-    _stagingRangeCount++;
+    rs.ranges[pos] = {s, e};
+    rs.rangeCount++;
   }
 
-  bool isStagingComplete() const {
-    if (_stagingOverflowed || _stagingRangeCount != 1) return false;
-    if (_stagingRanges[0].start != 0) return false;
-    if (_expectedFrameBytes > 0 && _stagingRanges[0].end < _expectedFrameBytes) return false;
-    return _stagingRanges[0].end > 0;
+  bool isStagingComplete(const ReassemblySlot& rs) const {
+    if (rs.overflowed || rs.rangeCount != 1) return false;
+    if (rs.ranges[0].start != 0) return false;
+    if (_expectedFrameBytes > 0 && rs.ranges[0].end < _expectedFrameBytes) return false;
+    return rs.ranges[0].end > 0;
   }
 
-  void commitTimestampedFrame(uint32_t targetMs, const uint8_t* data) {
-    if (!_mutex || !_slots) return;
-    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
+  void commitTimestampedFrameLocked(uint32_t targetMs, const uint8_t* data) {
+    if (!_slots) return;
 
     // 1. Overwrite if this exact timestamp is already queued; otherwise locate free slot & furthest-future slot
     int freeIdx = -1;
@@ -743,7 +818,6 @@ class DdpReceiver {
       if (_slots[i].occupied) {
         if (_slots[i].targetMs == targetMs) {
           memcpy(_slots[i].data, data, _frameBytes);
-          xSemaphoreGive(_mutex);
           return;
         }
         if (newestIdx < 0 || (int32_t)(_slots[i].targetMs - newestTs) > 0) {
@@ -761,7 +835,6 @@ class DdpReceiver {
       // cascade when lookahead > buf_cap!). Drop furthest-future frames so near-term frames play smoothly.
       _droppedFull++;
       if (newestIdx < 0 || (int32_t)(targetMs - newestTs) >= 0) {
-        xSemaphoreGive(_mutex);
         return;
       }
       slot = newestIdx;
@@ -770,7 +843,5 @@ class DdpReceiver {
     _slots[slot].occupied = true;
     _slots[slot].targetMs = targetMs;
     memcpy(_slots[slot].data, data, _frameBytes);
-
-    xSemaphoreGive(_mutex);
   }
 };

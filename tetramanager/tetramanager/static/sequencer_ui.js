@@ -192,6 +192,70 @@
   let _hotPatchPending = false;
   let _hotPatchPendingPersist = false;
   let _hotPatchLastTs = 0;
+  let _conflictPromptOpen = false;
+
+  function _isRevisionConflict(err) {
+    return !!(
+      err &&
+      (err.status === 409 ||
+        err.code === "revision_conflict" ||
+        err.message === "revision_conflict" ||
+        (err.detail && err.detail.error === "revision_conflict"))
+    );
+  }
+
+  async function _handleRevisionConflict(projSnapshot, err) {
+    if (_conflictPromptOpen || !projSnapshot) return;
+    _conflictPromptOpen = true;
+    try {
+      const targetId = projSnapshot.id;
+      const curRev = err?.detail?.current_revision ?? "?";
+      const expRev = err?.detail?.expected_revision ?? projSnapshot.revision ?? "?";
+      const reloadLatest = window.confirm(
+        `Project "${projSnapshot.name || targetId}" was modified on another tab or device (server rev ${curRev} vs your rev ${expRev}).\n\n` +
+          `Click OK to reload the latest saved version (recommended), or Cancel to force-overwrite the server with your local edits.`
+      );
+      if (reloadLatest) {
+        if (project && project.id === targetId) {
+          await openProject(targetId);
+          toast("Reloaded latest project revision from server");
+        }
+      } else {
+        const res = await api("/api/sequencer/projects?force=true", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(projSnapshot),
+        });
+        if (res && res.project && res.project.revision && project && project.id === targetId) {
+          project.revision = res.project.revision;
+          _projectDirty = false;
+        }
+        toast("Overwrote server project with local edits");
+      }
+    } catch (e2) {
+      toast("Conflict resolution failed: " + (e2?.message || e2));
+    } finally {
+      _conflictPromptOpen = false;
+    }
+  }
+
+  async function persistProjectHttp(projSnapshot, { force = false } = {}) {
+    const targetId = projSnapshot.id;
+    const headers = { "Content-Type": "application/json" };
+    if (!force && projSnapshot.revision) {
+      headers["X-Project-Revision"] = String(projSnapshot.revision);
+    }
+    const url = force ? "/api/sequencer/projects?force=true" : "/api/sequencer/projects";
+    const r = await api(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(projSnapshot),
+    });
+    if (r && r.project && r.project.revision && project && project.id === targetId) {
+      project.revision = r.project.revision;
+    }
+    return r;
+  }
 
   function syncHotProject(persist = false, immediate = false) {
     if (!project) return Promise.resolve();
@@ -207,30 +271,39 @@
       _hotPatchPendingPersist = false;
       _hotPatchInFlight = true;
       _hotPatchLastTs = performance.now();
+      const snapProj = project;
+      const snapId = snapProj.id;
+      const snapRev = snapProj.revision || 1;
       try {
         if (window.TetraWS && window.TetraWS.connected) {
           try {
             const wsRes = await window.TetraWS.call("seq.patch_project", {
-              project,
+              project: snapProj,
               persist: doPersist,
+              expected_revision: doPersist ? snapRev : undefined,
               t_ms: isPlaying ? undefined : playheadMs,
             });
-            if (wsRes && wsRes.revision && project) project.revision = wsRes.revision;
-            if (!_hotPatchPending) _projectDirty = false;
+            if (wsRes && wsRes.revision && project && project.id === snapId) {
+              project.revision = wsRes.revision;
+            }
+            if (!_hotPatchPending && project && project.id === snapId) _projectDirty = false;
             return;
-          } catch {}
+          } catch (wsErr) {
+            if (_isRevisionConflict(wsErr)) {
+              await _handleRevisionConflict(snapProj, wsErr);
+              return;
+            }
+          }
         }
         if (doPersist) {
-          await api("/api/sequencer/projects", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(project),
-          })
-            .then((r) => {
-              if (r && r.project && r.project.revision && project) project.revision = r.project.revision;
-              if (!_hotPatchPending) _projectDirty = false;
-            })
-            .catch(() => {});
+          try {
+            await persistProjectHttp(snapProj);
+            if (!_hotPatchPending && project && project.id === snapId) _projectDirty = false;
+          } catch (httpErr) {
+            if (_isRevisionConflict(httpErr)) {
+              await _handleRevisionConflict(snapProj, httpErr);
+            }
+          }
         }
       } finally {
         _hotPatchInFlight = false;
@@ -423,11 +496,7 @@
         palette: defaultPalette(),
         layer_settings: { ...defaultLayerSettings(), blend_mode: "add", opacity: 0.85 },
       });
-      await api("/api/sequencer/projects", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(p),
-      });
+      await persistProjectHttp(p);
     }
     const listRes = await api("/api/sequencer/projects");
     projectsList = listRes.projects || [];
@@ -2211,15 +2280,17 @@
     document.getElementById("btnSeqSettings")?.addEventListener("click", () => openProjectModal(false));
     document.getElementById("btnSeqSave")?.addEventListener("click", async () => {
       if (!project) return;
-      const saveRes = await api("/api/sequencer/projects", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(project),
-      });
-      if (saveRes && saveRes.project && saveRes.project.revision) {
-        project.revision = saveRes.project.revision;
+      const snap = project;
+      try {
+        await persistProjectHttp(snap);
+        toast(`Saved "${snap.name}"`);
+      } catch (err) {
+        if (_isRevisionConflict(err)) {
+          await _handleRevisionConflict(snap, err);
+        } else {
+          toast("Save failed: " + err.message);
+        }
       }
-      toast(`Saved "${project.name}"`);
     });
     document.getElementById("btnSeqPlay")?.addEventListener("click", togglePlay);
     document.getElementById("btnSeqStop")?.addEventListener("click", async () => {
@@ -2333,11 +2404,7 @@
         : { id: "", name, fps, duration_ms: durMs, media_file: mediaFile, bpm, av_offset_ms: avOffset, tracks: [], clips: [], markers: [] };
 
       try {
-        const res = await api("/api/sequencer/projects", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+        const res = await persistProjectHttp(payload);
         closeModal("seqProjectModal");
         const listRes = await api("/api/sequencer/projects");
         projectsList = listRes.projects || [];
@@ -2351,7 +2418,11 @@
         }
         toast(`Saved project "${name}"`);
       } catch (err) {
-        toast("Save project failed: " + err.message);
+        if (_isRevisionConflict(err)) {
+          await _handleRevisionConflict(payload, err);
+        } else {
+          toast("Save project failed: " + err.message);
+        }
       }
     });
 
@@ -2443,37 +2514,40 @@
     document.getElementById("seqBakeForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!project) return;
+      // Capture originating project ID & snapshot BEFORE awaiting network calls so switching
+      // to another project mid-export can NEVER overwrite the newly opened project's linked_show_id/revision!
+      const bakingProject = project;
+      const bakingProjectId = bakingProject.id;
       closeModal("seqBakeModal");
       const filename = document.getElementById("bakeFilename").value.trim();
       const create_show = document.getElementById("bakeCreateShow").checked;
-      const show_name = document.getElementById("bakeShowName").value.trim() || project.name;
-      const target_fps = +(document.getElementById("bakeTargetFps")?.value || project.fps || 60);
+      const show_name = document.getElementById("bakeShowName").value.trim() || bakingProject.name;
+      const target_fps = +(document.getElementById("bakeTargetFps")?.value || bakingProject.fps || 60);
       document.getElementById("seqBakeProgressWrap")?.classList.remove("hidden");
       try {
-        const preSave = await api("/api/sequencer/projects", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(project),
-        });
-        if (preSave && preSave.project && preSave.project.revision) {
-          project.revision = preSave.project.revision;
-        }
-        const res = await api(`/api/sequencer/projects/${encodeURIComponent(project.id)}/bake`, {
+        await persistProjectHttp(bakingProject);
+        const res = await api(`/api/sequencer/projects/${encodeURIComponent(bakingProjectId)}/bake`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ filename, create_show, show_name, target_fps }),
         });
-        if (res && res.project_revision && project) {
-          project.revision = res.project_revision;
-        }
-        if (res && res.show && res.show.id && project) {
-          project.linked_show_id = res.show.id;
+        if (project && project.id === bakingProjectId) {
+          if (res && res.project_revision) {
+            project.revision = res.project_revision;
+          }
+          if (res && res.show && res.show.id) {
+            project.linked_show_id = res.show.id;
+          }
         }
         toast(`Baked ${res.file.filename} (${res.file.frames} frames @ ${res.file.fps} Hz, ${res.file.step_ms} ms/frame)!`);
         if (typeof loadConfig === "function") loadConfig();
         if (typeof loadFiles === "function") loadFiles();
       } catch (err) {
-        toast("Bake failed: " + err.message);
+        if (_isRevisionConflict(err)) {
+          await _handleRevisionConflict(bakingProject, err);
+        } else {
+          toast("Bake failed: " + err.message);
+        }
       } finally {
         setTimeout(() => document.getElementById("seqBakeProgressWrap")?.classList.add("hidden"), 1800);
       }

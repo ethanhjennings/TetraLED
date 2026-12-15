@@ -37,6 +37,7 @@ from .models import (
 from .routes_ai import create_ai_router
 from .routes_domain import create_domain_router
 from .routes_sequencer import create_sequencer_router
+from .sequencer_engine import ProjectRevisionConflictError
 from .security import (
     NodeKeyBundle,
     SESSION_COOKIE_NAME,
@@ -2338,7 +2339,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 proj_obj = SequenceProject.model_validate(raw_proj)
                 saved_rev = None
                 if bool(payload.get("persist", False)):
-                    saved_proj = await asyncio.to_thread(engine.sequencer.save_project, proj_obj, engine.get_config())
+                    exp_raw = payload.get("expected_revision")
+                    exp_rev = int(exp_raw) if exp_raw is not None else None
+                    force_save = bool(payload.get("force", False))
+                    saved_proj = await asyncio.to_thread(
+                        engine.sequencer.save_project,
+                        proj_obj,
+                        engine.get_config(),
+                        exp_rev,
+                        force_save,
+                    )
                     saved_rev = saved_proj.revision
                 else:
                     # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
@@ -2387,6 +2397,18 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     res = await _handle_ws_rpc(role, msg_type, payload, sender=client)
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": res})
+                except ProjectRevisionConflictError as exc:
+                    if msg_id:
+                        await client.send_json_safe(
+                            {
+                                "id": msg_id,
+                                "ok": False,
+                                "status": 409,
+                                "error": "revision_conflict",
+                                "expected_revision": exc.expected_revision,
+                                "current_revision": exc.current_revision,
+                            }
+                        )
                 except PermissionError as exc:
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": False, "status": 403, "error": str(exc)})

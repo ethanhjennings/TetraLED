@@ -22,7 +22,12 @@ def get_strip_bri_lut(brightness: int) -> bytes:
 
 
 def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
-    """Pack (count, 3) uint8 RGB into one StripConfig's exact wire channel order (RGB/GRB/RGBW/5ch)."""
+    """Pack (count, 3) uint8 RGB into one StripConfig's standardized logical DDP layout.
+
+    DDP wire payloads are always logical RGB (3-ch), RGBW (4-ch), or RGBCCT (5-ch)
+    so TetraNode firmware (`led_driver.h::writePixel`) applies physical `color_order`
+    (GRB/RGB/GRBW/etc.) exactly once — matching Solid, Show, and Sequencer output.
+    """
     cnt = strip.count
     if rgb_u8.shape[0] != cnt:
         out = np.zeros((cnt, 3), dtype=np.uint8)
@@ -30,12 +35,14 @@ def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
         out[:k] = rgb_u8[:k]
         rgb_u8 = out
     bpp = strip.ddp_channels_per_led()
+    if bpp == 3:
+        return np.ascontiguousarray(rgb_u8, dtype=np.uint8).tobytes()
     r = rgb_u8[:, 0]
     g = rgb_u8[:, 1]
     b = rgb_u8[:, 2]
+    w = np.minimum(np.minimum(r, g), b)
     if bpp >= 5:
-        # Native RGBCCT (FW1906 / 5-channel)
-        w = np.minimum(np.minimum(r, g), b)
+        # Native logical RGBCCT (FW1906 / 5-channel)
         arr = np.empty((cnt, 5), dtype=np.uint8)
         arr[:, 0] = r - w
         arr[:, 1] = g - w
@@ -43,18 +50,12 @@ def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
         arr[:, 3] = w
         arr[:, 4] = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
         return arr.tobytes()
-    order = (strip.color_order or "GRB").upper()
-    cmap = {"R": r, "G": g, "B": b}
-    if bpp == 4:
-        w = np.minimum(np.minimum(r, g), b)
-        cmap = {"R": r - w, "G": g - w, "B": b - w, "W": w}
-        if len(order) < 4:
-            order = (order + "W")[:4]
-        arr = np.stack([cmap.get(ch, r) for ch in order[:4]], axis=-1).astype(np.uint8)
-        return arr.tobytes()
-    if len(order) < 3:
-        order = "GRB"
-    arr = np.stack([cmap.get(ch, r) for ch in order[:3]], axis=-1).astype(np.uint8)
+    # Standardized logical RGBW (4-channel); ESP32 firmware maps to physical GRBW/RGBW/etc.
+    arr = np.empty((cnt, 4), dtype=np.uint8)
+    arr[:, 0] = r - w
+    arr[:, 1] = g - w
+    arr[:, 2] = b - w
+    arr[:, 3] = w
     return arr.tobytes()
 
 
