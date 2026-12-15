@@ -25,6 +25,25 @@ KELVIN_MAX: int = 10000
 DEFAULT_KELVIN: int = 2940
 
 
+def _wb_factors_5(strip) -> Tuple[float, float, float, float, float]:
+    """Return a length-5 `(r, g, b, ww, cw)` white-balance tuple padded with 1.0."""
+    wb = strip.white_balance_factors()
+    n = len(wb)
+    if n >= 5:
+        return (wb[0], wb[1], wb[2], wb[3], wb[4])
+    if n == 4:
+        return (wb[0], wb[1], wb[2], wb[3], 1.0)
+    if n == 3:
+        return (wb[0], wb[1], wb[2], 1.0, 1.0)
+    return (
+        wb[0] if n > 0 else 1.0,
+        wb[1] if n > 1 else 1.0,
+        wb[2] if n > 2 else 1.0,
+        wb[3] if n > 3 else 1.0,
+        wb[4] if n > 4 else 1.0,
+    )
+
+
 def legacy_warmth_to_kelvin(warmth: float) -> int:
     """Convert legacy WarmWhiteConfig `warmth` (0..1) to Kelvin (4000K..2200K)."""
     w = max(0.0, min(1.0, float(warmth)))
@@ -498,8 +517,7 @@ class ShimmerEffect:
                 cursor = start + n * bpp
                 continue
             has_wb = not strip.is_white_balance_identity()
-            wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
-            wb_r, wb_g, wb_b, wb_ww, wb_cw = wb[0], wb[1], wb[2], wb[3], wb[4]
+            wb_r, wb_g, wb_b, wb_ww, wb_cw = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
             inv_n = 1.0 / max(1, n - 1)
             hashes = self._get_pixel_hashes(n + global_pixel_offset)
             # Spatial error accumulators (reset per strip, alternating 70 Hz phase per frame)
@@ -1003,8 +1021,7 @@ def render_rainbow_controller(
         )
         uni_bri = bri * (1.0 if uni_s is None else uni_s)
         has_wb = not strip.is_white_balance_identity()
-        wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
-        wb_r, wb_g, wb_b = wb[0], wb[1], wb[2]
+        wb_r, wb_g, wb_b, _, _ = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
         for p in range(strip.count):
             off = start + p * bpp
             if off + bpp > total_ch:
@@ -1141,8 +1158,7 @@ def render_fast_chase_controller(
             cursor = start + n * bpp
             continue
         has_wb = wire_ready and (not strip.is_white_balance_identity())
-        wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
-        wb_r, wb_g, wb_b, wb_ww, wb_cw = wb[0], wb[1], wb[2], wb[3], wb[4]
+        wb_r, wb_g, wb_b, wb_ww, wb_cw = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
 
         # Wide zero-cliff windows (capped cleanly for very short strips like 10-LED Periodic Table)
         front_width = min(4.5, max(2.2, n * 0.30))
@@ -1402,7 +1418,7 @@ def render_chase_strobe_controller(
             )
             uni_bri = base_bri * (1.0 if uni_s is None else uni_s)
             has_wb = wire_ready and (not strip.is_white_balance_identity())
-            wb = strip.white_balance_factors() if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
+            wb = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
             for p in range(strip.count):
                 off = start + p * bpp
                 if off + bpp > total_ch:

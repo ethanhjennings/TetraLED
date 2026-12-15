@@ -2297,24 +2297,28 @@ class ShowEngine(
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
-            with self._state_lock:
-                mode = self._mode
-                show = self._active_show.model_copy(deep=True) if self._active_show else None
-                cmd_seq = self._command_seq
-                calib_fn = self._calib_driver
+            try:
+                with self._state_lock:
+                    mode = self._mode
+                    show = self._active_show.model_copy(deep=True) if self._active_show else None
+                    cmd_seq = self._command_seq
+                    calib_fn = self._calib_driver
 
-            if calib_fn is not None:
-                self._run_calibration_step(calib_fn)
-            elif mode == "sequencer":
-                self._run_sequencer_session(cmd_seq)
-            elif mode == "show" and show is not None:
-                self._run_show_session(show, cmd_seq)
-            else:
-                with self._studio_preview_lock:
-                    sp_active = self._studio_preview_active
-                    sp_eff = self._studio_preview_effect
-                    sp_tgt = self._studio_preview_target
-                if sp_active and sp_eff is not None:
-                    self._run_studio_preview_step(sp_eff, sp_tgt)
+                if calib_fn is not None:
+                    self._run_calibration_step(calib_fn)
+                elif mode == "sequencer":
+                    self._run_sequencer_session(cmd_seq)
+                elif mode == "show" and show is not None:
+                    self._run_show_session(show, cmd_seq)
                 else:
-                    self._run_idle_step()
+                    with self._studio_preview_lock:
+                        sp_active = self._studio_preview_active
+                        sp_eff = self._studio_preview_effect
+                        sp_tgt = self._studio_preview_target
+                    if sp_active and sp_eff is not None:
+                        self._run_studio_preview_step(sp_eff, sp_tgt)
+                    else:
+                        self._run_idle_step()
+            except Exception:
+                logger.exception("Unhandled error in ShowEngine loop; recovering")
+                self._stop.wait(timeout=0.05)

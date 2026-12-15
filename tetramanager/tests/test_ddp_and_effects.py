@@ -411,6 +411,63 @@ def test_all_idle_effects_across_strip_types_and_preview():
         if a <= 6.0:
             assert b - a <= 2.0, f"Fast Chase 2-frame averaged dark ramp jumped too sharply: {a} -> {b}"
 
+    # 5. Non-identity white balance on 3-ch RGB, 3-ch WWA, 4-ch RGBW, and 5-ch RGBCCT strips
+    #    MUST NEVER raise IndexError in Shimmer, FastChase, ChaseStrobe, Rainbow, Solid, or WarmWhite!
+    wb_all = ControllerConfig(
+        id="wb_mixed",
+        name="MixedWB",
+        ip="127.0.0.1",
+        strips=[
+            StripConfig(
+                pin=16, count=12, strip_type="ws281x", start_channel=0,
+                white_balance=WhiteBalanceConfig(r=1.0, g=0.9, b=0.85),
+            ),
+            StripConfig(
+                pin=17, count=8, strip_type="sk6812_rgbw", start_channel=36,
+                white_balance=WhiteBalanceConfig(r=0.95, g=0.9, b=0.8, ww=0.7),
+            ),
+            StripConfig(
+                pin=18, count=8, strip_type="fw1906", start_channel=68,
+                white_balance=WhiteBalanceConfig(r=0.9, g=0.85, b=0.8, ww=0.75, cw=0.65),
+            ),
+            StripConfig(
+                pin=19, count=6, strip_type="ws2812_wwa", start_channel=108,
+                white_balance=WhiteBalanceConfig(r=0.9, ww=0.8, cw=0.7),
+            ),
+        ],
+    )
+    wb_len = wb_all.total_channels()
+    assert len(WarmWhiteShimmerEffect().render_controller(wb_all, 0.5, WarmWhiteConfig(brightness=255, kelvin=2700))) == wb_len
+    assert len(rich.render_controller(wb_all, 1.0, ShimmerConfig(palette="warm_gold"), brightness=255)) == wb_len
+    assert len(render_solid_controller(wb_all, [255, 180, 120])) == wb_len
+    assert len(render_rainbow_controller(wb_all, 0.5, brightness=255)) == wb_len
+    assert len(render_fast_chase_controller(wb_all, 0.5, brightness=255, wire_ready=True)) == wb_len
+    assert len(render_chase_strobe_controller(wb_all, 0.0, brightness=255, wire_ready=True)) == wb_len
+    assert len(render_chase_strobe_controller(wb_all, 0.5, brightness=255, wire_ready=True)) == wb_len
+    assert len(render_sync_strobe_controller(wb_all, 0.01)) == wb_len
+
+
+def test_show_engine_run_loop_survives_unhandled_step_exception():
+    """Verify ShowEngine._run_loop catches unexpected errors instead of killing the engine thread."""
+    import tempfile
+    from pathlib import Path
+    from tetramanager.engine.core import ShowEngine
+
+    with tempfile.TemporaryDirectory() as td:
+        eng = ShowEngine(base_dir=Path(td))
+        calls = [0]
+
+        def _flaky_idle():
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("simulated render bug")
+            eng._stop.set()
+
+        eng._run_idle_step = _flaky_idle  # type: ignore[assignment]
+        eng._run_loop()
+        assert calls[0] == 2, "ShowEngine._run_loop must recover and keep running after an exception!"
+        eng.streamer.close()
+
 
 def run_all() -> None:
     test_ddp_lut_caching_and_bounds()
@@ -419,7 +476,8 @@ def run_all() -> None:
     test_ddp_send_paced_frames_and_empty_inputs()
     test_warm_white_optimized_matches_all_strip_types()
     test_all_idle_effects_across_strip_types_and_preview()
-    print("tests/test_ddp_and_effects.py OK (6 tests)")
+    test_show_engine_run_loop_survives_unhandled_step_exception()
+    print("tests/test_ddp_and_effects.py OK (7 tests)")
 
 
 if __name__ == "__main__":
