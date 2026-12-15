@@ -4141,6 +4141,9 @@ window.addStripZone = function (stripIdx) {
   const s = editingStrips[stripIdx];
   const total = Math.max(1, s.count || 1);
   const zones = s.zones || (s.zones = []);
+  const inheritedBri = zones.length === 0 ? (s.brightness ?? 255) : 255;
+  // Clear hidden parent GPIO brightness once split into per-zone sliders
+  s.brightness = 255;
   const prevEnd = zones.length ? zones[zones.length - 1].stop_led : 0;
   const start = Math.min(prevEnd, Math.max(0, total - 1));
   const stop = zones.length ? total : Math.max(1, Math.floor(total / 2));
@@ -4149,7 +4152,7 @@ window.addStripZone = function (stripIdx) {
     start_led: start,
     stop_led: Math.max(start + 1, stop),
     power: true,
-    brightness: 255,
+    brightness: inheritedBri,
     reversed: false,
     private: false,
   });

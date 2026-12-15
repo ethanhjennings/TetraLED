@@ -672,6 +672,8 @@ class ShowEngine(
             if zone_index < 0 or zone_index >= len(strip.zones):
                 raise IndexError(f"Zone index {zone_index} out of range")
             zone = strip.zones[zone_index]
+            if strip.brightness < 255:
+                strip.brightness = 255
             if power is not None:
                 zone.power = bool(power)
             if brightness is not None:
@@ -754,7 +756,13 @@ class ShowEngine(
             if power is not None:
                 strip.power = bool(power)
             if brightness is not None:
-                strip.brightness = max(0, min(255, int(brightness)))
+                bri = max(0, min(255, int(brightness)))
+                if strip.zones:
+                    strip.brightness = 255
+                    for z in strip.zones:
+                        z.brightness = bri
+                else:
+                    strip.brightness = bri
             if name is not None:
                 strip.name = str(name).strip()
             if clear_effect or effect is not None:
@@ -1104,6 +1112,8 @@ class ShowEngine(
         if want_zone:
             if zi < 0 or zi >= len(strip.zones):
                 return
+            if strip.brightness < 255:
+                strip.brightness = 255
             target_obj: Any = strip.zones[zi]
         else:
             target_obj = strip
@@ -1122,7 +1132,13 @@ class ShowEngine(
             else:
                 target_obj.power = False
         if brightness is not None:
-            target_obj.brightness = max(0, min(255, int(brightness)))
+            bri = max(0, min(255, int(brightness)))
+            if not want_zone and strip.zones:
+                strip.brightness = 255
+                for z in strip.zones:
+                    z.brightness = bri
+            else:
+                target_obj.brightness = bri
         if clear_member_effect:
             target_obj.effect = None
         if clear_member_transition:
@@ -1663,6 +1679,8 @@ class ShowEngine(
                                     any_member_on = True
                         if any_member_found:
                             s.power = strip_has_on
+                            if s.brightness < 255:
+                                s.brightness = 255
                     else:
                         ls = sc.lights.get(f"strip:{ctrl.id}:{si}")
                         if ls is not None:

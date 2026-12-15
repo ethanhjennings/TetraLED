@@ -658,4 +658,39 @@ def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
         )
         assert b_on0 != b_on1, "Dithering ON should re-enable temporal alternation at 140 Hz"
 
+        # 7. Zoned GPIO strips MUST auto-heal hidden parent strip.brightness < 255 to 255
+        #    so zones keep full 8-bit PWM resolution and never black out at 1% global brightness!
+        zoned_s = StripConfig(
+            pin=16,
+            count=114,
+            strip_type="fw1906",
+            brightness=63,
+            zones=[
+                StripZone(name="Back-Column", start_led=0, stop_led=36, brightness=255),
+                StripZone(name="Back-Wall", start_led=36, stop_led=114, brightness=255),
+            ],
+        )
+        assert zoned_s.brightness == 255
+        c_zoned = ControllerConfig(id="zw", name="Back-Wall", ip="192.168.0.39", strips=[zoned_s])
+        eng.config.enable_dithering = False
+        b_1pct = eng._render_effect_wire_buffer(
+            c_zoned,
+            EffectOverride(mode="warm_white_shimmer"),
+            0.0,
+            3,  # 1% global brightness
+            1.0,
+            None,
+            0,
+            0,
+            136,
+            ctrl_eff_fps=136.0,
+        )
+        assert max(b_1pct) >= 1, "Zoned wall strip at 100% zone brightness must stay lit at 1% global brightness"
+        # Updating brightness on a zoned parent strip must forward to zones and keep strip.brightness == 255
+        eng.config.controllers = [c_zoned]
+        eng.update_strip_state("zw", 0, brightness=120)
+        assert eng.config.controllers[0].strips[0].brightness == 255
+        assert [z.brightness for z in eng.config.controllers[0].strips[0].zones] == [120, 120]
+
+
 

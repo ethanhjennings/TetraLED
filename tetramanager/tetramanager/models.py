@@ -197,6 +197,15 @@ class StripConfig(BaseModel):
                 data["strip_type"] = "sk6812_rgbw"
         return data
 
+    @model_validator(mode="after")
+    def _normalize_zoned_parent_brightness(self):
+        # Once a GPIO output is split into logical zones, the UI only exposes per-zone
+        # brightness sliders — keeping an old hidden parent strip.brightness < 255 would
+        # silently cap all zones' PWM resolution and cause premature 1% blackouts.
+        if self.zones and self.brightness < 255:
+            self.brightness = 255
+        return self
+
     def ddp_channels_per_led(self) -> int:
         return STRIP_TYPE_DDP_CHANNELS.get(self.strip_type, 3)
 
