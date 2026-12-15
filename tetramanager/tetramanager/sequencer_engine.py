@@ -39,6 +39,7 @@ from .models import (
     TimelineTrack,
 )
 from .sequencer_effects import blend_layers, render_clip_on_leds
+from .xlights_importer import XlightsRulesStore
 
 logger = logging.getLogger(__name__)
 
@@ -400,6 +401,7 @@ class SequencerManager:
 
         self._lock = threading.RLock()
         self._spatial_map: SpatialMapConfig = self._load_spatial_map()
+        self.xlights_rules: XlightsRulesStore = XlightsRulesStore(base_dir)
         self._active_project: Optional[SequenceProject] = None
         self._active_sampler: Optional[AudioTrackSampler] = None
         self._active_analysis: Dict[str, Any] = {}

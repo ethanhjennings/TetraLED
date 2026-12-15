@@ -1992,4 +1992,525 @@
       window.TetraWS?.setPreviewSubscribed(false);
     }
   };
+
+  // =========================================================================
+  // xLights Import Studio (Sequences · Models & Groups · Effect Mapping Rules)
+  // =========================================================================
+  let xlBound = false;
+  let xlRulesDraft = [];
+  let xlEffectsCatalog = [];
+  let xlSeqSession = null;    // { upload_id, preview, targets, media_files, modelMappings, effectOverrides }
+  let xlModelsSession = null; // { upload_id, preview, targets, modelMappings }
+
+  function _xlTargetOptionsHtml(targets, selectedId, includeVirtual = false) {
+    const opts = [
+      `<option value="skip" ${!selectedId || selectedId === "skip" ? "selected" : ""}>— Skip —</option>`,
+    ];
+    if (includeVirtual) {
+      opts.push(
+        `<option value="create_virtual" ${selectedId === "create_virtual" ? "selected" : ""}>+ Create Virtual Controller</option>`
+      );
+    }
+    for (const t of targets || []) {
+      const kindTag = t.kind === "all" ? "Master" : t.kind === "group" ? "Group" : t.kind === "hue" ? "Hue" : t.kind === "zone" ? "Zone" : "Strip";
+      const sel = selectedId === t.id ? "selected" : "";
+      opts.push(`<option value="${esc(t.id)}" ${sel}>[${kindTag}] ${esc(t.name)} (${t.led_count})</option>`);
+    }
+    return opts.join("");
+  }
+
+  function _xlEffectOptionsHtml(selectedId) {
+    const list = xlEffectsCatalog.length ? xlEffectsCatalog : (catalog.effects || []);
+    const opts = [
+      `<option value="skip" ${selectedId === "skip" ? "selected" : ""}>— Skip Effect —</option>`,
+    ];
+    for (const e of list) {
+      const sel = selectedId === e.id ? "selected" : "";
+      opts.push(`<option value="${esc(e.id)}" ${sel}>${esc(e.name)} (${esc(e.category || "Core")})</option>`);
+    }
+    return opts.join("");
+  }
+
+  function setXlImportTab(tabName) {
+    document.querySelectorAll("#xlImportTabs .pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.xlTab === tabName);
+    });
+    document.getElementById("xlPaneSequence")?.classList.toggle("hidden", tabName !== "sequence");
+    document.getElementById("xlPaneModels")?.classList.toggle("hidden", tabName !== "models");
+    document.getElementById("xlPaneRules")?.classList.toggle("hidden", tabName !== "rules");
+    if (tabName === "rules") loadXlRules();
+    if (tabName === "models") loadXlSavedRegistry();
+  }
+
+  async function loadXlRules() {
+    try {
+      const res = await api("/api/sequencer/xlights/rules");
+      xlRulesDraft = (res.rules || []).map((r) => ({ ...r }));
+      if (res.effects && res.effects.length) xlEffectsCatalog = res.effects;
+      renderXlRulesList();
+    } catch (err) {
+      toast("Failed to load import rules: " + err.message);
+    }
+  }
+
+  function renderXlRulesList() {
+    const wrap = document.getElementById("xlRulesList");
+    if (!wrap) return;
+    const q = (document.getElementById("xlRulesSearch")?.value || "").trim().toLowerCase();
+    const rows = xlRulesDraft
+      .map((r, idx) => ({ r, idx }))
+      .filter(({ r }) => {
+        if (!q) return true;
+        return (
+          (r.xlights_effect || "").toLowerCase().includes(q) ||
+          (r.target_effect || "").toLowerCase().includes(q) ||
+          (r.notes || "").toLowerCase().includes(q)
+        );
+      });
+
+    if (!rows.length) {
+      wrap.innerHTML = `<div class="muted" style="padding:12px;">No rules match "${esc(q)}". Click <strong>+ Add Custom Rule</strong> to create one.</div>`;
+      return;
+    }
+
+    wrap.innerHTML = rows
+      .map(({ r, idx }) => {
+        const isWild = r.xlights_effect === "*";
+        const pmCount = (r.param_mappings || []).length;
+        const nameCtrl = r.builtin
+          ? `<span class="xl-row-title" title="${esc(r.notes || "")}">${isWild ? "* (Fallback)" : esc(r.xlights_effect)}${pmCount ? ` <span class="badge" style="font-size:0.65rem; padding:0 5px;">${pmCount}p</span>` : ""}</span>`
+          : `<input type="text" value="${esc(r.xlights_effect)}" placeholder="xLights Effect" onchange="xlUpdateRuleField(${idx}, 'xlights_effect', this.value)" />`;
+        const delBtn = isWild
+          ? `<span></span>`
+          : `<button type="button" class="effect-clear-btn" title="Remove rule" onclick="xlRemoveRule(${idx})">&times;</button>`;
+        return `
+          <div class="xl-rule-row" style="${r.enabled === false ? "opacity:0.5;" : ""}">
+            <input type="checkbox" ${r.enabled !== false ? "checked" : ""} onchange="xlUpdateRuleField(${idx}, 'enabled', this.checked)" title="Enable rule" />
+            <div style="min-width:0;">${nameCtrl}</div>
+            <span class="muted" style="text-align:center;">&rarr;</span>
+            <select onchange="xlUpdateRuleField(${idx}, 'target_effect', this.value)">
+              ${_xlEffectOptionsHtml(r.target_effect)}
+            </select>
+            <input type="text" class="xl-rule-notes" value="${esc(r.notes || "")}" placeholder="Notes" onchange="xlUpdateRuleField(${idx}, 'notes', this.value)" />
+            ${delBtn}
+          </div>`;
+      })
+      .join("");
+  }
+
+  window.xlUpdateRuleField = function (idx, field, val) {
+    if (!xlRulesDraft[idx]) return;
+    xlRulesDraft[idx][field] = val;
+    if (field === "enabled") renderXlRulesList();
+  };
+
+  window.xlRemoveRule = function (idx) {
+    xlRulesDraft.splice(idx, 1);
+    renderXlRulesList();
+  };
+
+  async function loadXlSavedRegistry() {
+    const box = document.getElementById("xlSavedRegistryBox");
+    if (!box) return;
+    try {
+      const res = await api("/api/sequencer/xlights/models");
+      const reg = res.registry || { models: [], groups: [] };
+      const mCnt = (reg.models || []).length;
+      const gCnt = (reg.groups || []).length;
+      if (!mCnt && !gCnt) {
+        box.innerHTML = `<div class="muted" style="font-size:0.78rem;">No xLights models imported yet. Upload <code>xlights_rgbeffects.xml</code> or <code>.xmodel</code> above to auto-map models, groups, submodels, and 3D coordinates.</div>`;
+        return;
+      }
+      const preview = (reg.models || []).slice(0, 12).map((m) =>
+        `<span class="badge ${m.mapped_target_id ? "badge-ok" : ""}">${esc(m.name)} (${m.node_count})</span>`
+      ).join(" ");
+      box.innerHTML = `
+        <div class="sec-hw-note">
+          <strong>Saved xLights Model Registry:</strong> ${mCnt} model(s), ${gCnt} group(s) remembered for automatic <code>.xsq</code> track matching.
+          <div style="margin-top:6px; display:flex; flex-wrap:wrap; gap:5px;">${preview}${mCnt > 12 ? `<span class="badge">+${mCnt - 12} more</span>` : ""}</div>
+        </div>`;
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderXlSeqPreview() {
+    const area = document.getElementById("xlSeqPreviewArea");
+    if (!area || !xlSeqSession) return;
+    const p = xlSeqSession.preview;
+    area.classList.remove("hidden");
+
+    const durSec = ((p.duration_ms || 0) / 1000).toFixed(1);
+    document.getElementById("xlSeqSummaryBar").innerHTML = `
+      <span class="badge badge-ok">${p.total_clips} clips</span>
+      <span class="badge">${(p.model_tracks || []).length} model tracks</span>
+      <span class="badge">${(p.effects || []).length} effect types</span>
+      <span class="badge">${p.palette_count} palettes</span>
+      <span class="badge">${durSec}s · ${esc(p.timing_raw || `${p.fps} Hz`)}</span>
+      ${p.media_basename ? `<span class="muted">Media: <code>${esc(p.media_basename)}</code></span>` : ""}
+    `;
+
+    document.getElementById("xlSeqProjName").value = p.name || "Imported xLights Sequence";
+    const fpsSel = document.getElementById("xlSeqTargetFps");
+    if (fpsSel) {
+      fpsSel.value = p.fps >= 80 ? "100" : p.fps >= 50 ? "60" : p.fps >= 30 ? "40" : "20";
+    }
+
+    const mediaSel = document.getElementById("xlSeqMediaSelect");
+    if (mediaSel) {
+      const mFiles = xlSeqSession.media_files || [];
+      mediaSel.innerHTML =
+        `<option value="">— None (or bundled) —</option>` +
+        mFiles.map((fn) => `<option value="${esc(fn)}" ${fn === p.matched_media_file ? "selected" : ""}>${esc(fn)}</option>`).join("");
+    }
+
+    const bMedia = p.bundled_media_files || [];
+    document.getElementById("xlSeqImportMediaWrap")?.classList.toggle("hidden", !bMedia.length);
+    if (bMedia.length) {
+      const lbl = document.getElementById("xlSeqImportBundledMediaLbl");
+      if (lbl) lbl.textContent = `Import bundled media (${bMedia[0]}) into TetraManager`;
+    }
+    document.getElementById("xlSeqImportModelsWrap")?.classList.toggle("hidden", !p.has_bundled_models);
+    if (p.has_bundled_models) {
+      const lbl = document.getElementById("xlSeqImportBundledModelsLbl");
+      if (lbl) lbl.textContent = `Import bundled models (${p.bundled_models_count}) & groups (${p.bundled_groups_count}) first`;
+    }
+
+    // Model & Track mapping table
+    const mWrap = document.getElementById("xlSeqModelsTable");
+    if (mWrap) {
+      mWrap.innerHTML = (p.model_tracks || []).length
+        ? p.model_tracks.map((mt) => {
+            const cur = xlSeqSession.modelMappings[mt.model_name] ?? mt.suggested_target_id ?? "";
+            const badgeCls = cur && cur !== "skip" ? "badge-ok" : "badge-warn";
+            const reasonLbl = mt.match_reason === "unmatched" ? "Unmatched" : mt.match_reason;
+            return `
+              <div class="xl-row">
+                <div class="xl-row-main">
+                  <span class="xl-row-title">${esc(mt.model_name)}</span>
+                  <span class="xl-row-sub">${mt.clip_count} clips · ${mt.layer_count} layer(s) · <span class="badge ${badgeCls}" style="font-size:0.64rem; padding:0 5px;">${esc(reasonLbl)}</span></span>
+                </div>
+                <select data-xl-model="${esc(mt.model_name)}" onchange="xlSetSeqModelMap(this.dataset.xlModel, this.value)">
+                  ${_xlTargetOptionsHtml(xlSeqSession.targets, cur, false)}
+                </select>
+              </div>`;
+          }).join("")
+        : `<div class="muted" style="padding:10px;">No model effect tracks found in this sequence.</div>`;
+    }
+
+    // Effect mapping preview table with live per-effect overrides
+    const eWrap = document.getElementById("xlSeqEffectsTable");
+    if (eWrap) {
+      eWrap.innerHTML = (p.effects || []).length
+        ? p.effects.map((ef) => {
+            const cur = xlSeqSession.effectOverrides[ef.xlights_effect] || ef.target_effect;
+            const ruleTag = ef.is_wildcard ? `<span class="badge badge-warn" style="font-size:0.64rem; padding:0 5px;">wildcard *</span>` : `<span class="badge badge-ok" style="font-size:0.64rem; padding:0 5px;">rule</span>`;
+            return `
+              <div class="xl-row">
+                <div class="xl-row-main">
+                  <span class="xl-row-title">${esc(ef.xlights_effect)} <span class="muted" style="font-weight:400;">(${ef.clip_count})</span></span>
+                  <span class="xl-row-sub">${ruleTag} ${esc(ef.notes || "")}</span>
+                </div>
+                <select data-xl-fx="${esc(ef.xlights_effect)}" onchange="xlSetSeqEffectOverride(this.dataset.xlFx, this.value)">
+                  ${_xlEffectOptionsHtml(cur)}
+                </select>
+              </div>`;
+          }).join("")
+        : `<div class="muted" style="padding:10px;">No effects found in this sequence.</div>`;
+    }
+
+    // Timing tracks checkboxes
+    const tWrap = document.getElementById("xlSeqTimingsWrap");
+    const tList = document.getElementById("xlSeqTimingsList");
+    const timings = p.timing_tracks || [];
+    if (tWrap && tList) {
+      tWrap.classList.toggle("hidden", !timings.length);
+      tList.innerHTML = timings.map((tt) => `
+        <label class="checkbox-row" style="background:var(--panel-deep); border:1px solid var(--border); padding:4px 9px; border-radius:7px;">
+          <input type="checkbox" class="xl-timing-chk" value="${esc(tt.name)}" ${tt.count <= 300 ? "checked" : ""} />
+          <span>${esc(tt.name)} <span class="muted">(${tt.count})</span></span>
+        </label>
+      `).join("");
+    }
+  }
+
+  window.xlSetSeqModelMap = function (modelName, targetId) {
+    if (xlSeqSession) xlSeqSession.modelMappings[modelName] = targetId;
+  };
+
+  window.xlSetSeqEffectOverride = function (fxName, targetEffect) {
+    if (xlSeqSession) xlSeqSession.effectOverrides[fxName] = targetEffect;
+  };
+
+  function renderXlModelsPreview() {
+    const area = document.getElementById("xlModelsPreviewArea");
+    if (!area || !xlModelsSession) return;
+    const p = xlModelsSession.preview;
+    area.classList.remove("hidden");
+    const subCnt = (p.models || []).reduce((acc, m) => acc + (m.submodels ? m.submodels.length : 0), 0);
+    document.getElementById("xlModelsSummaryBar").innerHTML = `
+      <span class="badge badge-ok">${p.model_count} models</span>
+      <span class="badge">${p.group_count} model groups</span>
+      <span class="badge">${subCnt} submodels</span>
+    `;
+
+    const mWrap = document.getElementById("xlModelsTable");
+    if (mWrap) {
+      mWrap.innerHTML = (p.models || []).map((m) => {
+        const cur = xlModelsSession.modelMappings[m.name] ?? m.suggested_target_id ?? "";
+        const chStr = m.start_channel > 0 ? `ch ${m.start_channel}` : (m.start_channel_raw || "auto");
+        const smStr = m.submodels && m.submodels.length ? ` · ${m.submodels.length} submodels` : "";
+        return `
+          <div class="xl-row">
+            <div class="xl-row-main">
+              <span class="xl-row-title">${esc(m.name)}</span>
+              <span class="xl-row-sub">${esc(m.display_as)} · ${m.node_count} LEDs · ${esc(chStr)}${smStr}</span>
+            </div>
+            <select data-xl-model="${esc(m.name)}" onchange="xlSetModelImportMap(this.dataset.xlModel, this.value)">
+              ${_xlTargetOptionsHtml(xlModelsSession.targets, cur, true)}
+            </select>
+          </div>`;
+      }).join("") || `<div class="muted" style="padding:10px;">No models parsed.</div>`;
+    }
+
+    const gBox = document.getElementById("xlGroupsPreviewBox");
+    if (gBox) {
+      gBox.innerHTML = (p.groups || []).length
+        ? `<div class="sec-hw-note"><strong>Model Groups (${p.groups.length}):</strong> ${p.groups.map((g) => `<span class="badge" style="margin:2px;">${esc(g.name)} (${(g.models || []).length})</span>`).join(" ")}</div>`
+        : "";
+    }
+  }
+
+  window.xlSetModelImportMap = function (modelName, targetId) {
+    if (xlModelsSession) xlModelsSession.modelMappings[modelName] = targetId;
+  };
+
+  function bindXlightsImportModalOnce() {
+    if (xlBound) return;
+    xlBound = true;
+
+    document.getElementById("btnSeqImportXlights")?.addEventListener("click", () => {
+      window.openXlightsImportModal("sequence");
+    });
+
+    document.querySelectorAll("#xlImportTabs .pill").forEach((btn) => {
+      btn.addEventListener("click", () => setXlImportTab(btn.dataset.xlTab));
+    });
+
+    document.getElementById("xlRulesSearch")?.addEventListener("input", () => renderXlRulesList());
+
+    document.getElementById("btnXlAddRule")?.addEventListener("click", () => {
+      const insertAt = Math.max(0, xlRulesDraft.findIndex((r) => r.xlights_effect === "*"));
+      const newRule = {
+        xlights_effect: "",
+        target_effect: "bars",
+        enabled: true,
+        notes: "Custom mapping rule",
+        default_params: {},
+        param_mappings: [],
+        blend_mode_override: "",
+        builtin: false,
+      };
+      if (insertAt >= 0) xlRulesDraft.splice(insertAt, 0, newRule);
+      else xlRulesDraft.push(newRule);
+      const searchEl = document.getElementById("xlRulesSearch");
+      if (searchEl) searchEl.value = "";
+      renderXlRulesList();
+      const wrap = document.getElementById("xlRulesList");
+      if (wrap) wrap.scrollTop = wrap.scrollHeight;
+    });
+
+    document.getElementById("btnXlSaveRules")?.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/sequencer/xlights/rules", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rules: xlRulesDraft }),
+        });
+        xlRulesDraft = res.rules || xlRulesDraft;
+        renderXlRulesList();
+        toast(`Saved ${xlRulesDraft.length} xLights import mapping rules!`);
+      } catch (err) {
+        toast("Save rules failed: " + err.message);
+      }
+    });
+
+    document.getElementById("btnXlResetRules")?.addEventListener("click", async () => {
+      if (!confirm("Reset all xLights import mapping rules back to built-in defaults?")) return;
+      try {
+        const res = await api("/api/sequencer/xlights/rules/reset", { method: "POST" });
+        xlRulesDraft = res.rules || [];
+        renderXlRulesList();
+        toast(`Reset to ${xlRulesDraft.length} default xLights rules`);
+      } catch (err) {
+        toast("Reset rules failed: " + err.message);
+      }
+    });
+
+    // Step 1: Analyze & Preview Sequence (.xsq / .zip)
+    document.getElementById("btnXlSeqPreview")?.addEventListener("click", async () => {
+      const f = document.getElementById("xlSeqFileInput")?.files?.[0];
+      if (!f) return toast("Select an xLights .xsq, .xml, or .zip/.xsqz file first");
+      const mf = document.getElementById("xlSeqModelsFileInput")?.files?.[0];
+      const fd = new FormData();
+      fd.append("file", f);
+      if (mf) fd.append("models_file", mf);
+      const btn = document.getElementById("btnXlSeqPreview");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/sequencer/xlights/sequence/preview", { method: "POST", body: fd });
+        if (res.effects && res.effects.length) xlEffectsCatalog = res.effects;
+        const modelMappings = {};
+        for (const mt of res.preview.model_tracks || []) {
+          modelMappings[mt.model_name] = mt.suggested_target_id || "skip";
+        }
+        xlSeqSession = {
+          upload_id: res.upload_id,
+          preview: res.preview,
+          targets: res.targets || [],
+          media_files: res.media_files || [],
+          modelMappings,
+          effectOverrides: {},
+        };
+        renderXlSeqPreview();
+        toast(`Analyzed "${res.preview.name}" (${res.preview.total_clips} clips)`);
+      } catch (err) {
+        toast("Preview failed: " + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    // Step 2: Commit Sequence Import
+    document.getElementById("btnXlSeqCommit")?.addEventListener("click", async () => {
+      if (!xlSeqSession) return;
+      const btn = document.getElementById("btnXlSeqCommit");
+      if (btn) btn.disabled = true;
+      const timingTracks = Array.from(document.querySelectorAll(".xl-timing-chk:checked")).map((el) => el.value);
+      try {
+        const res = await api("/api/sequencer/xlights/sequence/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            upload_id: xlSeqSession.upload_id,
+            project_name: document.getElementById("xlSeqProjName")?.value?.trim() || xlSeqSession.preview.name,
+            target_fps: +(document.getElementById("xlSeqTargetFps")?.value || 60),
+            media_file: document.getElementById("xlSeqMediaSelect")?.value || null,
+            import_bundled_media: !!document.getElementById("xlSeqImportBundledMedia")?.checked,
+            import_bundled_models: !!document.getElementById("xlSeqImportBundledModels")?.checked,
+            model_mappings: xlSeqSession.modelMappings,
+            effect_overrides: xlSeqSession.effectOverrides,
+            save_overrides_to_rules: !!document.getElementById("xlSeqSaveOverrides")?.checked,
+            import_timing_tracks: timingTracks,
+          }),
+        });
+        closeModal("xlightsImportModal");
+        if (typeof loadConfig === "function") loadConfig();
+        if (typeof loadControllers === "function") loadControllers();
+        if (typeof loadFiles === "function") loadFiles();
+
+        const listRes = await api("/api/sequencer/projects");
+        projectsList = listRes.projects || [];
+        if (res.project && res.project.id) {
+          // Ensure Sequencer tab is visible and open the imported project right away!
+          const seqTabBtn = document.querySelector('.tab[data-tab="sequencer"]');
+          if (seqTabBtn && !seqTabBtn.classList.contains("active")) {
+            seqTabBtn.click();
+          }
+          await openProject(res.project.id);
+        }
+        const st = res.stats || {};
+        toast(`Imported "${res.project?.name || "Sequence"}" — ${st.imported_clips || 0} clips across ${st.imported_tracks || 0} tracks!`);
+      } catch (err) {
+        toast("Import failed: " + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    // Step 1: Inspect Models (xlights_rgbeffects.xml / .xmodel / .zip)
+    document.getElementById("btnXlModelsPreview")?.addEventListener("click", async () => {
+      const f = document.getElementById("xlModelsFileInput")?.files?.[0];
+      if (!f) return toast("Select xlights_rgbeffects.xml, .xmodel, or a .zip/.xsqz file first");
+      const fd = new FormData();
+      fd.append("file", f);
+      const btn = document.getElementById("btnXlModelsPreview");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/sequencer/xlights/models/preview", { method: "POST", body: fd });
+        const modelMappings = {};
+        for (const m of res.preview.models || []) {
+          modelMappings[m.name] = m.suggested_target_id || "";
+        }
+        xlModelsSession = {
+          upload_id: res.upload_id,
+          preview: res.preview,
+          targets: res.targets || [],
+          modelMappings,
+        };
+        renderXlModelsPreview();
+        toast(`Found ${res.preview.model_count} models and ${res.preview.group_count} groups`);
+      } catch (err) {
+        toast("Inspect models failed: " + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    // Step 2: Commit Models & Groups Import
+    document.getElementById("btnXlModelsCommit")?.addEventListener("click", async () => {
+      if (!xlModelsSession) return;
+      const btn = document.getElementById("btnXlModelsCommit");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/sequencer/xlights/models/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            upload_id: xlModelsSession.upload_id,
+            model_mappings: xlModelsSession.modelMappings,
+            create_groups: !!document.getElementById("xlModCreateGroups")?.checked,
+            import_submodels_as_zones: !!document.getElementById("xlModSubZones")?.checked,
+            import_3d_positions: !!document.getElementById("xlModImport3D")?.checked,
+            create_virtual_for_unmatched: !!document.getElementById("xlModCreateVirtual")?.checked,
+          }),
+        });
+        if (res.layout) {
+          catalog.layout = res.layout;
+          viewport?.setLayout(res.layout);
+          updateProjectBadges();
+        }
+        if (typeof loadConfig === "function") loadConfig();
+        if (typeof loadControllers === "function") loadControllers();
+        await loadXlSavedRegistry();
+        toast(
+          `Imported ${res.models_imported || 0} models (${res.groups_created || 0} groups, ${res.zones_created || 0} zones, ${res.spatial_3d_models_updated || 0} 3D maps)!`
+        );
+      } catch (err) {
+        toast("Model import failed: " + err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
+  window.openXlightsImportModal = async function (initialTab = "sequence") {
+    bindXlightsImportModalOnce();
+    if (!xlEffectsCatalog.length) {
+      try {
+        const r = await api("/api/sequencer/xlights/rules");
+        xlRulesDraft = (r.rules || []).map((x) => ({ ...x }));
+        xlEffectsCatalog = r.effects || [];
+      } catch {}
+    }
+    setXlImportTab(initialTab || "sequence");
+    document.getElementById("xlightsImportModal")?.classList.remove("hidden");
+  };
+
+  // Bind toolbar button eagerly as soon as DOM is ready
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindXlightsImportModalOnce);
+  } else {
+    bindXlightsImportModalOnce();
+  }
 })();

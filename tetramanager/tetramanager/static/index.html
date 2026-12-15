@@ -258,10 +258,11 @@
             Fleet OTA (.bin)
             <input id="otaAllInput" type="file" accept=".bin" hidden />
           </label>
-          <label class="btn btn-sm">
-            Import xLights XML
+          <label class="btn btn-sm" title="Import xlights_networks.xml controller IP &amp; channel assignments">
+            Import Networks XML
             <input id="importXmlInput" type="file" accept=".xml" hidden />
           </label>
+          <button type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" onclick="window.openXlightsImportModal && window.openXlightsImportModal('models')">Import xLights Models</button>
           <button id="btnAddController" class="btn btn-primary btn-sm">+ Add Node</button>
         </div>
         <input id="otaSingleInput" type="file" accept=".bin" hidden />
@@ -807,6 +808,7 @@
         <div class="seq-toolbar-group">
           <select id="seqProjectSelect" style="width:200px; padding:5px 9px;"></select>
           <button type="button" id="btnSeqNew" class="btn btn-primary btn-sm">+ New</button>
+          <button type="button" id="btnSeqImportXlights" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" title="Import xLights .xsq/.zip sequences, rgbeffects/.xmodel models &amp; edit mapping rules">Import xLights</button>
           <button type="button" id="btnSeqSettings" class="btn btn-sm">Project</button>
           <button type="button" id="btnSeqSave" class="btn btn-sm">Save</button>
           <button type="button" id="btnSeqBake" class="btn btn-sm" style="border-color:rgba(245,185,91,0.45); color:var(--accent);">Bake .fseq</button>
@@ -1710,6 +1712,167 @@
 
       <div class="modal-footer">
         <button type="button" class="btn" onclick="closeModal('usbSetupModal')">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: XLIGHTS IMPORT STUDIO (SEQUENCES · MODELS · RULES) ==================== -->
+  <div id="xlightsImportModal" class="modal hidden">
+    <div class="modal-card modal-lg" style="max-width:920px;">
+      <div class="card-head">
+        <div>
+          <h2>xLights Import Studio</h2>
+          <div class="muted" style="margin-top:2px;">Import xLights sequences (<code>.xsq</code> / <code>.zip</code>), models &amp; groups (<code>xlights_rgbeffects.xml</code> / <code>.xmodel</code>), and customize effect mapping rules.</div>
+        </div>
+        <button type="button" class="btn-icon" onclick="closeModal('xlightsImportModal')">&times;</button>
+      </div>
+
+      <div class="mode-pills" id="xlImportTabs" style="margin-bottom:14px;">
+        <button type="button" class="pill active" data-xl-tab="sequence">Sequence (.xsq / .zip)</button>
+        <button type="button" class="pill" data-xl-tab="models">Models &amp; Groups (rgbeffects / .xmodel)</button>
+        <button type="button" class="pill" data-xl-tab="rules">Effect Mapping Rules</button>
+      </div>
+
+      <!-- TAB 1: SEQUENCE IMPORT -->
+      <div id="xlPaneSequence" class="xl-pane">
+        <div class="xl-upload-bar">
+          <label style="flex:1.4;">
+            <span>xLights Sequence File (<code>.xsq</code>, <code>.xml</code>, or packaged <code>.zip</code>/<code>.xsqz</code>)</span>
+            <input id="xlSeqFileInput" type="file" accept=".xsq,.xml,.zip,.xsqz" />
+          </label>
+          <label style="flex:1;">
+            <span>Optional Companion <code>xlights_rgbeffects.xml</code></span>
+            <input id="xlSeqModelsFileInput" type="file" accept=".xml,.xmodel" />
+          </label>
+          <button type="button" id="btnXlSeqPreview" class="btn btn-primary btn-sm" style="align-self:flex-end; height:34px;">Analyze &amp; Preview</button>
+        </div>
+
+        <div id="xlSeqPreviewArea" class="hidden" style="margin-top:12px;">
+          <div id="xlSeqSummaryBar" class="xl-summary-bar"></div>
+
+          <div class="form-grid-3" style="margin-top:10px;">
+            <label>
+              <span>Project Name</span>
+              <input id="xlSeqProjName" type="text" placeholder="Imported Sequence" />
+            </label>
+            <label>
+              <span>Target Sequencer FPS</span>
+              <select id="xlSeqTargetFps">
+                <option value="20">20 Hz (50 ms)</option>
+                <option value="40">40 Hz (25 ms)</option>
+                <option value="60" selected>60 Hz (Smooth High-FPS)</option>
+                <option value="100">100 Hz (Ultra-Smooth)</option>
+              </select>
+            </label>
+            <label>
+              <span>Audio / Video Media Track</span>
+              <select id="xlSeqMediaSelect"></select>
+            </label>
+          </div>
+
+          <div id="xlSeqBundleOpts" class="btn-row" style="margin-top:8px; gap:16px;">
+            <label id="xlSeqImportMediaWrap" class="checkbox-row hidden">
+              <input id="xlSeqImportBundledMedia" type="checkbox" checked />
+              <span id="xlSeqImportBundledMediaLbl">Import bundled audio/video from archive</span>
+            </label>
+            <label id="xlSeqImportModelsWrap" class="checkbox-row hidden">
+              <input id="xlSeqImportBundledModels" type="checkbox" checked />
+              <span id="xlSeqImportBundledModelsLbl">Import bundled xLights models &amp; groups first</span>
+            </label>
+          </div>
+
+          <div class="xl-split-grid" style="margin-top:12px;">
+            <div>
+              <div class="xl-subhead">
+                <strong>Model &amp; Track Mapping</strong>
+                <span class="muted" style="font-size:0.74rem;">Map each xLights model to a TetraManager light or group</span>
+              </div>
+              <div id="xlSeqModelsTable" class="xl-table-scroll"></div>
+            </div>
+            <div>
+              <div class="xl-subhead">
+                <strong>Effect Mapping Preview</strong>
+                <label class="checkbox-row" style="font-size:0.74rem;">
+                  <input id="xlSeqSaveOverrides" type="checkbox" />
+                  <span>Save overrides to Rules</span>
+                </label>
+              </div>
+              <div id="xlSeqEffectsTable" class="xl-table-scroll"></div>
+            </div>
+          </div>
+
+          <div id="xlSeqTimingsWrap" class="hidden" style="margin-top:10px;">
+            <div class="xl-subhead">
+              <strong>Timing Tracks &rarr; Timeline Markers</strong>
+            </div>
+            <div id="xlSeqTimingsList" class="btn-row" style="gap:10px; flex-wrap:wrap;"></div>
+          </div>
+
+          <div class="modal-footer" style="margin-top:14px;">
+            <button type="button" class="btn" onclick="closeModal('xlightsImportModal')">Cancel</button>
+            <button type="button" id="btnXlSeqCommit" class="btn btn-primary">Import Sequence into Studio</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: MODELS & GROUPS IMPORT -->
+      <div id="xlPaneModels" class="xl-pane hidden">
+        <div class="xl-upload-bar">
+          <label style="flex:1;">
+            <span>xLights Models File (<code>xlights_rgbeffects.xml</code>, <code>.xmodel</code>, or <code>.zip</code>/<code>.xsqz</code>)</span>
+            <input id="xlModelsFileInput" type="file" accept=".xml,.xmodel,.zip,.xsqz" />
+          </label>
+          <button type="button" id="btnXlModelsPreview" class="btn btn-primary btn-sm" style="align-self:flex-end; height:34px;">Inspect Models</button>
+        </div>
+
+        <div id="xlModelsPreviewArea" class="hidden" style="margin-top:12px;">
+          <div id="xlModelsSummaryBar" class="xl-summary-bar"></div>
+          <div class="btn-row" style="margin:10px 0; gap:14px; flex-wrap:wrap;">
+            <label class="checkbox-row">
+              <input id="xlModCreateGroups" type="checkbox" checked />
+              <span>Create/update Light Groups from <code>&lt;modelGroups&gt;</code></span>
+            </label>
+            <label class="checkbox-row">
+              <input id="xlModSubZones" type="checkbox" checked />
+              <span>Import <code>&lt;subModel&gt;</code> ranges as Strip Zones</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="xlModImport3D" type="checkbox" />
+              <span>Import 3D layout positions into 3D Spatial Map</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="xlModCreateVirtual" type="checkbox" />
+              <span>Create virtual controllers for unmatched models</span>
+            </label>
+          </div>
+
+          <div id="xlModelsTable" class="xl-table-scroll" style="max-height:270px;"></div>
+          <div id="xlGroupsPreviewBox" style="margin-top:10px;"></div>
+
+          <div class="modal-footer" style="margin-top:12px;">
+            <button type="button" class="btn" onclick="closeModal('xlightsImportModal')">Cancel</button>
+            <button type="button" id="btnXlModelsCommit" class="btn btn-primary">Import Models &amp; Groups</button>
+          </div>
+        </div>
+
+        <div id="xlSavedRegistryBox" style="margin-top:14px;"></div>
+      </div>
+
+      <!-- TAB 3: EFFECT MAPPING RULES EDITOR -->
+      <div id="xlPaneRules" class="xl-pane hidden">
+        <div class="btn-row" style="margin-bottom:10px; justify-content:space-between;">
+          <input id="xlRulesSearch" type="text" placeholder="Filter xLights or TetraManager effect..." style="max-width:280px;" />
+          <div class="btn-row">
+            <button type="button" id="btnXlAddRule" class="btn btn-sm">+ Add Custom Rule</button>
+            <button type="button" id="btnXlResetRules" class="btn btn-danger btn-sm">Reset Defaults</button>
+            <button type="button" id="btnXlSaveRules" class="btn btn-primary btn-sm">Save Rules</button>
+          </div>
+        </div>
+        <div id="xlRulesList" class="xl-table-scroll" style="max-height:420px;"></div>
+        <div class="modal-footer" style="margin-top:12px;">
+          <span class="muted" style="margin-right:auto; font-size:0.75rem;">Rules map xLights effects &amp; parameters onto TetraManager's 38 built-in high-FPS effects (wildcard <code>*</code> catches unknown effects).</span>
+          <button type="button" class="btn" onclick="closeModal('xlightsImportModal')">Close</button>
+        </div>
       </div>
     </div>
   </div>

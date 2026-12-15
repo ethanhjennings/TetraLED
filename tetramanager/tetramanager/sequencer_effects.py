@@ -5,7 +5,7 @@ Designed from the ground up for silky-smooth 60-120 FPS motion:
 - Sub-pixel anti-aliased edge sampling (Gaussian / raised-cosine / smoothstep)
 - Full float32 linear-ish RGB compositing pipeline across unlimited stacked layers
 - Native 3D room coordinates (x, y, z in [-1, 1]) + 7 spatial projection modes
-- 22 built-in xLights-grade effects + 11 layer blend modes + 6 transitions
+- 38 built-in xLights-grade effects + 11 layer blend modes + 6 transitions
 - Strict AST-validated sandboxed NumPy VM for LLM-generated AI Shaders
 """
 
@@ -38,6 +38,16 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
             {"id": "end_level", "label": "End Intensity", "type": "slider", "min": 0, "max": 1, "step": 0.01, "default": 1.0},
             {"id": "pulse_hz", "label": "Breath Pulse (Hz)", "type": "slider", "min": 0, "max": 12, "step": 0.1, "default": 0.0},
             {"id": "cycle_colors", "label": "Cycle Palette", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "off",
+        "name": "Off / Blackout",
+        "category": "Core",
+        "color": "#546078",
+        "desc": "Explicit blackout/cutout layer for xLights layer masking and clean dark gaps.",
+        "params": [
+            {"id": "level", "label": "Floor Glow", "type": "slider", "min": 0, "max": 0.2, "step": 0.01, "default": 0.0},
         ],
     },
     {
@@ -315,6 +325,224 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
         ],
     },
     {
+        "id": "single_strand",
+        "name": "SingleStrand",
+        "category": "Motion",
+        "color": "#19e6c4",
+        "desc": "Authentic xLights SingleStrand chases (bounce, dual, center) and marching skips.",
+        "params": [
+            {"id": "mode", "label": "Mode", "type": "select", "options": ["chase", "skips"], "default": "chase"},
+            {"id": "chases", "label": "Chases", "type": "slider", "min": 1, "max": 16, "step": 1, "default": 2},
+            {"id": "rotations", "label": "Rotations", "type": "slider", "min": 0.2, "max": 16, "step": 0.1, "default": 2.0},
+            {"id": "chase_size", "label": "Chase Size", "type": "slider", "min": 0.04, "max": 0.95, "step": 0.02, "default": 0.22},
+            {"id": "style", "label": "Chase Style", "type": "select", "options": ["left_right", "right_left", "bounce_lr", "bounce_rl", "dual_bounce", "from_middle", "middle_out"], "default": "left_right"},
+            {"id": "fade_3d", "label": "3D Tail Fade", "type": "toggle", "default": True},
+            {"id": "band_size", "label": "Skip Band", "type": "slider", "min": 1, "max": 20, "step": 1, "default": 3},
+            {"id": "skip_size", "label": "Skip Gap", "type": "slider", "min": 1, "max": 20, "step": 1, "default": 3},
+            {"id": "advance", "label": "Skip Speed", "type": "slider", "min": 0.1, "max": 10, "step": 0.1, "default": 2.0},
+        ],
+    },
+    {
+        "id": "marquee",
+        "name": "Marquee",
+        "category": "Motion",
+        "color": "#ffcf4d",
+        "desc": "Classic xLights chasing marquee border bands with smooth anti-aliased motion.",
+        "params": [
+            {"id": "band_size", "label": "Band Size", "type": "slider", "min": 1, "max": 24, "step": 1, "default": 4},
+            {"id": "skip_size", "label": "Skip Size", "type": "slider", "min": 0, "max": 24, "step": 1, "default": 2},
+            {"id": "speed", "label": "Speed", "type": "slider", "min": -12, "max": 12, "step": 0.2, "default": 3.0},
+            {"id": "stagger", "label": "Stagger", "type": "slider", "min": 0, "max": 1, "step": 0.05, "default": 0.0},
+            {"id": "softness", "label": "Softness", "type": "slider", "min": 0.02, "max": 0.5, "step": 0.02, "default": 0.12},
+            {"id": "reverse", "label": "Reverse", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "fan",
+        "name": "Fan",
+        "category": "3D Volumetric",
+        "color": "#ff8c42",
+        "desc": "xLights radial Fan with customizable blades, inner/outer radius, twist, and acceleration.",
+        "params": [
+            {"id": "blades", "label": "Blades", "type": "slider", "min": 1, "max": 16, "step": 1, "default": 5},
+            {"id": "blade_width", "label": "Blade Width", "type": "slider", "min": 0.08, "max": 0.95, "step": 0.02, "default": 0.45},
+            {"id": "revolutions", "label": "Revolutions", "type": "slider", "min": -10, "max": 10, "step": 0.1, "default": 2.0},
+            {"id": "twist", "label": "Twist", "type": "slider", "min": -6, "max": 6, "step": 0.1, "default": 0.8},
+            {"id": "start_radius", "label": "Inner Radius", "type": "slider", "min": 0, "max": 1.5, "step": 0.02, "default": 0.0},
+            {"id": "end_radius", "label": "Outer Radius", "type": "slider", "min": 0.1, "max": 2.2, "step": 0.02, "default": 1.5},
+            {"id": "accel", "label": "Accel", "type": "slider", "min": -2, "max": 2, "step": 0.1, "default": 0.0},
+            {"id": "center_x", "label": "Center X", "type": "slider", "min": -1, "max": 1, "step": 0.05, "default": 0.0},
+            {"id": "center_y", "label": "Center Y", "type": "slider", "min": -1, "max": 1, "step": 0.05, "default": 0.0},
+            {"id": "reverse", "label": "Reverse", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "fireworks",
+        "name": "Fireworks",
+        "category": "Organic",
+        "color": "#ff5470",
+        "desc": "Expanding 3D/2D firework bursts with parabolic gravity arcs and sparkle decay.",
+        "params": [
+            {"id": "bursts", "label": "Explosions", "type": "slider", "min": 1, "max": 16, "step": 1, "default": 5},
+            {"id": "particles", "label": "Particles", "type": "slider", "min": 4, "max": 32, "step": 1, "default": 14},
+            {"id": "velocity", "label": "Velocity", "type": "slider", "min": 0.2, "max": 4.0, "step": 0.1, "default": 1.4},
+            {"id": "fade", "label": "Fade Speed", "type": "slider", "min": 0.2, "max": 2.5, "step": 0.05, "default": 1.0},
+            {"id": "gravity", "label": "Gravity", "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0.55},
+        ],
+    },
+    {
+        "id": "lightning",
+        "name": "Lightning",
+        "category": "Organic",
+        "color": "#b8e6ff",
+        "desc": "Forked electric lightning strikes with double-flash storm flicker.",
+        "params": [
+            {"id": "bolts", "label": "Bolts", "type": "slider", "min": 1, "max": 10, "step": 1, "default": 3},
+            {"id": "width", "label": "Bolt Width", "type": "slider", "min": 0.02, "max": 0.4, "step": 0.01, "default": 0.09},
+            {"id": "frequency", "label": "Strike Rate", "type": "slider", "min": 0.5, "max": 12, "step": 0.2, "default": 3.5},
+            {"id": "forked", "label": "Forked Bolts", "type": "toggle", "default": True},
+            {"id": "storm_flash", "label": "Storm Glow", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "default": 0.35},
+        ],
+    },
+    {
+        "id": "ripple",
+        "name": "Ripple",
+        "category": "3D Volumetric",
+        "color": "#33d6ff",
+        "desc": "Expanding or imploding geometric shapes (circle, square, triangle, star, diamond).",
+        "params": [
+            {"id": "shape", "label": "Shape", "type": "select", "options": ["circle", "square", "triangle", "star", "diamond"], "default": "circle"},
+            {"id": "movement", "label": "Movement", "type": "select", "options": ["explode", "implode"], "default": "explode"},
+            {"id": "cycles", "label": "Cycles", "type": "slider", "min": 0.2, "max": 16, "step": 0.1, "default": 3.0},
+            {"id": "thickness", "label": "Thickness", "type": "slider", "min": 0.05, "max": 0.95, "step": 0.02, "default": 0.30},
+            {"id": "rotation", "label": "Rotation", "type": "slider", "min": -4, "max": 4, "step": 0.1, "default": 0.5},
+            {"id": "shading_3d", "label": "3D Shading", "type": "toggle", "default": True},
+        ],
+    },
+    {
+        "id": "spirograph",
+        "name": "Spirograph",
+        "category": "3D Volumetric",
+        "color": "#e066ff",
+        "desc": "Parametric hypotrochoid mathematical ribbon curves tracing through space.",
+        "params": [
+            {"id": "outer_r", "label": "Outer R", "type": "slider", "min": 0.15, "max": 1.0, "step": 0.02, "default": 0.72},
+            {"id": "inner_r", "label": "Inner r", "type": "slider", "min": 0.05, "max": 0.8, "step": 0.02, "default": 0.28},
+            {"id": "pen_d", "label": "Pen Offset d", "type": "slider", "min": 0.05, "max": 1.0, "step": 0.02, "default": 0.45},
+            {"id": "speed", "label": "Draw Speed", "type": "slider", "min": 0.2, "max": 8.0, "step": 0.1, "default": 2.0},
+            {"id": "thickness", "label": "Ribbon Width", "type": "slider", "min": 0.04, "max": 0.45, "step": 0.01, "default": 0.14},
+        ],
+    },
+    {
+        "id": "galaxy",
+        "name": "Galaxy",
+        "category": "3D Volumetric",
+        "color": "#9b72ff",
+        "desc": "Sweeping xLights Galaxy spiral arc beam with luminous head and fading nebula trail.",
+        "params": [
+            {"id": "start_radius", "label": "Start Radius", "type": "slider", "min": 0.0, "max": 1.5, "step": 0.02, "default": 0.05},
+            {"id": "end_radius", "label": "End Radius", "type": "slider", "min": 0.1, "max": 2.0, "step": 0.02, "default": 1.35},
+            {"id": "width", "label": "Beam Width", "type": "slider", "min": 0.05, "max": 0.8, "step": 0.02, "default": 0.25},
+            {"id": "revolutions", "label": "Revolutions", "type": "slider", "min": 0.2, "max": 8.0, "step": 0.1, "default": 2.2},
+            {"id": "start_angle", "label": "Start Angle", "type": "slider", "min": -360, "max": 360, "step": 5, "default": 0},
+            {"id": "head_glow", "label": "Core Glow", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.05, "default": 0.75},
+            {"id": "reverse", "label": "Reverse", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "candle",
+        "name": "Candle",
+        "category": "Organic",
+        "color": "#ffaa44",
+        "desc": "Organic multi-harmonic flickering candlelight with warm tungsten glow.",
+        "params": [
+            {"id": "agility", "label": "Flame Agility", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 2.2},
+            {"id": "flicker", "label": "Flicker Depth", "type": "slider", "min": 0.05, "max": 0.95, "step": 0.02, "default": 0.45},
+            {"id": "warmth", "label": "Warmth", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.75},
+            {"id": "use_palette", "label": "Use Palette", "type": "toggle", "default": False},
+        ],
+    },
+    {
+        "id": "circles",
+        "name": "Circles",
+        "category": "3D Volumetric",
+        "color": "#4dc3ff",
+        "desc": "Bouncing, bubbling, or radial colliding glowing orbs with 3D spherical shading.",
+        "params": [
+            {"id": "count", "label": "Orb Count", "type": "slider", "min": 1, "max": 16, "step": 1, "default": 5},
+            {"id": "size", "label": "Orb Size", "type": "slider", "min": 0.06, "max": 0.75, "step": 0.02, "default": 0.24},
+            {"id": "speed", "label": "Speed", "type": "slider", "min": 0.1, "max": 6.0, "step": 0.1, "default": 1.6},
+            {"id": "mode", "label": "Style", "type": "select", "options": ["bounce", "radial", "radial_3d", "bubbles"], "default": "bounce"},
+            {"id": "shading_3d", "label": "3D Shading", "type": "toggle", "default": True},
+        ],
+    },
+    {
+        "id": "warp",
+        "name": "Warp",
+        "category": "3D Volumetric",
+        "color": "#5ef2d6",
+        "desc": "Water-drop ripples, swirling vortexes, and mirror-twist distortion waves.",
+        "params": [
+            {"id": "warp_type", "label": "Warp Type", "type": "select", "options": ["water_drops", "vortex", "swirl", "mirror_wave", "band_twist"], "default": "water_drops"},
+            {"id": "speed", "label": "Speed", "type": "slider", "min": 0.1, "max": 8.0, "step": 0.1, "default": 2.0},
+            {"id": "frequency", "label": "Frequency", "type": "slider", "min": 0.5, "max": 10.0, "step": 0.1, "default": 3.0},
+            {"id": "strength", "label": "Strength", "type": "slider", "min": 0.1, "max": 2.5, "step": 0.05, "default": 1.0},
+        ],
+    },
+    {
+        "id": "liquid",
+        "name": "Liquid",
+        "category": "Organic",
+        "color": "#28a9ff",
+        "desc": "Fluid emitter streams spraying luminous droplets with smooth parabolic flow.",
+        "params": [
+            {"id": "sources", "label": "Emitters", "type": "slider", "min": 1, "max": 6, "step": 1, "default": 2},
+            {"id": "velocity", "label": "Velocity", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 2.0},
+            {"id": "flow", "label": "Flow Rate", "type": "slider", "min": 0.2, "max": 2.5, "step": 0.05, "default": 1.0},
+            {"id": "size", "label": "Droplet Size", "type": "slider", "min": 0.04, "max": 0.4, "step": 0.01, "default": 0.14},
+            {"id": "gravity", "label": "Gravity", "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0.65},
+        ],
+    },
+    {
+        "id": "tendril",
+        "name": "Tendril",
+        "category": "Organic",
+        "color": "#ff66e5",
+        "desc": "Organic spring-flowing energy tendrils weaving gracefully across 3D/1D space.",
+        "params": [
+            {"id": "trails", "label": "Tendrils", "type": "slider", "min": 1, "max": 10, "step": 1, "default": 4},
+            {"id": "speed", "label": "Flow Speed", "type": "slider", "min": 0.2, "max": 6.0, "step": 0.1, "default": 1.8},
+            {"id": "thickness", "label": "Width", "type": "slider", "min": 0.04, "max": 0.45, "step": 0.01, "default": 0.15},
+            {"id": "swirl", "label": "Harmonic Swirl", "type": "slider", "min": 0.2, "max": 4.0, "step": 0.1, "default": 1.6},
+        ],
+    },
+    {
+        "id": "tree",
+        "name": "Tree",
+        "category": "Motion",
+        "color": "#34d96f",
+        "desc": "xLights Tree wrapping branch bands with rising illumination and fairy sparkle.",
+        "params": [
+            {"id": "branches", "label": "Branches", "type": "slider", "min": 2, "max": 16, "step": 1, "default": 6},
+            {"id": "speed", "label": "Speed", "type": "slider", "min": 0.2, "max": 8.0, "step": 0.1, "default": 1.8},
+            {"id": "sparkle", "label": "Sparkle", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.35},
+            {"id": "direction", "label": "Style", "type": "select", "options": ["spiral", "up", "down"], "default": "spiral"},
+        ],
+    },
+    {
+        "id": "music_bars",
+        "name": "Music / Spectrum",
+        "category": "Audio Reactive",
+        "color": "#64ff8f",
+        "desc": "Multi-band xLights Music spectrum analyzer bars, collide, and harmonic audio waves.",
+        "params": [
+            {"id": "mode", "label": "Style", "type": "select", "options": ["bars", "collide", "on", "morph"], "default": "bars"},
+            {"id": "bars", "label": "Freq Bands", "type": "slider", "min": 3, "max": 16, "step": 1, "default": 8},
+            {"id": "sensitivity", "label": "Sensitivity", "type": "slider", "min": 0.3, "max": 3.0, "step": 0.05, "default": 1.35},
+            {"id": "decay", "label": "Smoothness", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.05, "default": 0.5},
+        ],
+    },
+    {
         "id": "ai_shader",
         "name": "AI Shader",
         "category": "AI",
@@ -414,12 +642,14 @@ def rgb_to_hsv_vec(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]
     return h.astype(np.float32), s.astype(np.float32), v.astype(np.float32)
 
 
-def smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
-    denom = edge1 - edge0
-    if abs(denom) < 1e-7:
-        return (x >= edge0).astype(np.float32)
-    t = np.clip((x - edge0) / denom, 0.0, 1.0)
-    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+def smoothstep(edge0: Any, edge1: Any, x: np.ndarray) -> np.ndarray:
+    e0 = np.asarray(edge0, dtype=np.float32)
+    e1 = np.asarray(edge1, dtype=np.float32)
+    denom = e1 - e0
+    safe_denom = np.where(np.abs(denom) < 1e-7, 1.0, denom)
+    t = np.clip((x - e0) / safe_denom, 0.0, 1.0)
+    res = t * t * (3.0 - 2.0 * t)
+    return np.where(np.abs(denom) < 1e-7, (x >= e0).astype(np.float32), res).astype(np.float32)
 
 
 def smootherstep(x: np.ndarray) -> np.ndarray:
@@ -791,7 +1021,7 @@ def eval_ai_shader(
 
 
 # ----------------------------------------------------------------------
-# 22 Built-In Vectorized High-FPS Effect Renderers
+# 38 Built-In Vectorized High-FPS Effect Renderers
 # ----------------------------------------------------------------------
 def _render_effect_core(
     effect_type: str,
@@ -841,6 +1071,12 @@ def _render_effect_core(
         else:
             col = np.broadcast_to(pal_arr[0], (n, 3)).copy()
         return np.clip(col * lvl, 0.0, 1.0)
+
+    if effect_type == "off":
+        lvl = max(0.0, min(0.25, pf("level", 0.0)))
+        if lvl <= 1e-4:
+            return np.zeros((n, 3), dtype=np.float32)
+        return np.clip(np.broadcast_to(pal_arr[0], (n, 3)).copy() * lvl, 0.0, 1.0)
 
     if effect_type == "color_wash":
         cycles = pf("cycles", 1.5)
@@ -1300,7 +1536,7 @@ def _render_effect_core(
         sign = 1.0 if e_pos >= s_pos else -1.0
         d = (head - u) * sign
         head_glow = np.exp(-((d / (h_w * 0.55)) ** 2)).astype(np.float32)
-        tail_glow = np.where((d >= 0.0) & (d <= t_len), np.power(1.0 - d / t_len, 1.7), 0.0).astype(np.float32)
+        tail_glow = np.where((d >= 0.0) & (d <= t_len), np.power(np.clip(1.0 - d / t_len, 0.0, 1.0), 1.7), 0.0).astype(np.float32)
         c_head = pal_arr[0]
         c_tail = pal_arr[min(1, pal_arr.shape[0] - 1)]
         rgb = head_glow[:, None] * c_head + tail_glow[:, None] * c_tail * (1.0 - head_glow[:, None] * 0.5)
@@ -1349,6 +1585,458 @@ def _render_effect_core(
             dist = np.abs(w - 0.5) * 2.0
             mask = np.clip(1.0 - smoothstep(thick * 0.3, thick, dist), 0.0, 1.0)
             col = sample_palette(pal_arr, proj * 0.35 + tt * 0.12, cyclic=True)
+        return np.clip(col * mask[:, None], 0.0, 1.0)
+
+    if effect_type == "single_strand":
+        mode = ps("mode", "chase")
+        if mode == "skips":
+            band = max(1.0, pf("band_size", 3.0))
+            skip = max(0.0, pf("skip_size", 3.0))
+            adv = pf("advance", 2.0)
+            period = max(1.0, band + skip)
+            # Continuous LED-space coordinate so skips glide smoothly at high FPS
+            pos = u * max(4.0, float(n) * 0.25) - local_t * adv * 2.5
+            cyc = np.mod(pos, period)
+            soft = max(0.15, period * 0.08)
+            mask = smoothstep(-soft, soft, cyc) * (1.0 - smoothstep(band - soft, band + soft, cyc))
+            seg_idx = np.floor(pos / period)
+            col = sample_palette(pal_arr, seg_idx / max(1.0, float(pal_arr.shape[0])), cyclic=True)
+            return np.clip(col * mask[:, None], 0.0, 1.0)
+
+        chases = max(1.0, round(pf("chases", 2.0)))
+        rots = pf("rotations", 2.0)
+        csize = max(0.03, min(0.95, pf("chase_size", 0.22)))
+        style = ps("style", "left_right")
+        fade3d = pb("fade_3d", True)
+        ph = progress * rots
+
+        def _ss_wave(coord: np.ndarray, phase_v: float) -> np.ndarray:
+            d = np.mod(phase_v - coord * chases, 1.0)
+            if fade3d:
+                return np.where(d < csize, np.power(np.clip(1.0 - d / csize, 0.0, 1.0), 1.45), 0.0).astype(np.float32)
+            soft = max(0.015, csize * 0.14)
+            return (smoothstep(-soft, soft, d) * (1.0 - smoothstep(csize - soft, csize + soft, d))).astype(np.float32)
+
+        if style == "right_left":
+            inten = _ss_wave(1.0 - u, ph)
+        elif style == "bounce_lr":
+            b = 0.5 - 0.5 * math.cos(ph * TAU)
+            inten = np.exp(-(((u - b) / (csize * 0.5)) ** 2)).astype(np.float32)
+        elif style == "bounce_rl":
+            b = 0.5 + 0.5 * math.cos(ph * TAU)
+            inten = np.exp(-(((u - b) / (csize * 0.5)) ** 2)).astype(np.float32)
+        elif style == "dual_bounce":
+            b1 = 0.5 - 0.5 * math.cos(ph * TAU)
+            b2 = 1.0 - b1
+            inten = np.maximum(
+                np.exp(-(((u - b1) / (csize * 0.45)) ** 2)),
+                np.exp(-(((u - b2) / (csize * 0.45)) ** 2)),
+            ).astype(np.float32)
+        elif style == "from_middle":
+            inten = _ss_wave(np.abs(u - 0.5) * 2.0, ph)
+        elif style == "middle_out":
+            inten = _ss_wave(1.0 - np.abs(u - 0.5) * 2.0, ph)
+        else:
+            inten = _ss_wave(u, ph)
+        col = sample_palette(pal_arr, u * 0.65 + ph * 0.25, cyclic=True)
+        return np.clip(col * inten[:, None], 0.0, 1.0)
+
+    if effect_type == "marquee":
+        band = max(1.0, pf("band_size", 4.0))
+        skip = max(0.0, pf("skip_size", 2.0))
+        speed = pf("speed", 3.0)
+        if pb("reverse", False):
+            speed = -speed
+        stagger = pf("stagger", 0.0)
+        soft = max(0.015, pf("softness", 0.12))
+        period = max(1.0, band + skip)
+        scale = max(6.0, float(n) * 0.35)
+        pos = u * scale + v * stagger * period - local_t * speed * 3.0
+        cyc = np.mod(pos, period)
+        edge = soft * period
+        mask = smoothstep(0.0, edge, cyc) * (1.0 - smoothstep(band - edge, band + edge, cyc))
+        seg_i = np.floor(pos / period)
+        col = sample_palette(pal_arr, seg_i / max(1.0, float(pal_arr.shape[0])), cyclic=True)
+        return np.clip(col * mask[:, None], 0.0, 1.0)
+
+    if effect_type == "fan":
+        blades = max(1.0, round(pf("blades", 5.0)))
+        bwidth = max(0.06, min(0.96, pf("blade_width", 0.45)))
+        revs = pf("revolutions", 2.0)
+        if pb("reverse", False):
+            revs = -revs
+        twist = pf("twist", 0.8)
+        r0 = pf("start_radius", 0.0)
+        r1 = max(r0 + 0.05, pf("end_radius", 1.5))
+        accel = pf("accel", 0.0)
+        cx, cy = pf("center_x", 0.0), pf("center_y", 0.0)
+        p_eff = progress ** math.pow(2.0, accel) if abs(accel) > 0.05 else progress
+        dx, dy = x - cx, y - cy
+        r = np.sqrt(dx * dx + dy * dy + z * z * 0.25)
+        ang = np.arctan2(dy, dx) / TAU
+        # Radial ring envelope between start_radius and end_radius
+        rmask = smoothstep(r0 - 0.06, r0 + 0.06, r) * (1.0 - smoothstep(r1 - 0.08, r1 + 0.08, r))
+        phase = ang * blades + r * twist - p_eff * revs
+        frac = np.mod(phase, 1.0)
+        dist = np.abs(frac - 0.5) * 2.0
+        bmask = np.clip(1.0 - smoothstep(bwidth * 0.4, bwidth, dist), 0.0, 1.0) * rmask
+        col = sample_palette(pal_arr, np.floor(phase) / max(1.0, blades) + r * 0.25, cyclic=True)
+        return np.clip(col * bmask[:, None], 0.0, 1.0)
+
+    if effect_type == "fireworks":
+        bursts = max(1, min(16, int(round(pf("bursts", 5.0)))))
+        parts = max(4, min(32, int(round(pf("particles", 14.0)))))
+        vel = max(0.2, pf("velocity", 1.4))
+        fade_s = max(0.2, pf("fade", 1.0))
+        grav = max(0.0, pf("gravity", 0.55))
+        bh1, bh2, bh3 = _pixel_hashes(bursts, 173)
+        ph1, ph2, ph3 = _pixel_hashes(parts, 229)
+        acc = np.zeros((n, 3), dtype=np.float32)
+        has_2d = np.ptp(y) > 0.15
+        for b_i in range(bursts):
+            age = (local_t * (0.55 + 0.45 * float(bh3[b_i])) * fade_s + float(bh1[b_i]) * 2.7) % 1.35
+            if age > 1.05:
+                continue
+            env = math.pow(max(0.0, 1.0 - age / 1.05), 1.35)
+            bx = (float(bh1[b_i]) * 2.0 - 1.0) * 0.72
+            by = (float(bh2[b_i]) * 1.4 - 0.55)
+            bz = (float(bh3[b_i]) * 2.0 - 1.0) * 0.45
+            col = sample_palette(pal_arr, np.array([float(bh2[b_i]) + age * 0.2], dtype=np.float32), cyclic=True)[0]
+            if has_2d:
+                # Expanding radial shell with sparkling particle knots
+                dx = x - bx
+                dy = y - (by - 0.35 * grav * age * age)
+                dz = z - bz
+                dist = np.sqrt(dx * dx + dy * dy + dz * dz * 0.4)
+                shell_r = age * vel * 0.72
+                shell = np.exp(-(((dist - shell_r) / 0.11) ** 2))
+                ang = np.arctan2(dy, dx) / TAU
+                spokes = 0.45 + 0.55 * np.power(0.5 + 0.5 * np.cos(ang * parts * TAU + float(bh1[b_i]) * 6.0), 2.5)
+                glint = shell * spokes * env
+            else:
+                bu = float(bh1[b_i]) * 0.8 + 0.1
+                shell_r = age * vel * 0.42
+                d_u = np.abs(u - bu)
+                glint = (np.exp(-(((d_u - shell_r) / 0.055) ** 2)) + 0.35 * np.exp(-((d_u / (shell_r + 0.04)) ** 2))) * env
+            # Subtle white-hot core right at ignition
+            core = math.exp(-((age / 0.12) ** 2)) * 0.7
+            acc += (glint[:, None].astype(np.float32) * (col[None, :] * (1.0 - core * 0.4) + core * 0.6))
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "lightning":
+        bolts = max(1, min(10, int(round(pf("bolts", 3.0)))))
+        bwidth = max(0.015, pf("width", 0.09))
+        freq = max(0.3, pf("frequency", 3.5))
+        forked = pb("forked", True)
+        storm = max(0.0, min(1.0, pf("storm_flash", 0.35)))
+        cyc = local_t * freq
+        slot = int(math.floor(cyc))
+        frac = cyc - slot
+        # Realistic double-strike lightning envelope
+        flash = math.exp(-((frac / 0.11) ** 2)) + 0.75 * math.exp(-(((frac - 0.22) / 0.09) ** 2))
+        if flash < 0.01:
+            return np.zeros((n, 3), dtype=np.float32)
+        bh1, bh2, bh3 = _pixel_hashes(bolts, (slot * 37) % 997)
+        bolt_mask = np.zeros(n, dtype=np.float32)
+        has_2d = np.ptp(y) > 0.15
+        for bi in range(bolts):
+            bx = float(bh1[bi]) * 1.6 - 0.8
+            jag = (
+                0.18 * np.sin(v * 14.0 + float(bh2[bi]) * 19.0)
+                + 0.09 * np.sin(v * 31.0 + float(bh3[bi]) * 29.0)
+            )
+            if has_2d:
+                dist = np.abs(x - (bx + jag))
+                m = np.exp(-((dist / bwidth) ** 2))
+                if forked:
+                    branch_x = bx + jag + (v - 0.45) * (0.75 if bi % 2 == 0 else -0.75)
+                    bm = np.where(v < 0.65, np.exp(-(((x - branch_x) / (bwidth * 0.75)) ** 2)) * 0.72, 0.0)
+                    m = np.maximum(m, bm)
+            else:
+                center_u = float(bh1[bi])
+                m = np.exp(-(((u - center_u) / (bwidth * 1.4)) ** 2))
+            bolt_mask = np.maximum(bolt_mask, m.astype(np.float32))
+        col = sample_palette(pal_arr, np.full(n, (slot % 8) * 0.125, dtype=np.float32), cyclic=True)
+        # White-hot electric core + colored storm halo
+        halo = bolt_mask * flash
+        core = np.power(bolt_mask, 3.0) * flash
+        ambient = storm * flash * 0.28
+        rgb = col * (halo + ambient)[:, None] + core[:, None] * 0.75
+        return np.clip(rgb, 0.0, 1.0)
+
+    if effect_type == "ripple":
+        shape = ps("shape", "circle")
+        move = ps("movement", "explode")
+        cycles = max(0.1, pf("cycles", 3.0))
+        thick = max(0.04, min(0.95, pf("thickness", 0.30)))
+        rot = pf("rotation", 0.5)
+        ang_r = local_t * rot
+        ca, sa = math.cos(ang_r), math.sin(ang_r)
+        rx = x * ca - y * sa
+        ry = x * sa + y * ca
+        if shape == "square":
+            dist = np.maximum(np.abs(rx), np.abs(ry))
+        elif shape == "diamond":
+            dist = (np.abs(rx) + np.abs(ry)) * 0.72
+        elif shape == "triangle":
+            dist = np.maximum(np.abs(rx) * 0.866 + ry * 0.5, -ry) * 1.15
+        elif shape == "star":
+            r0 = np.sqrt(rx * rx + ry * ry)
+            a0 = np.arctan2(ry, rx)
+            dist = r0 / (0.72 + 0.28 * np.cos(a0 * 5.0))
+        else:
+            dist = np.sqrt(rx * rx + ry * ry + z * z * 0.25)
+        shift = progress * cycles
+        w = np.mod(dist - shift, 1.0) if move == "explode" else np.mod(dist + shift, 1.0)
+        edge = np.abs(w - 0.5) * 2.0
+        mask = np.clip(1.0 - smoothstep(thick * 0.3, thick, edge), 0.0, 1.0)
+        if pb("shading_3d", True):
+            mask = mask * (0.35 + 0.65 * np.sin(np.clip(1.0 - edge / max(0.05, thick), 0.0, 1.0) * math.pi * 0.5))
+        col = sample_palette(pal_arr, dist * 0.55 - shift * 0.35, cyclic=True)
+        return np.clip(col * mask[:, None], 0.0, 1.0)
+
+    if effect_type == "spirograph":
+        R = max(0.1, pf("outer_r", 0.72))
+        r_in = max(0.04, pf("inner_r", 0.28))
+        d_pen = max(0.04, pf("pen_d", 0.45))
+        spd = max(0.1, pf("speed", 2.0))
+        thick = max(0.03, pf("thickness", 0.14))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        has_2d = np.ptp(y) > 0.15
+        ratio = (R - r_in) / max(0.02, r_in)
+        samples = 22
+        for si in range(samples):
+            theta = local_t * spd * 1.8 - si * 0.24
+            sx = (R - r_in) * math.cos(theta) + d_pen * math.cos(ratio * theta)
+            sy = (R - r_in) * math.sin(theta) - d_pen * math.sin(ratio * theta)
+            fade_w = math.pow(1.0 - si / samples, 1.2)
+            if has_2d:
+                d2 = (x - sx) ** 2 + (y - sy) ** 2 + z * z * 0.15
+            else:
+                su = (sx * 0.5 + 0.5) % 1.0
+                d2 = (u - su) ** 2
+            g = np.exp(-d2 / (thick * thick + 1e-4)).astype(np.float32) * fade_w
+            col = sample_palette(pal_arr, np.array([si / samples + local_t * 0.08], dtype=np.float32), cyclic=True)[0]
+            acc += g[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "galaxy":
+        r0 = pf("start_radius", 0.05)
+        r1 = max(r0 + 0.05, pf("end_radius", 1.35))
+        bw = max(0.04, pf("width", 0.25))
+        revs = max(0.1, pf("revolutions", 2.2))
+        s_ang = math.radians(pf("start_angle", 0.0))
+        hglow = max(0.0, min(1.0, pf("head_glow", 0.75)))
+        rev_sign = -1.0 if pb("reverse", False) else 1.0
+        r = np.sqrt(x * x + y * y + z * z * 0.25)
+        ang = np.arctan2(y, x)
+        head_ang = s_ang + rev_sign * progress * revs * TAU
+        head_r = r0 + (r1 - r0) * progress
+        # Spiral arm curve trailing behind head_ang
+        ang_diff = np.mod((head_ang - ang) * rev_sign, TAU) / TAU  # 0 at head, increasing along tail
+        expected_r = np.maximum(0.0, head_r - ang_diff * (r1 - r0) * 0.45)
+        radial_m = np.exp(-(((r - expected_r) / (bw * 0.6)) ** 2))
+        tail_m = np.power(np.clip(1.0 - ang_diff * 1.4, 0.0, 1.0), 1.6)
+        head_m = np.exp(-((ang_diff / 0.08) ** 2)) * radial_m * hglow
+        mask = np.clip(radial_m * tail_m + head_m, 0.0, 1.0).astype(np.float32)
+        col = sample_palette(pal_arr, ang_diff * 0.8 + progress * 0.35, cyclic=False)
+        rgb = col * mask[:, None] + head_m[:, None] * 0.45
+        return np.clip(rgb, 0.0, 1.0)
+
+    if effect_type == "candle":
+        agil = max(0.1, pf("agility", 2.2))
+        flk = max(0.02, min(0.95, pf("flicker", 0.45)))
+        warm = max(0.0, min(1.0, pf("warmth", 0.75)))
+        h1, h2, h3 = _pixel_hashes(n, 311)
+        tt = local_t * agil
+        sway = 0.5 * np.sin(tt * 1.9 + h1 * TAU) + 0.3 * np.sin(tt * 4.7 + h2 * TAU) + 0.2 * np.sin(tt * 9.3 + h3 * TAU)
+        gust = 0.5 + 0.5 * math.sin(tt * 0.85) * math.cos(tt * 1.43)
+        lvl = np.clip(1.0 - flk * (0.45 + 0.55 * (0.5 - 0.5 * sway)) * (0.65 + 0.35 * gust), 0.08, 1.0).astype(np.float32)
+        if pb("use_palette", False):
+            col = sample_palette(pal_arr, np.clip(lvl, 0.0, 1.0), cyclic=False)
+        else:
+            r_c = np.ones(n, dtype=np.float32)
+            g_c = np.clip(0.50 + 0.35 * lvl - 0.18 * warm, 0.15, 0.92).astype(np.float32)
+            b_c = np.clip(0.06 + 0.24 * lvl * (1.0 - warm * 0.75), 0.0, 0.55).astype(np.float32)
+            col = np.stack([r_c, g_c, b_c], axis=-1)
+        return np.clip(col * lvl[:, None], 0.0, 1.0)
+
+    if effect_type == "circles":
+        cnt = max(1, min(16, int(round(pf("count", 5.0)))))
+        size = max(0.04, pf("size", 0.24))
+        spd = max(0.1, pf("speed", 1.6))
+        mode = ps("mode", "bounce")
+        sh3d = pb("shading_3d", True)
+        ch1, ch2, ch3 = _pixel_hashes(cnt, 349)
+        acc = np.zeros((n, 3), dtype=np.float32)
+        if mode in ("radial", "radial_3d"):
+            r = np.sqrt(x * x + y * y + (z * z if mode == "radial_3d" else 0.0))
+            w = np.mod(r * max(1.0, cnt * 0.5) - local_t * spd * 0.55, 1.0)
+            ring = 1.0 - smoothstep(size * 0.4, min(0.98, size * 1.6), np.abs(w - 0.5) * 2.0)
+            if sh3d:
+                ring = ring * (0.35 + 0.65 * np.sin(w * math.pi))
+            col = sample_palette(pal_arr, r * 0.6 + local_t * 0.1, cyclic=True)
+            return np.clip(col * ring[:, None], 0.0, 1.0)
+        has_2d = np.ptp(y) > 0.15
+        for ci in range(cnt):
+            vx = (0.4 + 0.8 * float(ch3[ci])) * spd
+            vy = (0.35 + 0.75 * float(ch2[ci])) * spd
+            if mode == "bubbles":
+                ox = (float(ch1[ci]) * 2.0 - 1.0) * 0.8 + 0.18 * math.sin(local_t * 1.6 + ci)
+                oy = ((local_t * vy * 0.35 + float(ch2[ci])) % 1.35) * 1.8 - 1.15
+            else:
+                ox = math.sin(local_t * vx + float(ch1[ci]) * TAU) * 0.82
+                oy = math.cos(local_t * vy + float(ch2[ci]) * TAU) * 0.82
+            if has_2d:
+                d = np.sqrt((x - ox) ** 2 + (y - oy) ** 2 + z * z * 0.15)
+            else:
+                d = np.abs(u - (ox * 0.5 + 0.5))
+            if sh3d:
+                m = np.clip(1.0 - (d / size) ** 2, 0.0, 1.0)
+                m = np.power(m, 0.75)
+            else:
+                m = 1.0 - smoothstep(size * 0.75, size, d)
+            col = sample_palette(pal_arr, np.array([ci / max(1, cnt)], dtype=np.float32), cyclic=True)[0]
+            acc += m[:, None].astype(np.float32) * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "warp":
+        wtype = ps("warp_type", "water_drops")
+        spd = max(0.1, pf("speed", 2.0))
+        freq = max(0.3, pf("frequency", 3.0))
+        strength = max(0.05, pf("strength", 1.0))
+        tt = local_t * spd
+        r = np.sqrt(x * x + y * y + z * z * 0.25)
+        ang = np.arctan2(y, x)
+        if wtype == "vortex":
+            sw = ang / TAU + r * freq * 0.35 * strength - tt * 0.45
+            val = 0.5 + 0.5 * np.sin(sw * TAU * 2.0)
+        elif wtype == "swirl":
+            wx = x * np.cos(r * strength * 2.5 - tt) - y * np.sin(r * strength * 2.5 - tt)
+            wy = x * np.sin(r * strength * 2.5 - tt) + y * np.cos(r * strength * 2.5 - tt)
+            val = 0.5 + 0.5 * np.sin((wx + wy) * freq * 2.2)
+        elif wtype == "mirror_wave":
+            val = 0.5 + 0.5 * np.cos(np.abs(x) * freq * 3.0 - tt * 2.2) * np.cos(np.abs(y) * freq * 3.0 + tt * 1.5)
+        elif wtype == "band_twist":
+            val = 0.5 + 0.5 * np.sin(u * freq * TAU + np.sin(v * 4.0 + tt) * strength * 2.0 - tt * 2.0)
+        else:  # water_drops
+            r1 = np.sqrt((x - 0.35 * math.sin(tt * 0.5)) ** 2 + (y - 0.35 * math.cos(tt * 0.4)) ** 2)
+            r2 = np.sqrt((x + 0.35 * math.cos(tt * 0.45)) ** 2 + (y + 0.35 * math.sin(tt * 0.55)) ** 2)
+            val = 0.5 + 0.25 * np.sin(r1 * freq * 4.5 - tt * 3.2) + 0.25 * np.sin(r2 * freq * 4.5 - tt * 2.8)
+        col = sample_palette(pal_arr, val * strength * 0.8 + tt * 0.08, cyclic=True)
+        return np.clip(col * (0.25 + 0.75 * val)[:, None], 0.0, 1.0)
+
+    if effect_type == "liquid":
+        srcs = max(1, min(6, int(round(pf("sources", 2.0)))))
+        vel = max(0.2, pf("velocity", 2.0))
+        flow = max(0.2, pf("flow", 1.0))
+        dsize = max(0.03, pf("size", 0.14))
+        grav = max(0.0, pf("gravity", 0.65))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        has_2d = np.ptp(y) > 0.15
+        drops_per_src = max(3, min(8, int(round(4 * flow))))
+        for si in range(srcs):
+            sx = -0.65 + (si / max(1, srcs - 1)) * 1.3 if srcs > 1 else 0.0
+            dir_x = (0.7 if si % 2 == 0 else -0.7) * vel * 0.45
+            col = sample_palette(pal_arr, np.array([si / max(1, srcs)], dtype=np.float32), cyclic=True)[0]
+            for di in range(drops_per_src):
+                age = (local_t * vel * 0.45 + di / drops_per_src + si * 0.19) % 1.0
+                px = sx + dir_x * age + 0.15 * math.sin(age * 6.0 + si)
+                py = 0.55 * vel * 0.5 * age - 0.85 * grav * age * age - 0.15
+                if has_2d:
+                    d2 = (x - px) ** 2 + (y - py) ** 2 + z * z * 0.2
+                else:
+                    d2 = (u - ((px * 0.5 + 0.5) % 1.0)) ** 2
+                g = np.exp(-d2 / (dsize * dsize + 1e-4)).astype(np.float32) * (1.0 - age * 0.55)
+                acc += g[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "tendril":
+        trails = max(1, min(10, int(round(pf("trails", 4.0)))))
+        spd = max(0.1, pf("speed", 1.8))
+        thick = max(0.03, pf("thickness", 0.15))
+        swirl = max(0.2, pf("swirl", 1.6))
+        acc = np.zeros((n, 3), dtype=np.float32)
+        has_2d = np.ptp(y) > 0.15
+        for ti in range(trails):
+            ph = local_t * spd + ti * 1.37
+            col = sample_palette(pal_arr, np.array([ti / max(1, trails) + local_t * 0.06], dtype=np.float32), cyclic=True)[0]
+            for seg in range(10):
+                st = ph - seg * 0.14
+                tx = 0.72 * math.sin(st * 1.15) * math.cos(st * 0.52 * swirl)
+                ty = 0.72 * math.cos(st * 0.88 + ti) * math.sin(st * 0.63 * swirl)
+                w_seg = math.pow(1.0 - seg / 10.0, 1.3)
+                if has_2d:
+                    d2 = (x - tx) ** 2 + (y - ty) ** 2 + z * z * 0.18
+                else:
+                    d2 = (u - (tx * 0.5 + 0.5)) ** 2
+                g = np.exp(-d2 / (thick * thick + 1e-4)).astype(np.float32) * w_seg
+                acc += g[:, None] * col[None, :]
+        return np.clip(acc, 0.0, 1.0)
+
+    if effect_type == "tree":
+        branches = max(2.0, round(pf("branches", 6.0)))
+        spd = max(0.1, pf("speed", 1.8))
+        spark = max(0.0, min(1.0, pf("sparkle", 0.35)))
+        direction = ps("direction", "spiral")
+        axis = v if np.ptp(v) > 0.12 else u
+        if direction == "down":
+            axis = 1.0 - axis
+        ang = np.arctan2(z, x) / TAU if direction == "spiral" else np.zeros(n, dtype=np.float32)
+        phase = axis * branches + ang - local_t * spd * 0.45
+        in_b = np.mod(phase, 1.0)
+        b_glow = 0.22 + 0.78 * np.power(np.sin(in_b * math.pi), 1.4)
+        if spark > 0.02:
+            h1, h2, _ = _pixel_hashes(n, 419)
+            sc = np.mod(local_t * spd * (0.9 + h2) + h1 * 9.0, 1.0)
+            b_glow = np.clip(b_glow + np.power(np.clip(1.0 - np.abs(sc * 2.0 - 1.0), 0.0, 1.0), 5.0) * spark, 0.0, 1.0)
+        col = sample_palette(pal_arr, np.floor(phase) / branches + local_t * 0.05, cyclic=True)
+        return np.clip(col * b_glow[:, None], 0.0, 1.0)
+
+    if effect_type == "music_bars":
+        mode = ps("mode", "bars")
+        nbars = max(3, min(16, int(round(pf("bars", 8.0)))))
+        sens = max(0.2, pf("sensitivity", 1.35))
+        bass = float(audio.get("bass", 0.0))
+        mid = float(audio.get("mid", 0.0))
+        high = float(audio.get("high", 0.0))
+        rms = float(audio.get("rms", 0.0))
+        if not audio.get("has_audio", False):
+            bpm = float(audio.get("bpm", 120.0))
+            bt = local_t * (bpm / 60.0)
+            bass = 0.25 + 0.75 * max(0.0, math.sin(bt * math.pi)) ** 2
+            mid = 0.20 + 0.65 * max(0.0, math.sin(bt * math.pi * 2.0 + 0.8)) ** 2
+            high = 0.15 + 0.55 * max(0.0, math.sin(bt * math.pi * 4.0 + 1.6)) ** 2
+            rms = (bass + mid + high) / 3.0
+        # Interpolate smooth multi-band spectrum heights across `nbars`
+        bar_idx = np.clip(np.floor(u * nbars), 0, nbars - 1).astype(np.int32)
+        bar_f = (bar_idx.astype(np.float32) + 0.5) / float(nbars)
+        spec = np.where(
+            bar_f < 0.5,
+            bass * (1.0 - bar_f * 2.0) + mid * (bar_f * 2.0),
+            mid * (1.0 - (bar_f - 0.5) * 2.0) + high * ((bar_f - 0.5) * 2.0),
+        )
+        # Subtle per-band harmonic shimmer so adjacent bands feel alive
+        spec = np.clip((spec + 0.12 * np.sin(local_t * 6.0 + bar_idx * 1.1) * rms) * sens, 0.0, 1.0).astype(np.float32)
+        if mode == "on":
+            col = sample_palette(pal_arr, bar_f, cyclic=False)
+            return np.clip(col * spec[:, None], 0.0, 1.0)
+        if mode == "collide":
+            d_mid = np.abs(u - 0.5) * 2.0
+            lvl = min(1.0, max(bass, rms) * sens)
+            mask = smoothstep(lvl + 0.06, lvl - 0.06, 1.0 - d_mid)
+            col = sample_palette(pal_arr, d_mid + local_t * 0.15, cyclic=True)
+            return np.clip(col * mask[:, None], 0.0, 1.0)
+        if mode == "morph":
+            col = sample_palette(pal_arr, u * 0.6 + local_t * 0.15, cyclic=True)
+            lvl = np.clip(0.2 + 0.8 * spec, 0.0, 1.0)
+            return np.clip(col * lvl[:, None], 0.0, 1.0)
+        # bars: vertical fill on 2D/3D models, band intensity on 1D strips
+        if np.ptp(v) > 0.15:
+            mask = smoothstep(spec + 0.06, spec - 0.06, v)
+        else:
+            mask = spec
+        col = sample_palette(pal_arr, bar_f, cyclic=False)
         return np.clip(col * mask[:, None], 0.0, 1.0)
 
     if effect_type == "ai_shader":
@@ -1545,4 +2233,4 @@ def render_clip_on_leds(
         gate = 1.0 if ((local_t * ls.strobe_hz) % 1.0) < 0.5 else 0.0
         alpha *= gate
 
-    return rgb, alpha[:, None]
+    return np.asarray(rgb, dtype=np.float32), alpha[:, None]

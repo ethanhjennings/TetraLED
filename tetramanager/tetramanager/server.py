@@ -51,8 +51,18 @@ from .models import (
     ShowItem,
     StripConfig,
     TimelineClip,
+    XlightsEffectRule,
 )
 from .sequencer_effects import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG
+from .xlights_importer import (
+    apply_models_import,
+    build_sequence_project_from_xsq,
+    parse_xlights_models_xml,
+    parse_xlights_sequence_xml,
+    preview_models_import,
+    preview_sequence_import,
+    unpack_xlights_upload,
+)
 from .spatial_mapper import (
     SpatialCalibrationSession,
     decode_graycode_video,
@@ -314,6 +324,32 @@ class BakeSequenceRequest(BaseModel):
     show_name: Optional[str] = None
     progress: str = "in_progress"
     target_fps: Optional[int] = None
+
+
+class XlightsRulesUpdateRequest(BaseModel):
+    rules: List[XlightsEffectRule]
+
+
+class XlightsModelsImportRequest(BaseModel):
+    upload_id: str
+    model_mappings: Dict[str, str] = {}
+    create_groups: bool = True
+    import_submodels_as_zones: bool = True
+    import_3d_positions: bool = False
+    create_virtual_for_unmatched: bool = False
+
+
+class XlightsSequenceImportRequest(BaseModel):
+    upload_id: str
+    project_name: Optional[str] = None
+    target_fps: Optional[int] = None
+    media_file: Optional[str] = None
+    import_bundled_media: bool = True
+    import_bundled_models: bool = True
+    model_mappings: Dict[str, str] = {}
+    effect_overrides: Dict[str, str] = {}
+    save_overrides_to_rules: bool = False
+    import_timing_tracks: Optional[List[str]] = None
 
 
 class CalibrationStartRequest(BaseModel):
@@ -2473,6 +2509,262 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             show_out = saved_show.model_dump()
             await ws_hub.broadcast_event("state_changed", {"scope": "config"})
         return {"ok": True, "file": info, "show": show_out}
+
+    # ------------------------------------------------------------------
+    # xLights Sequence (.xsq/.zip) & Model (rgbeffects/.xmodel) Importer
+    # ------------------------------------------------------------------
+    xlights_uploads: Dict[str, Dict[str, Any]] = {}
+
+    def _prune_xlights_uploads() -> None:
+        now = time.time()
+        expired = [k for k, v in xlights_uploads.items() if now - v.get("ts", 0.0) > 1800.0]
+        for k in expired:
+            xlights_uploads.pop(k, None)
+        while len(xlights_uploads) > 8:
+            oldest = min(xlights_uploads.keys(), key=lambda k: xlights_uploads[k].get("ts", 0.0))
+            xlights_uploads.pop(oldest, None)
+
+    @app.get("/api/sequencer/xlights/rules")
+    async def api_get_xlights_rules():
+        rcfg = engine.sequencer.xlights_rules.get_rules_config()
+        return {
+            "rules": [r.model_dump() for r in rcfg.rules],
+            "updated_at": rcfg.updated_at,
+            "effects": EFFECT_CATALOG,
+        }
+
+    @app.put("/api/sequencer/xlights/rules")
+    async def api_save_xlights_rules(req: XlightsRulesUpdateRequest):
+        saved = engine.sequencer.xlights_rules.save_rules(req.rules)
+        return {"ok": True, "rules": [r.model_dump() for r in saved.rules], "updated_at": saved.updated_at}
+
+    @app.post("/api/sequencer/xlights/rules/reset")
+    async def api_reset_xlights_rules():
+        saved = engine.sequencer.xlights_rules.reset_rules()
+        return {"ok": True, "rules": [r.model_dump() for r in saved.rules], "updated_at": saved.updated_at}
+
+    @app.get("/api/sequencer/xlights/models")
+    async def api_get_xlights_models():
+        cfg = engine.get_config()
+        reg = engine.sequencer.xlights_rules.get_registry()
+        return {
+            "registry": reg.model_dump(),
+            "targets": engine.sequencer.describe_room_models(cfg),
+        }
+
+    @app.post("/api/sequencer/xlights/models/preview")
+    async def api_preview_xlights_models(file: UploadFile = File(...)):
+        raw = await file.read()
+        try:
+            bundle = unpack_xlights_upload(file.filename or "xlights_rgbeffects.xml", raw)
+            models: List[Any] = []
+            groups: List[Any] = []
+            if bundle["rgbeffects_bytes"]:
+                m_list, g_list = parse_xlights_models_xml(bundle["rgbeffects_bytes"])
+                models.extend(m_list)
+                groups.extend(g_list)
+            for _, xm_bytes in bundle["xmodels"]:
+                m_list, g_list = parse_xlights_models_xml(xm_bytes)
+                models.extend(m_list)
+                groups.extend(g_list)
+            if not models and not groups:
+                raise ValueError("No xLights models or model groups found in the uploaded file")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        reg = engine.sequencer.xlights_rules.get_registry()
+        prev = preview_models_import(models, groups, cfg, layout.targets, reg)
+        _prune_xlights_uploads()
+        upload_id = f"xlm_{uuid.uuid4().hex[:10]}"
+        xlights_uploads[upload_id] = {"ts": time.time(), "kind": "models", "models": models, "groups": groups}
+        return {
+            "ok": True,
+            "upload_id": upload_id,
+            "preview": prev,
+            "targets": engine.sequencer.describe_room_models(cfg),
+        }
+
+    @app.post("/api/sequencer/xlights/models/import")
+    async def api_import_xlights_models(req: XlightsModelsImportRequest):
+        entry = xlights_uploads.get(req.upload_id)
+        if not entry or entry.get("kind") not in ("models", "sequence"):
+            raise HTTPException(status_code=404, detail="Upload session expired — please select your xLights file again")
+        models = entry.get("models") or []
+        groups = entry.get("groups") or []
+        res = apply_models_import(
+            models=models,
+            groups=groups,
+            model_mappings=req.model_mappings,
+            create_groups=req.create_groups,
+            import_submodels_as_zones=req.import_submodels_as_zones,
+            import_3d_positions=req.import_3d_positions,
+            create_virtual_for_unmatched=req.create_virtual_for_unmatched,
+            engine=engine,
+            rules_store=engine.sequencer.xlights_rules,
+        )
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        res["layout"] = _serialize_room_layout()
+        return res
+
+    @app.post("/api/sequencer/xlights/sequence/preview")
+    async def api_preview_xlights_sequence(
+        file: UploadFile = File(...),
+        models_file: Optional[UploadFile] = File(None),
+    ):
+        raw = await file.read()
+        try:
+            bundle = unpack_xlights_upload(file.filename or "sequence.xsq", raw)
+            if not bundle["xsq_bytes"]:
+                raise ValueError("No xLights .xsq sequence found in the uploaded file (upload .xsq, .xml, or .zip/.xsqz)")
+            parsed_xsq = parse_xlights_sequence_xml(bundle["xsq_bytes"], fallback_name=bundle["xsq_name"] or (file.filename or "Imported Sequence"))
+            models: List[Any] = []
+            groups: List[Any] = []
+            if bundle["rgbeffects_bytes"]:
+                ml, gl = parse_xlights_models_xml(bundle["rgbeffects_bytes"])
+                models.extend(ml)
+                groups.extend(gl)
+            for _, xm_bytes in bundle["xmodels"]:
+                ml, gl = parse_xlights_models_xml(xm_bytes)
+                models.extend(ml)
+                groups.extend(gl)
+            if models_file is not None:
+                mraw = await models_file.read()
+                if mraw:
+                    ml, gl = parse_xlights_models_xml(mraw)
+                    models.extend(ml)
+                    groups.extend(gl)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        prev = preview_sequence_import(
+            parsed_xsq=parsed_xsq,
+            cfg=cfg,
+            layout_targets=layout.targets,
+            rules_store=engine.sequencer.xlights_rules,
+            media_dir=engine.media_dir,
+            bundled_models=models,
+            bundled_groups=groups,
+        )
+        bundled_media_names = [bname for bname, _ in bundle["media_entries"]]
+        prev["bundled_media_files"] = bundled_media_names
+
+        avail_media = sorted(
+            fn for fn in os.listdir(engine.media_dir)
+            if os.path.isfile(os.path.join(engine.media_dir, fn))
+        ) if os.path.isdir(engine.media_dir) else []
+
+        _prune_xlights_uploads()
+        upload_id = f"xls_{uuid.uuid4().hex[:10]}"
+        xlights_uploads[upload_id] = {
+            "ts": time.time(),
+            "kind": "sequence",
+            "parsed_xsq": parsed_xsq,
+            "models": models,
+            "groups": groups,
+            "media_entries": bundle["media_entries"],
+        }
+        return {
+            "ok": True,
+            "upload_id": upload_id,
+            "preview": prev,
+            "targets": engine.sequencer.describe_room_models(cfg),
+            "media_files": avail_media,
+            "effects": EFFECT_CATALOG,
+        }
+
+    @app.post("/api/sequencer/xlights/sequence/import")
+    async def api_import_xlights_sequence(req: XlightsSequenceImportRequest):
+        entry = xlights_uploads.get(req.upload_id)
+        if not entry or entry.get("kind") != "sequence":
+            raise HTTPException(status_code=404, detail="Upload session expired — please select your .xsq file again")
+
+        parsed_xsq = entry["parsed_xsq"]
+        bundled_models = entry.get("models") or []
+        bundled_groups = entry.get("groups") or []
+        media_entries = entry.get("media_entries") or []
+
+        # 1. Optionally import bundled media from .zip/.xsqz into data/media/
+        chosen_media = (req.media_file or "").strip() or None
+        if req.import_bundled_media and media_entries:
+            os.makedirs(engine.media_dir, exist_ok=True)
+            for bname, mbytes in media_entries:
+                safe_fn = _safe_filename(bname)
+                dest = os.path.join(engine.media_dir, safe_fn)
+                if not os.path.exists(dest):
+                    with open(dest, "wb") as f:
+                        f.write(mbytes)
+                if not chosen_media:
+                    chosen_media = safe_fn
+
+        # 2. Optionally import bundled rgbeffects models/groups first so groups become targets!
+        models_import_res = None
+        if req.import_bundled_models and (bundled_models or bundled_groups):
+            models_import_res = apply_models_import(
+                models=bundled_models,
+                groups=bundled_groups,
+                model_mappings=req.model_mappings,
+                create_groups=True,
+                import_submodels_as_zones=True,
+                import_3d_positions=False,
+                create_virtual_for_unmatched=False,
+                engine=engine,
+                rules_store=engine.sequencer.xlights_rules,
+            )
+
+        # 3. Optionally persist per-import effect overrides into permanent Import Rules
+        if req.save_overrides_to_rules and req.effect_overrides:
+            rcfg = engine.sequencer.xlights_rules.get_rules_config()
+            rules_list = list(rcfg.rules)
+            by_low = {r.xlights_effect.strip().lower(): i for i, r in enumerate(rules_list)}
+            for xfx, tgt in req.effect_overrides.items():
+                low = xfx.strip().lower()
+                if not low or not tgt:
+                    continue
+                if low in by_low:
+                    rules_list[by_low[low]] = rules_list[by_low[low]].model_copy(
+                        update={"target_effect": tgt, "enabled": True}
+                    )
+                else:
+                    rules_list.insert(
+                        max(0, len(rules_list) - 1),
+                        XlightsEffectRule(
+                            xlights_effect=xfx.strip(),
+                            target_effect=tgt,
+                            notes="Saved from xLights Sequence Import",
+                            builtin=False,
+                        ),
+                    )
+            engine.sequencer.xlights_rules.save_rules(rules_list)
+
+        cfg = engine.get_config()
+        layout = engine.sequencer.get_room_layout(cfg)
+        proj, stats = build_sequence_project_from_xsq(
+            parsed_xsq=parsed_xsq,
+            cfg=cfg,
+            layout_targets=layout.targets,
+            rules_store=engine.sequencer.xlights_rules,
+            project_name=req.project_name,
+            target_fps=req.target_fps,
+            media_file=chosen_media,
+            model_mappings=req.model_mappings,
+            effect_overrides=req.effect_overrides,
+            import_timing_tracks=req.import_timing_tracks,
+        )
+        saved = engine.sequencer.save_project(proj, cfg=cfg)
+        analysis = await asyncio.to_thread(engine.sequencer.set_active_project, saved)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {
+            "ok": True,
+            "project": saved.model_dump(),
+            "analysis": _trim_analysis_for_ui(analysis),
+            "layout": _serialize_room_layout(),
+            "stats": stats,
+            "models_import": models_import_res,
+        }
 
     # ------------------------------------------------------------------
     # Phone-Video 3D LED Photogrammetry & Spatial Mapping (Admin-Only)

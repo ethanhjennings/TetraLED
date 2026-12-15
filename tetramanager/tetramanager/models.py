@@ -628,3 +628,76 @@ class SequenceProject(BaseModel):
     saved_palettes: List[Dict[str, object]] = Field(default_factory=list)
     notes: str = Field(default="")
     updated_at: float = 0.0
+
+
+# ----------------------------------------------------------------------
+# xLights Importer: Editable Effect Mapping Rules & Imported Models
+# ----------------------------------------------------------------------
+class XlightsParamMapping(BaseModel):
+    """Maps one xLights `E_*` EffectDB parameter onto a TetraManager effect parameter."""
+    source_key: str
+    target_param: str
+    transform: Literal["direct", "scale", "bool", "choice_map", "invert_scale"] = "direct"
+    scale: float = 1.0
+    offset: float = 0.0
+    min_val: Optional[float] = None
+    max_val: Optional[float] = None
+    choice_map: Dict[str, str] = Field(default_factory=dict)
+
+
+class XlightsEffectRule(BaseModel):
+    """Rule mapping an xLights effect name (or '*' wildcard) to a TetraManager effect."""
+    xlights_effect: str
+    target_effect: str  # Any EFFECT_CATALOG id (e.g. "bars", "fan", "ai_shader") or "skip"
+    enabled: bool = True
+    notes: str = Field(default="")
+    default_params: Dict[str, object] = Field(default_factory=dict)
+    param_mappings: List[XlightsParamMapping] = Field(default_factory=list)
+    blend_mode_override: str = Field(default="")
+    builtin: bool = False
+
+
+class XlightsImportRulesConfig(BaseModel):
+    """Persistent user-customizable xLights -> TetraManager import mapping rules."""
+    version: int = 1
+    updated_at: float = 0.0
+    rules: List[XlightsEffectRule] = Field(default_factory=list)
+
+
+class XlightsSubModelDef(BaseModel):
+    """Parsed xLights <subModel> range definition inside a model."""
+    name: str
+    start_led: int = 0
+    stop_led: int = 0
+    ranges_raw: str = Field(default="")
+
+
+class XlightsImportedModel(BaseModel):
+    """Stored xLights model definition + its resolved TetraManager room target."""
+    name: str
+    display_as: str = Field(default="Single Line")
+    string_type: str = Field(default="RGB Nodes")
+    node_count: int = Field(default=1, ge=1)
+    channels_per_node: int = Field(default=3, ge=1, le=6)
+    start_channel: int = Field(default=0, ge=0)
+    start_channel_raw: str = Field(default="")
+    layout_group: str = Field(default="Default")
+    mapped_target_id: str = Field(default="")  # "all" | "strip:..." | "zone:..." | "hue:..." | "group:..." | ""
+    submodels: List[XlightsSubModelDef] = Field(default_factory=list)
+    world_pos: List[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    points_3d: List[List[float]] = Field(default_factory=list)
+
+
+class XlightsImportedGroup(BaseModel):
+    """Parsed xLights <modelGroup> entry."""
+    name: str
+    models: List[str] = Field(default_factory=list)
+    mapped_group_id: str = Field(default="")
+
+
+class XlightsModelRegistry(BaseModel):
+    """Persistent registry of imported xLights models & groups for seamless .xsq mapping."""
+    version: int = 1
+    updated_at: float = 0.0
+    models: List[XlightsImportedModel] = Field(default_factory=list)
+    groups: List[XlightsImportedGroup] = Field(default_factory=list)

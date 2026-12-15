@@ -1165,7 +1165,7 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
             assert guest.get(gp).status_code == 403
 
         cat = admin.get("/api/sequencer/catalog").json()
-        assert len(cat["effects"]) == 22 and cat["layout"]["total_leds"] == 37
+        assert len(cat["effects"]) >= 38 and cat["layout"]["total_leds"] == 37
 
         # 2. Sub-millisecond resolution-independent timeline + AI Shader + multi-FPS baking!
         proj = {
@@ -1933,6 +1933,289 @@ def test_hue_grouped_multicast_sync_and_master_power():
     print("test_hue_grouped_multicast_sync_and_master_power OK")
 
 
+def test_xlights_effects_models_and_sequence_import():
+    """Verify all 38 built-in sequencer effects, xLights model/rgbeffects import, .xsq/.zip sequence import, and mapping rules."""
+    import io as _io
+    import zipfile as _zf
+    import numpy as _np
+    from fastapi.testclient import TestClient
+    from tetramanager.models import (
+        ControllerConfig,
+        HueChannelConfig,
+        StripConfig,
+        TimelineClip,
+        TimelineLayerSettings,
+        TimelinePalette,
+    )
+    from tetramanager.sequencer_effects import EFFECT_CATALOG, render_clip_on_leds
+    from tetramanager.server import create_app
+
+    # 1. Verify ALL 38 built-in effects render cleanly at 60fps in 3D without NaNs or out-of-range values
+    assert len(EFFECT_CATALOG) >= 38, f"Expected >=38 effects, got {len(EFFECT_CATALOG)}"
+    n_leds = 48
+    u = _np.linspace(0.0, 1.0, n_leds, dtype=_np.float32)
+    xyz = _np.stack([
+        _np.cos(u * 6.28318) * 0.75,
+        _np.linspace(-0.85, 0.85, n_leds, dtype=_np.float32),
+        _np.sin(u * 6.28318) * 0.75,
+    ], axis=-1).astype(_np.float32)
+    audio_ctx = {"has_audio": True, "bpm": 128.0, "bass": 0.82, "mid": 0.55, "high": 0.45, "rms": 0.68, "onset": 0.7, "beat_pulse": 0.9}
+    for eff in EFFECT_CATALOG:
+        eid = eff["id"]
+        defaults = {p["id"]: p["default"] for p in (eff.get("params") or [])}
+        clip = TimelineClip(
+            id=f"c_{eid}",
+            track_id="t0",
+            layer=0,
+            start_ms=0.0,
+            end_ms=4000.0,
+            effect_type=eid,
+            params=defaults,
+            palette=TimelinePalette(),
+            layer_settings=TimelineLayerSettings(buffer_style="per_preview_3d"),
+        )
+        peak_v = 0.0
+        for sample_ms in (350.0, 1150.0, 1950.0, 2750.0):
+            rgb_s, _ = render_clip_on_leds(clip, u, xyz, t_ms=sample_ms, fps=60, audio=audio_ctx)
+            assert rgb_s.shape == (n_leds, 3) and rgb_s.dtype == _np.float32
+            assert _np.isfinite(rgb_s).all()
+            assert float(rgb_s.min()) >= 0.0 and float(rgb_s.max()) <= 1.0
+            peak_v = max(peak_v, float(rgb_s.max()))
+        if eid == "off":
+            assert peak_v == 0.0
+        else:
+            assert peak_v > 0.01, f"Effect '{eid}' produced all-black output!"
+
+    # 2. Realistic xlights_rgbeffects.xml + standalone .xmodel + .xsq sequence inside a .zip bundle
+    rgbeffects_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<xrgb>
+  <models>
+    <model name="Tree" DisplayAs="Tree 360" StringType="RGB Nodes" StartChannel="1" parm1="4" parm2="25" parm3="1"
+           WorldPosX="0" WorldPosY="100" WorldPosZ="0" ScaleX="1.0" ScaleY="1.5" ScaleZ="1.0">
+      <subModel name="Top Star" layout="ranges" type="ranges" line0="81-100"/>
+    </model>
+    <model name="Lounge 1" DisplayAs="Single Line" StringType="RGB Nodes" StartChannel="2601" parm1="1" parm2="1" parm3="1"
+           X1="-100" Y1="80" Z1="20" X2="-100" Y2="80" Z2="20"/>
+    <model name="Roof Line" DisplayAs="Single Line" StringType="RGB Nodes" StartChannel="&gt;Tree:1" parm1="1" parm2="50" parm3="1"
+           X1="-200" Y1="180" Z1="-50" X2="200" Y2="180" Z2="-50"/>
+  </models>
+  <modelGroups>
+    <modelGroup name="Front Stage" models="Tree,Lounge 1"/>
+  </modelGroups>
+</xrgb>"""
+
+    xsq_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<xsequence BaseChannel="0" ChanCtrlBasic="0" ChanCtrlColor="0" FixedPointTiming="1" ModelBlending="true">
+  <head>
+    <version>2024.15</version>
+    <song>Neon Test Show</song>
+    <artist>TetraLED</artist>
+    <mediaFile>C:\\Music\\neon_song.mp3</mediaFile>
+    <sequenceDuration>12.000</sequenceDuration>
+    <sequenceTiming>25 ms</sequenceTiming>
+  </head>
+  <ColorPalettes>
+    <ColorPalette>C_BUTTON_Palette1=#FF0044,C_BUTTON_Palette2=#00E5FF,C_BUTTON_Palette3=#FFE600,C_CHECKBOX_Palette1=1,C_CHECKBOX_Palette2=1,C_SLIDER_Brightness=120,C_SLIDER_SparkleFrequency=30</ColorPalette>
+    <ColorPalette>C_BUTTON_Palette1=#FFFFFF,C_BUTTON_Palette2=#8844FF,C_CHECKBOX_Palette1=1,C_CHECKBOX_Palette2=1</ColorPalette>
+  </ColorPalettes>
+  <EffectDB>
+    <Effect>E_SLIDER_Bars_BarCount=3,E_TEXTCTRL_Bars_Cycles=2.5,E_CHOICE_Bars_Direction=expand,E_CHECKBOX_Bars_3D=1,T_CHOICE_LayerMethod=Additive,T_TEXTCTRL_Fadein=0.25,T_CHOICE_In_Transition_Type=Wipe,B_CHOICE_BufferStyle=Per Preview</Effect>
+    <Effect>E_NOTEBOOK_SSEFFECT_TYPE=Chase,E_SLIDER_Number_Chases=4,E_CHOICE_Chase_Type1=Dual Bounce,E_SLIDER_Color_Mix1=30,E_VALUECURVE_Chase_Rotations=Active=TRUE|Min=1.0|Max=5.0|Values=0.0:0.25;1.0:0.75|</Effect>
+    <Effect>E_SLIDER_Fan_Num_Blades=6,E_SLIDER_Fan_Blade_Width=55,E_SLIDER_Fan_Revolutions=720,E_CHECKBOX_Fan_Reverse=1</Effect>
+    <Effect>E_CHOICE_Ripple_Object_To_Draw=Star,E_CHOICE_Ripple_Movement=Explode,E_SLIDER_Ripple_Thickness=40</Effect>
+    <Effect>E_SLIDER_Number_Bolts=4,E_CHECKBOX_ForkedLightning=1</Effect>
+    <Effect></Effect>
+    <Effect>T_CHOICE_LayerMethod=1 reveals 2</Effect>
+  </EffectDB>
+  <ElementEffects>
+    <Element type="timing" name="Sections">
+      <EffectLayer>
+        <Effect label="Intro" startTime="0" endTime="4000"/>
+        <Effect label="Drop" startTime="4000" endTime="12000"/>
+      </EffectLayer>
+    </Element>
+    <Element type="model" name="All Lights">
+      <EffectLayer>
+        <Effect ref="0" name="Bars" startTime="0" endTime="4000" palette="0"/>
+        <Effect ref="2" name="Fan" startTime="4000" endTime="8000" palette="0"/>
+        <Effect ref="5" name="DMX" startTime="8000" endTime="9000" palette="0"/>
+        <Effect ref="5" name="FutureCustomFx" startTime="9000" endTime="11000" palette="1"/>
+      </EffectLayer>
+      <EffectLayer>
+        <Effect ref="4" name="Lightning" startTime="4000" endTime="6000" palette="1"/>
+      </EffectLayer>
+    </Element>
+    <Element type="model" name="Tree">
+      <EffectLayer>
+        <Effect ref="1" name="SingleStrand" startTime="0" endTime="6000" palette="0"/>
+        <Effect ref="3" name="Ripple" startTime="6000" endTime="10000" palette="1"/>
+        <Effect ref="6" name="Off" startTime="10000" endTime="12000" palette="0"/>
+      </EffectLayer>
+      <SubModelEffectLayer name="Top Star">
+        <Effect ref="5" name="Candle" startTime="0" endTime="12000" palette="1"/>
+      </SubModelEffectLayer>
+    </Element>
+    <Element type="model" name="Front Stage">
+      <EffectLayer>
+        <Effect ref="5" name="Fireworks" startTime="2000" endTime="8000" palette="0"/>
+      </EffectLayer>
+    </Element>
+  </ElementEffects>
+</xsequence>"""
+
+    zbuf = _io.BytesIO()
+    with _zf.ZipFile(zbuf, "w", _zf.ZIP_DEFLATED) as zf:
+        zf.writestr("Show/neon_test.xsq", xsq_xml)
+        zf.writestr("Show/xlights_rgbeffects.xml", rgbeffects_xml)
+    zip_bytes = zbuf.getvalue()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8080)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminXl!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # Seed matching Tree strip & Hue Lounge 1
+        eng.upsert_controller(ControllerConfig(
+            id="node_tree", name="TetraNode-Tree", ip="192.168.0.81", fseq_start_channel=1,
+            strips=[StripConfig(pin=16, count=100, name="Tree", strip_type="ws281x")],
+        ))
+        eng.update_hue_config({
+            "enabled": True,
+            "bridge_ip": "192.168.0.245",
+            "username": "u",
+            "client_key": "00" * 16,
+            "area_id": "11111111-2222-3333-4444-555555555555",
+            "fseq_start_channel": 2601,
+            "channels": [
+                HueChannelConfig(channel_id=1, name="Lounge 1", in_entertainment=True, fseq_start_channel=2601, light_id="hl-1").model_dump(),
+            ],
+        })
+
+        admin = TestClient(app)
+        guest = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminXl!1"}).status_code == 200
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # A. Guest Mode strictly blocked (403) from all xLights importer endpoints
+        assert guest.get("/api/sequencer/xlights/rules").status_code == 403
+        assert guest.get("/api/sequencer/xlights/models").status_code == 403
+        assert guest.post("/api/sequencer/xlights/rules/reset").status_code == 403
+
+        # B. Rules CRUD
+        r_rules = admin.get("/api/sequencer/xlights/rules")
+        assert r_rules.status_code == 200
+        rules_list = r_rules.json()["rules"]
+        assert len(rules_list) >= 50 and any(r["xlights_effect"] == "Fan" and r["target_effect"] == "fan" for r in rules_list)
+        assert any(r["xlights_effect"] == "*" for r in rules_list)
+
+        # C. Models preview + import (rgbeffects.xml -> submodel zone, LightGroup, 3D coords, registry)
+        r_mp = admin.post(
+            "/api/sequencer/xlights/models/preview",
+            files={"file": ("xlights_rgbeffects.xml", rgbeffects_xml, "application/xml")},
+        )
+        assert r_mp.status_code == 200, r_mp.text
+        mp_data = r_mp.json()
+        m_by_name = {m["name"]: m for m in mp_data["preview"]["models"]}
+        assert m_by_name["Tree"]["suggested_target_id"] == "strip:node_tree:0"
+        assert m_by_name["Lounge 1"]["suggested_target_id"] == "hue:1"
+        assert m_by_name["Roof Line"]["start_channel"] == 301  # Chained >Tree:1 (1 + 100*3)
+
+        r_mi = admin.post(
+            "/api/sequencer/xlights/models/import",
+            json={
+                "upload_id": mp_data["upload_id"],
+                "model_mappings": {"Tree": "strip:node_tree:0", "Lounge 1": "hue:1", "Roof Line": "skip"},
+                "create_groups": True,
+                "import_submodels_as_zones": True,
+                "import_3d_positions": True,
+                "create_virtual_for_unmatched": False,
+            },
+        )
+        assert r_mi.status_code == 200, r_mi.text
+        mi_json = r_mi.json()
+        assert mi_json["groups_created"] == 1
+        assert mi_json["zones_created"] == 1
+        assert mi_json["spatial_3d_models_updated"] == 2
+        cfg_after = eng.get_config()
+        assert any(g.name == "Front Stage" and set(g.members) == {"strip:node_tree:0", "hue:1"} for g in cfg_after.groups)
+        assert any(z.name == "Top Star" and z.start_led == 80 and z.stop_led == 100 for z in cfg_after.controllers[0].strips[0].zones)
+
+        # D. Packaged .zip (.xsq + rgbeffects) preview + import with custom override saved to rules!
+        r_sp = admin.post(
+            "/api/sequencer/xlights/sequence/preview",
+            files={"file": ("neon_package.zip", zip_bytes, "application/zip")},
+        )
+        assert r_sp.status_code == 200, r_sp.text
+        sp_json = r_sp.json()
+        prev = sp_json["preview"]
+        assert prev["name"] == "Neon Test Show" and prev["fps"] == 40
+        assert prev["total_clips"] == 10
+        fx_by_name = {e["xlights_effect"]: e for e in prev["effects"]}
+        assert fx_by_name["Bars"]["target_effect"] == "bars" and fx_by_name["Bars"]["is_wildcard"] is False
+        assert fx_by_name["Fan"]["target_effect"] == "fan"
+        assert fx_by_name["DMX"]["target_effect"] == "skip"
+        assert fx_by_name["FutureCustomFx"]["is_wildcard"] is True
+
+        mt_by_name = {m["model_name"]: m for m in prev["model_tracks"]}
+        assert mt_by_name["All Lights"]["suggested_target_id"] == "all"
+        assert mt_by_name["Tree"]["suggested_target_id"] == "strip:node_tree:0"
+        assert mt_by_name["Tree/Top Star"]["suggested_target_id"] == "zone:node_tree:0:0"
+        assert mt_by_name["Front Stage"]["suggested_target_id"].startswith("group:")
+
+        r_si = admin.post(
+            "/api/sequencer/xlights/sequence/import",
+            json={
+                "upload_id": sp_json["upload_id"],
+                "project_name": "Neon Test Imported",
+                "target_fps": 60,
+                "effect_overrides": {"FutureCustomFx": "galaxy"},
+                "save_overrides_to_rules": True,
+                "import_timing_tracks": ["Sections"],
+            },
+        )
+        assert r_si.status_code == 200, r_si.text
+        si_json = r_si.json()
+        assert si_json["stats"]["imported_clips"] == 9  # 10 total - 1 skipped DMX
+        assert si_json["stats"]["skipped_clips"] == 1
+        assert si_json["stats"]["imported_tracks"] == 4
+        assert si_json["stats"]["imported_markers"] == 2
+        proj = eng.sequencer.load_project(si_json["project"]["id"])
+
+        # Verify parameter translation + layer blend/transition + palette + value curve + saved custom rule
+        bars_clip = next(c for c in proj.clips if c.effect_type == "bars")
+        assert bars_clip.params["repeat"] == 3.0 and bars_clip.params["direction"] == "expand"
+        assert bars_clip.layer_settings.blend_mode == "add"
+        assert bars_clip.layer_settings.buffer_style == "per_preview_3d"
+        assert bars_clip.layer_settings.fade_in_ms == 250.0 and bars_clip.layer_settings.transition_in == "wipe_lr"
+        assert abs(bars_clip.palette.brightness - 1.2) < 0.01
+
+        ss_clip = next(c for c in proj.clips if c.effect_type == "single_strand")
+        assert ss_clip.params["style"] == "dual_bounce" and abs(float(ss_clip.params["rotations"]) - 3.0) < 0.05
+
+        off_clip = next(c for c in proj.clips if c.effect_type == "off")
+        assert off_clip.layer_settings.blend_mode == "unmask"
+
+        gal_clip = next(c for c in proj.clips if c.effect_type == "galaxy")
+        assert gal_clip.start_ms == 9000.0
+
+        # Saved override persisted into rules!
+        rules_after = admin.get("/api/sequencer/xlights/rules").json()["rules"]
+        assert any(r["xlights_effect"] == "FutureCustomFx" and r["target_effect"] == "galaxy" for r in rules_after)
+
+        # Render live frames from the imported xLights project!
+        rgb_f, fseq_b, _ = eng.sequencer.render_frame(proj, t_ms=4500.0, cfg=eng.get_config())
+        assert rgb_f.shape[0] == 101 and len(fseq_b) > 0 and int(rgb_f.max()) > 0
+
+        # Reset rules back to defaults cleanly
+        r_rst = admin.post("/api/sequencer/xlights/rules/reset")
+        assert r_rst.status_code == 200
+        assert not any(r["xlights_effect"] == "FutureCustomFx" for r in r_rst.json()["rules"])
+
+        eng.streamer.close()
+    print("test_xlights_effects_models_and_sequence_import OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1950,4 +2233,5 @@ if __name__ == "__main__":
     test_kasa_devices_privacy_and_show_exclusion()
     test_custom_domain_acme_and_sni_router()
     test_hue_grouped_multicast_sync_and_master_power()
+    test_xlights_effects_models_and_sequence_import()
     print("ALL SMOKE TESTS PASSED")
