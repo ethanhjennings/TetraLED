@@ -35,6 +35,8 @@ let settingsTimer = null;
 let pendingOtaTarget = null;
 let activeShowId = "";
 let activeSceneId = "";
+let _masterAnimUntil = 0;
+let _deferredHomeRenderTimer = null;
 let activeShowAvMs = 0;
 let tvAudioDelayMs = 0;
 let npAvDragging = false;
@@ -124,6 +126,7 @@ function toast(msg) {
 function _matchWsRoute(url, method, bodyObj) {
   const m = (method || "GET").toUpperCase();
   if (m === "PATCH" && url === "/api/settings") return ["settings.patch", bodyObj || {}];
+  if (m === "POST" && url === "/api/lights/master-power") return ["lights.master_power", bodyObj || {}];
   if (m === "POST" && url === "/api/effects/reset-overrides") return ["effects.reset", {}];
   if (m === "POST" && url === "/api/playback/start") return ["playback.start", bodyObj || {}];
   if (m === "POST" && url === "/api/playback/stop") return ["playback.stop", {}];
@@ -144,6 +147,9 @@ function _matchWsRoute(url, method, bodyObj) {
   }
   if (m === "PATCH" && (r = url.match(/^\/api\/hue\/channels\/(\d+)$/))) {
     return ["hue.patch", { channel_id: +r[1], ...(bodyObj || {}) }];
+  }
+  if (m === "PATCH" && (r = url.match(/^\/api\/kasa\/devices\/([^/]+)$/))) {
+    return ["kasa.patch", { device_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
   }
   if (m === "PATCH" && (r = url.match(/^\/api\/groups\/([^/]+)\/state$/))) {
     return ["group.state", { group_id: decodeURIComponent(r[1]), ...(bodyObj || {}) }];
@@ -447,64 +453,146 @@ document.getElementById("solidColorPicker").addEventListener("input", (e) => {
 document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
   pill.addEventListener("click", () => {
     const mode = pill.dataset.mode;
+    if (appConfig) appConfig.idle_mode = mode;
     updateIdleModeUi(mode);
+    syncMasterPowerToggle(true);
     scheduleSettingsPatch({ idle_mode: mode });
   });
 });
 
-document.getElementById("btnAllOff").addEventListener("click", async () => {
-  try {
-    await api("/api/playback/stop", { method: "POST" });
-    await api("/api/effects/reset-overrides", { method: "POST" });
-    updateIdleModeUi("off");
-    scheduleSettingsPatch({ idle_mode: "off" });
-    activeSceneId = "";
-    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
-    renderHomeScenes();
-    toast("All lights off");
-  } catch (e) {
-    toast("All Off failed: " + e.message);
+function isLightEffectivelyOn(l) {
+  if (!l || !l.power) return false;
+  let effMode = (appConfig && appConfig.idle_mode) || "warm_white_shimmer";
+  if (l.effect && l.effect.mode && l.effect.mode !== "global") {
+    effMode = l.effect.mode;
+  } else {
+    const grpOv = findGroupOverrideForLight(l.id);
+    if (grpOv && grpOv.effect && grpOv.effect.mode && grpOv.effect.mode !== "global") {
+      effMode = grpOv.effect.mode;
+    }
   }
-});
+  return effMode !== "off";
+}
 
-document.getElementById("btnAllStripsOn").addEventListener("click", () => setAllNodesPower(true));
-document.getElementById("btnAllStripsOff").addEventListener("click", () => setAllNodesPower(false));
+function syncMasterPowerToggle(force = false) {
+  const el = document.getElementById("masterPowerToggle");
+  const wrap = document.getElementById("masterPowerSwitchWrap");
+  if (!el) return;
+  if (!force && performance.now() < _masterAnimUntil) return;
+  const lights = getAllHomeLights();
+  const anyOn = !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
+  if (el.checked !== anyOn) el.checked = anyOn;
+  if (wrap) {
+    wrap.title = anyOn
+      ? "Master Power: ON — click to turn all visible lights OFF"
+      : "Master Power: OFF — click to turn all visible lights ON";
+  }
+}
 
-async function setAllNodesPower(enabled) {
-  const reqs = controllersCache.map((item) =>
-    api(`/api/controllers/${item.config.id}/power`, {
+function animateVisibleSwitchesInPlace(targetPower) {
+  const desired = !!targetPower;
+  for (const gridId of ["homeStripsGrid", "homeGroupsGrid"]) {
+    const grid = document.getElementById(gridId);
+    if (!grid) continue;
+    grid.querySelectorAll(".strip-tile").forEach((tile) => {
+      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+      if (cb && cb.checked !== desired) cb.checked = desired;
+      tile.classList.toggle("is-on", desired);
+      tile.classList.toggle("is-off", !desired);
+    });
+  }
+  const nodesEl = document.getElementById("nodesList");
+  if (nodesEl) {
+    nodesEl.querySelectorAll('.node-card .power-switch input[type="checkbox"]').forEach((cb) => {
+      if (cb.checked !== desired) cb.checked = desired;
+    });
+  }
+}
+
+function applyOptimisticMasterPowerCaches(targetPower) {
+  const desired = !!targetPower;
+  if (desired && appConfig && appConfig.idle_mode === "off") {
+    appConfig.idle_mode = "warm_white_shimmer";
+  }
+  for (const item of controllersCache) {
+    const c = item.config;
+    if (!c) continue;
+    const activeStrips = (c.strips || []).filter((s) => s.enabled && s.count > 0);
+    const logicalCount = activeStrips.reduce((acc, s) => acc + ((s.zones && s.zones.length) ? s.zones.length : 1), 0);
+    if (desired) {
+      c.enabled = true;
+      for (const s of activeStrips) {
+        s.power = true;
+        for (const z of s.zones || []) z.power = true;
+      }
+    } else if (logicalCount <= 1) {
+      c.enabled = false;
+    } else {
+      for (const s of activeStrips) {
+        if (s.zones && s.zones.length) {
+          for (const z of s.zones) z.power = false;
+        } else {
+          s.power = false;
+        }
+      }
+    }
+  }
+  if (hueState && hueState.config && Array.isArray(hueState.config.channels)) {
+    for (const ch of hueState.config.channels) ch.power = desired;
+  }
+  if (kasaState && kasaState.config && Array.isArray(kasaState.config.devices)) {
+    for (const kd of kasaState.config.devices) {
+      if (!kd.unsupported_reason) kd.power = desired;
+    }
+  }
+  if (appConfig && Array.isArray(appConfig.groups)) {
+    for (const g of appConfig.groups) g.power = desired;
+  }
+}
+
+async function setMasterPower(targetPower) {
+  const desired = !!targetPower;
+  const masterEl = document.getElementById("masterPowerToggle");
+  if (masterEl && masterEl.checked !== desired) masterEl.checked = desired;
+  // Hold full DOM rebuilds briefly so every toggle plays the exact same smooth slide as a manual click
+  _masterAnimUntil = performance.now() + 230;
+  animateVisibleSwitchesInPlace(desired);
+  applyOptimisticMasterPowerCaches(desired);
+  if (desired && appConfig && appConfig.idle_mode === "off") {
+    updateIdleModeUi("warm_white_shimmer");
+  }
+  if (!desired) activeShowId = "";
+  activeSceneId = "";
+
+  try {
+    const res = await api("/api/lights/master-power", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
-    }).catch(() => {})
-  );
-  if (hueState && hueState.config && hueState.config.enabled) {
-    for (const ch of hueState.config.channels || []) {
-      reqs.push(
-        api(`/api/hue/channels/${ch.channel_id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ power: enabled }),
-        }).catch(() => {})
-      );
+      body: JSON.stringify({ power: desired }),
+    });
+    if (res && res.config) {
+      appConfig = res.config;
+      syncControlsFromConfig();
     }
+    const remainingMs = Math.max(0, _masterAnimUntil - performance.now());
+    if (remainingMs > 0) await new Promise((r) => setTimeout(r, remainingMs));
+    await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    renderHomeScenes();
+    syncMasterPowerToggle(true);
+  } catch (e) {
+    toast("Master toggle failed: " + e.message);
+    _masterAnimUntil = 0;
+    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    syncMasterPowerToggle(true);
   }
-  if (kasaState && kasaState.config && kasaState.config.enabled) {
-    for (const kd of kasaState.config.devices || []) {
-      if (kd.unsupported_reason) continue;
-      reqs.push(
-        api(`/api/kasa/devices/${encodeURIComponent(kd.id)}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ power: enabled }),
-        }).catch(() => {})
-      );
-    }
-  }
-  await Promise.all(reqs);
-  toast(enabled ? "All lights turned ON" : "All lights turned OFF");
-  await Promise.all([loadControllers(), loadHueStatus(), loadKasaStatus()]);
 }
+
+document.getElementById("masterPowerToggle")?.addEventListener("change", (e) => {
+  setMasterPower(e.target.checked);
+});
+
+document.getElementById("btnAllStripsOn")?.addEventListener("click", () => setMasterPower(true));
+document.getElementById("btnAllStripsOff")?.addEventListener("click", () => setMasterPower(false));
 
 // ---------------- Live Status Polling (WebSocket Push + HTTP Fallback) ----------------
 function applyStatusPayload(st) {
@@ -594,6 +682,7 @@ function applyStatusPayload(st) {
   if (typeof window.onSequencerStatusTick === "function") {
     window.onSequencerStatusTick(st);
   }
+  syncMasterPowerToggle();
 }
 
 async function pollStatus() {
@@ -1149,25 +1238,52 @@ function renderHomeGroups() {
   }
 
   const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
-  grid.innerHTML = groups
-    .map((g) => {
-      const members = (g.members || []).map((id) => lightMap.get(id)).filter(Boolean);
-      const anyOn = members.length ? members.some((m) => m.power) : g.power !== false;
-      const bri = g.brightness ?? 255;
-      const previewNames = members.slice(0, 3).map((m) => m.name).join(", ");
-      const extra = members.length > 3 ? ` +${members.length - 3}` : "";
-      const subTxt = members.length ? `${previewNames}${extra}` : "No lights selected";
-      const customEff = hasCustomEffect(g.effect);
-      const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
-      const dotSt = effectDotStyle(g.effect);
-      const allMembersPrivate = !g.private && members.length > 0 && members.every((m) => m.isPrivate);
+  const items = groups.map((g) => {
+    const members = (g.members || []).map((id) => lightMap.get(id)).filter(Boolean);
+    const anyOn = members.length ? members.some((m) => m.power) : g.power !== false;
+    const bri = g.brightness ?? 255;
+    const previewNames = members.slice(0, 3).map((m) => m.name).join(", ");
+    const extra = members.length > 3 ? ` +${members.length - 3}` : "";
+    const subTxt = members.length ? `${previewNames}${extra}` : "No lights selected";
+    const customEff = hasCustomEffect(g.effect);
+    const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
+    const dotSt = effectDotStyle(g.effect);
+    const allMembersPrivate = !g.private && members.length > 0 && members.every((m) => m.isPrivate);
+    const sig = `${g.name}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${g.private ? 1 : 0}|${allMembersPrivate ? 1 : 0}`;
+    return { g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, allMembersPrivate, sig };
+  });
+
+  // Fast-path: patch switch + brightness in place so CSS slide transitions NEVER snap/abort
+  const existing = Array.from(grid.children).filter((el) => el.dataset && el.dataset.groupId);
+  if (
+    existing.length === items.length &&
+    items.every((it, idx) => existing[idx].dataset.groupId === it.g.id && existing[idx].dataset.tileSig === it.sig)
+  ) {
+    items.forEach((it, idx) => {
+      const tile = existing[idx];
+      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+      if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
+      tile.classList.toggle("is-on", it.anyOn);
+      tile.classList.toggle("is-off", !it.anyOn);
+      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      if (rng && !rng.matches(":active") && +rng.value !== it.bri) {
+        rng.value = it.bri;
+        const lbl = document.getElementById(`gbri-${it.g.id}`);
+        if (lbl) lbl.textContent = pct(it.bri);
+      }
+    });
+    return;
+  }
+
+  grid.innerHTML = items
+    .map(({ g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, allMembersPrivate, sig }) => {
       const privBadge = g.private
         ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
         : allMembersPrivate
         ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
         : "";
       return `
-        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"} ${g.private || allMembersPrivate ? "is-private-tile" : ""}">
+        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"} ${g.private || allMembersPrivate ? "is-private-tile" : ""}" data-group-id="${esc(g.id)}" data-tile-sig="${esc(sig)}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
@@ -1324,16 +1440,48 @@ document.getElementById("btnDeleteGroup")?.addEventListener("click", async () =>
 });
 
 window.homeToggleGroup = async function (groupId, power) {
+  const desired = !!power;
+  const g = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  if (g) {
+    g.power = desired;
+    const memberSet = new Set(g.members || []);
+    const grid = document.getElementById("homeStripsGrid");
+    if (grid) {
+      Array.from(grid.children).forEach((tile) => {
+        if (tile.dataset && memberSet.has(tile.dataset.lightId)) {
+          const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+          if (cb && cb.checked !== desired) cb.checked = desired;
+          tile.classList.toggle("is-on", desired);
+          tile.classList.toggle("is-off", !desired);
+        }
+      });
+    }
+    const gGrid = document.getElementById("homeGroupsGrid");
+    if (gGrid) {
+      Array.from(gGrid.children).forEach((tile) => {
+        if (tile.dataset && tile.dataset.groupId === groupId) {
+          tile.classList.toggle("is-on", desired);
+          tile.classList.toggle("is-off", !desired);
+        }
+      });
+    }
+  }
+  if (desired) {
+    const masterEl = document.getElementById("masterPowerToggle");
+    if (masterEl && !masterEl.checked) masterEl.checked = true;
+  }
   try {
     await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power }),
+      body: JSON.stringify({ power: desired }),
     });
     activeSceneId = "";
     await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
+    syncMasterPowerToggle(true);
   } catch (err) {
     toast("Group toggle failed: " + err.message);
+    await Promise.all([loadConfig(), loadControllers(), loadHueStatus(), loadKasaStatus()]);
   }
 };
 
@@ -1764,19 +1912,65 @@ function renderLightEffectRow(light) {
     </div>`;
 }
 
+function _lightTileSig(l) {
+  const grpOv = !hasCustomEffect(l.effect) ? findGroupOverrideForLight(l.id) : null;
+  const effSig = hasCustomEffect(l.effect)
+    ? `own:${describeEffect(l.effect)}:${effectDotStyle(l.effect)}`
+    : grpOv
+    ? `grp:${grpOv.name}:${describeEffect(grpOv.effect)}:${effectDotStyle(grpOv.effect)}`
+    : "global";
+  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${effSig}`;
+}
+
 function renderHomeStrips() {
   const grid = document.getElementById("homeStripsGrid");
   if (!grid) return;
 
   const lights = getAllHomeLights();
-  const tiles = lights.map((l) => {
+  const prepared = lights.map((l) => ({ l, sig: _lightTileSig(l) }));
+
+  // Fast-path: patch switches & brightness sliders in place so CSS slide transitions NEVER snap/abort
+  const existing = Array.from(grid.children).filter((el) => el.dataset && el.dataset.lightId);
+  if (
+    existing.length === prepared.length &&
+    prepared.length > 0 &&
+    prepared.every((p, idx) => existing[idx].dataset.lightId === p.l.id && existing[idx].dataset.tileSig === p.sig)
+  ) {
+    prepared.forEach(({ l }, idx) => {
+      const tile = existing[idx];
+      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+      if (cb && cb.checked !== !!l.power) cb.checked = !!l.power;
+      tile.classList.toggle("is-on", !!l.power);
+      tile.classList.toggle("is-off", !l.power);
+      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      if (rng && !rng.matches(":active") && +rng.value !== (l.brightness ?? 255)) {
+        rng.value = l.brightness ?? 255;
+        const lbl = tile.querySelector(".strip-tile-bri strong");
+        if (lbl) lbl.textContent = pct(l.brightness ?? 255);
+      }
+    });
+    syncMasterPowerToggle();
+    return;
+  }
+
+  // If a master switch slide animation is mid-flight, defer full innerHTML rebuild until it lands
+  if (performance.now() < _masterAnimUntil && existing.length > 0) {
+    clearTimeout(_deferredHomeRenderTimer);
+    _deferredHomeRenderTimer = setTimeout(() => {
+      renderHomeGroups();
+      renderHomeStrips();
+    }, Math.max(20, Math.ceil(_masterAnimUntil - performance.now()) + 10));
+    return;
+  }
+
+  const tiles = prepared.map(({ l, sig }) => {
     const effRow = renderLightEffectRow(l);
     const privBadge = l.isPrivate
       ? `<span class="badge badge-private admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
       : "";
     if (l.kind === "hue") {
       return `
-        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
+        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
@@ -1806,7 +2000,7 @@ function renderHomeStrips() {
           </div>`
         : "";
       return `
-        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
+        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
           <div class="strip-tile-head">
             <div style="min-width:0;">
               <div class="strip-tile-name">
@@ -1827,7 +2021,7 @@ function renderHomeStrips() {
     }
     const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
     return `
-      <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}">
+      <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
         <div class="strip-tile-head">
           <div style="min-width:0;">
             <div class="strip-tile-name">
@@ -1853,18 +2047,40 @@ function renderHomeStrips() {
   grid.innerHTML = tiles.length
     ? tiles.join("")
     : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Nodes &amp; Strips</strong>.</div>`;
+  syncMasterPowerToggle();
+}
+
+function _markLightTilePowerUi(lightId, power) {
+  const grid = document.getElementById("homeStripsGrid");
+  if (!grid) return;
+  for (const tile of grid.children) {
+    if (tile.dataset && tile.dataset.lightId === lightId) {
+      tile.classList.toggle("is-on", !!power);
+      tile.classList.toggle("is-off", !power);
+      break;
+    }
+  }
 }
 
 window.homeToggleHue = async function (channelId, power) {
+  const desired = !!power;
+  if (hueState && hueState.config && Array.isArray(hueState.config.channels)) {
+    const ch = hueState.config.channels.find((x) => x.channel_id === channelId);
+    if (ch) ch.power = desired;
+  }
+  _markLightTilePowerUi(`hue:${channelId}`, desired);
+  renderHomeGroups();
+  syncMasterPowerToggle(true);
   try {
     await api(`/api/hue/channels/${channelId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power }),
+      body: JSON.stringify({ power: desired }),
     });
     await loadHueStatus();
   } catch (e) {
     toast("Hue toggle failed: " + e.message);
+    await loadHueStatus();
   }
 };
 
@@ -1887,15 +2103,24 @@ window.homeBriHue = function (channelId, brightness) {
 };
 
 window.homeToggleKasa = async function (deviceId, power) {
+  const desired = !!power;
+  if (kasaState && kasaState.config && Array.isArray(kasaState.config.devices)) {
+    const kd = kasaState.config.devices.find((x) => x.id === deviceId);
+    if (kd) kd.power = desired;
+  }
+  _markLightTilePowerUi(`kasa:${deviceId}`, desired);
+  renderHomeGroups();
+  syncMasterPowerToggle(true);
   try {
     await api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power }),
+      body: JSON.stringify({ power: desired }),
     });
     await loadKasaStatus();
   } catch (e) {
     toast("Kasa toggle failed: " + e.message);
+    await loadKasaStatus();
   }
 };
 
@@ -1922,6 +2147,35 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
   const item = controllersCache.find((x) => x.config.id === ctrlId);
   if (!item) return;
   const c = item.config;
+  const desired = !!turnOn;
+  const lightId = zoneIdx >= 0 ? `zone:${ctrlId}:${stripIdx}:${zoneIdx}` : `strip:${ctrlId}:${stripIdx}`;
+
+  // Optimistic local state + instant Master Power Toggle reaction
+  const sObj = (c.strips || []).find((s, idx) => (s.strip_idx ?? idx) === stripIdx);
+  if (isSingleOnNode) {
+    c.enabled = desired;
+    if (desired && sObj) {
+      sObj.power = true;
+      if (zoneIdx >= 0) {
+        const zObj = (sObj.zones || []).find((z, idx) => (z.zone_idx ?? idx) === zoneIdx);
+        if (zObj) zObj.power = true;
+      }
+    }
+  } else {
+    if (desired) c.enabled = true;
+    if (sObj) {
+      if (zoneIdx >= 0) {
+        if (desired) sObj.power = true;
+        const zObj = (sObj.zones || []).find((z, idx) => (z.zone_idx ?? idx) === zoneIdx);
+        if (zObj) zObj.power = desired;
+      } else {
+        sObj.power = desired;
+      }
+    }
+  }
+  _markLightTilePowerUi(lightId, desired);
+  renderHomeGroups();
+  syncMasterPowerToggle(true);
 
   try {
     if (isSingleOnNode) {
@@ -4955,6 +5209,7 @@ document.getElementById("btnDomClearSecrets")?.addEventListener("click", async (
 
 // ---------------- WebSocket Real-Time State Sync Wiring ----------------
 let _wsSyncTimer = null;
+const _wsPendingScopes = new Set();
 function initWebSocketBridge() {
   if (!window.TetraWS) return;
   const pill = document.getElementById("wsStatusPill");
@@ -4968,13 +5223,18 @@ function initWebSocketBridge() {
   });
   window.TetraWS.on("state_changed", ({ scope } = {}) => {
     if (authRequiredLocked) return;
+    _wsPendingScopes.add(scope || "all");
     clearTimeout(_wsSyncTimer);
+    const delayMs = Math.max(90, Math.ceil(_masterAnimUntil - performance.now()) + 15);
     _wsSyncTimer = setTimeout(() => {
-      if (scope === "config" || scope === "all") loadConfig();
-      if (scope === "controllers" || scope === "all") loadControllers();
-      if (scope === "hue" || scope === "all") loadHueStatus();
-      if (scope === "kasa" || scope === "all") loadKasaStatus();
-    }, 120);
+      const scopes = new Set(_wsPendingScopes);
+      _wsPendingScopes.clear();
+      const all = scopes.has("all");
+      if (all || scopes.has("config")) loadConfig();
+      if (all || scopes.has("controllers")) loadControllers();
+      if (all || scopes.has("hue")) loadHueStatus();
+      if (all || scopes.has("kasa")) loadKasaStatus();
+    }, delayMs);
   });
   window.TetraWS.on("auth_revoked", () => {
     authRequiredLocked = true;
@@ -5031,6 +5291,13 @@ async function bootAuthenticatedData() {
   }, 1500);
   setInterval(() => {
     if (authRequiredLocked) return;
+    const wsConnected = !!(window.TetraWS && window.TetraWS.connected);
+    if (!wsConnected && document.getElementById("tab-home")?.classList.contains("active")) {
+      loadConfig();
+      loadControllers();
+      loadHueStatus();
+      loadKasaStatus();
+    }
     if (authRole !== "guest" && document.getElementById("tab-nodes").classList.contains("active")) {
       loadControllers();
       loadHueStatus();

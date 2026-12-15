@@ -505,11 +505,9 @@ class ShowEngine:
                 ch.effect = self._normalize_effect(effect, clear_effect)
             if private is not None:
                 ch.private = bool(private)
-            is_extra = not ch.in_entertainment
             self._save_config_obj(self.config)
             saved = self.config.hue.model_copy(deep=True)
-        if is_extra:
-            self._sync_extra_hue_static_snapshot()
+        self._sync_extra_hue_static_snapshot()
         return saved
 
     def get_kasa_config_snapshot(self) -> KasaConfig:
@@ -1065,6 +1063,113 @@ class ShowEngine:
                 g.effect = None
             self._save_config_obj(self.config)
             saved = self.config.model_copy(deep=True)
+        self._sync_extra_hue_static_snapshot()
+        self._sync_kasa_static_snapshot()
+        return saved
+
+    def set_master_power(self, power: bool, guest_mode: bool = False) -> AppConfig:
+        """Atomically toggle all visible lights ON or OFF (strictly public-only in Guest Mode).
+
+        - Preserves `idle_mode` when turning OFF so toggling any single light back ON later
+          immediately illuminates it; recovers from `idle_mode == "off"` when turning ON.
+        - Stops an active show when turning OFF (unless Guest Mode and the active show is private).
+        - Submits all Entertainment + Extra Hue targets in one atomic batch so the Hue Bridge
+          executes a single `grouped_light` Zigbee multicast across all matching bulbs in sync!
+        """
+        target_on = bool(power)
+        if not target_on:
+            should_stop_show = False
+            with self._state_lock:
+                if self._mode == "show":
+                    if not guest_mode or self._active_show is None or not self._active_show.private:
+                        should_stop_show = True
+            if should_stop_show:
+                self.stop_show()
+
+        with self._cfg_lock:
+            cfg = self.config
+            if target_on and cfg.idle_mode == "off":
+                cfg.idle_mode = "warm_white_shimmer"
+
+            for ctrl in cfg.controllers:
+                if guest_mode and self.is_controller_fully_private(ctrl):
+                    continue
+                active_strips = [s for s in ctrl.strips if s.enabled and s.count > 0]
+                single_logical = (
+                    sum(len(s.zones) if s.zones else 1 for s in active_strips) == 1
+                )
+
+                if guest_mode and self.controller_has_any_private(ctrl):
+                    was_disabled = not ctrl.enabled
+                    any_on = False
+                    for s in active_strips:
+                        if s.private:
+                            if was_disabled and target_on:
+                                s.power = False
+                            elif s.power:
+                                any_on = True
+                            continue
+                        if s.zones:
+                            strip_was_off = was_disabled or (not s.power)
+                            strip_any_on = False
+                            for z in s.zones:
+                                if z.private:
+                                    if strip_was_off and target_on:
+                                        z.power = False
+                                else:
+                                    z.power = target_on
+                                if z.power:
+                                    strip_any_on = True
+                            s.power = strip_any_on
+                            if s.power:
+                                any_on = True
+                        else:
+                            s.power = target_on
+                            if s.power:
+                                any_on = True
+                    ctrl.enabled = any_on
+                else:
+                    if target_on:
+                        ctrl.enabled = True
+                        for s in active_strips:
+                            s.power = True
+                            for z in s.zones:
+                                z.power = True
+                    elif single_logical:
+                        ctrl.enabled = False
+                    else:
+                        ctrl.enabled = True
+                        for s in active_strips:
+                            if s.zones:
+                                for z in s.zones:
+                                    z.power = False
+                            else:
+                                s.power = False
+
+            for ch in cfg.hue.channels:
+                if guest_mode and ch.private:
+                    continue
+                ch.power = target_on
+
+            for kd in cfg.kasa.devices:
+                if kd.unsupported_reason:
+                    continue
+                if guest_mode and kd.private:
+                    continue
+                kd.power = target_on
+
+            priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+            for g in cfg.groups:
+                if guest_mode and (
+                    g.private or (g.members and all(m in priv_ids for m in g.members))
+                ):
+                    continue
+                g.power = target_on
+
+            self._active_scene_id = ""
+            self._save_config_obj(cfg)
+            saved = cfg.model_copy(deep=True)
+
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
         return saved
@@ -2871,16 +2976,24 @@ class ShowEngine:
         }
 
     def _sync_extra_hue_static_snapshot(self) -> None:
-        """Push an immediate CLIP v2 snapshot for extra non-Entertainment Hue lights.
+        """Push an immediate CLIP v2 snapshot for Hue lights (batched Entertainment + Extra when idle).
 
-        Ensures toggling/dimming extra lights from Home/Groups/Scenes responds right away
-        even while a `.fseq` or Sequencer show is playing on the Entertainment Area lights.
+        - When idle and all active Entertainment bulbs are static, submits Entertainment + Extra
+          targets together via `submit_native_batch` so the Hue Bridge fires ONE synchronized
+          `grouped_light` Zigbee multicast across all matching bulbs immediately!
+        - While a `.fseq` / Sequencer show or animated DTLS effect is running on Entertainment
+          bulbs, pushes only Extra lights so they stay responsive without touching DTLS streaming.
         """
+        with self._state_lock:
+            in_show = self._mode == "show"
         with self._cfg_lock:
             cfg = self.config
             hue_cfg = cfg.hue
+            if not hue_cfg.enabled:
+                return
+            ent_channels = hue_cfg.entertainment_channels()
             extra_channels = hue_cfg.extra_channels()
-            if not hue_cfg.enabled or not extra_channels:
+            if not ent_channels and not extra_channels:
                 return
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
@@ -2888,19 +3001,39 @@ class ShowEngine:
             gamma = cfg.gamma
 
         lut = build_brightness_gamma_lut(native_gb, gamma)
-        targets: Dict[int, Dict[str, Any]] = {}
-        for ch in extra_channels:
-            eff = self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-            if eff.mode in ("off", "solid", "warm_white_shimmer") or not ch.power or ch.brightness <= 0 or native_gb <= 0:
-                targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-            else:
-                eff_bri = (native_gb / 255.0) * (ch.brightness / 255.0)
-                targets[ch.channel_id] = {
-                    "on": True,
-                    "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
-                    "mirek": warmth_to_mirek(eff.warm_white.warmth),
+
+        extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
+        if extra_channels:
+            extra_targets = {}
+            for ch in extra_channels:
+                eff = self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
+                if eff.mode in ("off", "solid", "warm_white_shimmer") or not ch.power or ch.brightness <= 0 or native_gb <= 0:
+                    extra_targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
+                else:
+                    eff_bri = (native_gb / 255.0) * (ch.brightness / 255.0)
+                    extra_targets[ch.channel_id] = {
+                        "on": True,
+                        "brightness": max(1.0, min(100.0, eff_bri * 100.0)),
+                        "mirek": warmth_to_mirek(eff.warm_white.warmth),
+                    }
+
+        ent_targets: Optional[Dict[int, Dict[str, Any]]] = None
+        if (not in_show) and hue_cfg.native_static_idle and hue_cfg.area_id and ent_channels:
+            ent_effs = [
+                self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
+                for ch in ent_channels
+            ]
+            if all(
+                (not ch.power) or eff.mode in ("off", "solid", "warm_white_shimmer")
+                for ch, eff in zip(ent_channels, ent_effs)
+            ):
+                ent_targets = {
+                    ch.channel_id: self._compute_hue_static_native_target(ch, eff, native_gb, lut)
+                    for ch, eff in zip(ent_channels, ent_effs)
                 }
-        self.hue.submit_extra_native(targets)
+
+        if ent_targets is not None or extra_targets is not None:
+            self.hue.submit_native_batch(ent_targets=ent_targets, extra_targets=extra_targets)
 
     @staticmethod
     def _compute_kasa_static_target(
@@ -3074,7 +3207,7 @@ class ShowEngine:
 
         self.kasa.submit_targets(targets, animated_ids=animated_ids)
 
-    def _submit_extra_hue_idle(
+    def _compute_extra_hue_idle_targets(
         self,
         hue_cfg: HueConfig,
         extra_channels: List[HueChannelConfig],
@@ -3084,10 +3217,10 @@ class ShowEngine:
         global_brightness: int,
         raw_global_brightness: int,
         gamma: float,
-    ) -> None:
-        """Drive extra Hue lights outside the Entertainment Area strictly via native CLIP v2."""
+    ) -> Tuple[Dict[int, Dict[str, Any]], set[int]]:
+        """Compute native CLIP v2 targets for extra Hue lights outside the Entertainment Area."""
         if not extra_channels:
-            return
+            return ({}, set())
         native_gb = raw_global_brightness
         static_lut = build_brightness_gamma_lut(native_gb, gamma)
 
@@ -3182,7 +3315,7 @@ class ShowEngine:
                         "xy": (x, y),
                     }
 
-        self.hue.submit_extra_native(targets, animated_channels=animated_ids)
+        return (targets, animated_ids)
 
     def _submit_hue_idle_frame(
         self,
@@ -3198,10 +3331,12 @@ class ShowEngine:
     ) -> None:
         native_gb = raw_global_brightness if raw_global_brightness is not None else global_brightness
 
-        # 1. Extra Hue lights outside Entertainment Area: ALWAYS native CLIP v2 (never DTLS)
+        # 1. Compute extra Hue light targets (outside Entertainment Area: ALWAYS native CLIP v2)
         extra_channels = hue_cfg.extra_channels()
+        extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
+        extra_animated: set[int] = set()
         if extra_channels:
-            self._submit_extra_hue_idle(
+            extra_targets, extra_animated = self._compute_extra_hue_idle_targets(
                 hue_cfg=hue_cfg,
                 extra_channels=extra_channels,
                 t_sec=t_sec,
@@ -3216,6 +3351,8 @@ class ShowEngine:
         channels = hue_cfg.entertainment_channels()
         n = len(channels)
         if n <= 0:
+            if extra_targets is not None:
+                self.hue.submit_extra_native(extra_targets, animated_channels=extra_animated)
             return
 
         now_mono = time.monotonic()
@@ -3235,8 +3372,8 @@ class ShowEngine:
         def _is_static_eff(eff: EffectOverride) -> bool:
             return eff.mode in ("off", "solid", "warm_white_shimmer")
 
-        # Native CLIP v2 full-brightness mode whenever EVERY active Entertainment Hue bulb is static!
-        # Hue Bridge performs the incandescent 550 ms Off / 280 ms On / 100 ms slider ramp natively.
+        # Unified native CLIP v2 full-brightness mode whenever EVERY active Entertainment Hue bulb is static!
+        # Submits Entertainment + Extra targets atomically so Bridge multicasts all bulbs in lockstep!
         if hue_cfg.native_static_idle and (not is_fading) and all(
             (not ch.power) or _is_static_eff(eff) for ch, eff in zip(channels, bulb_effs)
         ):
@@ -3250,8 +3387,16 @@ class ShowEngine:
                 if eff.mode != "off":
                     self._last_active_eff[tid] = eff
                 targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-            self.hue.submit_native_idle(targets)
+            self.hue.submit_native_batch(
+                ent_targets=targets,
+                extra_targets=extra_targets,
+                extra_animated=extra_animated if extra_targets is not None else None,
+            )
             return
+
+        # Entertainment is entering/running DTLS -> hand extra lights to the independent extra worker
+        if extra_targets is not None:
+            self.hue.submit_extra_native(extra_targets, animated_channels=extra_animated)
 
         # Entertainment DTLS path: apply matching per-bulb incandescent On/Off & snappy slider envelopes!
         bulb_scales: List[float] = []

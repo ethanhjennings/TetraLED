@@ -1744,6 +1744,195 @@ def test_custom_domain_acme_and_sni_router():
     print("test_custom_domain_acme_and_sni_router OK")
 
 
+def test_hue_grouped_multicast_sync_and_master_power():
+    """Verify Hue grouped_light Zigbee multicast planning AND Guest/Admin Master Power Toggle API."""
+    from fastapi.testclient import TestClient
+    from tetramanager.hue_streamer import (
+        build_clip_v2_grouped_light_payload,
+        plan_hue_grouped_sync,
+    )
+    from tetramanager.models import (
+        ControllerConfig,
+        HueChannelConfig,
+        KasaDeviceConfig,
+        LightGroup,
+        StripConfig,
+    )
+    from tetramanager.server import create_app
+
+    # ------------------------------------------------------------------
+    # 1. Pure unit tests for plan_hue_grouped_sync (greedy exact-set-cover)
+    # ------------------------------------------------------------------
+    lr_ent = [f"lr_ent_{i}" for i in range(9)]       # 9 Entertainment lights in Living Room
+    lr_ext = [f"lr_ext_{i}" for i in range(3)]       # 3 Extra lights in Living Room
+    bed = [f"bed_{i}" for i in range(4)]             # 4 Extra lights in Bedroom
+    all_16 = frozenset(lr_ent + lr_ext + bed)
+    lr_12 = frozenset(lr_ent + lr_ext)
+    bed_4 = frozenset(bed)
+    lounge_4 = frozenset(lr_ent[1:5])
+    fan_2 = frozenset(lr_ent[7:9])
+    dresser_2 = frozenset(bed[0:2])
+
+    bridge_groups = [
+        ("gid_home", all_16, "Home"),
+        ("gid_lr", lr_12, "Room:Living Room"),
+        ("gid_bed", bed_4, "Room:Bedroom"),
+        ("gid_lounge", lounge_4, "Zone:Lounge"),
+        ("gid_fan", fan_2, "Zone:Ceiling Fan"),
+        ("gid_dresser", dresser_2, "Zone:Dresser"),
+    ]
+    ww_100 = {"on": True, "brightness": 100.0, "mirek": 340}
+    off_t = {"on": False}
+
+    # A. Whole-home uniform ON -> ONE single bridge_home multicast (0 individual PUTs!)
+    all_on = {lid: ww_100 for lid in all_16}
+    durs = {lid: 280 for lid in all_16}
+    g_ops, indiv = plan_hue_grouped_sync(all_on, set(all_16), durs, bridge_groups)
+    assert len(g_ops) == 1 and g_ops[0][0] == "gid_home" and g_ops[0][4] is False and indiv == []
+    assert build_clip_v2_grouped_light_payload(g_ops[0][2], g_ops[0][3]) == {
+        "on": {"on": True},
+        "dimming": {"brightness": 100.0},
+        "dynamics": {"duration": 280},
+        "color_temperature": {"mirek": 340},
+    }
+
+    # B. Guest toggles Living Room ON while private Bedroom stays OFF -> ONE Living Room multicast, Bedroom untouched!
+    guest_targets = {lid: (ww_100 if lid in lr_12 else off_t) for lid in all_16}
+    g_ops_lr, indiv_lr = plan_hue_grouped_sync(guest_targets, set(lr_12), durs, bridge_groups)
+    assert len(g_ops_lr) == 1 and g_ops_lr[0][0] == "gid_lr" and indiv_lr == []
+
+    # C. Partial subset (9 Entertainment lights ON, 3 Extra Living Room lights OFF):
+    # MUST safely skip Home & Living Room, pick Lounge (4) + Ceiling Fan (2) multicasts + 3 individual lights!
+    ent_only_targets = {lid: (ww_100 if lid in lr_ent else off_t) for lid in all_16}
+    g_ops_sub, indiv_sub = plan_hue_grouped_sync(ent_only_targets, set(lr_ent), durs, bridge_groups)
+    assert {op[0] for op in g_ops_sub} == {"gid_lounge", "gid_fan"}
+    assert set(indiv_sub) == {"lr_ent_0", "lr_ent_5", "lr_ent_6"}
+
+    # D. Pass-2 preserved-appearance power-ON: every bulb has a DIFFERENT brightness, all previously lit
+    # at those same brightnesses -> ONE single bridge_home power-only ON multicast!
+    varied_targets = {lid: {"on": True, "brightness": float(40 + idx * 3), "mirek": 340} for idx, lid in enumerate(sorted(all_16))}
+    last_lit = {lid: {"brightness": t["brightness"], "mirek": t["mirek"]} for lid, t in varied_targets.items()}
+    g_ops_p2, indiv_p2 = plan_hue_grouped_sync(varied_targets, set(all_16), durs, bridge_groups, last_lit_by_lid=last_lit)
+    assert len(g_ops_p2) == 1 and g_ops_p2[0][0] == "gid_home" and g_ops_p2[0][4] is True and indiv_p2 == []
+    assert build_clip_v2_grouped_light_payload(None, 280, power_only_on=True) == {
+        "on": {"on": True},
+        "dynamics": {"duration": 280},
+    }
+
+    # E. Unmanaged 17th light on Bridge -> NEVER fires bridge_home!
+    groups_with_unmanaged = [("gid_home", all_16 | {"unmanaged_bulb"}, "Home")] + bridge_groups[1:]
+    g_ops_u, indiv_u = plan_hue_grouped_sync(all_on, set(all_16), durs, groups_with_unmanaged)
+    assert {op[0] for op in g_ops_u} == {"gid_lr", "gid_bed"} and indiv_u == []
+
+    # ------------------------------------------------------------------
+    # 2. End-to-end API tests for POST /api/lights/master-power (Admin & Guest)
+    # ------------------------------------------------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8080)
+        eng = app.state.engine
+        eng.security.set_ui_password("AdminMst!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # Public single-strip controller, private single-strip controller, mixed public+private controller
+        eng.upsert_controller(ControllerConfig(
+            id="pub_node", name="Public Strip", ip="192.168.0.61", enabled=True, private=False,
+            strips=[StripConfig(pin=16, count=30, name="Couch", power=True, private=False)],
+        ))
+        eng.upsert_controller(ControllerConfig(
+            id="priv_node", name="Private Strip", ip="192.168.0.62", enabled=True, private=True,
+            strips=[StripConfig(pin=16, count=30, name="Bedroom LED", power=True, private=False)],
+        ))
+        eng.upsert_controller(ControllerConfig(
+            id="mix_node", name="Mixed Node", ip="192.168.0.63", enabled=True, private=False,
+            strips=[
+                StripConfig(pin=16, count=20, name="Hallway Public", power=True, private=False),
+                StripConfig(pin=17, count=20, name="Closet Private", power=True, private=True),
+            ],
+        ))
+        eng.update_hue_config({
+            "enabled": True,
+            "bridge_ip": "192.168.0.245",
+            "username": "u",
+            "client_key": "00" * 16,
+            "area_id": "11111111-2222-3333-4444-555555555555",
+            "channels": [
+                HueChannelConfig(channel_id=0, name="Lounge 1", power=True, private=False, in_entertainment=True, light_id="hl-0").model_dump(),
+                HueChannelConfig(channel_id=100, name="Bedroom Lamp", power=True, private=True, in_entertainment=False, light_id="hl-100").model_dump(),
+            ],
+        })
+        eng.update_kasa_config({
+            "enabled": True,
+            "devices": [
+                KasaDeviceConfig(id="k_pub", name="Lamp Sign", ip="192.168.0.71", power=True, private=False).model_dump(),
+                KasaDeviceConfig(id="k_priv", name="Secret Plug", ip="192.168.0.72", power=True, private=True).model_dump(),
+            ],
+        })
+        eng.upsert_group(LightGroup(id="g_pub", name="Public Group", members=["hue:0", "kasa:k_pub"], power=True, private=False))
+        eng.upsert_group(LightGroup(id="g_priv", name="Private Group", members=["hue:100", "kasa:k_priv"], power=True, private=True))
+
+        admin = TestClient(app)
+        guest = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminMst!1"}).status_code == 200
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # A. Guest toggles Master Power OFF -> ONLY public lights/groups turn OFF; ALL private stay ON!
+        r_goff = guest.post("/api/lights/master-power", json={"power": False})
+        assert r_goff.status_code == 200, r_goff.text
+        cfg = eng.get_config()
+        assert cfg.idle_mode == "warm_white_shimmer"  # Preserved so private lights stay lit!
+        by_id = {c.id: c for c in cfg.controllers}
+        assert by_id["pub_node"].enabled is False
+        assert by_id["priv_node"].enabled is True
+        assert by_id["mix_node"].enabled is True
+        assert by_id["mix_node"].strips[0].power is False
+        assert by_id["mix_node"].strips[1].power is True  # Private strip untouched!
+        h_by_id = {c.channel_id: c for c in cfg.hue.channels}
+        assert h_by_id[0].power is False and h_by_id[100].power is True
+        k_by_id = {d.id: d for d in cfg.kasa.devices}
+        assert k_by_id["k_pub"].power is False and k_by_id["k_priv"].power is True
+        g_by_id = {g.id: g for g in cfg.groups}
+        assert g_by_id["g_pub"].power is False and g_by_id["g_priv"].power is True
+        # Guest response must still redact all private entities
+        assert "priv_node" not in r_goff.text and "Bedroom Lamp" not in r_goff.text and "Secret Plug" not in r_goff.text
+
+        # B. Admin turns EVERYTHING OFF (and simulates idle_mode == "off" + mixed node disabled)
+        assert admin.post("/api/lights/master-power", json={"power": False}).status_code == 200
+        eng.update_settings({"idle_mode": "off"})
+        eng.set_controller_enabled("mix_node", False)
+        cfg = eng.get_config()
+        assert all(not c.power for c in cfg.hue.channels)
+        assert all(not d.power for d in cfg.kasa.devices)
+        assert next(c for c in cfg.controllers if c.id == "priv_node").enabled is False
+
+        # C. Guest toggles Master Power ON -> ONLY public lights turn ON; private lights STAY OFF; idle_mode recovers!
+        r_gon = guest.post("/api/lights/master-power", json={"power": True})
+        assert r_gon.status_code == 200, r_gon.text
+        cfg = eng.get_config()
+        assert cfg.idle_mode == "warm_white_shimmer"
+        by_id = {c.id: c for c in cfg.controllers}
+        assert by_id["pub_node"].enabled is True
+        assert by_id["priv_node"].enabled is False  # Private controller stays OFF!
+        assert by_id["mix_node"].enabled is True
+        assert by_id["mix_node"].strips[0].power is True
+        assert by_id["mix_node"].strips[1].power is False  # Private strip stays OFF even though mix_node woke up!
+        h_by_id = {c.channel_id: c for c in cfg.hue.channels}
+        assert h_by_id[0].power is True and h_by_id[100].power is False
+        k_by_id = {d.id: d for d in cfg.kasa.devices}
+        assert k_by_id["k_pub"].power is True and k_by_id["k_priv"].power is False
+
+        # D. Admin toggles Master Power ON -> ALL lights (public + private) turn ON!
+        assert admin.post("/api/lights/master-power", json={"power": True}).status_code == 200
+        cfg = eng.get_config()
+        by_id = {c.id: c for c in cfg.controllers}
+        assert by_id["pub_node"].enabled is True and by_id["priv_node"].enabled is True
+        assert by_id["mix_node"].strips[0].power is True and by_id["mix_node"].strips[1].power is True
+        assert all(c.power for c in cfg.hue.channels)
+        assert all(d.power for d in cfg.kasa.devices)
+
+        eng.streamer.close()
+    print("test_hue_grouped_multicast_sync_and_master_power OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -1760,4 +1949,5 @@ if __name__ == "__main__":
     test_hue_extra_lights_and_show_exclusion()
     test_kasa_devices_privacy_and_show_exclusion()
     test_custom_domain_acme_and_sni_router()
+    test_hue_grouped_multicast_sync_and_master_power()
     print("ALL SMOKE TESTS PASSED")

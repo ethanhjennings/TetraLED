@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import ctypes
 import ctypes.util
 import logging
@@ -781,6 +782,115 @@ def build_clip_v2_light_payload(
     return payload
 
 
+def _lit_appearance(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the brightness + color/temperature portion of a quantized native target."""
+    return {k: v for k, v in target.items() if k != "on"}
+
+
+def build_clip_v2_grouped_light_payload(
+    target: Optional[Dict[str, Any]],
+    duration_ms: int,
+    supports_color: bool = True,
+    supports_ct: bool = True,
+    supports_dimming: bool = True,
+    power_only_on: bool = False,
+) -> Dict[str, Any]:
+    """Build a Hue CLIP v2 PUT /resource/grouped_light/{id} multicast JSON payload."""
+    if power_only_on:
+        payload: Dict[str, Any] = {"on": {"on": True}}
+        if supports_dimming:
+            payload["dynamics"] = {"duration": max(0, int(duration_ms))}
+        return payload
+    assert target is not None
+    return build_clip_v2_light_payload(
+        target,
+        duration_ms=duration_ms,
+        supports_color=supports_color,
+        supports_ct=supports_ct,
+        supports_dimming=supports_dimming,
+    )
+
+
+def plan_hue_grouped_sync(
+    all_targets: Dict[str, Dict[str, Any]],
+    changed_lids: set[str],
+    durations_by_lid: Dict[str, int],
+    bridge_groups: List[Tuple[str, frozenset[str], str]],
+    last_lit_by_lid: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[
+    List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]],
+    List[str],
+]:
+    """Plan synchronized Hue CLIP v2 updates using greedy exact-set-cover over Bridge groups.
+
+    Selects the largest Hue `grouped_light` resources (`bridge_home` -> `room` -> `zone`)
+    that safely match every member bulb so bulbs turn on/off/change in a single Zigbee
+    multicast frame (<5 ms spread) instead of sequential ~100 ms unicast "popcorn" delays.
+
+    Safety invariants:
+    - Never fires a `grouped_light` unless EVERY light belonging to that Bridge group is
+      present in `all_targets` (never touches unmanaged/unknown Hue bulbs).
+    - Pass 1 (full-target match): fires a full `grouped_light` payload only when EVERY member
+      of the group has the exact same quantized target (e.g. all OFF, or all ON at the same
+      brightness & color/mirek) and at least 2 members actually changed.
+    - Pass 2 (preserved-appearance power-ON): when turning ON bulbs that have different
+      per-bulb brightnesses/colors which already match their last applied lit state on the
+      Bridge (`last_lit_by_lid`), fires a single `{"on": {"on": True}}` multicast so every
+      bulb ignites simultaneously at its own preserved brightness/color with zero flash.
+    - Any remaining changed lights are returned in `individual_lids` for concurrent dispatch.
+
+    Returns:
+        (group_ops, individual_lids) where each `group_op` is:
+        `(grouped_light_id, covered_changed_lids, target_or_none, duration_ms, power_only_on, label)`.
+    """
+    remaining = {lid for lid in changed_lids if lid in all_targets}
+    if len(remaining) < 2 or not bridge_groups:
+        return ([], sorted(remaining))
+
+    sorted_groups = sorted(bridge_groups, key=lambda item: len(item[1]), reverse=True)
+    managed_keys = all_targets.keys()
+    group_ops: List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]] = []
+
+    # Pass 1: exact full-target match across all members of a Bridge group
+    for gid, members, label in sorted_groups:
+        if len(members) < 2 or len(remaining) < 2:
+            continue
+        hit = members & remaining
+        if len(hit) < 2:
+            continue
+        if not members.issubset(managed_keys):
+            continue
+        it = iter(members)
+        first_target = all_targets[next(it)]
+        if not all(all_targets[m] == first_target for m in it):
+            continue
+        dur = max((durations_by_lid.get(m, 100) for m in hit), default=100)
+        group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
+        remaining -= hit
+
+    # Pass 2: simultaneous power-ON for groups whose members have distinct but unchanged lit states
+    if len(remaining) >= 2 and last_lit_by_lid:
+        for gid, members, label in sorted_groups:
+            if len(members) < 2 or len(remaining) < 2:
+                continue
+            hit = members & remaining
+            if len(hit) < 2:
+                continue
+            if not members.issubset(managed_keys):
+                continue
+            if not all(
+                bool(all_targets[m].get("on", False))
+                and last_lit_by_lid.get(m) == _lit_appearance(all_targets[m])
+                for m in members
+            ):
+                continue
+            dur = max((durations_by_lid.get(m, 280) for m in hit), default=280)
+            group_ops.append((gid, frozenset(hit), None, dur, True, label))
+            remaining -= hit
+
+    return (group_ops, sorted(remaining))
+
+
 # ------------------------------------------------------------------
 # Lookahead Pre-Fire Hue Entertainment Streamer Thread
 # ------------------------------------------------------------------
@@ -822,9 +932,18 @@ class HueEntertainmentStreamer:
         # channel_id -> [(light_rid, min_mirek, max_mirek, supports_color, supports_ct, supports_dimming)]
         self._channel_lights: Dict[int, List[Tuple[str, int, int, bool, bool, bool]]] = {}
 
+        # Shared Bridge topology cache: light capabilities + grouped_light multicast groups
+        self._topo_lock = threading.Lock()
+        self._bridge_topo_key: Tuple[str, str] = ("", "")
+        # light_id -> (min_mirek, max_mirek, supports_color, supports_ct, supports_dimming)
+        self._bridge_caps: Dict[str, Tuple[int, int, bool, bool, bool]] = {}
+        # [(grouped_light_id, frozenset[light_id], label)] sorted largest-first
+        self._bridge_groups: List[Tuple[str, frozenset[str], str]] = []
+        # Last known lit appearance per light_id (persists across OFF so Pass-2 ON multicast works)
+        self._last_lit_by_lid: Dict[str, Dict[str, Any]] = {}
+
         # Independent CLIP v2 worker state for extra non-Entertainment Hue lights
         # Runs completely off the 50 Hz DTLS thread so extra lights stay responsive even during shows!
-        self._extra_lock = threading.Lock()
         self._extra_wake = threading.Event()
         self._extra_thread: Optional[threading.Thread] = None
         self._extra_http: Optional[httpx.Client] = None
@@ -834,9 +953,6 @@ class HueEntertainmentStreamer:
         self._last_extra_sync_mono: float = 0.0
         self._last_extra_anim_mono: float = 0.0
         self._extra_boot_resync_offsets: List[float] = [15.0, 40.0, 80.0]
-        self._extra_caps_key: Tuple[str, str] = ("", "")
-        # light_id -> (min_mirek, max_mirek, supports_color, supports_ct, supports_dimming)
-        self._extra_caps: Dict[str, Tuple[int, int, bool, bool, bool]] = {}
 
         # Live telemetry
         self.connected: bool = False
@@ -844,6 +960,8 @@ class HueEntertainmentStreamer:
         self.extra_connected: bool = False
         self.packets_sent: int = 0
         self.native_updates_sent: int = 0
+        self.grouped_updates_sent: int = 0
+        self.bridge_groups_count: int = 0
         self.last_error: str = ""
         self.extra_last_error: str = ""
 
@@ -875,9 +993,31 @@ class HueEntertainmentStreamer:
         self._close_extra_http()
 
     def notify_config_changed(self) -> None:
-        """Wake both Entertainment and Extra-Light workers after Hue configuration changes."""
+        """Wake both Entertainment and Extra-Light workers and refresh Bridge group topology."""
+        with self._topo_lock:
+            self._bridge_topo_key = ("", "")
+            self._bridge_caps = {}
+            self._bridge_groups = []
+        self._channel_lights_key = ("", "")
+        self._channel_lights = {}
         self._wake.set()
         self._extra_wake.set()
+
+    def _is_unified_native_active(self, cfg: HueConfig) -> bool:
+        """Return True when `_run_loop` owns unified native CLIP v2 sync for Ent + Extra bulbs."""
+        ent_ready = bool(
+            cfg.enabled
+            and cfg.bridge_ip
+            and cfg.area_id
+            and cfg.username
+            and cfg.client_key
+            and cfg.native_static_idle
+            and (not cfg.channels or cfg.entertainment_channels())
+        )
+        if not ent_ready:
+            return False
+        with self._lock:
+            return self._desired_mode == "native_idle" and bool(self._native_targets)
 
     def prepare_entertainment(self) -> None:
         """Request immediate transition into Entertainment DTLS mode (e.g. before a show starts)."""
@@ -889,55 +1029,83 @@ class HueEntertainmentStreamer:
             self._desired_mode = "entertainment"
         if changed or self.mode != "entertainment":
             self._wake.set()
+            self._extra_wake.set()
 
-    def submit_native_idle(self, targets: Dict[int, Dict[str, Any]]) -> None:
-        """Request static full-brightness control for Entertainment Area bulbs via native CLIP v2.
+    def submit_native_batch(
+        self,
+        ent_targets: Optional[Dict[int, Dict[str, Any]]] = None,
+        extra_targets: Optional[Dict[int, Dict[str, Any]]] = None,
+        extra_animated: Optional[set[int]] = None,
+    ) -> None:
+        """Atomically submit Entertainment + Extra native CLIP v2 targets together.
 
-        Safe to call at high idle frame rates: compares quantized targets under lock and
-        only wakes the worker thread when switching modes or when a bulb's target changed.
+        Updating both target maps under a single lock lets `_run_loop` coalesce all
+        matching bulbs (e.g. whole-home or whole-room toggles) into ONE single Zigbee
+        `grouped_light` multicast packet with zero popcorn delay.
         """
         cfg: HueConfig = self._get_hue_config()
-        if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.username:
+        if not cfg.enabled or not cfg.bridge_ip or not cfg.username:
             return
-        quantized = {
-            int(ch_id): _quantize_native_target(t)
-            for ch_id, t in targets.items()
-            if 0 <= int(ch_id) < 20
-        }
+
+        q_ent: Optional[Dict[int, Dict[str, Any]]] = None
+        if ent_targets is not None and cfg.area_id:
+            q_ent = {
+                int(ch_id): _quantize_native_target(t)
+                for ch_id, t in ent_targets.items()
+                if 0 <= int(ch_id) < 20
+            }
+
+        q_extra: Optional[Dict[int, Dict[str, Any]]] = None
+        anim_set: Optional[set[int]] = None
+        if extra_targets is not None:
+            q_extra = {int(ch_id): _quantize_native_target(t) for ch_id, t in extra_targets.items()}
+            anim_set = set(extra_animated) if extra_animated else set()
+
+        wake_main = False
+        wake_extra = False
         with self._lock:
-            mode_changed = self._desired_mode != "native_idle"
-            data_changed = quantized != self._native_targets
-            self._desired_mode = "native_idle"
-            if data_changed:
-                self._native_targets = quantized
-            if mode_changed:
-                self._queue.clear()
-                self._prev_frame = None
-        if mode_changed or data_changed:
+            if q_ent is not None:
+                mode_changed = self._desired_mode != "native_idle"
+                ent_changed = q_ent != self._native_targets
+                self._desired_mode = "native_idle"
+                if ent_changed:
+                    self._native_targets = q_ent
+                if mode_changed:
+                    self._queue.clear()
+                    self._prev_frame = None
+                if mode_changed or ent_changed:
+                    wake_main = True
+
+            if q_extra is not None:
+                assert anim_set is not None
+                extra_changed = (
+                    q_extra != self._extra_targets
+                    or anim_set != self._extra_animated_channels
+                )
+                if extra_changed:
+                    self._extra_targets = q_extra
+                    self._extra_animated_channels = anim_set
+                    if self._desired_mode == "native_idle" and cfg.native_static_idle and cfg.area_id:
+                        wake_main = True
+                    else:
+                        wake_extra = True
+
+        if wake_main:
             self._wake.set()
+        if wake_extra:
+            self._extra_wake.set()
+
+    def submit_native_idle(self, targets: Dict[int, Dict[str, Any]]) -> None:
+        """Request static full-brightness control for Entertainment Area bulbs via native CLIP v2."""
+        self.submit_native_batch(ent_targets=targets)
 
     def submit_extra_native(
         self,
         targets: Dict[int, Dict[str, Any]],
         animated_channels: Optional[set[int]] = None,
     ) -> None:
-        """Submit native CLIP v2 targets for extra Hue lights outside the Entertainment Area.
-
-        Works completely independently of Entertainment DTLS streaming (even without an
-        Entertainment Area configured, and even while a show is streaming to Entertainment bulbs).
-        """
-        cfg: HueConfig = self._get_hue_config()
-        if not cfg.enabled or not cfg.bridge_ip or not cfg.username:
-            return
-        quantized = {int(ch_id): _quantize_native_target(t) for ch_id, t in targets.items()}
-        anim_set = set(animated_channels) if animated_channels else set()
-        with self._extra_lock:
-            data_changed = (quantized != self._extra_targets) or (anim_set != self._extra_animated_channels)
-            if data_changed:
-                self._extra_targets = quantized
-                self._extra_animated_channels = anim_set
-        if data_changed:
-            self._extra_wake.set()
+        """Submit native CLIP v2 targets for extra Hue lights outside the Entertainment Area."""
+        self.submit_native_batch(extra_targets=targets, extra_animated=animated_channels)
 
     def submit_frame(self, target_us: int, channels: List[Tuple[int, ...]]) -> None:
         """Queue a timestamped Hue RGBCCT frame for Entertainment Area DTLS resampling.
@@ -969,6 +1137,8 @@ class HueEntertainmentStreamer:
             self._queue.append((target_us, norm))
         if mode_changed or not self.connected:
             self._wake.set()
+        if mode_changed:
+            self._extra_wake.set()
 
     def get_status(self) -> Dict[str, Any]:
         cfg: HueConfig = self._get_hue_config()
@@ -990,12 +1160,18 @@ class HueEntertainmentStreamer:
             "extra_count": extra_count,
             "packets_sent": self.packets_sent,
             "native_updates_sent": self.native_updates_sent,
+            "grouped_updates_sent": self.grouped_updates_sent,
+            "bridge_groups_count": self.bridge_groups_count,
             "last_error": self.last_error or self.extra_last_error,
         }
 
     def _get_http(self) -> httpx.Client:
         if self._http is None:
-            self._http = httpx.Client(verify=False, timeout=4.0)
+            self._http = httpx.Client(
+                verify=False,
+                timeout=4.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+            )
         return self._http
 
     def _close_http(self) -> None:
@@ -1008,7 +1184,11 @@ class HueEntertainmentStreamer:
 
     def _get_extra_http(self) -> httpx.Client:
         if self._extra_http is None:
-            self._extra_http = httpx.Client(verify=False, timeout=4.0)
+            self._extra_http = httpx.Client(
+                verify=False,
+                timeout=4.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=10),
+            )
         return self._extra_http
 
     def _close_extra_http(self) -> None:
@@ -1087,113 +1267,428 @@ class HueEntertainmentStreamer:
         logger.info("Resolved %d Hue Entertainment channels to native CLIP v2 lights", len(mapping))
         return mapping
 
-    def _resolve_extra_light_caps(
-        self, cfg: HueConfig
-    ) -> Dict[str, Tuple[int, int, bool, bool, bool]]:
-        """Resolve CLIP v2 light_id -> (min_m, max_m, supports_color, supports_ct, supports_dimming)."""
+    def _resolve_bridge_topology(
+        self, cfg: HueConfig, client: httpx.Client
+    ) -> Tuple[Dict[str, Tuple[int, int, bool, bool, bool]], List[Tuple[str, frozenset[str], str]]]:
+        """Fetch & cache CLIP v2 light capabilities and grouped_light multicast sets.
+
+        Returns:
+            (caps_map, bridge_groups) where:
+            - caps_map: light_id -> (min_m, max_m, supports_color, supports_ct, supports_dimming)
+            - bridge_groups: [(grouped_light_id, frozenset[light_id], label)] sorted largest-first
+              (`bridge_home` -> `room` -> `zone`) so greedy set-cover prefers single-frame multicasts.
+        """
         key = (cfg.bridge_ip, cfg.username)
-        if self._extra_caps_key == key and self._extra_caps:
-            return self._extra_caps
+        with self._topo_lock:
+            if self._bridge_topo_key == key and self._bridge_caps:
+                return self._bridge_caps, self._bridge_groups
 
         base = f"https://{cfg.bridge_ip}"
         headers = {"hue-application-key": cfg.username}
-        client = self._get_extra_http()
-        resp = client.get(f"{base}/clip/v2/resource/light", headers=headers)
-        resp.raise_for_status()
+
+        light_resp = client.get(f"{base}/clip/v2/resource/light", headers=headers)
+        light_resp.raise_for_status()
         caps: Dict[str, Tuple[int, int, bool, bool, bool]] = {}
-        for light in resp.json().get("data") or []:
+        owner_to_lights: Dict[str, List[str]] = {}
+        for light in light_resp.json().get("data") or []:
             lid = light.get("id")
             if not lid:
                 continue
+            owner = (light.get("owner") or {}).get("rid") or ""
             ct_obj = light.get("color_temperature")
             schema = (ct_obj or {}).get("mirek_schema") or {}
             min_m = int(schema.get("mirek_minimum", 153))
             max_m = int(schema.get("mirek_maximum", 500))
             caps[lid] = (min_m, max_m, "color" in light, ct_obj is not None, "dimming" in light)
-        self._extra_caps_key = key
-        self._extra_caps = caps
-        return caps
+            if owner:
+                owner_to_lights.setdefault(owner, []).append(lid)
 
-    def _sync_native_idle(
+        all_bridge_lids = frozenset(caps.keys())
+        groups_by_gid: Dict[str, Tuple[frozenset[str], str]] = {}
+
+        def _extract_grouped_light_rid(res: Dict[str, Any]) -> str:
+            for svc in res.get("services") or []:
+                if svc.get("rtype") == "grouped_light" and svc.get("rid"):
+                    return str(svc["rid"])
+            return ""
+
+        def _resolve_children_lids(res: Dict[str, Any]) -> frozenset[str]:
+            lids: set[str] = set()
+            for child in res.get("children") or []:
+                rtype = child.get("rtype")
+                rid = child.get("rid")
+                if not rid:
+                    continue
+                if rtype == "light":
+                    if rid in caps:
+                        lids.add(str(rid))
+                elif rtype == "device":
+                    for mlid in owner_to_lights.get(str(rid), []):
+                        lids.add(mlid)
+            return frozenset(lids)
+
+        # 1. bridge_home -> ALL lights on the Bridge in 1 Zigbee multicast
+        try:
+            bh_resp = client.get(f"{base}/clip/v2/resource/bridge_home", headers=headers)
+            if bh_resp.status_code == 200:
+                for bh in bh_resp.json().get("data") or []:
+                    gid = _extract_grouped_light_rid(bh)
+                    if gid and len(all_bridge_lids) >= 2:
+                        groups_by_gid[gid] = (all_bridge_lids, "Home")
+        except Exception as exc:
+            logger.debug("Hue bridge_home discovery skipped: %s", exc)
+
+        # 2. Rooms (Living Room, Bedroom, etc.)
+        try:
+            rm_resp = client.get(f"{base}/clip/v2/resource/room", headers=headers)
+            if rm_resp.status_code == 200:
+                for room in rm_resp.json().get("data") or []:
+                    gid = _extract_grouped_light_rid(room)
+                    if not gid:
+                        continue
+                    members = _resolve_children_lids(room)
+                    if len(members) >= 2:
+                        rname = (room.get("metadata") or {}).get("name") or "Room"
+                        groups_by_gid[gid] = (members, f"Room:{rname}")
+        except Exception as exc:
+            logger.debug("Hue room discovery skipped: %s", exc)
+
+        # 3. Zones (Lounge, Ceiling Fan, Dresser, etc.)
+        try:
+            zn_resp = client.get(f"{base}/clip/v2/resource/zone", headers=headers)
+            if zn_resp.status_code == 200:
+                for zone in zn_resp.json().get("data") or []:
+                    gid = _extract_grouped_light_rid(zone)
+                    if not gid:
+                        continue
+                    members = _resolve_children_lids(zone)
+                    if len(members) >= 2:
+                        zname = (zone.get("metadata") or {}).get("name") or "Zone"
+                        groups_by_gid[gid] = (members, f"Zone:{zname}")
+        except Exception as exc:
+            logger.debug("Hue zone discovery skipped: %s", exc)
+
+        bridge_groups = sorted(
+            [(gid, members, label) for gid, (members, label) in groups_by_gid.items()],
+            key=lambda item: len(item[1]),
+            reverse=True,
+        )
+
+        with self._topo_lock:
+            self._bridge_topo_key = key
+            self._bridge_caps = caps
+            self._bridge_groups = bridge_groups
+        self.bridge_groups_count = len(bridge_groups)
+        logger.info(
+            "Resolved %d Hue CLIP v2 lights and %d grouped_light multicast groups (%s)",
+            len(caps),
+            len(bridge_groups),
+            ", ".join(f"{lbl}[{len(m)}]" for _, m, lbl in bridge_groups[:8]),
+        )
+        return caps, bridge_groups
+
+    def _execute_grouped_clip_v2_batch(
+        self,
+        client: httpx.Client,
+        base: str,
+        headers: Dict[str, str],
+        all_targets: Dict[str, Dict[str, Any]],
+        changed_lids: set[str],
+        durations_by_lid: Dict[str, int],
+        caps_map: Dict[str, Tuple[int, int, bool, bool, bool]],
+        bridge_groups: List[Tuple[str, frozenset[str], str]],
+        abort_check=None,
+    ) -> Tuple[set[str], str]:
+        """Dispatch changed Hue lights via `grouped_light` Zigbee multicasts + concurrent fallback."""
+        if not changed_lids:
+            return (set(), "")
+
+        with self._lock:
+            last_lit_snapshot = dict(self._last_lit_by_lid)
+
+        group_ops, individual_lids = plan_hue_grouped_sync(
+            all_targets=all_targets,
+            changed_lids=changed_lids,
+            durations_by_lid=durations_by_lid,
+            bridge_groups=bridge_groups,
+            last_lit_by_lid=last_lit_snapshot,
+        )
+
+        group_members_by_gid = {gid: members for gid, members, _ in bridge_groups}
+        succeeded: set[str] = set()
+        fallback_lids: set[str] = set()
+        any_err = ""
+        native_calls = 0
+        group_calls = 0
+
+        def _do_group_put(
+            op: Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]
+        ) -> Tuple[bool, frozenset[str], str]:
+            gid, covered_lids, target, dur_ms, power_only_on, label = op
+            members = group_members_by_gid.get(gid, covered_lids)
+            any_col = any(caps_map.get(m, (153, 500, True, True, True))[2] for m in members)
+            any_ct = any(caps_map.get(m, (153, 500, True, True, True))[3] for m in members)
+            any_dim = any(caps_map.get(m, (153, 500, True, True, True))[4] for m in members)
+            payload = build_clip_v2_grouped_light_payload(
+                target,
+                duration_ms=dur_ms,
+                supports_color=any_col,
+                supports_ct=any_ct,
+                supports_dimming=any_dim,
+                power_only_on=power_only_on,
+            )
+            try:
+                resp = client.put(
+                    f"{base}/clip/v2/resource/grouped_light/{gid}",
+                    headers=headers,
+                    json=payload,
+                )
+                resp.raise_for_status()
+                return (True, covered_lids, "")
+            except httpx.HTTPStatusError as exc:
+                logger.warning(
+                    "Hue grouped_light PUT failed for %s (%s), falling back to per-light PUTs: %s",
+                    label,
+                    gid,
+                    exc,
+                )
+                return (False, covered_lids, f"Group {label} HTTP {exc.response.status_code}")
+
+        # 1. Fire grouped_light Zigbee multicasts first (1 frame = all bulbs in lockstep!)
+        if group_ops:
+            if abort_check and abort_check():
+                return (succeeded, any_err)
+            if len(group_ops) == 1:
+                ok, covered, err = _do_group_put(group_ops[0])
+                if ok:
+                    succeeded |= covered
+                    native_calls += 1
+                    group_calls += 1
+                else:
+                    fallback_lids |= covered
+                    if err:
+                        any_err = err
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(group_ops))) as pool:
+                    futures = [pool.submit(_do_group_put, op) for op in group_ops]
+                    for fut in concurrent.futures.as_completed(futures):
+                        ok, covered, err = fut.result()
+                        if ok:
+                            succeeded |= covered
+                            native_calls += 1
+                            group_calls += 1
+                        else:
+                            fallback_lids |= covered
+                            if err:
+                                any_err = err
+
+        # 2. Dispatch remaining / fallback individual lights concurrently
+        indiv_list = sorted((set(individual_lids) | fallback_lids) - succeeded)
+        if indiv_list and not (abort_check and abort_check()):
+            def _do_light_put(lid: str) -> Tuple[bool, str, str]:
+                if abort_check and abort_check():
+                    return (False, lid, "")
+                target = all_targets[lid]
+                min_m, max_m, has_col, has_ct, has_dim = caps_map.get(
+                    lid, (153, 500, True, True, True)
+                )
+                payload = build_clip_v2_light_payload(
+                    target,
+                    duration_ms=durations_by_lid.get(lid, 100),
+                    min_m=min_m,
+                    max_m=max_m,
+                    supports_color=has_col,
+                    supports_ct=has_ct,
+                    supports_dimming=has_dim,
+                )
+                try:
+                    resp = client.put(
+                        f"{base}/clip/v2/resource/light/{lid}",
+                        headers=headers,
+                        json=payload,
+                    )
+                    resp.raise_for_status()
+                    return (True, lid, "")
+                except httpx.HTTPStatusError as exc:
+                    logger.warning("Hue native PUT failed for light %s: %s", lid, exc)
+                    return (False, lid, f"Light {lid[:8]} HTTP {exc.response.status_code}")
+
+            if len(indiv_list) == 1:
+                ok, lid, err = _do_light_put(indiv_list[0])
+                if ok:
+                    succeeded.add(lid)
+                    native_calls += 1
+                elif err:
+                    any_err = err
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(indiv_list))) as pool:
+                    futures = [pool.submit(_do_light_put, lid) for lid in indiv_list]
+                    for fut in concurrent.futures.as_completed(futures):
+                        ok, lid, err = fut.result()
+                        if ok:
+                            succeeded.add(lid)
+                            native_calls += 1
+                        elif err:
+                            any_err = err
+
+        if native_calls:
+            self.native_updates_sent += native_calls
+        if group_calls:
+            self.grouped_updates_sent += group_calls
+
+        if succeeded:
+            with self._lock:
+                for lid in succeeded:
+                    t = all_targets.get(lid)
+                    if t and t.get("on", False):
+                        self._last_lit_by_lid[lid] = _lit_appearance(t)
+
+        return (succeeded, any_err)
+
+    def _sync_unified_native(
         self,
         cfg: HueConfig,
-        targets: Dict[int, Dict[str, Any]],
+        ent_targets: Dict[int, Dict[str, Any]],
+        extra_channels: List[HueChannelConfig],
+        extra_targets: Dict[int, Dict[str, Any]],
+        extra_only_ch_ids: Optional[set[int]] = None,
         duration_ms: int = 100,
+        extra_duration_ms: int = 100,
         came_from_dtls: bool = False,
     ) -> bool:
-        """Push only changed native light states to Entertainment Area bulbs via CLIP v2 REST.
+        """Push Entertainment + Extra static Hue states together via unified `grouped_light` multicast.
 
-        Uses incandescent-style transition durations:
-        - Power OFF: ~550 ms filament cool-down
-        - Power ON:  ~280 ms filament warm-up
-        - Brightness / color slider moves: ~100 ms snappy smooth glide
+        Merging all managed Hue lights into a single target map allows whole-home (`bridge_home`)
+        and whole-room (`room`) toggles to fire ONE Zigbee broadcast frame across all bulbs!
         """
         try:
-            mapping = self._resolve_channel_lights(cfg)
-            base = f"https://{cfg.bridge_ip}"
-            headers = {"hue-application-key": cfg.username}
             client = self._get_http()
-            any_err = ""
+            mapping = self._resolve_channel_lights(cfg)
+            try:
+                caps_map, bridge_groups = self._resolve_bridge_topology(cfg, client)
+            except Exception as exc:
+                logger.warning("Hue topology lookup fallback: %s", exc)
+                caps_map, bridge_groups = {}, []
 
-            for ch_id, target in sorted(targets.items()):
-                if self._stop.is_set():
-                    return False
-                with self._lock:
-                    if self._desired_mode == "entertainment":
-                        # Abort mid-sync immediately if a show or effect started!
-                        return False
-                prev = self._last_applied_native.get(ch_id)
-                if prev == target:
-                    continue
+            all_targets: Dict[str, Dict[str, Any]] = {}
+            changed_lids: set[str] = set()
+            durations_by_lid: Dict[str, int] = {}
+            ent_ch_lids: Dict[int, List[str]] = {}
+            extra_ch_lid: Dict[int, str] = {}
+            claimed_lids: set[str] = set()
+
+            # 1. Entertainment Area bulbs
+            for ch_id, target in sorted(ent_targets.items()):
                 lights = mapping.get(ch_id)
                 if not lights:
                     continue
-
+                prev = self._last_applied_native.get(ch_id)
+                changed = prev != target
                 prev_on = bool(prev.get("on", False)) if prev is not None else None
                 new_on = bool(target.get("on", False))
                 if not new_on:
-                    # Turning OFF (including from DTLS or already on): incandescent 550 ms cool-down
                     ch_dur_ms = 550 if (came_from_dtls or prev_on is True) else duration_ms
                 elif prev_on is False:
-                    # Turning ON from off: smooth 280 ms filament warm-up
                     ch_dur_ms = 280
                 elif came_from_dtls:
                     ch_dur_ms = 350
                 else:
-                    # Brightness / warmth / color slider move while already ON: much snappier
                     ch_dur_ms = duration_ms
 
-                ch_ok = True
+                lids_for_ch: List[str] = []
                 for lid, min_m, max_m, has_col, has_ct, has_dim in lights:
-                    payload = build_clip_v2_light_payload(
-                        target,
-                        duration_ms=ch_dur_ms,
-                        min_m=min_m,
-                        max_m=max_m,
-                        supports_color=has_col,
-                        supports_ct=has_ct,
-                        supports_dimming=has_dim,
+                    if lid not in caps_map:
+                        caps_map[lid] = (min_m, max_m, has_col, has_ct, has_dim)
+                    all_targets[lid] = target
+                    claimed_lids.add(lid)
+                    lids_for_ch.append(lid)
+                    if changed:
+                        changed_lids.add(lid)
+                        durations_by_lid[lid] = ch_dur_ms
+                if lids_for_ch:
+                    ent_ch_lids[ch_id] = lids_for_ch
+
+            # If returning from DTLS streaming, Bridge bulbs may hold arbitrary show colors/brightnesses,
+            # so clear cached lit appearances for Entertainment bulbs (Pass 1 full-target still fires!).
+            if came_from_dtls and claimed_lids:
+                with self._lock:
+                    for lid in claimed_lids:
+                        self._last_lit_by_lid.pop(lid, None)
+
+            # 2. Extra non-Entertainment Hue bulbs (merged into the same multicast batch!)
+            ch_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
+            for ch_id, target in sorted(extra_targets.items()):
+                ch = ch_by_id.get(ch_id)
+                if ch is None or not ch.light_id or ch.light_id in claimed_lids:
+                    continue
+                lid = ch.light_id
+                if lid not in caps_map:
+                    caps_map[lid] = (
+                        153,
+                        500,
+                        bool(ch.supports_color),
+                        bool(ch.supports_ct),
+                        bool(ch.supports_dimming),
                     )
-                    try:
-                        resp = client.put(
-                            f"{base}/clip/v2/resource/light/{lid}",
-                            headers=headers,
-                            json=payload,
-                        )
-                        resp.raise_for_status()
-                        self.native_updates_sent += 1
-                    except httpx.HTTPStatusError as exc:
-                        ch_ok = False
-                        any_err = f"Light {lid[:8]} HTTP {exc.response.status_code}"
-                        logger.warning("Hue native PUT failed for light %s: %s", lid, exc)
+                all_targets[lid] = target
+                extra_ch_lid[ch_id] = lid
+                if extra_only_ch_ids is not None and ch_id not in extra_only_ch_ids:
+                    continue
+                prev = self._last_applied_extra.get(ch_id)
+                if prev == target:
+                    continue
+                prev_on = bool(prev.get("on", False)) if prev is not None else None
+                new_on = bool(target.get("on", False))
+                if not new_on:
+                    ch_dur_ms = 550 if prev_on is True else extra_duration_ms
+                elif prev_on is False:
+                    ch_dur_ms = 280
+                else:
+                    ch_dur_ms = extra_duration_ms
+                changed_lids.add(lid)
+                durations_by_lid[lid] = ch_dur_ms
 
-                if ch_ok:
-                    self._last_applied_native[ch_id] = dict(target)
+            def _abort() -> bool:
+                if self._stop.is_set():
+                    return True
+                with self._lock:
+                    return self._desired_mode == "entertainment"
 
+            base = f"https://{cfg.bridge_ip}"
+            headers = {"hue-application-key": cfg.username}
+            succeeded, any_err = self._execute_grouped_clip_v2_batch(
+                client=client,
+                base=base,
+                headers=headers,
+                all_targets=all_targets,
+                changed_lids=changed_lids,
+                durations_by_lid=durations_by_lid,
+                caps_map=caps_map,
+                bridge_groups=bridge_groups,
+                abort_check=_abort,
+            )
+
+            if _abort():
+                return False
+
+            for ch_id, lids in ent_ch_lids.items():
+                if all((lid in succeeded) or (lid not in changed_lids) for lid in lids):
+                    self._last_applied_native[ch_id] = dict(ent_targets[ch_id])
+
+            for ch_id, lid in extra_ch_lid.items():
+                if (lid in succeeded) or (lid not in changed_lids):
+                    if extra_only_ch_ids is None or ch_id in extra_only_ch_ids:
+                        self._last_applied_extra[ch_id] = dict(extra_targets[ch_id])
+
+            now_m = time.monotonic()
             self.connected = True
             self.mode = "native_idle"
             self.last_error = any_err
-            self._last_native_sync_mono = time.monotonic()
+            self._last_native_sync_mono = now_m
+            if extra_channels:
+                self.extra_connected = True
+                self.extra_last_error = any_err
+                self._last_extra_sync_mono = now_m
             return True
         except Exception as exc:
             self.last_error = f"Native CLIP v2 sync failed: {exc}"
@@ -1201,6 +1696,10 @@ class HueEntertainmentStreamer:
             self._close_http()
             self._channel_lights_key = ("", "")
             self._channel_lights = {}
+            with self._topo_lock:
+                self._bridge_topo_key = ("", "")
+                self._bridge_caps = {}
+                self._bridge_groups = []
             return False
 
     def _sync_extra_native(
@@ -1211,31 +1710,43 @@ class HueEntertainmentStreamer:
         only_ch_ids: Optional[set[int]] = None,
         duration_ms: int = 100,
     ) -> bool:
-        """Push changed native CLIP v2 states to extra Hue lights outside the Entertainment Area."""
+        """Push changed native CLIP v2 states to extra Hue lights via grouped multicast + parallel fallback."""
         try:
+            client = self._get_extra_http()
             try:
-                caps_map = self._resolve_extra_light_caps(cfg)
+                caps_map, bridge_groups = self._resolve_bridge_topology(cfg, client)
             except Exception:
-                caps_map = {}
+                caps_map, bridge_groups = {}, []
 
             base = f"https://{cfg.bridge_ip}"
             headers = {"hue-application-key": cfg.username}
-            client = self._get_extra_http()
             ch_by_id = {c.channel_id: c for c in extra_channels if c.light_id}
-            any_err = ""
+
+            all_targets: Dict[str, Dict[str, Any]] = {}
+            changed_lids: set[str] = set()
+            durations_by_lid: Dict[str, int] = {}
+            ch_lid_map: Dict[int, str] = {}
 
             for ch_id, target in sorted(targets.items()):
-                if self._stop.is_set():
-                    return False
-                if only_ch_ids is not None and ch_id not in only_ch_ids:
-                    continue
                 ch = ch_by_id.get(ch_id)
                 if ch is None or not ch.light_id:
+                    continue
+                lid = ch.light_id
+                if lid not in caps_map:
+                    caps_map[lid] = (
+                        153,
+                        500,
+                        bool(ch.supports_color),
+                        bool(ch.supports_ct),
+                        bool(ch.supports_dimming),
+                    )
+                all_targets[lid] = target
+                ch_lid_map[ch_id] = lid
+                if only_ch_ids is not None and ch_id not in only_ch_ids:
                     continue
                 prev = self._last_applied_extra.get(ch_id)
                 if prev == target:
                     continue
-
                 prev_on = bool(prev.get("on", False)) if prev is not None else None
                 new_on = bool(target.get("on", False))
                 if not new_on:
@@ -1244,32 +1755,25 @@ class HueEntertainmentStreamer:
                     ch_dur_ms = 280
                 else:
                     ch_dur_ms = duration_ms
+                changed_lids.add(lid)
+                durations_by_lid[lid] = ch_dur_ms
 
-                min_m, max_m, has_col, has_ct, has_dim = caps_map.get(
-                    ch.light_id,
-                    (153, 500, bool(ch.supports_color), bool(ch.supports_ct), bool(ch.supports_dimming)),
-                )
-                payload = build_clip_v2_light_payload(
-                    target,
-                    duration_ms=ch_dur_ms,
-                    min_m=min_m,
-                    max_m=max_m,
-                    supports_color=has_col,
-                    supports_ct=has_ct,
-                    supports_dimming=has_dim,
-                )
-                try:
-                    resp = client.put(
-                        f"{base}/clip/v2/resource/light/{ch.light_id}",
-                        headers=headers,
-                        json=payload,
-                    )
-                    resp.raise_for_status()
-                    self.native_updates_sent += 1
-                    self._last_applied_extra[ch_id] = dict(target)
-                except httpx.HTTPStatusError as exc:
-                    any_err = f"{ch.name}: HTTP {exc.response.status_code}"
-                    logger.warning("Hue extra light PUT failed for '%s' (%s): %s", ch.name, ch.light_id, exc)
+            succeeded, any_err = self._execute_grouped_clip_v2_batch(
+                client=client,
+                base=base,
+                headers=headers,
+                all_targets=all_targets,
+                changed_lids=changed_lids,
+                durations_by_lid=durations_by_lid,
+                caps_map=caps_map,
+                bridge_groups=bridge_groups,
+                abort_check=self._stop.is_set,
+            )
+
+            for ch_id, lid in ch_lid_map.items():
+                if (lid in succeeded) or (lid not in changed_lids):
+                    if only_ch_ids is None or ch_id in only_ch_ids:
+                        self._last_applied_extra[ch_id] = dict(targets[ch_id])
 
             self.extra_connected = True
             self.extra_last_error = any_err
@@ -1279,13 +1783,20 @@ class HueEntertainmentStreamer:
             self.extra_last_error = f"Extra Hue CLIP v2 sync failed: {exc}"
             logger.warning("Hue extra lights sync failed: %s", exc)
             self._close_extra_http()
-            self._extra_caps_key = ("", "")
-            self._extra_caps = {}
+            with self._topo_lock:
+                self._bridge_topo_key = ("", "")
+                self._bridge_caps = {}
+                self._bridge_groups = []
             self.extra_connected = False
             return False
 
     def _extra_run_loop(self) -> None:
-        """Dedicated CLIP v2 sync thread for extra non-Entertainment Hue Bridge lights."""
+        """Dedicated CLIP v2 sync thread for extra non-Entertainment Hue Bridge lights.
+
+        Yields to `_run_loop` whenever Entertainment is in `native_idle` so all managed Hue
+        bulbs coalesce into single Zigbee `grouped_light` multicasts; runs independently
+        during DTLS shows/effects or when no Entertainment Area is configured.
+        """
         retry_after = 0.0
         while not self._stop.is_set():
             cfg: HueConfig = self._get_hue_config()
@@ -1301,7 +1812,13 @@ class HueEntertainmentStreamer:
                 self._extra_wake.clear()
                 continue
 
-            with self._extra_lock:
+            # When Entertainment is in static native_idle, `_run_loop` owns unified native sync!
+            if self._is_unified_native_active(cfg):
+                self._extra_wake.wait(timeout=0.4)
+                self._extra_wake.clear()
+                continue
+
+            with self._lock:
                 targets = dict(self._extra_targets)
                 anim_chs = set(self._extra_animated_channels)
 
@@ -1324,6 +1841,10 @@ class HueEntertainmentStreamer:
             )
             if boot_resync_due:
                 self._last_applied_extra.clear()
+                with self._lock:
+                    for ch in extra_chs:
+                        if ch.light_id:
+                            self._last_lit_by_lid.pop(ch.light_id, None)
 
             changed_ids = {k for k, v in targets.items() if self._last_applied_extra.get(k) != v}
             if not changed_ids and self.extra_connected:
@@ -1553,6 +2074,7 @@ class HueEntertainmentStreamer:
                 self._smooth_state.clear()
                 self._last_applied_native.clear()
                 self._next_tick_us = 0
+                self._extra_wake.set()
                 self._wake.wait(timeout=0.5)
                 self._wake.clear()
                 continue
@@ -1560,6 +2082,8 @@ class HueEntertainmentStreamer:
             with self._lock:
                 desired_mode = self._desired_mode
                 native_targets = dict(self._native_targets) if desired_mode == "native_idle" else {}
+                extra_targets = dict(self._extra_targets) if desired_mode == "native_idle" else {}
+                extra_anim_chs = set(self._extra_animated_channels) if desired_mode == "native_idle" else set()
 
             # Wait briefly on boot for ShowEngine to tell us whether we're starting in static idle or streaming
             if not desired_mode:
@@ -1567,7 +2091,7 @@ class HueEntertainmentStreamer:
                 self._wake.clear()
                 continue
 
-            # Native CLIP v2 full-brightness static idle mode (zero Zigbee streaming traffic)
+            # Unified native CLIP v2 static idle mode (Entertainment + Extra coalesced into Zigbee multicasts!)
             if desired_mode == "native_idle" and cfg.native_static_idle:
                 came_from_dtls = self._dtls is not None
                 if came_from_dtls:
@@ -1578,7 +2102,9 @@ class HueEntertainmentStreamer:
                     # Brief settle so Bridge finishes releasing Entertainment lock before light PUTs
                     self._stop.wait(timeout=0.08)
 
+                extra_changed: set[int] = set()
                 if native_targets:
+                    extra_chs = [c for c in cfg.channels if (not c.in_entertainment) and c.light_id]
                     now_mono = time.monotonic()
                     boot_elapsed = now_mono - self._boot_mono
                     boot_resync_due = bool(
@@ -1586,10 +2112,52 @@ class HueEntertainmentStreamer:
                         and self._boot_resync_offsets
                         and boot_elapsed >= self._boot_resync_offsets[0]
                     )
+
+                    ent_changed = {k for k, v in native_targets.items() if self._last_applied_native.get(k) != v}
+                    extra_changed = (
+                        {k for k, v in extra_targets.items() if self._last_applied_extra.get(k) != v}
+                        if extra_chs
+                        else set()
+                    )
+                    extra_power_ids = {
+                        k for k in extra_changed
+                        if (k not in self._last_applied_extra)
+                        or (bool((self._last_applied_extra.get(k) or {}).get("on", False)) != bool(extra_targets[k].get("on", False)))
+                    }
+                    extra_static_ids = {k for k in extra_changed if k not in extra_anim_chs} - extra_power_ids
+                    extra_anim_ids = {k for k in extra_changed if k in extra_anim_chs} - extra_power_ids
+
+                    ent_power_changed = any(
+                        bool((self._last_applied_native.get(k) or {}).get("on", False)) != bool(native_targets[k].get("on", False))
+                        for k in ent_changed
+                        if k in self._last_applied_native
+                    )
+                    any_power_changed = ent_power_changed or bool(extra_power_ids)
+
+                    extra_to_send: set[int] = set(extra_power_ids)
+                    extra_dur = 100
+                    if boot_resync_due or (extra_chs and not self.extra_connected and extra_targets):
+                        extra_to_send = set(extra_targets.keys())
+                    else:
+                        if extra_static_ids and (
+                            any_power_changed
+                            or came_from_dtls
+                            or (now_mono - self._last_native_sync_mono) >= 0.12
+                        ):
+                            extra_to_send |= extra_static_ids
+                        if extra_anim_ids:
+                            anim_interval = max(0.45, 0.14 * max(1, len(extra_anim_chs)))
+                            if (now_mono - self._last_extra_anim_mono) >= anim_interval:
+                                extra_to_send |= extra_anim_ids
+                                if not any_power_changed and not extra_static_ids:
+                                    extra_dur = int(min(1200, anim_interval * 900))
+                                self._last_extra_anim_mono = now_mono
+
                     needs_sync = (
                         self.mode != "native_idle"
                         or boot_resync_due
-                        or any(self._last_applied_native.get(k) != v for k, v in native_targets.items())
+                        or bool(ent_changed)
+                        or bool(extra_to_send)
                     )
                     if needs_sync:
                         if now_mono < retry_after:
@@ -1598,15 +2166,11 @@ class HueEntertainmentStreamer:
                             continue
                         # Fire power On/Off immediately so Hue starts its incandescent fade in lockstep
                         # with ESP32 LED strips; coalesce rapid brightness slider drags to ~120 ms.
-                        power_changed = any(
-                            bool((self._last_applied_native.get(k) or {}).get("on", False)) != bool(v.get("on", False))
-                            for k, v in native_targets.items()
-                            if k in self._last_applied_native
-                        )
                         if (
                             not came_from_dtls
                             and not boot_resync_due
-                            and not power_changed
+                            and not any_power_changed
+                            and not extra_to_send
                             and (now_mono - self._last_native_sync_mono) < 0.12
                         ):
                             self._wake.wait(timeout=0.12 - (now_mono - self._last_native_sync_mono))
@@ -1615,10 +2179,18 @@ class HueEntertainmentStreamer:
                         if boot_resync_due:
                             # Force full re-apply of every bulb so any Zigbee bulb that booted late restores its saved state
                             self._last_applied_native.clear()
-                        if not self._sync_native_idle(
+                            self._last_applied_extra.clear()
+                            with self._lock:
+                                self._last_lit_by_lid.clear()
+                            extra_to_send = set(extra_targets.keys())
+                        if not self._sync_unified_native(
                             cfg,
-                            native_targets,
+                            ent_targets=native_targets,
+                            extra_channels=extra_chs,
+                            extra_targets=extra_targets,
+                            extra_only_ch_ids=extra_to_send,
                             duration_ms=100,
+                            extra_duration_ms=extra_dur,
                             came_from_dtls=came_from_dtls,
                         ):
                             retry_after = time.monotonic() + 3.0
@@ -1626,8 +2198,11 @@ class HueEntertainmentStreamer:
                         if boot_resync_due:
                             while self._boot_resync_offsets and boot_elapsed >= self._boot_resync_offsets[0]:
                                 self._boot_resync_offsets.pop(0)
+                            while self._extra_boot_resync_offsets and boot_elapsed >= self._extra_boot_resync_offsets[0]:
+                                self._extra_boot_resync_offsets.pop(0)
 
-                self._wake.wait(timeout=0.5)
+                wait_s = 0.15 if (extra_anim_chs or extra_changed) else 0.5
+                self._wake.wait(timeout=wait_s)
                 self._wake.clear()
                 continue
 
@@ -1637,6 +2212,7 @@ class HueEntertainmentStreamer:
                 self._close_http()
                 self.connected = False
                 self.mode = "disconnected"
+                self._extra_wake.set()
 
             desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key)
             if self._dtls is None or self._active_key != desired_key:

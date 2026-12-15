@@ -130,6 +130,10 @@ class PowerRequest(BaseModel):
     enabled: bool
 
 
+class MasterPowerRequest(BaseModel):
+    power: bool
+
+
 class BrightnessRequest(BaseModel):
     brightness: int
 
@@ -527,6 +531,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/auth/login",
         "/api/auth/guest",
         "/api/auth/logout",
+        "/api/lights/master-power",
         "/api/effects/reset-overrides",
         "/api/playback/start",
         "/api/playback/stop",
@@ -1320,6 +1325,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
                     return_exceptions=True,
                 )
+        await ws_hub.broadcast_event("state_changed", {"scope": "config"})
         return _redact_config_for_guest(updated) if is_guest else updated.model_dump()
 
     # ------------------------------------------------------------------
@@ -1481,6 +1487,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
             ctrl = engine.set_controller_enabled(controller_id, req.enabled, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
         except PermissionError as exc:
@@ -1493,6 +1500,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
             ctrl = engine.set_controller_brightness(controller_id, req.brightness, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
         except PermissionError as exc:
@@ -1531,6 +1539,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 private=req.private,
             )
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
         except KeyError as exc:
@@ -1567,6 +1576,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 private=req.private,
                 guest_mode=is_guest,
             )
+            await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
         except PermissionError as exc:
@@ -1749,6 +1759,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 private=req.private,
             )
+            await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
             ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
             return {"ok": True, "channels": ch_list}
         except KeyError as exc:
@@ -1852,6 +1863,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_effect=req.clear_effect,
                 private=req.private,
             )
+            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
             d_list = [
                 ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
                 for d in saved.devices
@@ -1873,10 +1885,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # ------------------------------------------------------------------
     # Per-light Effect Overrides, Light Groups, and Scenes
     # ------------------------------------------------------------------
+    @app.post("/api/lights/master-power")
+    async def api_master_power(req: MasterPowerRequest, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        saved = engine.set_master_power(req.power, guest_mode=is_guest)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        d = _redact_config_for_guest(saved) if is_guest else saved.model_dump()
+        return {"ok": True, "power": bool(req.power), "config": d}
+
     @app.post("/api/effects/reset-overrides")
     async def api_reset_effect_overrides(request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         saved = engine.reset_all_effect_overrides(guest_mode=is_guest)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         d = _redact_config_for_guest(saved) if is_guest else saved.model_dump()
         return {"ok": True, "config": d}
 
@@ -1913,6 +1934,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 apply_to_members=req.apply_to_members,
                 guest_mode=is_guest,
             )
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             if is_guest:
                 priv_ids = engine.get_private_member_ids(engine.get_config())
                 gd = _filter_group_for_guest(saved, priv_ids)
@@ -1982,6 +2004,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         try:
             cfg = engine.activate_scene(scene_id, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             d = _redact_config_for_guest(cfg) if is_guest else cfg.model_dump()
             return {"ok": True, "config": d}
         except PermissionError as exc:
@@ -2778,6 +2801,43 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "hue"})
             ch_list = [c.model_dump() for c in saved.channels if (not is_guest) or (not c.private)]
             return {"ok": True, "channels": ch_list}
+
+        if msg_type == "kasa.patch":
+            did = str(payload.get("device_id", ""))
+            req = StripStatePatch(**{k: v for k, v in payload.items() if k != "device_id"})
+            if is_guest:
+                if req.name is not None or req.private is not None:
+                    raise PermissionError("Guest Mode cannot rename Kasa devices or change privacy")
+                k_cur = engine.get_kasa_config_snapshot()
+                d_cur = next((d for d in k_cur.devices if d.id == did), None)
+                if d_cur is not None and d_cur.private:
+                    raise PermissionError("This light is private")
+            saved = engine.update_kasa_device(
+                device_id=did,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                private=req.private,
+            )
+            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
+            d_list = [
+                ({**d.model_dump(), "ip": ""} if is_guest else d.model_dump())
+                for d in saved.devices
+                if (not is_guest) or (not d.private)
+            ]
+            return {"ok": True, "devices": d_list}
+
+        if msg_type == "lights.master_power":
+            pwr = bool(payload.get("power", False))
+            saved = engine.set_master_power(pwr, guest_mode=is_guest)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            return {
+                "ok": True,
+                "power": pwr,
+                "config": _redact_config_for_guest(saved) if is_guest else saved.model_dump(),
+            }
 
         if msg_type == "group.state":
             gid = str(payload.get("group_id", ""))

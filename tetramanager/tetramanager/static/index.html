@@ -33,7 +33,10 @@
         <span>Master <strong id="globalBriPct">100%</strong></span>
         <input id="globalBriSlider" type="range" min="0" max="255" value="255" />
       </label>
-      <button id="btnAllOff" class="btn btn-subtle">All Off</button>
+      <label class="master-power-switch" id="masterPowerSwitchWrap" title="Master Power — toggle all visible lights ON or OFF">
+        <input id="masterPowerToggle" type="checkbox" aria-label="Master Power" />
+        <span class="master-power-slider"></span>
+      </label>
       <span id="guestModeBadge" class="badge badge-sec-enc hidden">GUEST MODE</span>
       <button id="btnLogout" class="btn btn-subtle btn-sm hidden" title="Lock &amp; sign out of TetraManager">Lock UI</button>
     </div>
