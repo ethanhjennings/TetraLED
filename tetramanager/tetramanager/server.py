@@ -3219,7 +3219,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 live_out = payload.get("live_output")
                 return await asyncio.to_thread(engine.sequencer_scrub, t_ms, live_out, True)
             if msg_type == "seq.play":
-                return engine.sequencer_play(
+                return await asyncio.to_thread(
+                    engine.sequencer_play,
                     project_id=payload.get("project_id"),
                     start_ms=payload.get("start_ms"),
                     loop=bool(payload.get("loop", False)),
@@ -3227,8 +3228,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     loop_end_ms=int(payload.get("loop_end_ms") or 0),
                     live_output=payload.get("live_output"),
                 )
+            if msg_type == "seq.pause":
+                return await asyncio.to_thread(
+                    engine.sequencer_pause,
+                    bool(payload.get("paused", True)),
+                    payload.get("pos_ms"),
+                )
             if msg_type == "seq.stop":
-                engine.sequencer_stop(keep_pos=bool(payload.get("keep_pos", True)))
+                await asyncio.to_thread(
+                    engine.sequencer_stop,
+                    keep_pos=bool(payload.get("keep_pos", True)),
+                )
                 return {"ok": True}
             if msg_type == "seq.live_output":
                 val = engine.sequencer_set_live_output(bool(payload.get("enabled", True)))
@@ -3240,7 +3250,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     raise ValueError("Missing project payload")
                 proj_obj = SequenceProject.model_validate(raw_proj)
                 if bool(payload.get("persist", False)):
-                    engine.sequencer.save_project(proj_obj, cfg=engine.get_config())
+                    await asyncio.to_thread(engine.sequencer.save_project, proj_obj, engine.get_config())
                 else:
                     # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
                     with engine.sequencer._lock:

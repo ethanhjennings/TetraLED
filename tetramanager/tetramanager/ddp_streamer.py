@@ -23,8 +23,11 @@ logger = logging.getLogger(__name__)
 DDP_PORT = 4048
 DDP_MAX_PAYLOAD = 1440         # 480 RGB LEDs per plaintext packet (safely below 1500 MTU)
 DDP_MAX_PAYLOAD_SECURE = 1400  # Leaves room for 16B TSDP hdr + 14B DDP hdr + 16B tag = 1446B <= MTU
-DDP_FLAGS_TIMECODE = 0x40 | 0x10          # Ver 1 + Timecode
+DDP_FLAGS_IMM = 0x40                          # Ver 1 (Immediate, 10-byte header)
+DDP_FLAGS_IMM_PUSH = 0x40 | 0x01              # Ver 1 + Push (Immediate latch on ESP32)
+DDP_FLAGS_TIMECODE = 0x40 | 0x10              # Ver 1 + Timecode
 DDP_FLAGS_TIMECODE_PUSH = 0x40 | 0x10 | 0x01  # Ver 1 + Timecode + Push
+DDP_HEADER_IMM_STRUCT = struct.Struct("!BBBBIH")
 DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
 
 
@@ -96,8 +99,9 @@ class DdpStreamer:
         gamma: float = 1.0,
         controller_id: str = "",
         security_mode: str = "open",
+        immediate: bool = False,
     ) -> int:
-        """Fragment and send a single timestamped DDP (or TetraSecure DDP) frame to one ESP32."""
+        """Fragment and send a single timestamped or immediate DDP (or TetraSecure DDP) frame to one ESP32."""
         if not ip or not channel_data:
             return 0
 
@@ -120,7 +124,8 @@ class DdpStreamer:
         max_payload = DDP_MAX_PAYLOAD_SECURE if bundle is not None else DDP_MAX_PAYLOAD
         total_len = len(data)
         target_u32 = target_ms & 0xFFFFFFFF
-        pack_hdr = DDP_HEADER_TC_STRUCT.pack
+        pack_imm = DDP_HEADER_IMM_STRUCT.pack
+        pack_tc = DDP_HEADER_TC_STRUCT.pack
         sock = self._sock
         dest = (ip, DDP_PORT)
 
@@ -130,16 +135,27 @@ class DdpStreamer:
             end = min(offset + max_payload, total_len)
             chunk = data[offset:end]
             is_last = end >= total_len
-            flags = DDP_FLAGS_TIMECODE_PUSH if is_last else DDP_FLAGS_TIMECODE
-            header = pack_hdr(
-                flags,
-                self._next_seq(),
-                0x01,  # RGB raw channel bytes
-                0x01,  # Default display output
-                offset,
-                len(chunk),
-                target_u32,
-            )
+            if immediate:
+                flags = DDP_FLAGS_IMM_PUSH if is_last else DDP_FLAGS_IMM
+                header = pack_imm(
+                    flags,
+                    self._next_seq(),
+                    0x01,  # RGB raw channel bytes
+                    0x01,  # Default display output
+                    offset,
+                    len(chunk),
+                )
+            else:
+                flags = DDP_FLAGS_TIMECODE_PUSH if is_last else DDP_FLAGS_TIMECODE
+                header = pack_tc(
+                    flags,
+                    self._next_seq(),
+                    0x01,  # RGB raw channel bytes
+                    0x01,  # Default display output
+                    offset,
+                    len(chunk),
+                    target_u32,
+                )
             pkt = header + chunk
             if bundle is not None:
                 pkt = wrap_secure_ddp(
@@ -166,6 +182,7 @@ class DdpStreamer:
         brightness: int,
         gamma: float,
         pace_window_sec: float = 0.012,
+        immediate: bool = False,
     ) -> None:
         """Send frames to all provided controllers, evenly paced to prevent Wi-Fi bursts."""
         active = [(c, d) for c, d in controller_frames if c.ip and d]
@@ -173,8 +190,9 @@ class DdpStreamer:
         if count == 0:
             return
 
-        # Only pace when sending to multiple controllers
-        gap_sec = (pace_window_sec / count) if count > 1 else 0.0
+        # Only pace when sending to multiple controllers (immediate freezes fire with zero delay)
+        eff_window = 0.0 if immediate else pace_window_sec
+        gap_sec = (eff_window / count) if count > 1 else 0.0
         next_send = time.monotonic()
 
         for idx, (ctrl, data) in enumerate(active):
@@ -186,6 +204,7 @@ class DdpStreamer:
                 gamma=gamma,
                 controller_id=ctrl.id,
                 security_mode=ctrl.security_mode,
+                immediate=immediate,
             )
             if gap_sec >= 0.001 and idx < count - 1:
                 next_send += gap_sec

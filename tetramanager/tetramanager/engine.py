@@ -17,7 +17,8 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from .acme_tls import TlsCertificateRouter
 from .controller_mgr import ControllerManager
@@ -230,10 +231,16 @@ class ShowEngine:
         self._preview_callback: Optional[Callable[[int, bytes, int, bool], None]] = None
         self._seq_live_output: bool = True
         self._seq_pos_ms: float = 0.0
+        self._seq_base_mono: float = 0.0
         self._seq_loop: bool = False
         self._seq_loop_start_ms: int = 0
         self._seq_loop_end_ms: int = 0
         self._seq_seek_ms: Optional[float] = None
+        self._seq_session_project_id: str = ""
+        self._seq_session_media_file: Optional[str] = None
+        self._seq_wake = threading.Event()
+        self._seq_frame_lock = threading.Lock()
+        self._seq_sent_targets: Deque[int] = deque(maxlen=24)
         self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
 
         self._stop = threading.Event()
@@ -249,8 +256,10 @@ class ShowEngine:
             if fn is not None and self._mode in ("show", "sequencer"):
                 self._mode = "idle"
                 self._active_show = None
+                self._paused = False
                 self._command_seq += 1
         if fn is not None:
+            self._seq_wake.set()
             self.media.stop()
 
     def sequencer_play(
@@ -280,12 +289,124 @@ class ShowEngine:
                 self._seq_live_output = bool(live_output)
             if start_ms is not None:
                 self._seq_pos_ms = max(0.0, min(float(proj.duration_ms), float(start_ms)))
+            self._seq_base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
             self._seq_seek_ms = None
+            self._seq_sent_targets.clear()
             self._show_pos_sec = self._seq_pos_ms / 1000.0
             self._show_duration_sec = proj.duration_ms / 1000.0
             self._show_fps = float(proj.fps)
             self._command_seq += 1
-        return {"ok": True, "project_id": proj.id, "pos_ms": self._seq_pos_ms, "live_output": self._seq_live_output}
+            pos_out = self._seq_pos_ms
+            live_out = self._seq_live_output
+        self._seq_wake.set()
+        return {
+            "ok": True,
+            "project_id": proj.id,
+            "pos_ms": round(pos_out, 2),
+            "paused": False,
+            "active": True,
+            "live_output": live_out,
+        }
+
+    def sequencer_pause(
+        self,
+        paused: bool = True,
+        pos_ms: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Real-time (<10 ms) pause/resume of the active Sequencer session.
+
+        - Pausing keeps `_mode == 'sequencer'` (freezing room LEDs & Hue on the exact paused
+          frame instead of dumping back to ambient idle), immediately pauses VLC/mpv, fires an
+          immediate non-timestamped DDP latch + overwrites any still-future ESP32 jitter-buffer
+          slots, flushes Hue's DTLS queue, and pushes a `flags=0` frozen preview frame.
+        - Resuming unpauses VLC/mpv in-place and wakes the render loop in <1 ms (falling back
+          to `sequencer_play` if no session is active or the project/media changed).
+        """
+        proj = self.sequencer.get_active_project()
+
+        if paused:
+            with self._state_lock:
+                in_seq = self._mode == "sequencer"
+                was_playing = in_seq and not self._paused
+                if was_playing and self._seq_base_mono > 0.0:
+                    frozen_ms = (time.monotonic() - self._seq_base_mono) * 1000.0
+                elif pos_ms is not None:
+                    frozen_ms = float(pos_ms)
+                else:
+                    frozen_ms = float(self._seq_pos_ms)
+
+                if proj is not None:
+                    frozen_ms = max(0.0, min(float(proj.duration_ms), frozen_ms))
+                else:
+                    frozen_ms = max(0.0, frozen_ms)
+
+                self._paused = True
+                self._seq_pos_ms = frozen_ms
+                self._seq_base_mono = time.monotonic() - (frozen_ms / 1000.0)
+                self._show_pos_sec = frozen_ms / 1000.0
+                do_live = self._seq_live_output
+            self._seq_wake.set()
+
+            if in_seq and self.media.is_running():
+                self.media.pause(True)
+
+            if proj is not None:
+                cfg = self.get_config()
+                rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, frozen_ms, cfg)
+                with self._seq_frame_lock:
+                    with self._state_lock:
+                        still_paused = self._paused or self._mode != "sequencer"
+                    if still_paused:
+                        if do_live:
+                            self._freeze_sequencer_frame(fseq_bytes)
+                        if self._preview_callback is not None:
+                            self._preview_callback(int(round(frozen_ms)), rgb_u8.tobytes(), 0, True)
+
+            return {
+                "ok": True,
+                "paused": True,
+                "active": in_seq,
+                "pos_ms": round(frozen_ms, 2),
+            }
+
+        # Resume path (`paused=False`)
+        if proj is None:
+            raise ValueError("No active sequence project loaded")
+
+        pending_seek: Optional[float] = None
+        with self._state_lock:
+            can_resume = (
+                self._mode == "sequencer"
+                and proj.id == self._seq_session_project_id
+                and (proj.media_file or None) == self._seq_session_media_file
+            )
+            if can_resume:
+                if pos_ms is not None:
+                    clamped = max(0.0, min(float(proj.duration_ms), float(pos_ms)))
+                    if abs(clamped - self._seq_pos_ms) > 35.0:
+                        self._seq_pos_ms = clamped
+                        self._seq_seek_ms = clamped
+                resume_ms = self._seq_pos_ms
+                self._seq_base_mono = time.monotonic() - (resume_ms / 1000.0)
+                self._show_pos_sec = resume_ms / 1000.0
+                self._paused = False
+                pending_seek = self._seq_seek_ms
+                self._seq_seek_ms = None
+
+        if can_resume:
+            if pending_seek is not None and self.media.is_running():
+                self.media.seek(pending_seek / 1000.0)
+            if self.media.is_running():
+                self.media.pause(False)
+            self._seq_wake.set()
+            return {
+                "ok": True,
+                "paused": False,
+                "active": True,
+                "pos_ms": round(resume_ms, 2),
+            }
+
+        return self.sequencer_play(start_ms=pos_ms)
 
     def sequencer_stop(self, keep_pos: bool = True) -> None:
         with self._state_lock:
@@ -294,7 +415,9 @@ class ShowEngine:
                 self._paused = False
                 if not keep_pos:
                     self._seq_pos_ms = 0.0
+                self._seq_sent_targets.clear()
                 self._command_seq += 1
+        self._seq_wake.set()
         self.media.stop()
 
     def sequencer_set_live_output(self, enabled: bool) -> bool:
@@ -315,21 +438,28 @@ class ShowEngine:
         clamped_ms = max(0.0, min(float(proj.duration_ms), float(t_ms)))
         with self._state_lock:
             self._seq_pos_ms = clamped_ms
-            if self._mode == "sequencer":
+            in_seq = self._mode == "sequencer"
+            if in_seq:
                 self._seq_seek_ms = clamped_ms
+                self._seq_base_mono = time.monotonic() - (clamped_ms / 1000.0)
                 self._show_pos_sec = clamped_ms / 1000.0
             if live_output is not None:
                 self._seq_live_output = bool(live_output)
             do_live = self._seq_live_output
-            is_playing = self._mode == "sequencer" and not self._paused
+            is_playing = in_seq and not self._paused
+        if in_seq:
+            self._seq_wake.set()
 
         cfg = self.get_config()
         rgb_u8, fseq_bytes, layout = self.sequencer.render_frame(proj, clamped_ms, cfg)
-        if push_preview and self._preview_callback is not None:
-            self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 1 if is_playing else 0, True)
-        if do_live and not is_playing:
-            target_us = master_clock_us() + min(cfg.lookahead_ms, 80) * 1000
-            self._send_fseq_frame(fseq_bytes, target_us)
+        if not is_playing:
+            with self._seq_frame_lock:
+                if push_preview and self._preview_callback is not None:
+                    self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 0, True)
+                if do_live:
+                    self._freeze_sequencer_frame(fseq_bytes)
+        elif push_preview and self._preview_callback is not None:
+            self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 1, True)
         return {"ok": True, "t_ms": clamped_ms, "total_leds": layout.total_leds}
 
     # ------------------------------------------------------------------
@@ -352,6 +482,7 @@ class ShowEngine:
 
     def stop(self) -> None:
         self._stop.set()
+        self._seq_wake.set()
         self.media.shutdown()
         self.ddp_bridge.stop()
         if self._thread:
@@ -1685,6 +1816,7 @@ class ShowEngine:
             self._pending_seek = None
             self._mode = "show"
             self._command_seq += 1
+        self._seq_wake.set()
         hue_snap = self.get_hue_config_snapshot()
         if hue_snap.enabled and hue_snap.area_id and hue_snap.entertainment_channels():
             self.hue.prepare_entertainment()
@@ -1700,6 +1832,7 @@ class ShowEngine:
             self._show_duration_sec = 0.0
             self._media_synced = False
             self._command_seq += 1
+        self._seq_wake.set()
         self.media.stop()
 
     def set_paused(self, paused: bool) -> None:
@@ -2158,7 +2291,7 @@ class ShowEngine:
         idle_eff_fps = float(self._compute_idle_fps(cfg))
         eff_fps = (
             fps
-            if mode == "show"
+            if mode in ("show", "sequencer")
             else (bridge_st["rx_fps"] if eff_mode == "bridge" else idle_eff_fps)
         )
 
@@ -2170,6 +2303,7 @@ class ShowEngine:
             "active_show": active,
             "sequencer": {
                 "active": mode == "sequencer",
+                "paused": bool(mode == "sequencer" and paused),
                 "project_id": (self.sequencer.get_active_project().id if self.sequencer.get_active_project() else ""),
                 "pos_ms": round(self._seq_pos_ms, 1),
                 "live_output": self._seq_live_output,
@@ -2246,6 +2380,9 @@ class ShowEngine:
         cfg0 = self.get_config()
         with self._state_lock:
             start_ms = float(self._seq_pos_ms)
+            self._seq_session_project_id = proj0.id
+            self._seq_session_media_file = proj0.media_file or None
+            self._seq_sent_targets.clear()
 
         media_path = (
             os.path.join(self.media_dir, os.path.basename(proj0.media_file))
@@ -2255,17 +2392,33 @@ class ShowEngine:
         has_media = bool(media_path and os.path.isfile(media_path) and self.media.available)
         if has_media and media_path:
             try:
-                self.media.play(media_path, volume=cfg0.volume, loop=False)
-                if start_ms > 50.0:
-                    self.media.seek(start_ms / 1000.0)
-                with self._state_lock:
-                    self._media_synced = True
+                is_video = (proj0.media_type == "video") or (detect_media_type(media_path) == "video")
+                ok_media = self.media.play(
+                    media_path,
+                    is_video=is_video,
+                    volume=cfg0.volume,
+                    audio_delay_ms=cfg0.media_audio_delay_ms,
+                )
+                if ok_media:
+                    if start_ms > 50.0:
+                        self.media.seek(start_ms / 1000.0)
+                    with self._state_lock:
+                        self._media_synced = True
+                        if self._paused:
+                            # User hit Pause while media was still launching!
+                            self.media.pause(True)
+                else:
+                    has_media = False
             except Exception as exc:
                 logger.warning("Sequencer media start failed: %s", exc)
                 has_media = False
 
         base_mono = time.monotonic() - (start_ms / 1000.0)
+        with self._state_lock:
+            self._seq_base_mono = base_mono
         next_frame_mono = time.monotonic()
+        last_media_poll = time.monotonic()
+        was_paused = False
         try:
             while not self._stop.is_set():
                 with self._state_lock:
@@ -2288,21 +2441,37 @@ class ShowEngine:
 
                 if pending_seek is not None:
                     base_mono = time.monotonic() - (pending_seek / 1000.0)
-                    if has_media:
+                    with self._state_lock:
+                        self._seq_base_mono = base_mono
+                    if has_media and self.media.is_running():
                         self.media.seek(pending_seek / 1000.0)
+                        last_media_poll = time.monotonic() + 0.12
                     next_frame_mono = time.monotonic()
 
                 if paused:
-                    self._stop.wait(timeout=0.03)
-                    base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                    was_paused = True
+                    self._seq_wake.wait(timeout=0.05)
+                    self._seq_wake.clear()
+                    with self._state_lock:
+                        base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                        self._seq_base_mono = base_mono
                     next_frame_mono = time.monotonic()
                     continue
+
+                if was_paused:
+                    was_paused = False
+                    last_media_poll = time.monotonic() + 0.12
+                    with self._state_lock:
+                        base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                        self._seq_base_mono = base_mono
+                    next_frame_mono = time.monotonic()
 
                 now_mono = time.monotonic()
                 cur_ms = (now_mono - base_mono) * 1000.0
 
-                if has_media:
-                    m_pos = self.media.get_position()
+                if has_media and (now_mono - last_media_poll) >= 0.08:
+                    last_media_poll = now_mono
+                    m_pos = self.media.get_position_sec()
                     if m_pos is not None and m_pos >= 0.0:
                         cfg_now = self.get_config()
                         av_ms = cfg_now.av_offset_ms + proj.av_offset_ms
@@ -2312,8 +2481,10 @@ class ShowEngine:
                             base_mono = now_mono - (max(0.0, target_ms_from_media) / 1000.0)
                             cur_ms = max(0.0, target_ms_from_media)
                         elif abs(drift) > 12.0:
-                            base_mono -= (drift * 0.06) / 1000.0
+                            base_mono -= (drift * 0.08) / 1000.0
                             cur_ms = (now_mono - base_mono) * 1000.0
+                        with self._state_lock:
+                            self._seq_base_mono = base_mono
 
                 end_bound = float(loop_e) if (loop_flag and loop_e > loop_s + 200) else float(proj.duration_ms)
                 start_bound = float(loop_s) if (loop_flag and loop_e > loop_s + 200) else 0.0
@@ -2322,44 +2493,72 @@ class ShowEngine:
                     if loop_flag:
                         cur_ms = start_bound
                         base_mono = time.monotonic() - (cur_ms / 1000.0)
-                        if has_media:
+                        with self._state_lock:
+                            self._seq_base_mono = base_mono
+                        if has_media and self.media.is_running():
                             self.media.seek(cur_ms / 1000.0)
+                            last_media_poll = time.monotonic() + 0.12
                     else:
                         with self._state_lock:
                             self._seq_pos_ms = float(proj.duration_ms)
                             self._show_pos_sec = proj.duration_ms / 1000.0
                             if self._command_seq == cmd_seq:
                                 self._mode = "idle"
+                                self._paused = False
+                        if self._preview_callback is not None:
+                            cfg_end = self.get_config()
+                            rgb_end, _, _ = self.sequencer.render_frame(proj, float(proj.duration_ms), cfg_end)
+                            self._preview_callback(int(round(proj.duration_ms)), rgb_end.tobytes(), 0, True)
                         break
 
                 with self._state_lock:
+                    if self._paused or self._command_seq != cmd_seq or self._mode != "sequencer":
+                        continue
                     self._seq_pos_ms = cur_ms
                     self._show_pos_sec = cur_ms / 1000.0
                     self._show_duration_sec = proj.duration_ms / 1000.0
                     self._show_fps = float(fps)
 
                 cfg = self.get_config()
-                max_safe_la = max(60, 46_000 // max(1, fps))
-                la_ms = min(cfg.lookahead_ms, max_safe_la)
+                max_safe_la = max(45, 46_000 // max(1, fps))
+                # Keep interactive Sequencer lookahead ultra-tight (<=65 ms, or Hue lead + 15 ms up to 90 ms)
+                # so pressing Pause freezes ESP32 + Hue with zero perceptible overshoot.
+                hue_needs = (
+                    max(65, min(90, int(cfg.hue.latency_offset_ms) + 15))
+                    if (cfg.hue.enabled and cfg.hue.entertainment_channels())
+                    else 65
+                )
+                la_ms = min(cfg.lookahead_ms, max_safe_la, hue_needs)
                 render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
 
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, render_ms, cfg)
-                if self._preview_callback is not None:
-                    self._preview_callback(int(round(cur_ms)), rgb_u8.tobytes(), 1, False)
-                if live_out:
-                    target_us = master_clock_us() + la_ms * 1000
-                    self._send_fseq_frame(fseq_bytes, target_us)
+                with self._seq_frame_lock:
+                    with self._state_lock:
+                        if self._paused or self._command_seq != cmd_seq or self._mode != "sequencer" or self._calib_driver is not None:
+                            continue
+                    if self._preview_callback is not None:
+                        self._preview_callback(int(round(cur_ms)), rgb_u8.tobytes(), 1, False)
+                    if live_out:
+                        target_us = master_clock_us() + la_ms * 1000
+                        target_ms = (target_us // 1000) & 0xFFFFFFFF
+                        self._send_fseq_frame(fseq_bytes, target_us)
+                        with self._state_lock:
+                            self._seq_sent_targets.append(target_ms)
 
                 next_frame_mono += period_s
                 sleep_s = next_frame_mono - time.monotonic()
                 if sleep_s > 0.001:
-                    self._stop.wait(timeout=sleep_s)
+                    self._seq_wake.wait(timeout=sleep_s)
+                    self._seq_wake.clear()
                 elif sleep_s < -0.15:
                     next_frame_mono = time.monotonic()
         finally:
             self.media.stop()
             with self._state_lock:
                 self._media_synced = False
+                self._seq_session_project_id = ""
+                self._seq_session_media_file = None
+                self._seq_sent_targets.clear()
 
     def _run_idle_step(self) -> None:
         # Yield control immediately when live xLights DDP Bridge is active / holding
@@ -2840,7 +3039,14 @@ class ShowEngine:
                     self._idle_fade_start_mono = time.monotonic()
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
-    def _send_fseq_frame(self, raw_frame: bytes, target_us: int) -> None:
+    def _send_fseq_frame(
+        self,
+        raw_frame: bytes,
+        target_us: int,
+        immediate: bool = False,
+        flush_hue: bool = False,
+        pace_window_sec: float = 0.004,
+    ) -> None:
         """Send one raw xLights/Sequencer `.fseq` frame to enabled ESP32 nodes & Entertainment Hue bulbs.
 
         Extra Hue lights outside the Entertainment Area (`in_entertainment=False`) are strictly excluded.
@@ -2870,7 +3076,8 @@ class ShowEngine:
                     target_ms=target_ms,
                     brightness=global_brightness,
                     gamma=gamma,
-                    pace_window_sec=0.004,
+                    pace_window_sec=0.0 if immediate else pace_window_sec,
+                    immediate=immediate,
                 )
 
         if ent_hue:
@@ -2880,7 +3087,87 @@ class ShowEngine:
                 target_us=target_us,
                 global_brightness=global_brightness,
                 gamma=gamma,
+                flush_immediate=flush_hue,
             )
+
+    def _freeze_sequencer_frame(self, raw_frame: bytes) -> None:
+        """Freeze ESP32 TetraNodes and Hue Entertainment bulbs onto `raw_frame` in <5 ms.
+
+        1. Fires an immediate non-timestamped DDP frame (ESP32 #1 priority latch; also stops
+           node-side frame interpolation) and flushes Hue's DTLS queue with zero smoothing.
+        2. Overwrites any still-future timestamped slots previously queued in ESP32 jitter
+           buffers with the exact same frozen frame (in-place targetMs match in ddp_receiver.h)
+           so zero previously buffered frames animate past the pause point!
+        """
+        with self._state_lock:
+            sent_targets = list(self._seq_sent_targets)
+            self._seq_sent_targets.clear()
+
+        with self._cfg_lock:
+            cfg = self.config
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            hue_cfg = cfg.hue
+            global_brightness = cfg.global_brightness
+            gamma = cfg.gamma
+
+        ent_hue = hue_cfg.entertainment_channels() if hue_cfg.enabled else []
+        if ent_hue and hue_cfg.area_id:
+            self.hue.prepare_entertainment()
+
+        ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+        for ctrl in controllers:
+            mapped = self._extract_controller_fseq_frame(ctrl, raw_frame)
+            if mapped:
+                ctrl_frames.append((ctrl, self._apply_strip_postprocess(ctrl, mapped)))
+
+        now_us = master_clock_us()
+        now_ms = (now_us // 1000) & 0xFFFFFFFF
+
+        # 1. Instant latch on ESP32s (immediate DDP) + instant flush on Hue DTLS
+        if ctrl_frames:
+            with self._tx_lock:
+                self.streamer.send_paced_frames(
+                    ctrl_frames,
+                    target_ms=now_ms,
+                    brightness=global_brightness,
+                    gamma=gamma,
+                    pace_window_sec=0.0,
+                    immediate=True,
+                )
+
+        if ent_hue:
+            self._submit_hue_fseq_frame(
+                hue_cfg=hue_cfg,
+                raw_frame=raw_frame,
+                target_us=now_us,
+                global_brightness=global_brightness,
+                gamma=gamma,
+                flush_immediate=True,
+            )
+
+        # 2. Overwrite any still-future queued ESP32 timestamps in-place with the frozen frame
+        if ctrl_frames and sent_targets:
+            future_ts: List[int] = []
+            seen: set[int] = set()
+            for ts in sent_targets:
+                u32 = ts & 0xFFFFFFFF
+                if u32 in seen:
+                    continue
+                delta = ((u32 - now_ms + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+                if -15 <= delta <= 400:
+                    seen.add(u32)
+                    future_ts.append(u32)
+            if future_ts:
+                with self._tx_lock:
+                    for ts in future_ts:
+                        self.streamer.send_paced_frames(
+                            ctrl_frames,
+                            target_ms=ts,
+                            brightness=global_brightness,
+                            gamma=gamma,
+                            pace_window_sec=0.0,
+                            immediate=False,
+                        )
 
     def _on_bridge_frame(self, raw_frame: bytes, _source_ip: str) -> None:
         """Forward a live xLights DDP frame to all ESP32 TetraNodes and Entertainment Hue bulbs."""
@@ -2985,7 +3272,7 @@ class ShowEngine:
           bulbs, pushes only Extra lights so they stay responsive without touching DTLS streaming.
         """
         with self._state_lock:
-            in_show = self._mode == "show"
+            in_show = self._mode in ("show", "sequencer")
         with self._cfg_lock:
             cfg = self.config
             hue_cfg = cfg.hue
@@ -3524,6 +3811,7 @@ class ShowEngine:
         target_us: int,
         global_brightness: int,
         gamma: float,
+        flush_immediate: bool = False,
     ) -> None:
         # Strictly sequence Entertainment Area bulbs ONLY; extra Bridge lights are never sequenced.
         ent_channels = hue_cfg.entertainment_channels()
@@ -3575,7 +3863,10 @@ class ShowEngine:
                 out.append((ch.channel_id, r, g, b, ww, cw))
             else:
                 out.append((ch.channel_id, 0, 0, 0, 0, 0))
-        self.hue.submit_frame(target_us, out)
+        if flush_immediate:
+            self.hue.flush_and_hold(out)
+        else:
+            self.hue.submit_frame(target_us, out)
 
     _STRIP_LUT_CACHE: Dict[int, bytes] = {}
 

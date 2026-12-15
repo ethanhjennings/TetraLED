@@ -66,6 +66,11 @@
   let scrollY = 0;
   let playheadMs = 0;
   let isPlaying = false;
+  let isPausedInSession = false;
+  let _pauseGuardUntil = 0;
+  let _statusGuardUntil = 0;
+  let _transportSeq = 0;
+  let _projectDirty = false;
   let playAnchorPerf = 0;
   let playAnchorMs = 0;
   let loopEnabled = false;
@@ -181,7 +186,8 @@
 
   // ---------------- WebSocket Real-Time Sync & Scrubbing ----------------
   function syncHotProject(persist = false, immediate = false) {
-    if (!project) return;
+    if (!project) return Promise.resolve();
+    _projectDirty = true;
     clearTimeout(hotPatchTimer);
     const send = async () => {
       if (window.TetraWS && window.TetraWS.connected) {
@@ -191,6 +197,7 @@
             persist,
             t_ms: isPlaying ? undefined : playheadMs,
           });
+          _projectDirty = false;
           return;
         } catch {}
       }
@@ -199,16 +206,23 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(project),
-        }).catch(() => {});
+        })
+          .then(() => { _projectDirty = false; })
+          .catch(() => {});
       }
     };
-    if (immediate) send();
-    else hotPatchTimer = setTimeout(send, 16); // ~60 Hz ultra-snappy live slider updates!
+    if (immediate) return send();
+    hotPatchTimer = setTimeout(send, 16); // ~60 Hz ultra-snappy live slider updates!
+    return Promise.resolve();
   }
 
   function sendScrub(tMs, immediate = false) {
     if (!project) return;
     playheadMs = Math.max(0, Math.min(project.duration_ms || 60000, tMs));
+    if (isPlaying) {
+      playAnchorMs = playheadMs;
+      playAnchorPerf = performance.now();
+    }
     updateTimecodeUi();
     const now = performance.now();
     const fire = () => {
@@ -292,12 +306,20 @@
         if (window.TetraWS) {
           window.TetraWS.on("preview_frame", ({ timeMs, flags, rgb }) => {
             if (!seqActive) return;
-            viewport?.setLiveRgb(rgb);
-            if (flags & 1) {
-              isPlaying = true;
+            const playingFrame = !!(flags & 1);
+            if (playingFrame) {
+              // Suppress stale in-flight playing frames that were queued right before Pause/Stop!
+              if (!isPlaying && performance.now() < _pauseGuardUntil) return;
+              viewport?.setLiveRgb(rgb);
+              if (!isPlaying) {
+                isPlaying = true;
+                isPausedInSession = false;
+                syncPlayBtn();
+              }
               playAnchorMs = timeMs;
               playAnchorPerf = performance.now();
-              syncPlayBtn();
+            } else {
+              viewport?.setLiveRgb(rgb);
             }
           });
           window.TetraWS.on("bake_progress", ({ done, total, pct }) => {
@@ -373,8 +395,21 @@
   }
 
   async function openProject(projectId) {
+    if (isPlaying || isPausedInSession) {
+      ++_transportSeq;
+      isPlaying = false;
+      isPausedInSession = false;
+      const now = performance.now();
+      _pauseGuardUntil = now + 500;
+      _statusGuardUntil = now + 700;
+      syncPlayBtn();
+      if (window.TetraWS?.connected) {
+        await window.TetraWS.call("seq.stop", { keep_pos: false }).catch(() => {});
+      }
+    }
     const res = await api(`/api/sequencer/projects/${encodeURIComponent(projectId)}`);
     project = res.project;
+    _projectDirty = false;
     analysis = res.analysis || { has_audio: false, waveform: [], beats_ms: [], downbeats_ms: [], onsets_ms: [], bpm: project.bpm || 120 };
     if (res.layout) {
       catalog.layout = res.layout;
@@ -1603,32 +1638,77 @@
 
   async function togglePlay() {
     if (!project) return;
+    const mySeq = ++_transportSeq;
+    const now = performance.now();
+
     if (isPlaying) {
+      // Freeze local playhead & UI immediately (0 ms) and suppress stale in-flight WS frames
+      const est = playAnchorMs + (now - playAnchorPerf);
+      playheadMs = Math.min(project.duration_ms || 60000, Math.max(0, est));
       isPlaying = false;
+      isPausedInSession = true;
+      _pauseGuardUntil = now + 500;
+      _statusGuardUntil = now + 700;
       syncPlayBtn();
+      updateTimecodeUi();
       if (window.TetraWS && window.TetraWS.connected) {
-        await window.TetraWS.call("seq.stop", { keep_pos: true }).catch(() => {});
+        window.TetraWS.call("seq.pause", { paused: true, pos_ms: playheadMs })
+          .then((res) => {
+            if (mySeq !== _transportSeq || isPlaying) return;
+            if (res && typeof res.pos_ms === "number") {
+              playheadMs = Math.min(project.duration_ms || 60000, Math.max(0, res.pos_ms));
+              updateTimecodeUi();
+            }
+            if (res && res.active === false) {
+              isPausedInSession = false;
+            }
+          })
+          .catch(() => {});
       }
     } else {
-      await syncHotProject(true, true);
+      if (!window.TetraWS || !window.TetraWS.connected) {
+        toast("WebSocket connecting — retry in a moment");
+        return;
+      }
+      const resumeSession = isPausedInSession;
+      _pauseGuardUntil = 0;
+      _statusGuardUntil = now + 700;
       isPlaying = true;
+      isPausedInSession = false;
       playAnchorMs = playheadMs;
-      playAnchorPerf = performance.now();
+      playAnchorPerf = now;
       syncPlayBtn();
-      if (window.TetraWS && window.TetraWS.connected) {
-        await window.TetraWS.call("seq.play", {
-          project_id: project.id,
-          start_ms: playheadMs,
-          loop: loopEnabled,
-          live_output: liveOutput,
-        }).catch((e) => {
+
+      // Only flush in-memory hot patch if there are unsynced edits (never block Play on disk fsync!)
+      if (_projectDirty) {
+        await syncHotProject(false, true);
+        if (mySeq !== _transportSeq || !isPlaying) return;
+      }
+
+      const rpc = resumeSession
+        ? window.TetraWS.call("seq.pause", { paused: false, pos_ms: playheadMs })
+        : window.TetraWS.call("seq.play", {
+            project_id: project.id,
+            start_ms: playheadMs,
+            loop: loopEnabled,
+            live_output: liveOutput,
+          });
+
+      rpc
+        .then((res) => {
+          if (mySeq !== _transportSeq || !isPlaying) return;
+          if (res && typeof res.pos_ms === "number") {
+            playAnchorMs = res.pos_ms;
+            playAnchorPerf = performance.now();
+          }
+        })
+        .catch((e) => {
+          if (mySeq !== _transportSeq) return;
           isPlaying = false;
+          isPausedInSession = false;
           syncPlayBtn();
           toast("Play failed: " + e.message);
         });
-      } else {
-        toast("WebSocket connecting — retry in a moment");
-      }
     }
   }
 
@@ -1683,10 +1763,15 @@
     });
     document.getElementById("btnSeqPlay")?.addEventListener("click", togglePlay);
     document.getElementById("btnSeqStop")?.addEventListener("click", async () => {
+      const mySeq = ++_transportSeq;
+      const now = performance.now();
       isPlaying = false;
+      isPausedInSession = false;
+      _pauseGuardUntil = now + 500;
+      _statusGuardUntil = now + 700;
       syncPlayBtn();
       if (window.TetraWS?.connected) await window.TetraWS.call("seq.stop", { keep_pos: false }).catch(() => {});
-      sendScrub(0, true);
+      if (mySeq === _transportSeq) sendScrub(0, true);
     });
     document.getElementById("btnSeqRewind")?.addEventListener("click", () => sendScrub(0, true));
     document.getElementById("btnSeqLoop")?.addEventListener("click", (e) => {
@@ -1967,15 +2052,25 @@
 
   window.onSequencerStatusTick = function (st) {
     if (!st || !st.sequencer) return;
-    if (isPlaying && st.sequencer.active && Math.abs((st.sequencer.pos_ms || 0) - playheadMs) > 250) {
-      playAnchorMs = st.sequencer.pos_ms || 0;
-      playAnchorPerf = performance.now();
-    }
-    if (isPlaying && !st.sequencer.active) {
+    if (performance.now() < _statusGuardUntil) return;
+    const srvActive = !!st.sequencer.active;
+    const srvPaused = !!(srvActive && st.sequencer.paused);
+    const srvPlaying = !!(srvActive && !srvPaused);
+
+    isPausedInSession = srvPaused;
+    if (isPlaying && !srvPlaying) {
       isPlaying = false;
-      playheadMs = st.sequencer.pos_ms || playheadMs;
+      playheadMs = st.sequencer.pos_ms ?? playheadMs;
       syncPlayBtn();
       updateTimecodeUi();
+    } else if (!isPlaying && srvPlaying) {
+      isPlaying = true;
+      playAnchorMs = st.sequencer.pos_ms || 0;
+      playAnchorPerf = performance.now();
+      syncPlayBtn();
+    } else if (isPlaying && srvPlaying && Math.abs((st.sequencer.pos_ms || 0) - playheadMs) > 250) {
+      playAnchorMs = st.sequencer.pos_ms || 0;
+      playAnchorPerf = performance.now();
     }
   };
 
@@ -1990,6 +2085,11 @@
     } else {
       viewport?.stop();
       window.TetraWS?.setPreviewSubscribed(false);
+      // If user leaves Sequencer while paused, cleanly exit paused hold so ambient lights resume
+      if (!isPlaying && isPausedInSession && window.TetraWS?.connected) {
+        isPausedInSession = false;
+        window.TetraWS.call("seq.stop", { keep_pos: true }).catch(() => {});
+      }
     }
   };
 

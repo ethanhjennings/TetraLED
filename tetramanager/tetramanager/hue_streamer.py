@@ -918,6 +918,7 @@ class HueEntertainmentStreamer:
         self._last_sample_us: int = 0
         self._next_tick_us: int = 0
         self._last_fps: int = 0
+        self._force_instant_send: bool = False
 
         # Native CLIP v2 static idle state (Entertainment Area bulbs)
         self._desired_mode: str = ""  # "" (boot wait) | "entertainment" | "native_idle"
@@ -1073,6 +1074,7 @@ class HueEntertainmentStreamer:
                 if mode_changed:
                     self._queue.clear()
                     self._prev_frame = None
+                    self._force_instant_send = False
                 if mode_changed or ent_changed:
                     wake_main = True
 
@@ -1137,6 +1139,37 @@ class HueEntertainmentStreamer:
             self._queue.append((target_us, norm))
         if mode_changed or not self.connected:
             self._wake.set()
+        if mode_changed:
+            self._extra_wake.set()
+
+    def flush_and_hold(self, channels: List[Tuple[int, ...]]) -> None:
+        """Immediately discard queued future DTLS frames and snap Hue bulbs to `channels`.
+
+        Used by realtime Sequencer pause & paused scrubbing so Hue bulbs freeze in <5 ms
+        without playing out previously buffered future frames or low-pass smoothing lag.
+        """
+        cfg: HueConfig = self._get_hue_config()
+        if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.client_key:
+            return
+        if not channels:
+            return
+
+        norm: List[Tuple[int, int, int, int, int, int]] = [
+            (c[0], c[1], c[2], c[3], c[4], c[5]) if len(c) >= 6 else (c[0], c[1], c[2], c[3], 0, 0)
+            for c in channels
+            if 0 <= int(c[0]) < 20
+        ]
+        if not norm:
+            return
+
+        now_us = master_clock_us()
+        with self._lock:
+            mode_changed = self._desired_mode != "entertainment"
+            self._desired_mode = "entertainment"
+            self._queue.clear()
+            self._prev_frame = (now_us, norm)
+            self._force_instant_send = True
+        self._wake.set()
         if mode_changed:
             self._extra_wake.set()
 
@@ -2224,16 +2257,25 @@ class HueEntertainmentStreamer:
                     continue
                 self._next_tick_us = 0
 
+            with self._lock:
+                force_instant = self._force_instant_send
+                if force_instant:
+                    self._force_instant_send = False
+
             fps = max(5, min(50, cfg.max_fps))
             period_us = 1_000_000 // fps
             now_us = master_clock_us()
 
-            # Drift-free fixed-cadence playout clock (eliminates beat/arrival jitter)
-            if self._next_tick_us == 0 or self._last_fps != fps or abs(now_us - self._next_tick_us) > 100_000:
+            # Drift-free fixed-cadence playout clock (or immediate snap on pause/scrub flush)
+            if force_instant:
+                self._smooth_state.clear()
+                self._next_tick_us = now_us
+                self._last_fps = fps
+            elif self._next_tick_us == 0 or self._last_fps != fps or abs(now_us - self._next_tick_us) > 100_000:
                 self._next_tick_us = now_us
                 self._last_fps = fps
 
-            lead_us = max(0, min(500, cfg.latency_offset_ms)) * 1000
+            lead_us = 0 if force_instant else max(0, min(500, cfg.latency_offset_ms)) * 1000
             play_target_us = now_us + lead_us
             sampled = self._sample_interpolated_frame(play_target_us)
 
@@ -2244,9 +2286,10 @@ class HueEntertainmentStreamer:
                     else (period_us / 1000.0)
                 )
                 self._last_sample_us = now_us
-                xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=float(cfg.smoothing_ms))
-                # Static-frame deduplication: only transmit when changed, or 1 Hz keepalive
-                if _xyb_changed(xyb, self._last_xyb_out) or (now_us - self._last_send_us) >= 1_000_000:
+                eff_smooth = 0.0 if force_instant else float(cfg.smoothing_ms)
+                xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=eff_smooth)
+                # Static-frame deduplication: only transmit when changed, forced instant, or 1 Hz keepalive
+                if force_instant or _xyb_changed(xyb, self._last_xyb_out) or (now_us - self._last_send_us) >= 1_000_000:
                     self._send_xyb(cfg.area_id, xyb)
                     self._last_xyb_out = xyb
                     self._last_send_us = now_us
@@ -2255,24 +2298,38 @@ class HueEntertainmentStreamer:
                 self._send_xyb(cfg.area_id, self._last_xyb_out)
                 self._last_send_us = now_us
 
-            # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config change)
+            # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config/flush)
             self._next_tick_us += period_us
+            woke_instant = False
             while not self._stop.is_set():
+                with self._lock:
+                    if self._force_instant_send:
+                        woke_instant = True
+                        break
+                    if self._desired_mode == "native_idle":
+                        break
                 wait_us = self._next_tick_us - master_clock_us()
                 if wait_us <= 1500:
                     break
                 if self._wake.wait(timeout=(wait_us - 1000) / 1_000_000.0):
                     self._wake.clear()
                     with self._lock:
+                        if self._force_instant_send:
+                            woke_instant = True
+                            break
                         if self._desired_mode == "native_idle":
                             break
                     if not self._get_hue_config().enabled:
                         break
+            if woke_instant:
+                continue
             with self._lock:
                 switching_native = self._desired_mode == "native_idle" and cfg.native_static_idle
             if switching_native:
                 continue
             while not self._stop.is_set() and master_clock_us() < self._next_tick_us:
+                if self._force_instant_send:
+                    break
                 time.sleep(0.0002)
 
     def _send_xyb(

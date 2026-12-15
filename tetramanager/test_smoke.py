@@ -2216,6 +2216,244 @@ def test_xlights_effects_models_and_sequence_import():
     print("test_xlights_effects_models_and_sequence_import OK")
 
 
+def test_sequencer_realtime_pause_and_freeze() -> None:
+    """Verify immediate DDP latch, Hue DTLS flush_and_hold, ESP32 slot overwrite, and WS seq.pause/resume."""
+    import json as _json
+    import time as _time
+    from fastapi.testclient import TestClient
+    from tetramanager.ddp_streamer import (
+        DDP_FLAGS_IMM,
+        DDP_FLAGS_IMM_PUSH,
+        DDP_FLAGS_TIMECODE_PUSH,
+        DdpStreamer,
+    )
+    from tetramanager.hue_streamer import HueEntertainmentStreamer
+    from tetramanager.models import HueChannelConfig, HueConfig
+    from tetramanager.security import SecurityManager, unwrap_secure_ddp
+    from tetramanager.server import create_app
+    from tetramanager.time_sync import master_clock_us
+
+    # 1. Immediate DDP framing (single-packet plaintext, multi-packet plaintext, and encrypted TSDP)
+    captured: list[bytes] = []
+
+    class _FakeSock:
+        def sendto(self, pkt: bytes, _dest) -> int:
+            captured.append(pkt)
+            return len(pkt)
+
+        def close(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp_sec:
+        sec = SecurityManager(base_dir=tmp_sec)
+        sec.set_fleet_password("PauseTest!1", default_mode="encrypted")
+        bundle = sec.get_node_bundle("aabbccddee01")
+        assert bundle is not None
+
+        ds = DdpStreamer(security=sec, epoch_id=7)
+        ds._sock.close()
+        ds._sock = _FakeSock()  # type: ignore[assignment]
+
+        # Plaintext single-chunk immediate frame: 10-byte header, flags=0x41 (NO 0x10 timecode bit)
+        payload = bytes([10, 20, 30, 40, 50, 60])
+        assert ds.send_controller_frame("127.0.0.1", payload, target_ms=999, immediate=True) == 1
+        assert len(captured) == 1
+        pkt0 = captured.pop()
+        assert len(pkt0) == 10 + len(payload)
+        assert pkt0[0] == DDP_FLAGS_IMM_PUSH and (pkt0[0] & 0x10) == 0
+        assert pkt0[10:] == payload
+
+        # Plaintext multi-chunk immediate frame: non-final 0x40, final 0x41
+        big_payload = bytes(range(256)) * 8  # 2048 bytes -> 2 packets
+        assert ds.send_controller_frame("127.0.0.1", big_payload, target_ms=999, immediate=True) == 2
+        assert len(captured) == 2
+        assert captured[0][0] == DDP_FLAGS_IMM and captured[1][0] == DDP_FLAGS_IMM_PUSH
+        captured.clear()
+
+        # Encrypted TSDP immediate frame unwraps cleanly to 10-byte immediate DDP header
+        assert ds.send_controller_frame(
+            "127.0.0.1", payload, target_ms=1234, controller_id="aabbccddee01", security_mode="encrypted", immediate=True
+        ) == 1
+        assert len(captured) == 1
+        enc_pkt = captured.pop()
+        unwrapped = unwrap_secure_ddp(bundle, enc_pkt)
+        assert unwrapped is not None
+        inner_ddp, ep, ctr, is_enc = unwrapped
+        assert ep == 7 and ctr == 1 and is_enc is True
+        assert inner_ddp[0] == DDP_FLAGS_IMM_PUSH and inner_ddp[10:] == payload
+
+    # 2. HueEntertainmentStreamer.flush_and_hold clears future frames & signals instant DTLS send
+    hue_cfg = HueConfig(
+        enabled=True,
+        bridge_ip="127.0.0.1",
+        area_id="area-test",
+        username="u",
+        client_key="00" * 16,
+        channels=[HueChannelConfig(channel_id=0, name="Bulb 1", in_entertainment=True)],
+    )
+    hue = HueEntertainmentStreamer(get_hue_config=lambda: hue_cfg)
+    now_us = master_clock_us()
+    for i in range(5):
+        hue.submit_frame(now_us + (i + 1) * 20_000, [(0, 10 * i, 20, 30, 0, 0)])
+    assert len(hue._queue) == 5
+    hue._wake.clear()
+    hue.flush_and_hold([(0, 255, 128, 64, 0, 0)])
+    assert len(hue._queue) == 0
+    assert hue._force_instant_send is True
+    assert hue._prev_frame is not None and hue._prev_frame[1][0] == (0, 255, 128, 64, 0, 0)
+    assert hue._wake.is_set() is True
+
+    # 3. Full ShowEngine + WebSocket realtime seq.play -> seq.pause(True) -> seq.scrub -> seq.pause(False) -> seq.stop
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8444)
+        eng = app.state.engine
+        eng.security.set_ui_password("Admin!1", enable=True)
+
+        # Capture every DDP packet emitted by the live engine thread
+        eng_pkts: list[bytes] = []
+
+        class _CapSock:
+            def sendto(self, pkt: bytes, _dest) -> int:
+                eng_pkts.append(pkt)
+                return len(pkt)
+
+            def close(self) -> None:
+                pass
+
+        eng.streamer._sock.close()
+        eng.streamer._sock = _CapSock()  # type: ignore[assignment]
+
+        with TestClient(app) as admin:
+            assert admin.post("/api/auth/login", json={"password": "Admin!1"}).status_code == 200
+            assert admin.post("/api/controllers?push=false", json={
+                "id": "c_pause", "name": "PauseNode", "ip": "127.0.0.1",
+                "strips": [{"name": "Main", "pin": 16, "count": 12}],
+            }).status_code == 200
+
+            proj = {
+                "id": "p_pause",
+                "name": "Realtime Pause Test",
+                "fps": 60,
+                "duration_ms": 10000.0,
+                "bpm": 120.0,
+                "tracks": [{"id": "t0", "target_id": "all", "target_kind": "all", "name": "All", "layers_count": 1}],
+                "clips": [{
+                    "id": "c0", "track_id": "t0", "layer": 0,
+                    "start_ms": 0.0, "end_ms": 10000.0,
+                    "effect_type": "bars",
+                    "palette": {"colors": ["#ff0000", "#00ff00", "#0000ff", "#ffffff"] * 2, "active": [0, 1, 2]},
+                    "layer_settings": {"fade_in_ms": 0.0, "fade_out_ms": 0.0, "opacity": 1.0},
+                }],
+            }
+            assert admin.post("/api/sequencer/projects", json=proj).status_code == 200
+
+            with admin.websocket_connect("/ws") as ws:
+                ws.receive_json()  # initial status
+                ws.send_json({"id": "sub", "type": "preview.subscribe", "payload": {"enabled": True}})
+                assert ws.receive_json()["ok"] is True
+
+                # Start playing at 1000 ms
+                ws.send_json({
+                    "id": "play1",
+                    "type": "seq.play",
+                    "payload": {"project_id": "p_pause", "start_ms": 1000.0, "loop": False, "live_output": True},
+                })
+                # Drain until play1 RPC ack
+                while True:
+                    m = ws.receive()
+                    if m.get("text"):
+                        d = _json.loads(m["text"])
+                        if d.get("id") == "play1":
+                            assert d["ok"] is True and d["data"]["active"] is True and d["data"]["paused"] is False
+                            break
+
+                # Let sequencer stream for ~140 ms so several future timestamped frames are queued
+                _time.sleep(0.14)
+                assert len(eng._seq_sent_targets) >= 2, "Expected sequencer to track queued future timestamps"
+
+                # Pause in realtime!
+                eng_pkts.clear()
+                t0 = _time.monotonic()
+                ws.send_json({"id": "pause1", "type": "seq.pause", "payload": {"paused": True}})
+                got_pause_ack = None
+                got_frozen_preview = False
+                for _ in range(30):
+                    m = ws.receive()
+                    if m.get("bytes"):
+                        magic, _, flags, tms, nled = struct.unpack("<4sBBII", m["bytes"][:14])
+                        if magic == b"TLP1" and flags == 0:
+                            got_frozen_preview = True
+                    elif m.get("text"):
+                        d = _json.loads(m["text"])
+                        if d.get("id") == "pause1":
+                            got_pause_ack = d
+                    if got_pause_ack is not None and got_frozen_preview:
+                        break
+                pause_ms = (_time.monotonic() - t0) * 1000.0
+                assert got_pause_ack is not None and got_pause_ack["ok"] is True
+                assert got_pause_ack["data"]["paused"] is True and got_pause_ack["data"]["active"] is True
+                assert got_frozen_preview is True, "Expected flags=0 frozen TLP1 preview frame on pause"
+                assert pause_ms < 250.0, f"Pause took too long: {pause_ms:.1f} ms"
+
+                # Verify status stays active+paused (did NOT dump to idle!)
+                st_p = eng.get_status()
+                assert st_p["mode"] == "sequencer"
+                assert st_p["sequencer"]["active"] is True and st_p["sequencer"]["paused"] is True
+
+                # Verify immediate DDP frame (0x41) was emitted AND every subsequent overwrite matches frozen payload
+                imm_indices = [i for i, p in enumerate(eng_pkts) if p[0] == DDP_FLAGS_IMM_PUSH]
+                assert len(imm_indices) >= 1, "Expected immediate 0x41 DDP freeze packet on pause"
+                imm_idx = imm_indices[-1]
+                frozen_rgb_wire = eng_pkts[imm_idx][10:]
+                for ov in eng_pkts[imm_idx + 1 :]:
+                    assert ov[0] == DDP_FLAGS_TIMECODE_PUSH
+                    assert ov[14:] == frozen_rgb_wire
+                assert len(eng._seq_sent_targets) == 0
+
+                # Wait 80 ms while paused and ensure ZERO additional playing packets leak!
+                eng_pkts.clear()
+                _time.sleep(0.08)
+                assert len(eng_pkts) == 0, f"Leaked {len(eng_pkts)} packets while paused!"
+
+                # Scrub while paused -> sends immediate 0x41 DDP packet!
+                ws.send_json({"id": "scr1", "type": "seq.scrub", "payload": {"t_ms": 3500.0, "live_output": True}})
+                while True:
+                    m = ws.receive()
+                    if m.get("text"):
+                        d = _json.loads(m["text"])
+                        if d.get("id") == "scr1":
+                            assert d["ok"] is True
+                            break
+                assert any(p[0] == DDP_FLAGS_IMM_PUSH for p in eng_pkts), "Expected immediate DDP on paused scrub"
+
+                # Instant Resume (`seq.pause` with paused=False) keeps session alive and resumes streaming!
+                eng_pkts.clear()
+                ws.send_json({"id": "res1", "type": "seq.pause", "payload": {"paused": False, "pos_ms": 3500.0}})
+                while True:
+                    m = ws.receive()
+                    if m.get("text"):
+                        d = _json.loads(m["text"])
+                        if d.get("id") == "res1":
+                            assert d["ok"] is True and d["data"]["paused"] is False and d["data"]["active"] is True
+                            break
+                _time.sleep(0.09)
+                assert any(p[0] == DDP_FLAGS_TIMECODE_PUSH for p in eng_pkts), "Expected timestamped frames after resume"
+
+                # Clean Stop returns to idle
+                ws.send_json({"id": "stop1", "type": "seq.stop", "payload": {"keep_pos": False}})
+                while True:
+                    m = ws.receive()
+                    if m.get("text"):
+                        d = _json.loads(m["text"])
+                        if d.get("id") == "stop1":
+                            assert d["ok"] is True
+                            break
+                st_end = eng.get_status()
+                assert st_end["mode"] == "idle" and st_end["sequencer"]["active"] is False
+
+    print("test_sequencer_realtime_pause_and_freeze OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -2234,4 +2472,5 @@ if __name__ == "__main__":
     test_custom_domain_acme_and_sni_router()
     test_hue_grouped_multicast_sync_and_master_power()
     test_xlights_effects_models_and_sequence_import()
+    test_sequencer_realtime_pause_and_freeze()
     print("ALL SMOKE TESTS PASSED")
