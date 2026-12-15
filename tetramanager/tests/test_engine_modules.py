@@ -460,9 +460,14 @@ def test_rgbcct_2x4_wash_dither_and_hardware_buffered_master_fade():
         cw_sum1 = sum(b1[p * 5 + 4] for p in range(4))
         assert ww_sum0 == ww_sum1, f"WW macro-ripple detected at step={step}: {ww_sum0} vs {ww_sum1}"
         assert cw_sum0 == cw_sum1, f"CW macro-ripple detected at step={step}: {cw_sum0} vs {cw_sum1}"
+        # Dedicated WW/CW channels must NEVER twinkle 0<->1 across pixels at the bottom of a fade!
+        ww_px0 = [b0[p * 5 + 3] for p in range(4)]
+        cw_px0 = [b0[p * 5 + 4] for p in range(4)]
+        assert not (0 in ww_px0 and 1 in ww_px0), f"Sub-1.0 WW 0<->1 shimmer detected at step={step}: {ww_px0}"
+        assert not (0 in cw_px0 and 1 in cw_px0), f"Sub-1.0 CW 0<->1 shimmer detected at step={step}: {cw_px0}"
         distinct_levels.add(ww_sum0 + cw_sum0)
-    # 2x4 wash dither yields many more smooth sub-bit steps across [0..4] than plain integer (<=9)
-    assert len(distinct_levels) >= 18, f"Expected >=18 fine sub-bit wash steps, got {len(distinct_levels)}"
+    # 2x4 wash dither yields many more smooth sub-bit steps across [1..4] than plain integer (<=9)
+    assert len(distinct_levels) >= 15, f"Expected >=15 fine sub-bit wash steps, got {len(distinct_levels)}"
 
     # 2. Autonomous Master Power toggle flushes once (immediate=True), then streams hardware-buffered
     #    timestamped frames (immediate=False, <=45 ms lookahead) so 6.9 ms FW1906 walls never jitter!

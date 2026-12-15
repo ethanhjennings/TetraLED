@@ -145,11 +145,15 @@ def pack_rgb_float_dithered(
         out_f[:, 1] = g - w
         out_f[:, 2] = b - w
         out_f[:, 3] = w
-    u8 = (
-        dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
-        if enable_dither
-        else np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
-    )
+    if enable_dither:
+        u8 = dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
+        # Suppress visible 0<->1 twinkle on high-output dedicated WW/CW white channels (<1.0 PWM)
+        w_part = out_f[:, 3:]
+        sub1 = w_part < 1.0
+        if np.any(sub1):
+            u8[:, 3:] = np.where(sub1, (w_part >= 0.5).astype(np.uint8), u8[:, 3:])
+    else:
+        u8 = np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
     return u8.tobytes()
 
 

@@ -14,6 +14,18 @@ from .dither import get_dither_threshold, get_wash_dither_thresholds
 from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 
+def _quant_wash_ch(val: float, thresh: float, no_zero_one_dither: bool) -> int:
+    """Quantize a float PWM value in [0, 255]; suppresses visible 0<->1 twinkle on dedicated WW/CW dies."""
+    if val <= 0.0:
+        return 0
+    if val >= 255.0:
+        return 255
+    if no_zero_one_dither and val < 1.0:
+        return 1 if val >= 0.5 else 0
+    v = int(val + thresh)
+    return 255 if v > 255 else v
+
+
 class WarmWhiteShimmerEffect:
     """Steady, optically balanced warm-to-cool white generator across RGB, RGBW, RGBCCT, and WWA strips."""
 
@@ -78,6 +90,7 @@ class WarmWhiteShimmerEffect:
                         else (1.0, None)
                     )
                     use_wash4 = n_pix >= 8
+                    white_ch_start = 0 if strip.strip_type == "ws2812_wwa" else (3 if bpp >= 4 else 99)
                     if px_s is None:
                         sc = base_scale255 * (1.0 if uni_s is None else uni_s)
                         if sc > 0.0:
@@ -87,9 +100,7 @@ class WarmWhiteShimmerEffect:
                                     t_p = thresh_4[p_i]
                                     poff = p_i * bpp
                                     for c_i, c in enumerate(ch_base):
-                                        tile[poff + c_i] = (
-                                            0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
-                                        )
+                                        tile[poff + c_i] = _quant_wash_ch(c * sc, t_p, c_i >= white_ch_start)
                                 tile_b = bytes(tile)
                                 full_reps = n_pix // 4
                                 rem_pix = n_pix & 3
@@ -99,8 +110,8 @@ class WarmWhiteShimmerEffect:
                                     buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
                             else:
                                 pix = bytes(
-                                    0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh_1)))
-                                    for c in ch_base
+                                    _quant_wash_ch(c * sc, thresh_1, c_i >= white_ch_start)
+                                    for c_i, c in enumerate(ch_base)
                                 )
                                 buf[start : start + n_pix * bpp] = pix * n_pix
                     else:
@@ -112,10 +123,7 @@ class WarmWhiteShimmerEffect:
                             t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                             poff = start + p * bpp
                             for c_i in range(n_ch):
-                                c = ch_base[c_i]
-                                buf[poff + c_i] = (
-                                    0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
-                                )
+                                buf[poff + c_i] = _quant_wash_ch(ch_base[c_i] * sc, t_p, c_i >= white_ch_start)
                 cursor = start + strip.count * bpp
             return bytes(buf)
 
@@ -641,6 +649,7 @@ def render_solid_controller(
                     else (1.0, None)
                 )
                 use_wash4 = n_pix >= 8
+                white_ch_start = 3 if bpp >= 4 else 99
                 if px_s is None:
                     sc = base_scale * (1.0 if uni_s is None else uni_s)
                     if sc > 0.0:
@@ -650,9 +659,7 @@ def render_solid_controller(
                                 t_p = thresh_4[p_i]
                                 poff = p_i * bpp
                                 for c_i, c in enumerate(ch_base):
-                                    tile[poff + c_i] = (
-                                        0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
-                                    )
+                                    tile[poff + c_i] = _quant_wash_ch(c * sc, t_p, c_i >= white_ch_start)
                             tile_b = bytes(tile)
                             full_reps = n_pix // 4
                             rem_pix = n_pix & 3
@@ -662,8 +669,8 @@ def render_solid_controller(
                                 buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
                         else:
                             pix = bytes(
-                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh_1)))
-                                for c in ch_base
+                                _quant_wash_ch(c * sc, thresh_1, c_i >= white_ch_start)
+                                for c_i, c in enumerate(ch_base)
                             )
                             buf[start : start + n_pix * bpp] = pix * n_pix
                 else:
@@ -675,10 +682,7 @@ def render_solid_controller(
                         t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                         poff = start + p * bpp
                         for c_i in range(n_ch):
-                            c = ch_base[c_i]
-                            buf[poff + c_i] = (
-                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
-                            )
+                            buf[poff + c_i] = _quant_wash_ch(ch_base[c_i] * sc, t_p, c_i >= white_ch_start)
             cursor = start + strip.count * bpp
         return bytes(buf)
 
