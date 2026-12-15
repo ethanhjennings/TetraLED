@@ -1752,11 +1752,11 @@ class ShowEngine:
                     before_plugins,
                     guest_mode=guest_mode,
                 )
+            # Arm LED onset barrier atomically INSIDE _cfg_lock so the 140 Hz idle loop
+            # can never observe flipped LED power states before the Hue sync holdoff is armed!
+            max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = grp.model_copy(deep=True)
-        # Arm LED onset barrier BEFORE dispatching Hue (eliminates fast-ACK race), then fire Hue
-        # immediately so Bridge HTTP 200 OK dynamically releases LEDs in tight lockstep!
-        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
         self.sync_plugin_static_snapshots(sync_token=sync_token)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control(max(0.25, 0.65 + max_hold_s) if max_hold_s > 0 else 0.25)
@@ -1897,10 +1897,10 @@ class ShowEngine:
                     before_plugins,
                     guest_mode=guest_mode,
                 )
+            max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
         self.sync_plugin_static_snapshots(sync_token=sync_token)
         self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
@@ -2148,10 +2148,10 @@ class ShowEngine:
                     before_plugins,
                     guest_mode=guest_mode,
                 )
+            max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
-        max_hold_s, sync_token = self._arm_led_sync_plan(sync_plan)
         self.sync_plugin_static_snapshots(sync_token=sync_token)
         self._notify_interactive_control(0.65 + max_hold_s)
         self._write_config_payload(rev, payload)
@@ -3899,7 +3899,12 @@ class ShowEngine:
                 else:
                     rem_min = min(rem_min, rem_hold)
             if rem_min > 0.001:
-                self._stop.wait(timeout=rem_min)
+                if next_hold > 0.0:
+                    # Wake immediately (<1 ms) when closed-loop Hue ACK shortens the active holdoff
+                    if self._idle_wake.wait(timeout=rem_min):
+                        self._idle_wake.clear()
+                else:
+                    self._stop.wait(timeout=rem_min)
             if not self._stop.is_set():
                 rem_frame = frame_gap_s - (time.monotonic() - now_mono)
                 if next_hold > 0.0:

@@ -262,18 +262,25 @@ class HuePlugin(LightProviderPlugin):
     def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
         if not self.uses_power_ack_sync():
             return 0
-        # Safety ceiling (ms) while waiting for closed-loop Hue Bridge HTTP 200 ACK;
-        # `_handle_streamer_power_ack` releases LEDs dynamically the instant the Bridge ACKs!
-        return 400
+        # Safety ceiling (ms) while waiting for closed-loop Hue Bridge HTTP 200 ACK + any
+        # 1 Hz Zigbee groupcast cooldown; `_handle_streamer_power_ack` releases LEDs dynamically!
+        return 600
 
-    def _handle_streamer_power_ack(self, sync_token: int, dispatched: bool) -> None:
+    def _handle_streamer_power_ack(
+        self, sync_token: int, dispatched: bool, extra_zb_wait_ms: int = 0
+    ) -> None:
         if sync_token <= 0:
             return
         if not dispatched:
             self.engine.on_plugin_power_ack(sync_token, post_ack_on_ms=0, post_ack_off_ms=0)
             return
-        trim_on = max(0, int(self.engine.config.hue_turn_on_lead_ms))
-        trim_off = max(0, int(round(trim_on * 0.4)))
+        extra = max(0, min(400, int(extra_zb_wait_ms)))
+        base_trim = max(0, int(self.engine.config.hue_turn_on_lead_ms))
+        trim_on = base_trim + extra
+        # Instant OFF cuts share the same Zigbee radio flight hop as Instant ON; smooth incandescent
+        # fade-outs start gently so a tighter 0.4x OFF trim avoids over-delaying LED decay onset.
+        off_scale = 0.85 if int(self.engine.config.power_off_ms) <= 50 else 0.4
+        trim_off = max(0, int(round(base_trim * off_scale))) + extra
         self.engine.on_plugin_power_ack(sync_token, post_ack_on_ms=trim_on, post_ack_off_ms=trim_off)
 
     def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
