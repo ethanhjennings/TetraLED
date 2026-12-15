@@ -2857,7 +2857,7 @@ def test_configurable_transitions_and_hue_slider_sync():
 
 
 def test_effect_studio_nested_ai_and_cost_safety_split():
-    """Verify WLED Effect Studio, total-context shaders, video sampler, nested AI clips, unwrap, and Admin/Guest AI split."""
+    """Verify Effect Studio, total-context shaders, video sampler, nested AI clips, unwrap, and Admin/Guest AI split."""
     import asyncio as _asyncio
     import hashlib as _hashlib
     import hmac as _hmac
@@ -2925,7 +2925,7 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
     vsum = vs.describe_window_for_llm(0.0, 500.0, segments=4)
     assert vsum["has_video"] is True and len(vsum["segments"]) >= 2
 
-    # 3. All 12 WLED & Video-Reactive effects + shader template conversion
+    # 3. All 12 Classic Generative & Video-Reactive effects + shader template conversion
     n = 48
     u = _np.linspace(0.0, 1.0, n, dtype=_np.float32)
     x = _np.cos(u * 6.28318).astype(_np.float32)
@@ -2943,14 +2943,14 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
             frame_idx=90, fps=60, pal_arr=pal_arr, audio=audio,
             video=vframe, state_box=sbox,
         )
-        assert rgb.shape == (n, 3) and _np.isfinite(rgb).all() and float(rgb.max()) > 0.01, f"WLED effect {fx_id} failed"
+        assert rgb.shape == (n, 3) and _np.isfinite(rgb).all() and float(rgb.max()) > 0.01, f"Generative effect {fx_id} failed"
 
     for tmpl_id in ("pacifica", "fire2012", "video_ambilight", "aurora", "bars"):
         tmpl = get_builtin_shader_template(tmpl_id)
         specs = [ShaderParamSpec.model_validate(s) for s in tmpl["sliders"]]
         _dry_run_validate_shader(tmpl["code"], specs)
 
-    # 4. WLED Segment Modifiers (bounds, mirror, grouping, spacing)
+    # 4. Segment Modifiers (bounds, mirror, grouping, spacing)
     u_mod, seg_m = apply_segment_modifiers(
         u, EffectSegmentConfig(start_pct=0.2, end_pct=0.8, mirror=True, grouping=2, spacing=1)
     )

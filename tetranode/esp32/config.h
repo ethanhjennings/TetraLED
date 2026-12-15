@@ -26,7 +26,7 @@ enum ColorOrder : uint8_t {
   ORDER_BGR = 5
 };
 
-// Supported addressable strip protocols (aligned with WLED)
+// Supported addressable strip protocols
 enum StripType : uint8_t {
   STRIP_WS281X      = 0,  // WS2812B / WS2811 (800kHz) / WS2813 / WS2815 / SK6812 RGB (3 wire bytes)
   STRIP_WS2811_400K = 1,  // Legacy WS2811 400kHz RGB (3 wire bytes)

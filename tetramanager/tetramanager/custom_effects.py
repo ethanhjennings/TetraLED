@@ -1,4 +1,4 @@
-"""WLED-Style Effect Studio Store, Segment Modifiers & Multi-Layer Shader Compositor.
+"""Effect Studio Store, Segment Modifiers & Multi-Layer Shader Compositor.
 
 Powers reusable `CustomEffectDef` presets shared identically across:
 - Standalone **Effect Studio** tab (layers, segment bounds/mirror/grouping, live shader editor, sliders)
@@ -43,7 +43,7 @@ def apply_segment_modifiers(
     u_1d: np.ndarray,
     seg: EffectSegmentConfig,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Apply WLED segment bounds, reverse, mirror, offset, grouping, and spacing.
+    """Apply segment bounds, reverse, mirror, offset, grouping, and spacing.
 
     Returns:
         (u_mod (N,) float32 in [0, 1], seg_mask (N,) float32 in [0, 1])
@@ -269,14 +269,14 @@ def render_custom_effect(
 
 
 def build_starter_custom_effects() -> List[CustomEffectDef]:
-    """Curated WLED & Shader Studio starter presets seeded on first launch."""
+    """Curated Effect & Shader Studio starter presets seeded on first launch."""
     now = time.time()
     return [
         CustomEffectDef(
             id="studio_aurora_ocean",
             name="Aurora Ocean Stack",
-            description="WLED Pacifica deep ocean base layered with volumetric 3D Aurora curtains and diamond twinkles.",
-            category="WLED Stack",
+            description="Pacifica deep ocean base layered with volumetric 3D Aurora curtains and diamond twinkles.",
+            category="Multi-Layer",
             accent_color="#2effb8",
             layers=[
                 EffectLayerDef(
@@ -378,8 +378,8 @@ def build_starter_custom_effects() -> List[CustomEffectDef]:
         CustomEffectDef(
             id="studio_ember_hearth",
             name="Ember Fireplace (Stateful)",
-            description="Stateful WLED Fire 2012 convection flame mirrored from the edges with warm golden embers.",
-            category="WLED Stack",
+            description="Stateful Fire 2012 convection flame mirrored from the edges with warm golden embers.",
+            category="Multi-Layer",
             accent_color="#ff6a00",
             layers=[
                 EffectLayerDef(

@@ -1,4 +1,4 @@
-/* TetraLED WLED-Style Effect Studio, Shader Editor, Live 3D Preview & Browser Mic Audio Stream */
+/* TetraLED Effect Studio, Shader Editor, Live 3D Preview & Browser Mic Audio Stream */
 (function () {
   "use strict";
 
@@ -445,7 +445,7 @@
         .join("");
       sourceBody = `
         <label style="display:block; margin-top:8px;">
-          <span>Built-in Effect (50 xLights + WLED + Video FX)</span>
+          <span>Built-in Effect (50 Effects + Video FX)</span>
           <select id="stBuiltinSelect" style="width:100%; margin-top:3px;">${builtinOpts}</select>
         </label>
         <div class="form-grid" style="margin-top:8px;">${paramControls}</div>`;
@@ -477,9 +477,9 @@
         <div style="display:flex; gap:6px; flex-wrap:wrap;">${swatchesHtml}</div>
       </div>
 
-      <!-- WLED Segment Modifiers -->
+      <!-- Segment Modifiers -->
       <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
-        <span style="font-size:0.78rem; font-weight:600; display:block; margin-bottom:6px;">WLED Segment Modifiers</span>
+        <span style="font-size:0.78rem; font-weight:600; display:block; margin-bottom:6px;">Segment Modifiers</span>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
           <label><span>Start <strong id="stSegStartVal">${Math.round(seg.start_pct * 100)}%</strong></span><input id="stSegStart" type="range" min="0" max="95" value="${Math.round(seg.start_pct * 100)}" /></label>
           <label><span>End <strong id="stSegEndVal">${Math.round(seg.end_pct * 100)}%</strong></span><input id="stSegEnd" type="range" min="5" max="100" value="${Math.round(seg.end_pct * 100)}" /></label>

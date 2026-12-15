@@ -415,7 +415,7 @@ OUTPUT STRICT JSON ONLY:
 STUDIO_EFFECT_SYSTEM_PROMPT = SHADER_SYSTEM_PROMPT + """
 
 EFFECT STUDIO MULTI-LAYER MODE:
-You are authoring a reusable WLED-style multi-layer `CustomEffectDef` for BOTH Home ambient lighting and Sequencer shows.
+You are authoring a reusable multi-layer `CustomEffectDef` for BOTH Home ambient lighting and Sequencer shows.
 - Return `name`, `description`, `accent_color`, top-level `sliders` (3-6 sliders), and `layers` (1-3 composited layers).
 - Each layer has: `name`, `source_kind` (`"shader"` or `"builtin"`), `effect_type` (if builtin), `shader_code` (if shader, defining `def shade(ctx):`), `params`, `blend_mode` (`"normal"|"add"|"screen"|"max"`), `opacity` (0..1), `palette` (list of 2-5 hex colors), and optional `segment` (`mirror`, `reverse`, `start_pct`, `end_pct`).
 

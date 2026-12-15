@@ -542,13 +542,13 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
             {"id": "decay", "label": "Smoothness", "type": "slider", "min": 0.1, "max": 1.0, "step": 0.05, "default": 0.5},
         ],
     },
-    # ---- WLED Classic & Video-Reactive Shader Effects ----
+    # ---- Classic Generative & Video-Reactive Shader Effects ----
     {
         "id": "pacifica",
-        "name": "WLED Pacifica",
-        "category": "WLED",
+        "name": "Pacifica",
+        "category": "Organic",
         "color": "#00d2ff",
-        "desc": "Iconic WLED Pacifica — 4 overlapping deep-ocean harmonic wave layers with shimmering whitecaps.",
+        "desc": "4 overlapping deep-ocean harmonic wave layers with shimmering whitecaps.",
         "params": [
             {"id": "speed", "label": "Wave Speed", "type": "slider", "min": 0.1, "max": 5.0, "step": 0.05, "default": 1.1},
             {"id": "whitecaps", "label": "Whitecaps", "type": "slider", "min": 0.0, "max": 1.0, "step": 0.02, "default": 0.45},
@@ -558,8 +558,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "sinelon",
-        "name": "WLED Sinelon",
-        "category": "WLED",
+        "name": "Sinelon",
+        "category": "Motion",
         "color": "#ff5599",
         "desc": "Smooth sinusoidal sweeping comet(s) with silky phosphor decay tails.",
         "params": [
@@ -571,8 +571,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "juggle",
-        "name": "WLED Juggle",
-        "category": "WLED",
+        "name": "Juggle",
+        "category": "Motion",
         "color": "#ffae34",
         "desc": "8 out-of-sync colored dots weaving smoothly in and out of harmonic phase.",
         "params": [
@@ -583,8 +583,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "pride_2015",
-        "name": "WLED Pride 2015",
-        "category": "WLED",
+        "name": "Pride 2015",
+        "category": "Organic",
         "color": "#ff59e8",
         "desc": "Mark Kriegsman's classic continuously shifting, saturating, breathing multi-frequency rainbow.",
         "params": [
@@ -595,8 +595,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "aurora",
-        "name": "WLED Aurora 3D",
-        "category": "WLED",
+        "name": "Aurora 3D",
+        "category": "3D Volumetric",
         "color": "#2effb8",
         "desc": "Volumetric Northern Lights curtains rippling smoothly across 3D room coordinates.",
         "params": [
@@ -607,8 +607,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "fire2012",
-        "name": "WLED Fire 2012",
-        "category": "WLED",
+        "name": "Fire 2012",
+        "category": "Organic",
         "color": "#ff6a00",
         "desc": "Stateful physical heat-diffusion and sparking flame simulation (uses persistent per-layer state).",
         "params": [
@@ -620,8 +620,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "lake",
-        "name": "WLED Lake",
-        "category": "WLED",
+        "name": "Lake",
+        "category": "Organic",
         "color": "#45b6fe",
         "desc": "Tranquil shimmering reflections over gentle multi-harmonic water ripples.",
         "params": [
@@ -632,8 +632,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "bouncing_balls",
-        "name": "WLED Bouncing Balls",
-        "category": "WLED",
+        "name": "Bouncing Balls",
+        "category": "Motion",
         "color": "#ffdc42",
         "desc": "Realistic gravity physics balls bouncing smoothly with anti-aliased energy trails.",
         "params": [
@@ -644,8 +644,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "colortwinkles",
-        "name": "WLED Colortwinkles",
-        "category": "WLED",
+        "name": "Colortwinkles",
+        "category": "Organic",
         "color": "#ffd280",
         "desc": "Continuous smooth fade-in and fade-out twinkling palette jewels with zero stepping.",
         "params": [
@@ -656,8 +656,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "plasma_ripples",
-        "name": "WLED 3D Ripples",
-        "category": "WLED",
+        "name": "3D Ripples",
+        "category": "3D Volumetric",
         "color": "#7c7cff",
         "desc": "Audio- & time-triggered expanding spherical water ripples across your 3D room.",
         "params": [
@@ -669,8 +669,8 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
     },
     {
         "id": "lighthouse",
-        "name": "WLED Lighthouse 3D",
-        "category": "WLED",
+        "name": "Lighthouse 3D",
+        "category": "3D Volumetric",
         "color": "#fff0a8",
         "desc": "Rotating 3D volumetric spotlight beam sweeping smoothly around the room.",
         "params": [
@@ -698,7 +698,7 @@ EFFECT_CATALOG: List[Dict[str, Any]] = [
         "name": "Studio Effect",
         "category": "Studio",
         "color": "#38e4ff",
-        "desc": "Multi-layer WLED & Shader effect created in Effect Studio (shared with Home tab).",
+        "desc": "Multi-layer & Shader effect created in Effect Studio (shared with Home tab).",
         "params": [],
     },
     {

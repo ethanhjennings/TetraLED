@@ -44,8 +44,8 @@
 
   <nav class="tabs">
     <button class="tab active" data-tab="home">Home</button>
-    <button class="tab" data-tab="effects">Effect Studio <span class="tab-badge-new">WLED+AI</span></button>
-    <button class="tab" data-tab="sequencer">Sequencer <span class="tab-badge-new">Studio</span></button>
+    <button class="tab" data-tab="effects">Effect Studio</button>
+    <button class="tab" data-tab="sequencer">Sequencer</button>
     <button class="tab" data-tab="mapper">3D Map</button>
     <button class="tab" data-tab="shows">Shows &amp; Media</button>
     <button class="tab" data-tab="settings">Settings</button>
@@ -896,12 +896,12 @@
       </div>
     </section>
 
-    <!-- ==================== TAB: WLED-STYLE EFFECT STUDIO & SHADER EDITOR ==================== -->
+    <!-- ==================== TAB: EFFECT STUDIO & SHADER EDITOR ==================== -->
     <section id="tab-effects" class="tab-panel">
       <div class="section-head" style="margin-bottom:12px;">
         <div>
-          <h2>Effect Studio <span class="badge" style="margin-left:6px; background:rgba(56,228,255,0.14); color:var(--cyan);">WLED Layers + Total-Context Shaders + AI</span></h2>
-          <p class="muted" style="margin-top:2px;">Compose multi-layer WLED effects &amp; pure Python/NumPy shaders with full 3D room, audio, video &amp; stateful context. Effects saved here work on both the <strong>Home tab</strong> and <strong>Sequencer</strong>.</p>
+          <h2>Effect Studio <span class="badge" style="margin-left:6px; background:rgba(56,228,255,0.14); color:var(--cyan);">Layers + Total-Context Shaders + AI</span></h2>
+          <p class="muted" style="margin-top:2px;">Compose multi-layer effects &amp; pure Python/NumPy shaders with full 3D room, audio, video &amp; stateful context. Effects saved here work on both the <strong>Home tab</strong> and <strong>Sequencer</strong>.</p>
         </div>
         <div class="btn-row">
           <button type="button" id="btnStudioNew" class="btn btn-primary btn-sm">+ New Effect</button>
@@ -956,10 +956,10 @@
             </div>
           </div>
 
-          <!-- WLED Multi-Layer Stack -->
+          <!-- Multi-Layer Stack -->
           <div class="card" style="padding:12px;">
             <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
-              <strong style="font-size:0.88rem;">Layers (WLED Stack)</strong>
+              <strong style="font-size:0.88rem;">Layers</strong>
               <div class="btn-row" style="gap:5px;">
                 <button type="button" id="btnStudioAddBuiltin" class="btn btn-sm">+ Built-in Layer</button>
                 <button type="button" id="btnStudioAddShader" class="btn btn-sm" style="border-color:rgba(214,107,255,0.5); color:#e29cff;">+ Shader Layer</button>
@@ -1006,7 +1006,7 @@
             <div id="studioAiJobBanner" class="hidden" style="margin-top:8px; padding:8px; border-radius:8px; background:rgba(56,228,255,0.1); border:1px solid rgba(56,228,255,0.35); font-size:0.77rem;"></div>
           </div>
 
-          <!-- Selected Layer Controls + WLED Segment + Shader Editor -->
+          <!-- Selected Layer Controls + Segment Modifiers + Shader Editor -->
           <div class="card" style="padding:12px;">
             <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
               <strong id="studioLayerInspectorTitle" style="font-size:0.88rem;">Layer Settings</strong>

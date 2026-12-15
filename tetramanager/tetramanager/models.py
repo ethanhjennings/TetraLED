@@ -583,7 +583,7 @@ class TimelineLayerSettings(BaseModel):
 
 
 class EffectSegmentConfig(BaseModel):
-    """WLED-style per-layer segment bounds, mirror, reverse, grouping, spacing & offset."""
+    """Per-layer segment bounds, mirror, reverse, grouping, spacing & offset."""
     start_pct: float = Field(default=0.0, ge=0.0, le=1.0)
     end_pct: float = Field(default=1.0, ge=0.0, le=1.0)
     mirror: bool = False
@@ -594,7 +594,7 @@ class EffectSegmentConfig(BaseModel):
 
 
 class EffectLayerDef(BaseModel):
-    """One composited layer inside a WLED-style CustomEffectDef (built-in OR pure shader)."""
+    """One composited layer inside a CustomEffectDef (built-in OR pure shader)."""
     id: str = Field(default="")
     name: str = Field(default="Layer 1")
     enabled: bool = True
@@ -618,7 +618,7 @@ class EffectLayerDef(BaseModel):
 
 
 class CustomEffectDef(BaseModel):
-    """Reusable WLED-style multi-layer & shader effect shared across Home, Groups, Scenes & Sequencer."""
+    """Reusable multi-layer & shader effect shared across Home, Groups, Scenes & Sequencer."""
     id: str = Field(default="")
     name: str = Field(default="Untitled Effect")
     description: str = Field(default="")

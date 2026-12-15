@@ -139,17 +139,6 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   font-weight: 600;
   box-shadow: 0 2px 12px rgba(56, 228, 255, 0.12);
 }
-.tab-badge-new {
-  font-size: 0.62rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: rgba(185, 131, 255, 0.22);
-  color: #dfc3ff;
-  border: 1px solid rgba(185, 131, 255, 0.45);
-}
 
 /* ---------------- Layout ---------------- */
 .container { max-width: 1180px; margin: 18px auto; padding: 0 18px; transition: max-width 0.18s ease; }

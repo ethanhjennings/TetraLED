@@ -8,7 +8,7 @@
 
 TetraLED eliminates Wi-Fi playback choppiness across **1–20+ ESP32 controllers** without requiring SD cards on every board:
 
-- **TetraManager** (Raspberry Pi · Python + FastAPI Web UI): Reads xLights `.fseq` v1/v2 sequences directly, syncs audio-only and fullscreen HDMI music videos via `mpv`, runs a dedicated-thread 4-timestamp clock sync server, streams lookahead timestamped DDP packets, and provides a WLED-style Web UI with a default **Warm White + Light Shimmer** ambient effect.
+- **TetraManager** (Raspberry Pi · Python + FastAPI Web UI): Reads xLights `.fseq` v1/v2 sequences directly, syncs audio-only and fullscreen HDMI music videos via `mpv`, runs a dedicated-thread 4-timestamp clock sync server, streams lookahead timestamped DDP packets, and provides a real-time Web UI with Effect Studio, Sequencer, and a default **Warm White + Light Shimmer** ambient effect.
 - **TetraNode** (ESP32 · Native Hardware RMT C++ Firmware): Disables Wi-Fi power saving, locks its microsecond hardware timer (`esp_timer`) to TetraManager with linear crystal-skew (`ppm`) compensation, buffers timestamped DDP frames in SRAM, drives up to **8 LED strips in parallel hardware RMT** (default **GPIO 16 / DATA1**) across **WS281x, FW1906/WS2811 RGBCCT, WS2805 RGBCCT, SK6812/WS2814 RGBW, TM1814 RGBW, WS2811 400kHz, and WS2812 WWA**, and supports wireless **HTTP OTA** + **ArduinoOTA**.
 
 ---
@@ -89,7 +89,7 @@ http://<raspberry-pi-ip>:8080
 
 ### Web UI Overview
 - **Shows & Ambient:** Master brightness, default **Warm White + Light Shimmer** controls, lookahead buffer, A/V sync offset, HDMI output mode, and show playback/looping.
-- **Controllers & LED Strips:** Auto-discovered TetraNodes with live RTT, crystal skew (`ppm`), buffer depth, Wi-Fi RSSI, firmware version, WLED-style multi-strip editor (default **GPIO 16 / DATA1**), `xlights_networks.xml` import, and single/fleet OTA updates.
+- **Controllers & LED Strips:** Auto-discovered TetraNodes with live RTT, crystal skew (`ppm`), buffer depth, Wi-Fi RSSI, firmware version, multi-strip editor (default **GPIO 16 / DATA1**), `xlights_networks.xml` import, and single/fleet OTA updates.
 - **Files & Media:** Upload xLights `.fseq` (v1/v2 uncompressed, `zlib`, or `zstd`) plus audio or HDMI music video files.
 
 ---

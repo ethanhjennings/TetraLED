@@ -374,7 +374,7 @@ class MultiStripLedDriver {
       }
 
       case STRIP_FW1906: {
-        // FW1906 / WS2811 RGBCCT 6-byte IC (WLED NeoGrbcwxFeature):
+        // FW1906 / WS2811 RGBCCT 6-byte IC (NeoGrbcwxFeature):
         // Default: [C0, C1, C2, CW, WW, 0x00] (6th slot unused/pad)
         uint8_t w1 = (swapWhite == SWAP_WW_CW) ? ww : cw;
         uint8_t w2 = (swapWhite == SWAP_WW_CW) ? cw : ww;

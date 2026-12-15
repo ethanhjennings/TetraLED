@@ -199,7 +199,7 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
             raise HTTPException(status_code=502, detail=f"PC Relay health check failed: {exc}")
 
     # ------------------------------------------------------------------
-    # WLED-Style Effect Studio & Unified Custom Effects Library
+    # Effect Studio & Unified Custom Effects Library
     # ------------------------------------------------------------------
     @router.get("/api/effects/custom")
     async def api_list_custom_effects(request: Request):

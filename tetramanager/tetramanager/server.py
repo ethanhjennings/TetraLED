@@ -1125,7 +1125,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return _dump_config_for_role(updated, is_guest)
 
     # ------------------------------------------------------------------
-    # Controllers & WLED-style multi-strip configuration
+    # Controllers & multi-strip configuration
     # ------------------------------------------------------------------
     @app.get("/api/controllers")
     async def list_controllers(request: Request):

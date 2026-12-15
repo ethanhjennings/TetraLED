@@ -486,7 +486,7 @@
     const catsWrap = document.getElementById("seqEffCategories");
     const grid = document.getElementById("seqEffLibrary");
     if (!catsWrap || !grid) return;
-    const cats = ["All", "AI", "Studio", "WLED", "Core", "Motion", "Organic", "3D Volumetric", "Audio Reactive", "Video Reactive"];
+    const cats = ["All", "AI", "Studio", "Core", "Motion", "Organic", "3D Volumetric", "Audio Reactive", "Video Reactive"];
     catsWrap.innerHTML = cats
       .map((c) => `<button type="button" class="eff-cat-btn ${activeEffCat === c ? "active" : ""}" onclick="seqFilterEffCat('${esc(c)}')">${esc(c)}</button>`)
       .join("");
