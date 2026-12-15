@@ -429,6 +429,7 @@ class SequencerPlayerMixin:
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
+            black_floor = float(cfg.black_floor)
 
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
@@ -437,11 +438,13 @@ class SequencerPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
+                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
 
         # 1. Instant latch on ESP32s (immediate DDP) + instant flush on show plugins
         if ctrl_frames:
             with self._tx_lock:
+                if hasattr(self.streamer, "min_lit"):
+                    self.streamer.min_lit = black_floor
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=now_ms,

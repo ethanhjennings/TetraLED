@@ -16,7 +16,7 @@ import struct
 import time
 from typing import Dict, List, Optional, Tuple
 
-from .dither import round_pwm_u8
+from .dither import MIN_LIT_PWM, round_pwm_u8
 from .models import ControllerConfig
 from .security import SecurityManager, wrap_secure_ddp
 
@@ -34,25 +34,27 @@ DDP_HEADER_TC_STRUCT = struct.Struct("!BBBBIHI")
 
 
 @functools.lru_cache(maxsize=512)
-def _build_brightness_gamma_lut_cached(bri_int: int, gam_hundredths: int) -> bytes:
+def _build_brightness_gamma_lut_cached(bri_int: int, gam_hundredths: int, min_lit_q: int = 50) -> bytes:
     if bri_int <= 0:
         return bytes(256)
     if bri_int >= 255 and gam_hundredths <= 100:
         return bytes(range(256))
     bri = bri_int / 255.0
     gam = gam_hundredths / 100.0
+    min_lit = min_lit_q / 100.0
     table = bytearray(256)
     for v in range(1, 256):
         scaled = ((v / 255.0) ** gam) * bri
-        table[v] = round_pwm_u8(scaled * 255.0)
+        table[v] = round_pwm_u8(scaled * 255.0, min_lit=min_lit)
     return bytes(table)
 
 
-def build_brightness_gamma_lut(brightness: int, gamma: float) -> bytes:
+def build_brightness_gamma_lut(brightness: int, gamma: float, min_lit: float = MIN_LIT_PWM) -> bytes:
     """Precompute (and cache) a 256-byte lookup table applied in C via bytes.translate()."""
     bri_int = max(0, min(255, int(brightness)))
     gam_hundredths = max(100, min(300, int(round(float(gamma) * 100.0))))
-    return _build_brightness_gamma_lut_cached(bri_int, gam_hundredths)
+    min_lit_q = max(0, min(100, int(round(float(min_lit) * 100.0))))
+    return _build_brightness_gamma_lut_cached(bri_int, gam_hundredths, min_lit_q)
 
 
 class DdpStreamer:
@@ -70,7 +72,8 @@ class DdpStreamer:
         self._epoch_id = int(epoch_id) & 0xFFFFFFFF
         self._ctrl_counters: Dict[str, int] = {}
         self._seq: int = 1
-        self._lut_key: Tuple[int, float] = (-1, -1.0)
+        self.min_lit: float = MIN_LIT_PWM
+        self._lut_key: Tuple[int, float, float] = (-1, -1.0, -1.0)
         self._lut: bytes = bytes(range(256))
         self.packets_sent: int = 0
         self.frames_sent: int = 0
@@ -86,10 +89,11 @@ class DdpStreamer:
         except OSError:
             pass
 
-    def _get_lut(self, brightness: int, gamma: float) -> bytes:
-        key = (brightness, round(gamma, 2))
+    def _get_lut(self, brightness: int, gamma: float, min_lit: Optional[float] = None) -> bytes:
+        ml = round(max(0.0, min(1.0, float(self.min_lit if min_lit is None else min_lit))), 2)
+        key = (brightness, round(gamma, 2), ml)
         if key != self._lut_key:
-            self._lut = build_brightness_gamma_lut(brightness, gamma)
+            self._lut = build_brightness_gamma_lut(brightness, gamma, min_lit=ml)
             self._lut_key = key
         return self._lut
 

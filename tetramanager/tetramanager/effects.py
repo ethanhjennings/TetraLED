@@ -162,6 +162,7 @@ class WarmWhiteShimmerEffect:
         frame_idx: Optional[int] = None,
         eff_fps: float = 200.0,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+        min_lit: float = MIN_LIT_PWM,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -225,6 +226,7 @@ class WarmWhiteShimmerEffect:
                                         thresh_4[p_i],
                                         white_ch_start=white_ch_start,
                                         dither_on=True,
+                                        min_lit=min_lit,
                                     )
                                     tile[poff : poff + len(qpix)] = bytes(qpix)
                                 tile_b = bytes(tile)
@@ -241,6 +243,7 @@ class WarmWhiteShimmerEffect:
                                         thresh_1,
                                         white_ch_start=white_ch_start,
                                         dither_on=dither_on,
+                                        min_lit=min_lit,
                                     )
                                 )
                                 buf[start : start + n_pix * bpp] = pix * n_pix
@@ -256,6 +259,7 @@ class WarmWhiteShimmerEffect:
                                 t_p,
                                 white_ch_start=white_ch_start,
                                 dither_on=dither_on,
+                                min_lit=min_lit,
                             )
                             buf[poff : poff + len(qpix)] = bytes(qpix)
                 cursor = start + strip.count * bpp
@@ -418,6 +422,7 @@ class ShimmerEffect:
         frame_idx: Optional[int] = None,
         enable_dither: bool = True,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+        min_lit: float = MIN_LIT_PWM,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -607,19 +612,22 @@ class ShimmerEffect:
                         qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
                         qww = 0 if fww <= 0.0 else (255 if fww >= 254.5 else int(fww + 0.5))
                         qcw = 0 if fcw <= 0.0 else (255 if fcw >= 254.5 else int(fcw + 0.5))
-                        if (qr | qg | qb | qww | qcw) == 0:
+                        if min_lit > 0.5:
+                            if max(fr, fg, fb, fww, fcw) < min_lit:
+                                qr = qg = qb = qww = qcw = 0
+                        elif min_lit < 0.5 and (qr | qg | qb | qww | qcw) == 0:
                             mx = max(fr, fg, fb, fww, fcw)
-                            if mx >= MIN_LIT_PWM:
+                            if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
                                 hm = mx * 0.5
-                                if fr >= hm:
+                                if fr >= hm and fr > 1e-6:
                                     qr = 1
-                                if fg >= hm:
+                                if fg >= hm and fg > 1e-6:
                                     qg = 1
-                                if fb >= hm:
+                                if fb >= hm and fb > 1e-6:
                                     qb = 1
-                                if fww >= hm:
+                                if fww >= hm and fww > 1e-6:
                                     qww = 1
-                                if fcw >= hm:
+                                if fcw >= hm and fcw > 1e-6:
                                     qcw = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                 elif bpp == 4:
@@ -647,17 +655,20 @@ class ShimmerEffect:
                         qg = 0 if fg <= 0.0 else (255 if fg >= 254.5 else int(fg + 0.5))
                         qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
                         qw = 0 if fw <= 0.0 else (255 if fw >= 254.5 else int(fw + 0.5))
-                        if (qr | qg | qb | qw) == 0:
+                        if min_lit > 0.5:
+                            if max(fr, fg, fb, fw) < min_lit:
+                                qr = qg = qb = qw = 0
+                        elif min_lit < 0.5 and (qr | qg | qb | qw) == 0:
                             mx = max(fr, fg, fb, fw)
-                            if mx >= MIN_LIT_PWM:
+                            if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
                                 hm = mx * 0.5
-                                if fr >= hm:
+                                if fr >= hm and fr > 1e-6:
                                     qr = 1
-                                if fg >= hm:
+                                if fg >= hm and fg > 1e-6:
                                     qg = 1
-                                if fb >= hm:
+                                if fb >= hm and fb > 1e-6:
                                     qb = 1
-                                if fw >= hm:
+                                if fw >= hm and fw > 1e-6:
                                     qw = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb, qw)
                 else:
@@ -679,15 +690,18 @@ class ShimmerEffect:
                         qr = 0 if fr <= 0.0 else (255 if fr >= 254.5 else int(fr + 0.5))
                         qg = 0 if fg <= 0.0 else (255 if fg >= 254.5 else int(fg + 0.5))
                         qb = 0 if fb <= 0.0 else (255 if fb >= 254.5 else int(fb + 0.5))
-                        if (qr | qg | qb) == 0:
+                        if min_lit > 0.5:
+                            if max(fr, fg, fb) < min_lit:
+                                qr = qg = qb = 0
+                        elif min_lit < 0.5 and (qr | qg | qb) == 0:
                             mx = max(fr, fg, fb)
-                            if mx >= MIN_LIT_PWM:
+                            if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
                                 hm = mx * 0.5
-                                if fr >= hm:
+                                if fr >= hm and fr > 1e-6:
                                     qr = 1
-                                if fg >= hm:
+                                if fg >= hm and fg > 1e-6:
                                     qg = 1
-                                if fb >= hm:
+                                if fb >= hm and fb > 1e-6:
                                     qb = 1
                     _set_pixel(buf, off, bpp, qr, qg, qb)
 
@@ -825,6 +839,7 @@ def render_solid_controller(
     frame_idx: Optional[int] = None,
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+    min_lit: float = MIN_LIT_PWM,
 ) -> bytes:
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -885,6 +900,7 @@ def render_solid_controller(
                                     thresh_4[p_i],
                                     white_ch_start=white_ch_start,
                                     dither_on=True,
+                                    min_lit=min_lit,
                                 )
                                 tile[poff : poff + len(qpix)] = bytes(qpix)
                             tile_b = bytes(tile)
@@ -901,6 +917,7 @@ def render_solid_controller(
                                     thresh_1,
                                     white_ch_start=white_ch_start,
                                     dither_on=dither_on,
+                                    min_lit=min_lit,
                                 )
                             )
                             buf[start : start + n_pix * bpp] = pix * n_pix
@@ -916,6 +933,7 @@ def render_solid_controller(
                             t_p,
                             white_ch_start=white_ch_start,
                             dither_on=dither_on,
+                            min_lit=min_lit,
                         )
                         buf[poff : poff + len(qpix)] = bytes(qpix)
             cursor = start + strip.count * bpp
@@ -937,7 +955,7 @@ def render_solid_controller(
                 buf[off + 1] = g - w_auto
                 buf[off + 2] = b - w_auto
                 buf[off + 3] = w_auto
-                buf[off + 4] = round_pwm_u8(w_auto * 0.65)
+                buf[off + 4] = round_pwm_u8(w_auto * 0.65, min_lit=min_lit)
             elif bpp == 4:
                 buf[off]     = r - w_auto
                 buf[off + 1] = g - w_auto
@@ -959,6 +977,7 @@ def render_rainbow_controller(
     frame_idx: Optional[int] = None,
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+    min_lit: float = MIN_LIT_PWM,
 ) -> bytes:
     """Smooth high-FPS rainbow pattern with float gamma & chroma-locked temporal dithering."""
     total_ch = controller.total_channels()
@@ -1005,16 +1024,20 @@ def render_rainbow_controller(
             qr = 0 if fr <= 0.0 else (255 if fr >= 255.0 else min(255, int(fr + thresh)))
             qg = 0 if fg <= 0.0 else (255 if fg >= 255.0 else min(255, int(fg + thresh)))
             qb = 0 if fb <= 0.0 else (255 if fb >= 255.0 else min(255, int(fb + thresh)))
-            if (not dither_on) and (qr | qg | qb) == 0:
-                mx = max(fr, fg, fb)
-                if mx >= MIN_LIT_PWM:
-                    hm = mx * 0.5
-                    if fr >= hm:
-                        qr = 1
-                    if fg >= hm:
-                        qg = 1
-                    if fb >= hm:
-                        qb = 1
+            if not dither_on:
+                if min_lit > 0.5:
+                    if max(fr, fg, fb) < min_lit:
+                        qr = qg = qb = 0
+                elif min_lit < 0.5 and (qr | qg | qb) == 0:
+                    mx = max(fr, fg, fb)
+                    if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
+                        hm = mx * 0.5
+                        if fr >= hm and fr > 1e-6:
+                            qr = 1
+                        if fg >= hm and fg > 1e-6:
+                            qg = 1
+                        if fb >= hm and fb > 1e-6:
+                            qb = 1
             buf[off] = qr
             buf[off + 1] = qg
             buf[off + 2] = qb
@@ -1073,6 +1096,7 @@ def render_fast_chase_controller(
     wire_ready: bool = False,
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+    min_lit: float = MIN_LIT_PWM,
 ) -> bytes:
     """Silky zero-cliff linear-light Gaussian sub-pixel comet chase synchronized across controllers.
 
@@ -1211,48 +1235,60 @@ def render_fast_chase_controller(
                         fcw = cw_lin * scale255 * wb_cw
                         qww = 0 if fww <= 0.0 else (255 if fww >= 255.0 else min(255, int(fww + thresh)))
                         qcw = 0 if fcw <= 0.0 else (255 if fcw >= 255.0 else min(255, int(fcw + thresh)))
-                        if (not dither_on) and (qr | qg | qb | qww | qcw) == 0:
-                            mx = max(fr, fg, fb, fww, fcw)
-                            if mx >= MIN_LIT_PWM:
-                                hm = mx * 0.5
-                                if fr >= hm:
-                                    qr = 1
-                                if fg >= hm:
-                                    qg = 1
-                                if fb >= hm:
-                                    qb = 1
-                                if fww >= hm:
-                                    qww = 1
-                                if fcw >= hm:
-                                    qcw = 1
+                        if not dither_on:
+                            if min_lit > 0.5:
+                                if max(fr, fg, fb, fww, fcw) < min_lit:
+                                    qr = qg = qb = qww = qcw = 0
+                            elif min_lit < 0.5 and (qr | qg | qb | qww | qcw) == 0:
+                                mx = max(fr, fg, fb, fww, fcw)
+                                if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
+                                    hm = mx * 0.5
+                                    if fr >= hm and fr > 1e-6:
+                                        qr = 1
+                                    if fg >= hm and fg > 1e-6:
+                                        qg = 1
+                                    if fb >= hm and fb > 1e-6:
+                                        qb = 1
+                                    if fww >= hm and fww > 1e-6:
+                                        qww = 1
+                                    if fcw >= hm and fcw > 1e-6:
+                                        qcw = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb, qww, qcw)
                     elif bpp == 4:
                         fww = ww_lin * scale255 * wb_ww
                         qww = 0 if fww <= 0.0 else (255 if fww >= 255.0 else min(255, int(fww + thresh)))
-                        if (not dither_on) and (qr | qg | qb | qww) == 0:
-                            mx = max(fr, fg, fb, fww)
-                            if mx >= MIN_LIT_PWM:
-                                hm = mx * 0.5
-                                if fr >= hm:
-                                    qr = 1
-                                if fg >= hm:
-                                    qg = 1
-                                if fb >= hm:
-                                    qb = 1
-                                if fww >= hm:
-                                    qww = 1
+                        if not dither_on:
+                            if min_lit > 0.5:
+                                if max(fr, fg, fb, fww) < min_lit:
+                                    qr = qg = qb = qww = 0
+                            elif min_lit < 0.5 and (qr | qg | qb | qww) == 0:
+                                mx = max(fr, fg, fb, fww)
+                                if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
+                                    hm = mx * 0.5
+                                    if fr >= hm and fr > 1e-6:
+                                        qr = 1
+                                    if fg >= hm and fg > 1e-6:
+                                        qg = 1
+                                    if fb >= hm and fb > 1e-6:
+                                        qb = 1
+                                    if fww >= hm and fww > 1e-6:
+                                        qww = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb, qww)
                     else:
-                        if (not dither_on) and (qr | qg | qb) == 0:
-                            mx = max(fr, fg, fb)
-                            if mx >= MIN_LIT_PWM:
-                                hm = mx * 0.5
-                                if fr >= hm:
-                                    qr = 1
-                                if fg >= hm:
-                                    qg = 1
-                                if fb >= hm:
-                                    qb = 1
+                        if not dither_on:
+                            if min_lit > 0.5:
+                                if max(fr, fg, fb) < min_lit:
+                                    qr = qg = qb = 0
+                            elif min_lit < 0.5 and (qr | qg | qb) == 0:
+                                mx = max(fr, fg, fb)
+                                if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
+                                    hm = mx * 0.5
+                                    if fr >= hm and fr > 1e-6:
+                                        qr = 1
+                                    if fg >= hm and fg > 1e-6:
+                                        qg = 1
+                                    if fb >= hm and fb > 1e-6:
+                                        qb = 1
                         _set_pixel(buf, off, bpp, qr, qg, qb)
                 else:
                     assert lut is not None
@@ -1333,6 +1369,7 @@ def render_chase_strobe_controller(
     wire_ready: bool = False,
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+    min_lit: float = MIN_LIT_PWM,
 ) -> bytes:
     """Combined latency test: silky zero-cliff comet chase + crisp 1-frame sync flash on every beat."""
     spd = max(0.25, min(3.0, float(speed)))
@@ -1371,22 +1408,22 @@ def render_chase_strobe_controller(
                 if off + bpp > total_ch:
                     break
                 bri_f = (base_bri * px_s[p]) if px_s is not None else uni_bri
-                if bri_f < MIN_LIT_PWM:
+                if bri_f <= 1e-6 or (min_lit > 0.0 and bri_f < min_lit):
                     continue
                 if bpp >= 5:
-                    qww = round_pwm_u8(bri_f * (200.0 / 255.0) * wb[3])
-                    qcw = round_pwm_u8(bri_f * wb[4])
+                    qww = round_pwm_u8(bri_f * (200.0 / 255.0) * wb[3], min_lit=min_lit)
+                    qcw = round_pwm_u8(bri_f * wb[4], min_lit=min_lit)
                     _set_pixel(buf, off, bpp, 0, 0, 0, qww, qcw)
                 elif bpp == 4:
-                    _set_pixel(buf, off, bpp, 0, 0, 0, round_pwm_u8(bri_f * wb[3]))
+                    _set_pixel(buf, off, bpp, 0, 0, 0, round_pwm_u8(bri_f * wb[3], min_lit=min_lit))
                 else:
                     _set_pixel(
                         buf,
                         off,
                         bpp,
-                        round_pwm_u8(bri_f * wb[0]),
-                        round_pwm_u8(bri_f * wb[1]),
-                        round_pwm_u8(bri_f * wb[2]),
+                        round_pwm_u8(bri_f * wb[0], min_lit=min_lit),
+                        round_pwm_u8(bri_f * wb[1], min_lit=min_lit),
+                        round_pwm_u8(bri_f * wb[2], min_lit=min_lit),
                     )
             cursor = start + strip.count * bpp
         return bytes(buf)
@@ -1402,6 +1439,7 @@ def render_chase_strobe_controller(
         wire_ready=wire_ready,
         eff_fps=eff_fps,
         strip_scales=strip_scales,
+        min_lit=min_lit,
     )
 
 

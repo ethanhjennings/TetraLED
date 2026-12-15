@@ -247,6 +247,7 @@ class ShowPlayerMixin:
                     controllers = [c for c in cfg.controllers if c.ip]
                     global_brightness = cfg.global_brightness
                     gamma = cfg.gamma
+                    black_floor = float(cfg.black_floor)
                     req_lookahead_ms = cfg.lookahead_ms
                     global_av_offset_ms = cfg.av_offset_ms
                     media_audio_delay_ms = cfg.media_audio_delay_ms
@@ -380,11 +381,13 @@ class ShowPlayerMixin:
                     mapped = extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
                         ctrl_frames.append(
-                            (ctrl, apply_strip_postprocess(ctrl, mapped, scale_map=s_map))
+                            (ctrl, apply_strip_postprocess(ctrl, mapped, scale_map=s_map, min_lit=black_floor))
                         )
 
                 pace_win = self.scheduler.compute_pace_window_sec(step_sec)
                 with self._tx_lock:
+                    if hasattr(self.streamer, "min_lit"):
+                        self.streamer.min_lit = black_floor
                     self.streamer.send_paced_frames(
                         ctrl_frames,
                         target_ms=frame_target_ms,
@@ -479,6 +482,7 @@ class ShowPlayerMixin:
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
+            black_floor = float(cfg.black_floor)
 
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
@@ -487,11 +491,13 @@ class ShowPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
+                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
 
         # 1. Immediate DDP frame (latches instantly AND clears firmware jitter buffer on v1.6.1+)
         if ctrl_frames:
             with self._tx_lock:
+                if hasattr(self.streamer, "min_lit"):
+                    self.streamer.min_lit = black_floor
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=now_ms,
@@ -540,6 +546,7 @@ class ShowPlayerMixin:
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
+            black_floor = float(cfg.black_floor)
 
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
@@ -549,10 +556,12 @@ class ShowPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
+                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
 
         if ctrl_frames:
             with self._tx_lock:
+                if hasattr(self.streamer, "min_lit"):
+                    self.streamer.min_lit = black_floor
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=target_ms,
@@ -582,6 +591,7 @@ class ShowPlayerMixin:
             controllers = [c for c in cfg.controllers if c.enabled and c.ip]
             global_brightness = cfg.global_brightness
             gamma = cfg.gamma
+            black_floor = float(cfg.black_floor)
             lookahead_ms = cfg.lookahead_ms
 
         for plugin in self.plugins.show_plugins:
@@ -602,10 +612,12 @@ class ShowPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped)))
+                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
 
         if ctrl_frames:
             with self._tx_lock:
+                if hasattr(self.streamer, "min_lit"):
+                    self.streamer.min_lit = black_floor
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=target_ms,

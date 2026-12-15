@@ -28,21 +28,24 @@ DITHER2_THRESH: Tuple[float, float] = (0.25, 0.75)
 DITHER_WASH_EVEN: Tuple[float, float, float, float] = (0.125, 0.625, 0.375, 0.875)
 DITHER_WASH_ODD: Tuple[float, float, float, float] = (0.625, 0.125, 0.875, 0.375)
 DITHER_MIN_FPS: float = 100.0
-# Minimum non-zero floating-point PWM result (0..255 scale) that stays lit (>= 1)
-# rather than rounding down to black when brightness multiplies a color.
-MIN_LIT_PWM: float = 0.1
+# Default bottom black-level cutoff (0..1 on the 0..255 PWM scale).
+# At 0.5 (default), values < 0.5 round cleanly down to black (0) via standard half-up rounding;
+# lowering (e.g. 0.1) keeps dimmed strips lit down to that threshold instead of blacking out.
+MIN_LIT_PWM: float = 0.5
 # Kept as alias for backwards compatibility with any external import
 DITHER8_THRESH: Tuple[float, ...] = DITHER2_THRESH
 
 
 def round_pwm_u8(val_0_to_255: float, min_lit: float = MIN_LIT_PWM) -> int:
-    """Round a floating-point PWM value in [0, 255] to uint8 (half-up) with a non-black floor.
+    """Round a floating-point PWM value in [0, 255] to uint8 (half-up) with adjustable black cutoff.
 
-    - Values strictly below `min_lit` (default 0.1) map cleanly to 0 (black).
-    - Values in `[min_lit, 0.5)` lift to 1 so dimmed strips stay lit unless truly near zero.
-    - Values `>= 0.5` round half-up (`int(val + 0.5)`), avoiding integer truncation & banker's bias.
+    - Values strictly below `min_lit` (default 0.5) round down to 0 (black).
+    - When `min_lit < 0.5`, values in `[min_lit, 0.5)` (or `> 1e-6` if `min_lit == 0`) lift to 1.
+    - Values `>= max(0.5, min_lit)` round half-up (`int(val + 0.5)`), avoiding integer truncation.
     """
-    if val_0_to_255 < min_lit:
+    if val_0_to_255 <= 1e-6:
+        return 0
+    if min_lit > 0.0 and val_0_to_255 < min_lit:
         return 0
     if val_0_to_255 >= 254.5:
         return 255
@@ -57,13 +60,14 @@ def quantize_pixel_u8(
     dither_on: bool = False,
     min_lit: float = MIN_LIT_PWM,
 ) -> Tuple[int, ...]:
-    """Quantize one pixel's float PWM channels in [0, 255] with hue-preserving 0.1 non-black floor.
+    """Quantize one pixel's float PWM channels in [0, 255] with adjustable bottom black cutoff.
 
     - Uses exact half-up float rounding when `dither_on` is False, or `thresh` when `dither_on` is True
       (with `0 <-> 1` dither suppression on dedicated white channels `>= white_ch_start`).
-    - When non-dithered (or on white-only channels) and every channel would otherwise round to 0
-      while `max(vals) >= min_lit` (0.1), lifts the dominant hue-matched channel(s) (`v >= 0.5 * max_v`)
-      to 1 so strips never black out unless the true float result is `< 0.1`.
+    - When `min_lit == 0.5` (default), values `< 0.5` naturally round down to 0 (black).
+    - When `min_lit < 0.5` and every channel rounded to 0 while `max(vals) >= min_lit` (and `> 1e-6`),
+      lifts dominant hue-matched channel(s) (`v >= 0.5 * max_v`) to 1.
+    - When `min_lit > 0.5` and `not dither_on`, pixels with `max(vals) < min_lit` snap cleanly to 0.
     """
     out = []
     max_v = 0.0
@@ -76,7 +80,7 @@ def quantize_pixel_u8(
         elif val >= 255.0:
             q = 255
         elif dither_on and c_i >= white_ch_start and val < 1.0:
-            q = 1 if val >= 0.5 else 0
+            q = 1 if val >= max(0.5, min_lit) else 0
         else:
             q = int(val + thresh)
             if q > 255:
@@ -85,12 +89,16 @@ def quantize_pixel_u8(
             max_q = q
         out.append(q)
 
-    if max_q == 0 and max_v >= min_lit:
+    if (not dither_on) and min_lit > 0.5 and max_v < min_lit:
+        return tuple(0 for _ in vals)
+
+    if max_q == 0 and min_lit < 0.5 and max_v > 1e-6 and (min_lit <= 0.0 or max_v >= min_lit):
         # Lift dominant channel(s) to 1 when non-dithered, or when white-only channels suppressed dither
-        if (not dither_on) or all(vals[i] < min_lit for i in range(min(white_ch_start, len(vals)))):
+        floor_v = max(1e-6, min_lit)
+        if (not dither_on) or all(vals[i] < floor_v for i in range(min(white_ch_start, len(vals)))):
             half_max = max_v * 0.5
             for c_i, val in enumerate(vals):
-                if val >= half_max and val >= min_lit:
+                if val >= half_max and val > 1e-6:
                     out[c_i] = 1
     return tuple(out)
 
@@ -99,21 +107,32 @@ def quantize_rgb_float_to_u8(
     arr_0_to_255: np.ndarray,
     min_lit: float = MIN_LIT_PWM,
 ) -> np.ndarray:
-    """Vectorized half-up float rounding for `(N, C)` float32 PWM arrays with hue-preserving 0.1 floor."""
+    """Vectorized half-up float rounding for `(N, C)` float32 PWM arrays with adjustable black cutoff."""
     if arr_0_to_255.size == 0:
         return np.empty(arr_0_to_255.shape, dtype=np.uint8)
     u8 = np.clip(np.floor(arr_0_to_255 + np.float32(0.5)), 0.0, 255.0).astype(np.uint8)
     if arr_0_to_255.ndim == 2 and arr_0_to_255.shape[1] > 0:
-        row_max = arr_0_to_255.max(axis=1)
-        need_floor = (u8.max(axis=1) == 0) & (row_max >= np.float32(min_lit))
-        if np.any(need_floor):
-            sub = arr_0_to_255[need_floor]
-            sub_half = row_max[need_floor, None] * np.float32(0.5)
-            u8[need_floor] = ((sub >= sub_half) & (sub >= np.float32(min_lit))).astype(np.uint8)
+        if min_lit > 0.5:
+            row_max = arr_0_to_255.max(axis=1)
+            below = row_max < np.float32(min_lit)
+            if np.any(below):
+                u8[below] = 0
+        elif min_lit < 0.5:
+            row_max = arr_0_to_255.max(axis=1)
+            floor_v = np.float32(max(1e-6, min_lit))
+            need_floor = (u8.max(axis=1) == 0) & (row_max >= floor_v)
+            if np.any(need_floor):
+                sub = arr_0_to_255[need_floor]
+                sub_half = row_max[need_floor, None] * np.float32(0.5)
+                u8[need_floor] = ((sub >= sub_half) & (sub > np.float32(1e-6))).astype(np.uint8)
     else:
-        need_floor = (u8 == 0) & (arr_0_to_255 >= np.float32(min_lit))
-        if np.any(need_floor):
-            u8[need_floor] = 1
+        if min_lit > 0.5:
+            u8[arr_0_to_255 < np.float32(min_lit)] = 0
+        elif min_lit < 0.5:
+            floor_v = np.float32(max(1e-6, min_lit))
+            need_floor = (u8 == 0) & (arr_0_to_255 >= floor_v)
+            if np.any(need_floor):
+                u8[need_floor] = 1
     return u8
 
 

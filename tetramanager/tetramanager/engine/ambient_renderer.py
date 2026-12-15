@@ -338,6 +338,7 @@ class AmbientRendererMixin:
         eff_fps: float = 200.0,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
         enable_dither: bool = True,
+        min_lit: Optional[float] = None,
     ) -> bytes:
         """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
         total_ch = ctrl.total_channels()
@@ -348,6 +349,7 @@ class AmbientRendererMixin:
             return bytes(total_ch)
 
         cfg = self.config
+        ml = float(getattr(cfg, "black_floor", 0.5)) if min_lit is None else float(min_lit)
         layout = self._get_cached_home_room_layout(cfg)
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
         allow_128hz = ctrl.estimated_wire_time_us() < 3400
@@ -416,6 +418,7 @@ class AmbientRendererMixin:
                 eff_fps=eff_fps,
                 pixel_scales=px_s,
                 uniform_scale=1.0 if uni_s is None else uni_s,
+                min_lit=ml,
             )
             if start < total_ch:
                 copy_len = min(len(packed), end - start)
@@ -497,6 +500,7 @@ class AmbientRendererMixin:
         node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
         dither_on = bool(getattr(self.config, "enable_dithering", False))
         dither_fps = node_fps if dither_on else 0.0
+        min_lit = float(getattr(self.config, "black_floor", 0.5))
         if mode == "shimmer":
             return self.rich_shimmer_effect.render_controller(
                 ctrl,
@@ -507,6 +511,7 @@ class AmbientRendererMixin:
                 frame_idx=shimmer_frame,
                 enable_dither=dither_on,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         if mode == "off":
             return bytes(ctrl.total_channels())
@@ -525,6 +530,7 @@ class AmbientRendererMixin:
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
                 enable_dither=dither_on,
+                min_lit=min_lit,
             )
         if mode == "warm_white_shimmer":
             return self.shimmer_effect.render_controller(
@@ -536,6 +542,7 @@ class AmbientRendererMixin:
                 frame_idx=shimmer_frame,
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         if mode == "fast_chase":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
@@ -553,6 +560,7 @@ class AmbientRendererMixin:
                 wire_ready=True,
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         if mode == "chase_strobe":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
@@ -568,6 +576,7 @@ class AmbientRendererMixin:
                 wire_ready=True,
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         if mode == "rainbow":
             return render_rainbow_controller(
@@ -578,6 +587,7 @@ class AmbientRendererMixin:
                 frame_idx=shimmer_frame,
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         if mode == "sync_strobe":
             raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
@@ -590,6 +600,7 @@ class AmbientRendererMixin:
                 frame_idx=shimmer_frame,
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                min_lit=min_lit,
             )
         else:
             raw = bytes(ctrl.total_channels())
@@ -666,6 +677,8 @@ class AmbientRendererMixin:
         if not unique_effs:
             return bytes(total_ch)
 
+        min_lit = float(getattr(self.config, "black_floor", 0.5))
+
         # Fast path: all active strips & zones on this controller share one effect!
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
@@ -734,6 +747,7 @@ class AmbientRendererMixin:
                 scale_map=scale_map,
                 skip_brightness=float_scaled,
                 skip_white_balance=wb_applied_in_float,
+                min_lit=min_lit,
             )
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
@@ -804,9 +818,13 @@ class AmbientRendererMixin:
                                         sl = seg[ch::bpp]
                                         seg[ch::bpp] = bytes(len(sl))
                                     elif ch_f < 0.9999:
-                                        seg[ch::bpp] = bytes(seg[ch::bpp]).translate(get_float_scale_lut(ch_f))
+                                        seg[ch::bpp] = bytes(seg[ch::bpp]).translate(
+                                            get_float_scale_lut(ch_f, min_lit=min_lit)
+                                        )
                             elif eff_scale_f < 0.9999:
-                                seg = bytearray(bytes(seg).translate(get_float_scale_lut(eff_scale_f)))
+                                seg = bytearray(
+                                    bytes(seg).translate(get_float_scale_lut(eff_scale_f, min_lit=min_lit))
+                                )
                             out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
@@ -838,11 +856,13 @@ class AmbientRendererMixin:
                         apply_z_wb = wb_factors is not None and z_eff.mode not in _FLOAT_WB_MODES
                         if apply_z_wb and wb_factors is not None:
                             ch_luts = [
-                                None if (z_scale_f * wb_factors[ch]) >= 0.9999 else get_float_scale_lut(z_scale_f * wb_factors[ch])
+                                None
+                                if (z_scale_f * wb_factors[ch]) >= 0.9999
+                                else get_float_scale_lut(z_scale_f * wb_factors[ch], min_lit=min_lit)
                                 for ch in range(bpp)
                             ]
                         else:
-                            z_lut = get_float_scale_lut(z_scale_f) if z_scale_f < 0.9999 else None
+                            z_lut = get_float_scale_lut(z_scale_f, min_lit=min_lit) if z_scale_f < 0.9999 else None
                             ch_luts = [z_lut] * bpp
                         z_len = z_stop - z_start
                         for k in range(z_len):
@@ -946,6 +966,7 @@ class AmbientRendererMixin:
                 idle_mode_snap = cfg.idle_mode
                 cfg_lookahead_ms = cfg.lookahead_ms
                 gamma = cfg.gamma
+                black_floor = float(cfg.black_floor)
                 self._idle_cfg_cache = (
                     all_controllers,
                     global_eff,
@@ -959,6 +980,7 @@ class AmbientRendererMixin:
                     idle_mode_snap,
                     cfg_lookahead_ms,
                     gamma,
+                    black_floor,
                 )
                 self._idle_cfg_cache_rev = cache_rev
             else:
@@ -975,6 +997,7 @@ class AmbientRendererMixin:
                     idle_mode_snap,
                     cfg_lookahead_ms,
                     gamma,
+                    black_floor,
                 ) = self._idle_cfg_cache
 
         now_mono = time.monotonic()
@@ -1110,7 +1133,7 @@ class AmbientRendererMixin:
                     preview_frames.append((ctrl, pv_data))
 
         wire_lut = (
-            build_brightness_gamma_lut(global_brightness, gamma)
+            build_brightness_gamma_lut(global_brightness, gamma, min_lit=black_floor)
             if (global_brightness < 255 or gamma > 1.01)
             else None
         )

@@ -31,7 +31,7 @@ import numpy as np
 from .ai_jobs import AiJobQueue
 from .ai_shader_gen import AudioTrackSampler, analyze_media_audio
 from .custom_effects import CustomEffectStore, render_custom_effect
-from .dither import dither_float_to_u8
+from .dither import MIN_LIT_PWM, dither_float_to_u8, quantize_rgb_float_to_u8
 from .media_player import detect_media_type
 from .models import (
     AppConfig,
@@ -947,7 +947,10 @@ class SequencerManager:
         if dither_frame_idx is not None:
             rgb_u8 = dither_float_to_u8(np.clip(canvas, 0.0, 1.0) * 255.0, dither_frame_idx, eff_fps=float(fps))
         else:
-            rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
+            rgb_u8 = quantize_rgb_float_to_u8(
+                np.clip(canvas, 0.0, 1.0) * 255.0,
+                min_lit=float(getattr(cfg, "black_floor", MIN_LIT_PWM)),
+            )
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
         return rgb_u8, fseq_bytes, layout
 
@@ -1125,7 +1128,10 @@ class SequencerManager:
             eff_fps_val = float(render_fps if render_fps is not None else proj.fps)
             rgb_u8 = dither_float_to_u8(np.clip(canvas, 0.0, 1.0) * 255.0, dither_frame_idx, eff_fps=eff_fps_val)
         else:
-            rgb_u8 = np.clip(np.round(canvas * 255.0), 0, 255).astype(np.uint8)
+            rgb_u8 = quantize_rgb_float_to_u8(
+                np.clip(canvas, 0.0, 1.0) * 255.0,
+                min_lit=float(getattr(cfg, "black_floor", MIN_LIT_PWM)),
+            )
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
         return rgb_u8, fseq_bytes, layout
 

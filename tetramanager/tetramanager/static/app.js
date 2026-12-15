@@ -879,6 +879,13 @@ function syncControlsFromConfig() {
     document.getElementById("gammaVal"),
     Number(appConfig.gamma).toFixed(1)
   );
+  const bfVal = appConfig.black_floor ?? 0.5;
+  setSliderIfIdle(
+    document.getElementById("blackFloorSlider"),
+    bfVal,
+    document.getElementById("blackFloorVal"),
+    fmtBlackFloor(bfVal)
+  );
   document.getElementById("hdmiVoSelect").value = appConfig.hdmi_video_output || "auto";
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
   const interpEl = document.getElementById("nodeFrameInterpToggle");
@@ -1215,6 +1222,13 @@ bindSlider(
 );
 bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
+function fmtBlackFloor(v) {
+  const n = Math.max(0, Math.min(1, Number(v ?? 0.5)));
+  if (Math.abs(n - 0.5) < 0.005) return "0.50 (Default)";
+  if (n <= 0.005) return "0.00 (Always lit)";
+  return n.toFixed(2) + " PWM";
+}
+bindSlider("blackFloorSlider", "blackFloorVal", (v) => fmtBlackFloor(v), (v) => ({ black_floor: +(+v).toFixed(2) }));
 function fmtFadeMs(ms) {
   const n = Math.max(0, Math.round(+ms || 0));
   if (n === 0) return "0 ms (Instant)";

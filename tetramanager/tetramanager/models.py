@@ -448,6 +448,7 @@ class AppConfig(BaseModel):
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
     enable_dithering: bool = False
+    black_floor: float = Field(default=0.5, ge=0.0, le=1.0)
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
     media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)

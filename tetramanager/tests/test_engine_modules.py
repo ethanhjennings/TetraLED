@@ -694,7 +694,7 @@ def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
 
 
 def test_float_brightness_rounding_and_non_black_floor() -> None:
-    """Verify non-integer float rounding (half-up, zero //255 truncation) and 0.1 non-black floor."""
+    """Verify half-up float rounding (default 0.5 black cutoff) and live-adjustable black_floor."""
     from tetramanager.ddp_streamer import build_brightness_gamma_lut
     from tetramanager.dither import MIN_LIT_PWM, quantize_pixel_u8, quantize_rgb_float_to_u8, round_pwm_u8
     from tetramanager.effects import (
@@ -703,6 +703,7 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
         render_rainbow_controller,
         render_solid_controller,
     )
+    from tetramanager.engine import ShowEngine
     from tetramanager.engine.channel_mapper import (
         apply_strip_postprocess,
         get_float_scale_lut,
@@ -710,26 +711,39 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
         pack_rgb_float_dithered,
         resolve_strip_scale_factors,
     )
-    from tetramanager.models import ShimmerConfig, WarmWhiteConfig, WhiteBalanceConfig
+    from tetramanager.models import AppConfig, EffectOverride, ShimmerConfig, WarmWhiteConfig, WhiteBalanceConfig
 
-    assert MIN_LIT_PWM == 0.1
+    assert MIN_LIT_PWM == 0.5
+    assert AppConfig().black_floor == 0.5
 
-    # 1. Half-up float rounding (no banker's 0.5 -> 0) and strict 0.1 non-black floor
+    # 1. Default 0.5 cutoff: half-up float rounding (< 0.5 rounds cleanly down to black; >= 0.5 -> 1)
     assert round_pwm_u8(0.0) == 0
-    assert round_pwm_u8(0.099) == 0
-    assert round_pwm_u8(0.10) == 1
-    assert round_pwm_u8(0.49) == 1
+    assert round_pwm_u8(0.10) == 0
+    assert round_pwm_u8(0.49) == 0
     assert round_pwm_u8(0.50) == 1
     assert round_pwm_u8(1.50) == 2
     assert round_pwm_u8(2.50) == 3
 
-    # 2. Hue-preserving pixel-level non-black floor
-    assert quantize_pixel_u8((0.08, 0.04, 0.0)) == (0, 0, 0)
-    assert quantize_pixel_u8((0.25, 0.0, 0.0)) == (1, 0, 0)
-    assert quantize_pixel_u8((0.25, 0.25, 0.25)) == (1, 1, 1)
-    assert quantize_pixel_u8((0.0, 0.0, 0.0, 0.20, 0.20), white_ch_start=3) == (0, 0, 0, 1, 1)
+    # Lowered 0.1 floor keeps dim outputs lit down to 0.1; 0.0 keeps any >1e-6 lit; 0.8 cuts <0.8 to black
+    assert round_pwm_u8(0.099, min_lit=0.1) == 0
+    assert round_pwm_u8(0.10, min_lit=0.1) == 1
+    assert round_pwm_u8(0.49, min_lit=0.1) == 1
+    assert round_pwm_u8(0.0, min_lit=0.0) == 0
+    assert round_pwm_u8(0.002, min_lit=0.0) == 1
+    assert round_pwm_u8(0.75, min_lit=0.8) == 0
+    assert round_pwm_u8(0.80, min_lit=0.8) == 1
+
+    # 2. Hue-preserving pixel quantization across default (0.5), lowered (0.1), and raised (0.8) cutoffs
+    assert quantize_pixel_u8((0.49, 0.25, 0.0)) == (0, 0, 0)
+    assert quantize_pixel_u8((0.50, 0.20, 0.0)) == (1, 0, 0)
+    assert quantize_pixel_u8((0.08, 0.04, 0.0), min_lit=0.1) == (0, 0, 0)
+    assert quantize_pixel_u8((0.25, 0.0, 0.0), min_lit=0.1) == (1, 0, 0)
+    assert quantize_pixel_u8((0.25, 0.25, 0.25), min_lit=0.1) == (1, 1, 1)
+    assert quantize_pixel_u8((0.0, 0.0, 0.0, 0.20, 0.20), white_ch_start=3, min_lit=0.1) == (0, 0, 0, 1, 1)
+    assert quantize_pixel_u8((0.70, 0.70, 0.0), min_lit=0.8) == (0, 0, 0)
+    assert quantize_pixel_u8((0.85, 0.60, 0.0), min_lit=0.8) == (1, 1, 0)
     # Already-lit warm pixel must NOT artificially inflate tiny sub-0.5 blue channel
-    assert quantize_pixel_u8((3.0, 1.26, 0.20)) == (3, 1, 0)
+    assert quantize_pixel_u8((3.0, 1.26, 0.20), min_lit=0.1) == (3, 1, 0)
 
     # 3. Vectorized float -> uint8 (Custom Effects / AI Shaders with dithering OFF)
     arr = np.array(
@@ -742,26 +756,40 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
         ],
         dtype=np.float32,
     )
-    q_arr = quantize_rgb_float_to_u8(arr)
-    assert q_arr.tolist() == [
+    assert quantize_rgb_float_to_u8(arr).tolist() == [
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+        [1, 3, 0],
+    ]
+    assert quantize_rgb_float_to_u8(arr, min_lit=0.1).tolist() == [
         [0, 0, 0],
         [0, 0, 0],
         [1, 0, 0],
         [1, 1, 1],
         [1, 3, 0],
     ]
+    assert quantize_rgb_float_to_u8(np.array([[0.70, 0.0, 0.0], [0.85, 0.0, 0.0]], dtype=np.float32), min_lit=0.8).tolist() == [
+        [0, 0, 0],
+        [1, 0, 0],
+    ]
 
-    # 4. Byte LUTs stay lit down to 0.1 and black below 0.1
-    lut_1 = get_strip_bri_lut(1)
-    assert lut_1[0] == 0
-    assert lut_1[25] == 0   # 25/255 = 0.098 < 0.1
-    assert lut_1[26] == 1   # 26/255 = 0.102 >= 0.1
-    gam_lut = build_brightness_gamma_lut(1, 1.0)
-    assert gam_lut[0] == 0 and gam_lut[25] == 0 and gam_lut[26] == 1
-    flut = get_float_scale_lut(0.001)  # 255 * 0.001 = 0.255 >= 0.1
-    assert flut[0] == 0 and flut[255] == 1 and flut[99] == 0 and flut[100] == 1
+    # 4. Byte LUTs honor both default 0.5 and custom min_lit without cache collisions
+    lut_def = get_strip_bri_lut(1)
+    assert lut_def[0] == 0 and lut_def[127] == 0 and lut_def[128] == 1  # 127/255 = 0.498 < 0.5 <= 128/255
+    lut_low = get_strip_bri_lut(1, min_lit=0.1)
+    assert lut_low[0] == 0 and lut_low[25] == 0 and lut_low[26] == 1    # 25/255 = 0.098 < 0.1 <= 26/255
+    gam_def = build_brightness_gamma_lut(1, 1.0)
+    assert gam_def[127] == 0 and gam_def[128] == 1
+    gam_low = build_brightness_gamma_lut(1, 1.0, min_lit=0.1)
+    assert gam_low[0] == 0 and gam_low[25] == 0 and gam_low[26] == 1
+    flut_def = get_float_scale_lut(0.001)  # 255 * 0.001 = 0.255 < 0.5 -> black by default
+    assert flut_def[255] == 0
+    flut_low = get_float_scale_lut(0.001, min_lit=0.1)  # 255 * 0.001 = 0.255 >= 0.1 -> lit
+    assert flut_low[0] == 0 and flut_low[255] == 1 and flut_low[99] == 0 and flut_low[100] == 1
 
-    # 5. Solid, Warm White, Shimmer, Rainbow, and Custom Effects stay lit >= 0.1 and go black < 0.1
+    # 5. Solid, Warm White, Shimmer, Rainbow, and Custom Effects respect adjustable min_lit
     ctrl_wall = ControllerConfig(
         id="w1",
         name="Back-Wall",
@@ -778,38 +806,46 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
     )
     scales = [resolve_strip_scale_factors(ctrl_wall, 0)]
 
-    # Solid red at global=2 (1%) * zone=25/255 = 0.196 >= 0.1 -> stays lit (1,0,0,0,0)
-    b_sol = render_solid_controller(ctrl_wall, [255, 0, 0], brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales)
-    assert list(b_sol[:5]) == [1, 0, 0, 0, 0]
-    # Solid red at global=1 * zone=20/255 = 0.078 < 0.1 -> cleanly black
+    # Solid red at global=2 * zone=25/255 = 0.196: black at default 0.5, lit at min_lit=0.1
+    b_sol_def = render_solid_controller(ctrl_wall, [255, 0, 0], brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales)
+    assert max(b_sol_def) == 0
+    b_sol_low = render_solid_controller(ctrl_wall, [255, 0, 0], brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales, min_lit=0.1)
+    assert list(b_sol_low[:5]) == [1, 0, 0, 0, 0]
+    # Solid red at global=1 * zone=20/255 = 0.078 < 0.1 -> cleanly black even at min_lit=0.1
     ctrl_dim = ctrl_wall.model_copy(deep=True)
     ctrl_dim.strips[0].zones[0].brightness = 20
-    b_sol_off = render_solid_controller(ctrl_dim, [255, 0, 0], brightness=1, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=[resolve_strip_scale_factors(ctrl_dim, 0)])
+    b_sol_off = render_solid_controller(ctrl_dim, [255, 0, 0], brightness=1, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=[resolve_strip_scale_factors(ctrl_dim, 0)], min_lit=0.1)
     assert max(b_sol_off) == 0
 
-    # Warm White 4000K RGBCCT at global=3 (1%) * zone=25/255 * wb=0.8 -> WW/CW ~0.12 >= 0.1 -> stays lit
+    # Warm White 4000K RGBCCT at global=3 * zone=25/255 * wb=0.8 (~0.12): black at 0.5, lit at 0.1
     ww = WarmWhiteShimmerEffect()
-    b_ww = ww.render_controller(ctrl_wall, 0.0, WarmWhiteConfig(brightness=255, kelvin=4000), gamma=1.0, brightness=3, frame_idx=0, eff_fps=0.0, strip_scales=scales)
-    assert b_ww[3] == 1 and b_ww[4] == 1
+    b_ww_def = ww.render_controller(ctrl_wall, 0.0, WarmWhiteConfig(brightness=255, kelvin=4000), gamma=1.0, brightness=3, frame_idx=0, eff_fps=0.0, strip_scales=scales)
+    assert max(b_ww_def) == 0
+    b_ww_low = ww.render_controller(ctrl_wall, 0.0, WarmWhiteConfig(brightness=255, kelvin=4000), gamma=1.0, brightness=3, frame_idx=0, eff_fps=0.0, strip_scales=scales, min_lit=0.1)
+    assert b_ww_low[3] == 1 and b_ww_low[4] == 1
 
-    # Shimmer single-stage float scaling at global=3 (1%) * zone=25/255 -> stays lit cleanly
+    # Shimmer single-stage float scaling at global=3 * zone=25/255: lit at min_lit=0.1
     shim = ShimmerEffect()
-    b_sh = shim.render_controller(ctrl_wall, 0.5, ShimmerConfig(intensity=0.2), gamma=1.0, brightness=3, frame_idx=0, enable_dither=False, strip_scales=scales)
+    b_sh = shim.render_controller(ctrl_wall, 0.5, ShimmerConfig(intensity=0.2), gamma=1.0, brightness=3, frame_idx=0, enable_dither=False, strip_scales=scales, min_lit=0.1)
     assert max(b_sh) >= 1
 
-    # Rainbow at global=2 * zone=25/255 (~0.196) -> stays lit instead of floor-truncating to 0!
-    b_rb = render_rainbow_controller(ctrl_wall, 0.0, brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales)
-    assert max(b_rb) >= 1
+    # Rainbow at global=2 * zone=25/255 (~0.196): black at default 0.5, lit at min_lit=0.1
+    b_rb_def = render_rainbow_controller(ctrl_wall, 0.0, brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales)
+    assert max(b_rb_def) == 0
+    b_rb_low = render_rainbow_controller(ctrl_wall, 0.0, brightness=2, gamma=1.0, frame_idx=0, eff_fps=0.0, strip_scales=scales, min_lit=0.1)
+    assert max(b_rb_low) >= 1
 
-    # Custom effect pack_rgb_float_dithered (dithering OFF) at 0.25 PWM -> stays lit; 0.05 -> black
+    # Custom effect pack_rgb_float_dithered (dithering OFF) at 0.25 PWM -> black at 0.5, lit at 0.1
     rgb_low = np.full((8, 3), 0.25 / 255.0, dtype=np.float32)
-    b_ce_lit = pack_rgb_float_dithered(rgb_low, ctrl_wall.strips[0], frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, eff_fps=0.0)
+    b_ce_def = pack_rgb_float_dithered(rgb_low, ctrl_wall.strips[0], frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, eff_fps=0.0)
+    assert max(b_ce_def) == 0
+    b_ce_lit = pack_rgb_float_dithered(rgb_low, ctrl_wall.strips[0], frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, eff_fps=0.0, min_lit=0.1)
     assert max(b_ce_lit) >= 1
     rgb_zero = np.full((8, 3), 0.05 / 255.0, dtype=np.float32)
-    b_ce_off = pack_rgb_float_dithered(rgb_zero, ctrl_wall.strips[0], frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, eff_fps=0.0)
+    b_ce_off = pack_rgb_float_dithered(rgb_zero, ctrl_wall.strips[0], frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, eff_fps=0.0, min_lit=0.1)
     assert max(b_ce_off) == 0
 
-    # 6. apply_strip_postprocess combines ctrl * strip * zone in float (no (15*15)//255 == 0 truncation!)
+    # 6. apply_strip_postprocess combines ctrl * strip * zone in float and honors min_lit
     c_chain = ControllerConfig(
         id="ch",
         name="Chain",
@@ -818,8 +854,28 @@ def test_float_brightness_rounding_and_non_black_floor() -> None:
         strips=[StripConfig(pin=16, count=2, strip_type="ws281x", brightness=15)],
     )
     post_chain = apply_strip_postprocess(c_chain, bytes([255, 0, 0, 255, 0, 0]))
-    # True float: 255 * (15/255) * (15/255) = 0.882 -> rounds to 1 (old //255 produced 0!)
+    # True float: 255 * (15/255) * (15/255) = 0.882 >= 0.5 -> rounds to 1 (old //255 produced 0!)
     assert list(post_chain[:3]) == [1, 0, 0]
+    post_cut = apply_strip_postprocess(c_chain, bytes([255, 0, 0, 255, 0, 0]), min_lit=0.95)
+    assert list(post_cut[:3]) == [0, 0, 0]
+
+    # 7. ShowEngine live black_floor setting updates streamer & rendered output in real time
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        assert eng.config.black_floor == 0.5
+        assert eng.streamer.min_lit == 0.5
+        eff_red = EffectOverride(mode="solid", solid_color=[255, 0, 0])
+        b_eng_def = eng._render_effect_wire_buffer(ctrl_wall, eff_red, 0.0, 2, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0, strip_scales=scales)
+        assert max(b_eng_def) == 0
+        eng.update_settings({"black_floor": 0.1})
+        assert eng.config.black_floor == 0.1
+        assert eng.streamer.min_lit == 0.1
+        b_eng_low = eng._render_effect_wire_buffer(ctrl_wall, eff_red, 0.0, 2, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0, strip_scales=scales)
+        assert list(b_eng_low[:5]) == [1, 0, 0, 0, 0]
+        eng.update_settings({"black_floor": 0.5})
+        assert eng.streamer.min_lit == 0.5
+        b_eng_back = eng._render_effect_wire_buffer(ctrl_wall, eff_red, 0.0, 2, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0, strip_scales=scales)
+        assert max(b_eng_back) == 0
 
 
 

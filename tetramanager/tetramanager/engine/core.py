@@ -16,6 +16,7 @@ from ..acme_tls import TlsCertificateRouter
 from ..controller_mgr import ControllerManager
 from ..ddp_bridge import DdpBridgeReceiver
 from ..ddp_streamer import DdpStreamer
+from ..dither import MIN_LIT_PWM
 from ..effects import ShimmerEffect, WarmWhiteShimmerEffect
 from ..media_player import MpvMediaPlayer, detect_media_type
 from ..models import (
@@ -117,6 +118,7 @@ class ShowEngine(
             security=self.security,
             epoch_id=self.time_sync.epoch_id,
         )
+        self.streamer.min_lit = float(self.config.black_floor)
         self._tx_lock = threading.Lock()
         self.shimmer_effect = WarmWhiteShimmerEffect()
         self.rich_shimmer_effect = ShimmerEffect()
@@ -361,8 +363,8 @@ class ShowEngine(
         )
 
     @classmethod
-    def _get_strip_bri_lut(cls, brightness: int) -> bytes:
-        return get_strip_bri_lut(brightness)
+    def _get_strip_bri_lut(cls, brightness: int, min_lit: float = MIN_LIT_PWM) -> bytes:
+        return get_strip_bri_lut(brightness, min_lit=min_lit)
 
     @staticmethod
     def _pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
@@ -377,8 +379,9 @@ class ShowEngine(
         ctrl: ControllerConfig,
         frame_data: bytes,
         scale_map: Optional[Dict[str, int]] = None,
+        min_lit: float = MIN_LIT_PWM,
     ) -> bytes:
-        return apply_strip_postprocess(ctrl, frame_data, scale_map=scale_map)
+        return apply_strip_postprocess(ctrl, frame_data, scale_map=scale_map, min_lit=min_lit)
 
     @staticmethod
     def _extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:
@@ -449,6 +452,8 @@ class ShowEngine(
                 self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
             if "bridge_idle_timeout_sec" in updates:
                 self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
+            if "black_floor" in updates:
+                self.streamer.min_lit = float(self.config.black_floor)
             if "idle_mode" in updates:
                 self.ddp_bridge.clear_active()
                 self._was_bridge_active = False
@@ -458,7 +463,16 @@ class ShowEngine(
             saved = self.config.model_copy(deep=True)
         if defer_save or any(
             k in updates
-            for k in ("global_brightness", "gamma", "idle_mode", "solid_color", "warm_white", "shimmer", "test_speed")
+            for k in (
+                "global_brightness",
+                "gamma",
+                "black_floor",
+                "idle_mode",
+                "solid_color",
+                "warm_white",
+                "shimmer",
+                "test_speed",
+            )
         ):
             self._notify_interactive_control()
         self.sync_plugin_static_snapshots()

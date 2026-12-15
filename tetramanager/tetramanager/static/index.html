@@ -353,6 +353,10 @@
                     <span>Gamma Correction (<strong id="gammaVal">2.2</strong>)</span>
                     <input id="gammaSlider" type="range" min="1.0" max="2.8" step="0.1" value="2.2" />
                   </label>
+                  <label title="PWM cutoff (0.00–1.00) below which dimmed LEDs round down to black. 0.50 = standard rounding; lower keeps dim strips lit.">
+                    <span>Bottom Black Level (<strong id="blackFloorVal">0.50 (Default)</strong>)</span>
+                    <input id="blackFloorSlider" type="range" min="0.00" max="1.00" step="0.05" value="0.50" />
+                  </label>
                   <label>
                     <span>White Base Level (<strong id="wwBriVal">255</strong>)</span>
                     <input id="wwBriSlider" type="range" min="0" max="255" value="255" />
