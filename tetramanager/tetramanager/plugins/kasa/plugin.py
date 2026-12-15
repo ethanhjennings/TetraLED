@@ -236,32 +236,7 @@ class KasaPlugin(LightProviderPlugin):
         if not active_kasa:
             return []
         kasa_all = [f"kasa:{d.id}" for d in active_kasa]
-        kasa_color: List[str] = []
-        kasa_dimmer: List[str] = []
-        kasa_switch: List[str] = []
-        for d in active_kasa:
-            mid = f"kasa:{d.id}"
-            if d.supports_color:
-                kasa_color.append(mid)
-            elif d.supports_dimming or d.device_type in ("dimmer", "bulb"):
-                kasa_dimmer.append(mid)
-            else:
-                kasa_switch.append(mid)
-        out: List[Tuple[str, str, str, List[str]]] = [
-            ("kasa_all", "auto_kasa_all", "Kasa Lights & Plugs", kasa_all)
-        ]
-        subtypes = [
-            item
-            for item in (
-                ("kasa_color", "auto_kasa_color", "Kasa Color Bulbs", kasa_color),
-                ("kasa_dimmer", "auto_kasa_dimmer", "Kasa Dimmers", kasa_dimmer),
-                ("kasa_switch", "auto_kasa_switch", "Kasa Switches & Plugs", kasa_switch),
-            )
-            if item[3]
-        ]
-        if len(subtypes) > 1:
-            out.extend(subtypes)
-        return out
+        return [("kasa_all", "auto_kasa_all", "Kasa Lights", kasa_all)]
 
     def count_custom_effects(self, exclude_private: bool = False) -> int:
         n = 0

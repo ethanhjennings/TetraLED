@@ -3170,35 +3170,31 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
         assert cfg.groups[0].id == "g_manual" and cfg.groups[0].auto_type == ""
         by_at = {g.auto_type: g for g in cfg.groups if g.auto_type}
         assert set(by_at.keys()) == {
-            "led_all",
-            "strip_type:ws281x",
-            "strip_type:fw1906",
+            "strip_family:rgbw",
+            "strip_family:rgb",
             "hue_all",
-            "hue_entertainment",
-            "hue_extra",
             "kasa_all",
-            "kasa_dimmer",
-            "kasa_switch",
         }
-        assert by_at["led_all"].members == ["strip:n_ws:0", "zone:n_fw:0:0", "zone:n_fw:0:1"]
-        assert by_at["strip_type:fw1906"].name == "FW1906 RGBCCT Strips"
-        assert by_at["strip_type:fw1906"].members == ["zone:n_fw:0:0", "zone:n_fw:0:1"]
-        assert by_at["hue_entertainment"].members == ["hue:0"]
-        assert by_at["hue_extra"].members == ["hue:1"]
-        assert by_at["kasa_dimmer"].members == ["kasa:k_dim"]
-        assert by_at["kasa_switch"].members == ["kasa:k_sw"]
+        assert by_at["strip_family:rgbw"].name == "RGB + White Strips"
+        assert by_at["strip_family:rgbw"].members == ["zone:n_fw:0:0", "zone:n_fw:0:1"]
+        assert by_at["strip_family:rgb"].name == "RGB Strips"
+        assert by_at["strip_family:rgb"].members == ["strip:n_ws:0"]
+        assert by_at["hue_all"].name == "Hue Bulbs"
+        assert by_at["hue_all"].members == ["hue:0", "hue:1"]
+        assert by_at["kasa_all"].name == "Kasa Lights"
+        assert by_at["kasa_all"].members == ["kasa:k_dim", "kasa:k_sw"]
 
-        # 3. Effect/transition priority: manual > subtype auto > broad auto
-        eng.update_group_state("auto_led_all", effect=EffectOverride(mode="solid", solid_color=[10, 10, 10]))
-        eng.update_group_state("auto_strip_ws281x", effect=EffectOverride(mode="solid", solid_color=[0, 255, 0]))
+        # 3. Effect/transition priority: manual > auto
+        eng.update_group_state("auto_strip_rgb", effect=EffectOverride(mode="solid", solid_color=[0, 255, 0]))
+        eng.update_group_state("auto_strip_rgbw", effect=EffectOverride(mode="solid", solid_color=[10, 10, 10]))
         eng.update_group_state("g_manual", effect=EffectOverride(mode="solid", solid_color=[255, 0, 0]))
         gmap = eng._build_group_effect_map(eng.get_config().groups)
-        assert gmap["strip:n_ws:0"].solid_color == [255, 0, 0]   # manual wins over subtype & broad
-        assert gmap["zone:n_fw:0:0"].solid_color == [10, 10, 10]  # broad auto applies where no subtype/manual override
+        assert gmap["strip:n_ws:0"].solid_color == [255, 0, 0]   # manual wins over auto
+        assert gmap["zone:n_fw:0:0"].solid_color == [10, 10, 10]  # auto applies where no manual override
 
-        # 4. Customize auto group name + transition, then add a new WS281x node -> new light joins AND customizations stay!
-        ws_grp = next(g for g in eng.get_config().groups if g.auto_type == "strip_type:ws281x")
-        ws_grp.name = "My WS281x LEDs"
+        # 4. Customize auto group name + transition, then add a new RGB node -> new light joins AND customizations stay!
+        ws_grp = next(g for g in eng.get_config().groups if g.auto_type == "strip_family:rgb")
+        ws_grp.name = "My Accent Strips"
         ws_grp.transition = TransitionConfig(on_ms=700, off_ms=900)
         eng.upsert_group(ws_grp)
         eng.upsert_controller(
@@ -3209,14 +3205,14 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
                 strips=[StripConfig(pin=16, count=30, strip_type="ws281x")],
             )
         )
-        ws_after = next(g for g in eng.get_config().groups if g.auto_type == "strip_type:ws281x")
-        assert ws_after.name == "My WS281x LEDs"
+        ws_after = next(g for g in eng.get_config().groups if g.auto_type == "strip_family:rgb")
+        assert ws_after.name == "My Accent Strips"
         assert ws_after.transition.on_ms == 700
         assert ws_after.members == ["strip:n_ws:0", "strip:n_ws2:0"]
 
         # 5. Delete an automatic group -> stays dismissed across new light additions AND disk reloads!
-        assert admin.delete("/api/groups/auto_hue_extra").status_code == 200
-        assert "hue_extra" in eng.get_config().dismissed_auto_groups
+        assert admin.delete("/api/groups/auto_hue_all").status_code == 200
+        assert "hue_all" in eng.get_config().dismissed_auto_groups
         hue_plug.update_config(
             {
                 "enabled": True,
@@ -3227,11 +3223,11 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
                 ],
             }
         )
-        assert not any(g.auto_type == "hue_extra" for g in eng.get_config().groups)
+        assert not any(g.auto_type == "hue_all" for g in eng.get_config().groups)
         # Reload from disk: dismissed auto group MUST NOT come back on restart!
         eng_reloaded = ShowEngine(base_dir=tmp)
-        assert not any(g.auto_type == "hue_extra" for g in eng_reloaded.get_config().groups)
-        assert "hue_extra" in eng_reloaded.get_config().dismissed_auto_groups
+        assert not any(g.auto_type == "hue_all" for g in eng_reloaded.get_config().groups)
+        assert "hue_all" in eng_reloaded.get_config().dismissed_auto_groups
         eng_reloaded.streamer.close()
 
         # 6. Hand-editing members of an auto group converts it to manual and dismisses the auto_type
@@ -3244,33 +3240,33 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
         # 7. Settings API: status + single restore + full regenerate + delete all auto groups
         st = admin.get("/api/groups/auto/status").json()
         assert st["dismissed_count"] == 2
-        assert {d["auto_type"] for d in st["dismissed"]} == {"hue_extra", "kasa_all"}
+        assert {d["auto_type"] for d in st["dismissed"]} == {"hue_all", "kasa_all"}
 
-        # Restore just hue_extra
+        # Restore just hue_all
         res_one = admin.post(
             "/api/groups/auto/regenerate",
-            json={"restore_deleted": True, "auto_types": ["hue_extra"]},
+            json={"restore_deleted": True, "auto_types": ["hue_all"]},
         ).json()
         assert res_one["ok"] is True
-        assert "hue_extra" in res_one["created"]
+        assert "hue_all" in res_one["created"]
         assert res_one["dismissed_count"] == 1
 
         # Regenerate all -> restores kasa_all cleanly (allocates non-colliding ID because manual kept old ID!)
         res_all = admin.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).json()
         assert res_all["ok"] is True
         assert res_all["dismissed_count"] == 0
-        assert res_all["active_count"] == 9
+        assert res_all["active_count"] == 4
         k_auto_new = next(g for g in eng.get_config().groups if g.auto_type == "kasa_all")
         assert k_auto_new.id != saved_custom.id and set(k_auto_new.members) == {"kasa:k_dim", "kasa:k_sw"}
 
         # Delete ALL auto groups -> preserves manual groups cleanly
         res_del = admin.delete("/api/groups/auto").json()
-        assert res_del["ok"] is True and res_del["deleted_count"] == 9 and res_del["active_count"] == 0
+        assert res_del["ok"] is True and res_del["deleted_count"] == 4 and res_del["active_count"] == 0
         rem_ids = {g.id for g in eng.get_config().groups}
         assert "g_manual" in rem_ids and saved_custom.id in rem_ids
 
         # Regenerate all back again!
-        assert admin.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).json()["active_count"] == 9
+        assert admin.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).json()["active_count"] == 4
 
         # 8. Guest Mode RBAC: 403 on all /api/groups/auto* endpoints, and private zone redacted from auto groups!
         guest = TestClient(app)
@@ -3279,8 +3275,8 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
         assert guest.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).status_code == 403
         assert guest.delete("/api/groups/auto").status_code == 403
         g_groups = {g["id"]: g for g in guest.get("/api/groups").json()["groups"]}
-        assert "zone:n_fw:0:1" not in g_groups["auto_led_all"]["members"]
-        assert g_groups["auto_strip_fw1906"]["members"] == ["zone:n_fw:0:0"]
+        assert "zone:n_fw:0:1" not in g_groups["auto_strip_rgbw"]["members"]
+        assert g_groups["auto_strip_rgbw"]["members"] == ["zone:n_fw:0:0"]
 
         eng.streamer.close()
     print("test_auto_light_type_groups_delete_and_regenerate OK")

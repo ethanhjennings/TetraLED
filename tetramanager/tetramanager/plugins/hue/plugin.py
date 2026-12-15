@@ -252,15 +252,7 @@ class HuePlugin(LightProviderPlugin):
         if not self.config.enabled or not self.config.channels:
             return []
         hue_all = [f"hue:{ch.channel_id}" for ch in self.config.channels]
-        hue_ent = [f"hue:{ch.channel_id}" for ch in self.config.channels if ch.in_entertainment]
-        hue_extra = [f"hue:{ch.channel_id}" for ch in self.config.channels if not ch.in_entertainment]
-        out: List[Tuple[str, str, str, List[str]]] = [
-            ("hue_all", "auto_hue_all", "Hue Bulbs", hue_all)
-        ]
-        if hue_ent and hue_extra:
-            out.append(("hue_entertainment", "auto_hue_entertainment", "Hue Entertainment", hue_ent))
-            out.append(("hue_extra", "auto_hue_extra", "Hue Extra Lights", hue_extra))
-        return out
+        return [("hue_all", "auto_hue_all", "Hue Bulbs", hue_all)]
 
     def count_custom_effects(self, exclude_private: bool = False) -> int:
         n = 0

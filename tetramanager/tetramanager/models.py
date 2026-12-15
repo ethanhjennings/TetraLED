@@ -26,13 +26,23 @@ STRIP_TYPE_LABELS = {
 }
 
 AUTO_STRIP_TYPE_GROUP_NAMES = {
-    "ws281x": "WS281x RGB Strips",
-    "fw1906": "FW1906 RGBCCT Strips",
-    "ws2805": "WS2805 RGBCCT Strips",
-    "sk6812_rgbw": "SK6812 RGBW Strips",
-    "tm1814": "TM1814 RGBW Strips",
-    "ws2811_400k": "WS2811 400kHz Strips",
-    "ws2812_wwa": "WS2812 WWA Strips",
+    "ws281x": "RGB Strips",
+    "fw1906": "RGB + White Strips",
+    "ws2805": "RGB + White Strips",
+    "sk6812_rgbw": "RGB + White Strips",
+    "tm1814": "RGB + White Strips",
+    "ws2811_400k": "RGB Strips",
+    "ws2812_wwa": "White Strips",
+}
+
+AUTO_STRIP_FAMILY_BY_TYPE = {
+    "ws281x": ("rgb", "RGB Strips"),
+    "ws2811_400k": ("rgb", "RGB Strips"),
+    "fw1906": ("rgbw", "RGB + White Strips"),
+    "ws2805": ("rgbw", "RGB + White Strips"),
+    "sk6812_rgbw": ("rgbw", "RGB + White Strips"),
+    "tm1814": ("rgbw", "RGB + White Strips"),
+    "ws2812_wwa": ("white", "White Strips"),
 }
 
 

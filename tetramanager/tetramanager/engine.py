@@ -39,6 +39,7 @@ from .effects import (
 from .fseq import FseqReader
 from .media_player import MpvMediaPlayer, detect_media_type
 from .models import (
+    AUTO_STRIP_FAMILY_BY_TYPE,
     AUTO_STRIP_TYPE_GROUP_NAMES,
     AppConfig,
     ControllerConfig,
@@ -1112,39 +1113,51 @@ class ShowEngine:
         return 1
 
     def _compute_desired_auto_groups(self, cfg: AppConfig) -> List[Tuple[str, str, str, List[str]]]:
-        """Return canonical automatic light-type groups: [(auto_type, stable_id, default_name, members)].
+        """Return streamlined, non-overlapping human-readable automatic light-type groups:
+        [(auto_type, stable_id, default_name, members)].
 
-        Subtypes (e.g. per-strip-type, or plugin-specific subtypes) are only emitted when 2+
-        distinct subtypes exist within that light family so we never clutter the UI.
+        - LED strips group by human-readable color capability (`RGB + White Strips`, `RGB Strips`,
+          `White Strips`) when 2+ families exist, or a single `LED Strips` group when only 1 family exists.
+        - Enabled plugins each contribute 1 concise family group (`Hue Bulbs`, `Kasa Lights`, etc.).
         """
         desired: List[Tuple[str, str, str, List[str]]] = []
 
-        # 1. ESP32 LED Strips & Zones (plus per strip hardware type when 2+ strip types exist)
+        # 1. ESP32 LED Strips & Zones grouped by human-readable color capability
         led_all: List[str] = []
-        by_strip_type: Dict[str, List[str]] = {}
+        by_family: Dict[str, Tuple[str, List[str]]] = {}
         for ctrl in cfg.controllers:
             for si, s in enumerate(ctrl.strips):
                 if not s.enabled or s.count <= 0:
                     continue
                 stype = (s.strip_type or "ws281x").strip() or "ws281x"
+                fam_key, fam_label = AUTO_STRIP_FAMILY_BY_TYPE.get(
+                    stype, ("rgb", AUTO_STRIP_TYPE_GROUP_NAMES.get(stype, "RGB Strips"))
+                )
                 if s.zones:
                     mids = [f"zone:{ctrl.id}:{si}:{zi}" for zi in range(len(s.zones))]
                 else:
                     mids = [f"strip:{ctrl.id}:{si}"]
                 led_all.extend(mids)
-                by_strip_type.setdefault(stype, []).extend(mids)
+                if fam_key not in by_family:
+                    by_family[fam_key] = (fam_label, [])
+                by_family[fam_key][1].extend(mids)
 
         if led_all:
-            desired.append(("led_all", "auto_led_all", "LED Strips", led_all))
-            if len(by_strip_type) > 1:
-                for stype, st_members in by_strip_type.items():
-                    label = AUTO_STRIP_TYPE_GROUP_NAMES.get(
-                        stype, f"{stype.replace('_', ' ').upper()} Strips"
+            if len(by_family) == 1:
+                desired.append(("led_all", "auto_led_all", "LED Strips", led_all))
+            else:
+                # Deterministic friendly order: RGB + White Strips, RGB Strips, White Strips
+                fam_order = ("rgbw", "rgb", "white")
+                ordered_keys = [k for k in fam_order if k in by_family] + [
+                    k for k in by_family if k not in fam_order
+                ]
+                for fam_key in ordered_keys:
+                    fam_label, fam_members = by_family[fam_key]
+                    desired.append(
+                        (f"strip_family:{fam_key}", f"auto_strip_{fam_key}", fam_label, fam_members)
                     )
-                    safe_slug = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in stype.lower())
-                    desired.append((f"strip_type:{stype}", f"auto_strip_{safe_slug}", label, st_members))
 
-        # 2. Enabled Light Provider Plugins (e.g. Philips Hue, TP-Link Kasa, etc.)
+        # 2. Enabled Light Provider Plugins (e.g. Philips Hue -> Hue Bulbs, TP-Link Kasa -> Kasa Lights)
         for plugin in self.plugins.active_plugins:
             desired.extend(plugin.get_auto_group_specs())
 
@@ -1210,6 +1223,9 @@ class ShowEngine:
                     existing.members = list(members)
                     g_changed = True
                 if reset_names and existing.name != default_name:
+                    existing.name = default_name
+                    g_changed = True
+                elif at == "kasa_all" and existing.name == "Kasa Lights & Plugs":
                     existing.name = default_name
                     g_changed = True
                 if g_changed:
