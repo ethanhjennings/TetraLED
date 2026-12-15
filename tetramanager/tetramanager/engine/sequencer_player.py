@@ -383,7 +383,7 @@ class SequencerPlayerMixin:
                     telemetry_map=telem_map,
                 )
                 render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
-                seq_dither_idx = int(round((cur_ms / 1000.0) * fps))
+                seq_dither_idx = int(round((cur_ms / 1000.0) * fps)) if cfg.enable_dithering else None
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(
                     proj, render_ms, cfg, dither_frame_idx=seq_dither_idx
                 )

@@ -335,6 +335,7 @@ class AmbientRendererMixin:
         frame_idx: int = 0,
         eff_fps: float = 200.0,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+        enable_dither: bool = True,
     ) -> bytes:
         """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
         total_ch = ctrl.total_channels()
@@ -409,7 +410,7 @@ class AmbientRendererMixin:
                 frame_idx=frame_idx,
                 brightness=global_brightness,
                 gamma=gamma,
-                enable_dither=True,
+                enable_dither=enable_dither,
                 eff_fps=eff_fps,
                 pixel_scales=px_s,
                 uniform_scale=1.0 if uni_s is None else uni_s,
@@ -492,6 +493,8 @@ class AmbientRendererMixin:
         """Render `ctrl` under a single EffectOverride and return wire-ready (dithered + brightness+gamma) bytes."""
         mode = eff.mode
         node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
+        dither_on = bool(getattr(self.config, "enable_dithering", False))
+        dither_fps = node_fps if dither_on else 0.0
         if mode == "shimmer":
             return self.rich_shimmer_effect.render_controller(
                 ctrl,
@@ -500,12 +503,13 @@ class AmbientRendererMixin:
                 gamma=1.0,
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
+                enable_dither=dither_on,
             )
         if mode == "off":
             return bytes(ctrl.total_channels())
 
         if mode == "custom_effect":
-            # Float gamma + global/strip brightness + chroma-locked 2-phase temporal dither in float32
+            # Float gamma + global/strip brightness + optional chroma-locked 2-phase temporal dither
             return self._render_custom_effect_wire_buffer(
                 ctrl,
                 eff,
@@ -515,8 +519,9 @@ class AmbientRendererMixin:
                 global_brightness=global_brightness,
                 gamma=gamma,
                 frame_idx=shimmer_frame,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
+                enable_dither=dither_on,
             )
         if mode == "warm_white_shimmer":
             return self.shimmer_effect.render_controller(
@@ -526,7 +531,7 @@ class AmbientRendererMixin:
                 gamma=1.0,
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
             )
         if mode == "fast_chase":
@@ -543,7 +548,7 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
                 wire_ready=True,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
             )
         if mode == "chase_strobe":
@@ -558,7 +563,7 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
                 wire_ready=True,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
             )
         if mode == "rainbow":
@@ -568,7 +573,7 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 gamma=gamma,
                 frame_idx=shimmer_frame,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
             )
         if mode == "sync_strobe":
@@ -580,7 +585,7 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 gamma=gamma,
                 frame_idx=shimmer_frame,
-                eff_fps=node_fps,
+                eff_fps=dither_fps,
                 strip_scales=strip_scales,
             )
         else:
@@ -835,7 +840,7 @@ class AmbientRendererMixin:
             fps=60,
             cfg=cfg,
             audio=audio,
-            dither_frame_idx=self._idle_shimmer_frame,
+            dither_frame_idx=self._idle_shimmer_frame if cfg.enable_dithering else None,
         )
         target_us = master_clock_us() + 45_000
         self._send_fseq_frame(fseq_bytes, target_us)

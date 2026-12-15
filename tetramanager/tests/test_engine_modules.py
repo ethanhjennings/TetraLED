@@ -636,3 +636,25 @@ def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
         l3 = eng._get_cached_home_room_layout(eng.config)
         assert l3 is not None and eng._home_room_layout_key[1] == eng._cfg_rev
 
+        # 6. Global enable_dithering defaults to False (rock-steady integer output, zero temporal flicker)
+        assert eng.config.enable_dithering is False
+        c_wall = ControllerConfig(
+            id="w1",
+            name="Wall",
+            ip="192.168.0.39",
+            strips=[StripConfig(pin=16, count=16, strip_type="fw1906", color_order="RGB", brightness=63)],
+        )
+        eff_solid = EffectOverride(mode="solid", solid_color="#ff0000")
+        b_even = eng._render_effect_wire_buffer(c_wall, eff_solid, 0.0, 10, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0)
+        b_odd = eng._render_effect_wire_buffer(c_wall, eff_solid, 0.0, 10, 1.0, None, 1, 1, 140, ctrl_eff_fps=140.0)
+        assert b_even == b_odd, "Dithering OFF must produce zero temporal oscillation across even/odd frames"
+        eng.config.enable_dithering = True
+        b_on0 = eng._render_effect_wire_buffer(
+            c_wall, eff_solid, 0.0, 10, 1.0, None, 0, 0, 140, ctrl_eff_fps=140.0, strip_scales=[(0.25, None)]
+        )
+        b_on1 = eng._render_effect_wire_buffer(
+            c_wall, eff_solid, 0.0, 10, 1.0, None, 1, 1, 140, ctrl_eff_fps=140.0, strip_scales=[(0.25, None)]
+        )
+        assert b_on0 != b_on1, "Dithering ON should re-enable temporal alternation at 140 Hz"
+
+

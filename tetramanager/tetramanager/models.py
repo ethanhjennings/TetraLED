@@ -412,6 +412,7 @@ class AppConfig(BaseModel):
     hue_turn_on_lead_ms: int = Field(default=120, ge=-200, le=300)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
+    enable_dithering: bool = False
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
     media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)

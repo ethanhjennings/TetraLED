@@ -792,6 +792,8 @@ function syncControlsFromConfig() {
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
   const interpEl = document.getElementById("nodeFrameInterpToggle");
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
+  const ditherEl = document.getElementById("enableDitheringToggle");
+  if (ditherEl) ditherEl.checked = !!appConfig.enable_dithering;
   const pOn = appConfig.power_on_ms ?? 420;
   const pOff = appConfig.power_off_ms ?? 550;
   setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
@@ -1193,6 +1195,10 @@ document.getElementById("hdmiBlackScreenToggle").addEventListener("change", (e) 
 
 document.getElementById("nodeFrameInterpToggle")?.addEventListener("change", (e) => {
   scheduleSettingsPatch({ node_frame_interp: e.target.checked });
+});
+
+document.getElementById("enableDitheringToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ enable_dithering: e.target.checked });
 });
 
 const _pushSolidColor = (e, isLive) => {

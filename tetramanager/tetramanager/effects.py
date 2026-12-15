@@ -300,6 +300,7 @@ class ShimmerEffect:
         gamma: float = 2.2,
         brightness: int = 255,
         frame_idx: Optional[int] = None,
+        enable_dither: bool = True,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -352,7 +353,7 @@ class ShimmerEffect:
         tau = math.tau
         qe = _quantize_errdiff
         # Flip initial spatial error polarity (+0.25 / -0.25) every single frame -> 70 Hz @ 140 FPS!
-        init_err = 0.25 if ((f_idx & 1) == 0) else -0.25
+        init_err = (0.25 if ((f_idx & 1) == 0) else -0.25) if enable_dither else 0.0
         global_pixel_offset = (controller.fseq_start_channel - 1) // 3
         t_drift = t_sec * (0.04 + 0.24 * speed * (0.25 + 0.75 * spread))
         # Scale twinkle clock proportionally with speed (no fast hardcoded floor at low speed!)
@@ -369,8 +370,8 @@ class ShimmerEffect:
             hashes = self._get_pixel_hashes(n + global_pixel_offset)
             # Spatial error accumulators (reset per strip, alternating 70 Hz phase per frame)
             er = eg = eb = eww = ecw = init_err if ((strip_idx & 1) == 0) else -init_err
-            # Use spatial error diffusion on dense strips (n >= 16); pure 70 Hz 2-phase on tiny accent strips
-            diff_gain = 0.85 if n >= 16 else 0.0
+            # Use spatial error diffusion on dense strips (n >= 16) when dithering is enabled
+            diff_gain = (0.85 if n >= 16 else 0.0) if enable_dither else 0.0
 
             for p in range(n):
                 off = start + p * bpp
