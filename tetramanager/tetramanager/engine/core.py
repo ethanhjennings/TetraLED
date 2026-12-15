@@ -194,6 +194,8 @@ class ShowEngine(
         self._mic_updated_mono: float = 0.0
         self._idle_wake = threading.Event()
         self._interactive_until_mono: float = 0.0
+        self._interactive_fade_max_mono: float = 0.0
+        self._interactive_next_mono: float = 0.0
         self._idle_sent_targets: Deque[int] = deque(maxlen=32)
         self._seq_frame_lock = threading.Lock()
         self._seq_sent_targets: Deque[int] = deque(maxlen=24)
@@ -278,10 +280,16 @@ class ShowEngine(
         self.streamer.close()
 
     def _notify_interactive_control(self, window_sec: float = 0.45) -> None:
-        """Temporarily switch idle LED streaming to ultra-low-latency immediate mode during slider drags."""
-        deadline = time.monotonic() + max(0.15, float(window_sec))
+        """Temporarily switch idle LED streaming to ultra-low-latency immediate mode during slider drags & On/Off fades."""
+        now_m = time.monotonic()
+        deadline = now_m + max(0.15, float(window_sec))
         if deadline > self._interactive_until_mono:
             self._interactive_until_mono = deadline
+        # Allow active incandescent On/Off fades (e.g. 650-2000 ms) to finish cleanly in
+        # immediate mode without snapping back to 300 ms lookahead mid-fade!
+        fade_cap = now_m + max(2.5, float(window_sec) + 2.5)
+        if fade_cap > self._interactive_fade_max_mono:
+            self._interactive_fade_max_mono = fade_cap
         self._idle_wake.set()
 
     # ------------------------------------------------------------------

@@ -663,10 +663,10 @@ class HuePlugin(LightProviderPlugin):
         flush_immediate = interactive
 
         # Fast-skip when room is completely static in native CLIP v2 idle and config is unchanged
+        # (including subsequent interactive ticks of an LED incandescent fade after tick 1 submitted Hue!).
         static_sig = (eng._cfg_rev, native_gb, round(gamma, 2), hue_on_lead_ms, global_on_ms, global_off_ms)
         if (
-            not interactive
-            and not is_fading
+            not is_fading
             and global_brightness == native_gb
             and self.streamer.mode in ("native_idle", "native_only")
             and self._last_static_idle_sig == static_sig

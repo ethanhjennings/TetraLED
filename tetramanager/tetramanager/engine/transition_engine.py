@@ -380,7 +380,7 @@ class TransitionEngineMixin:
         global_on_ms: int,
         global_off_ms: int,
         now_mono: Optional[float],
-        scale_map: Dict[str, int],
+        scale_map: Dict[str, float],
         render_eff_map: Dict[str, EffectOverride],
     ) -> Tuple[bool, bool]:
         """Step power + slider fade for one strip or zone target; returns `(is_lit, is_fading)`."""
@@ -410,14 +410,18 @@ class TransitionEngineMixin:
             self._fader.has_active_power_fade(pwr_key, is_on)
             or self._fader.has_active_slider_fade(bri_key, target_bri)
         )
-        eff_scale = max(0, min(255, int(round(pwr_gain * smooth_bri))))
+        # Preserve full float precision (0.0..255.0) so dimmed wall strips (e.g. bri=65)
+        # glide smoothly down through 5.0 -> 4.5 -> ... -> 0.5 -> 0.0 instead of stair-stepping!
+        eff_scale = max(0.0, min(255.0, float(pwr_gain * smooth_bri)))
+        if eff_scale < 1e-4:
+            eff_scale = 0.0
         scale_map[tid] = eff_scale
         if eff is not None:
-            if eff.mode == "off" and eff_scale > 0 and tid in self._last_active_eff:
+            if eff.mode == "off" and eff_scale > 0.0 and tid in self._last_active_eff:
                 render_eff_map[tid] = self._last_active_eff[tid]
             else:
                 render_eff_map[tid] = eff
-        return (eff_scale > 0, is_fading)
+        return (eff_scale > 0.0, is_fading)
 
     def _step_controller_fades(
         self: ShowEngine,
@@ -429,12 +433,12 @@ class TransitionEngineMixin:
         global_on_ms: int = 400,
         global_off_ms: int = 550,
         now_mono: Optional[float] = None,
-    ) -> Tuple[Dict[str, int], Dict[str, EffectOverride], bool, bool]:
+    ) -> Tuple[Dict[str, float], Dict[str, EffectOverride], bool, bool]:
         """Advance incandescent power & snappy slider envelopes for all lights on `ctrl`.
 
         Returns (scale_map, render_eff_map, should_send, any_fading).
         """
-        scale_map: Dict[str, int] = {}
+        scale_map: Dict[str, float] = {}
         render_eff_map: Dict[str, EffectOverride] = {}
         any_lit = False
         any_fading = False

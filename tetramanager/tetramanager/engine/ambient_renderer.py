@@ -43,6 +43,19 @@ class AmbientRendererMixin:
     """Mixin for `ShowEngine` driving ambient idle effects, Studio preview, and 3D calibration."""
 
     @staticmethod
+    def _ctrl_supports_imm_flush(ctrl: ControllerConfig, telem_map: Dict[str, Any]) -> bool:
+        """Return True if controller telemetry reports firmware >= 1.6.1 (immediate DDP flushes jitter buffer)."""
+        t = telem_map.get(ctrl.id)
+        fw = str(getattr(t, "fw", "") or "").strip() if t is not None else ""
+        if not fw:
+            return False
+        try:
+            parts = tuple(int(p) for p in fw.split(".")[:3])
+            return parts >= (1, 6, 1)
+        except Exception:
+            return False
+
+    @staticmethod
     def _global_effect_from_cfg(cfg: AppConfig) -> EffectOverride:
         return EffectOverride(
             mode=cfg.idle_mode,
@@ -542,7 +555,15 @@ class AmbientRendererMixin:
         if mode == "sync_strobe":
             raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
         elif mode == "solid":
-            raw = render_solid_controller(ctrl, eff.solid_color)
+            return render_solid_controller(
+                ctrl,
+                eff.solid_color,
+                brightness=global_brightness,
+                gamma=gamma,
+                frame_idx=shimmer_frame,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
+            )
         else:
             raw = bytes(ctrl.total_channels())
 
@@ -562,7 +583,7 @@ class AmbientRendererMixin:
         fps: int,
         group_map: Dict[str, EffectOverride],
         global_eff: EffectOverride,
-        scale_map: Optional[Dict[str, int]] = None,
+        scale_map: Optional[Dict[str, float]] = None,
         render_eff_map: Optional[Dict[str, EffectOverride]] = None,
         ctrl_eff_fps: Optional[float] = None,
     ) -> bytes:
@@ -629,6 +650,7 @@ class AmbientRendererMixin:
                 "custom_effect",
                 "warm_white_shimmer",
                 "rainbow",
+                "solid",
             ):
                 # Check for overlapping zones (rare); when non-overlapping, apply strip/zone
                 # brightness in float BEFORE single-stage quantization to avoid double-quantization!
@@ -708,7 +730,7 @@ class AmbientRendererMixin:
                 if not s.zones:
                     tid = f"strip:{ctrl.id}:{si}"
                     eff_bri = (
-                        scale_map.get(tid, 0)
+                        int(round(scale_map.get(tid, 0)))
                         if scale_map is not None
                         else ((s.brightness * ctrl.brightness) // 255 if s.power else 0)
                     )
@@ -736,7 +758,7 @@ class AmbientRendererMixin:
                             continue
                         tid = f"zone:{ctrl.id}:{si}:{zi}"
                         if scale_map is not None:
-                            z_eff_bri = scale_map.get(tid, 0)
+                            z_eff_bri = int(round(scale_map.get(tid, 0)))
                         else:
                             z_eff_bri = (
                                 (zone.brightness * s.brightness * ctrl.brightness) // (255 * 255)
@@ -907,7 +929,7 @@ class AmbientRendererMixin:
         )
 
         # Advance per-light incandescent On/Off & snappy slider fades for all non-previewed controllers
-        ctrl_fade_data: Dict[str, Tuple[Dict[str, int], Dict[str, EffectOverride]]] = {}
+        ctrl_fade_data: Dict[str, Tuple[Dict[str, float], Dict[str, EffectOverride]]] = {}
         normal_controllers: List[ControllerConfig] = []
         for ctrl in all_controllers:
             if ctrl.id in active_previews:
@@ -929,11 +951,26 @@ class AmbientRendererMixin:
                 ctrl_fade_data[ctrl.id] = (s_map, e_map)
 
         is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps >= 240
-        interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
+        has_blackout_tail = any(v > 0 for v in self._ctrl_blackout_tail.values())
+        fade_hold_active = (
+            self._interactive_until_mono > 0.0
+            and (any_fade_active or has_blackout_tail)
+            and now_mono < getattr(self, "_interactive_fade_max_mono", 0.0)
+        )
+        interactive = (
+            (now_mono < self._interactive_until_mono or fade_hold_active)
+            and (not is_sync_test)
+            and (not active_previews)
+        )
+        if not interactive and not any_fade_active and not has_blackout_tail:
+            self._interactive_fade_max_mono = 0.0
+            self._interactive_next_mono = 0.0
 
-        # Keep fades and interactive slider drags locked at >= 60 Hz for silky motion
-        if (interactive or any_fade_active) and fps < 60 and not is_sync_test:
-            fps = 60
+        # Smooth interactive fades run at 125-135 Hz so all 7 strips (incl. 136 Hz wall strips)
+        # receive every frame cleanly with 62-68 Hz chroma-locked 2-phase dithering!
+        interactive_hz = max(125, min(135, fps)) if interactive else fps
+        if any_fade_active and fps < 120 and not is_sync_test:
+            fps = 120
 
         # Shared capacity-aware lookahead from FrameScheduler
         telem_map = getattr(self.controllers, "_telemetry", None) or {}
@@ -999,10 +1036,10 @@ class AmbientRendererMixin:
                     continue
                 ctrl_t_sec = t_sec
                 ctrl_t_ms = target_ms
-                ctrl_eff_fps = float(fps)
+                ctrl_eff_fps = float(interactive_hz if interactive else fps)
                 # Respect per-controller wire time + buffer capacity + lookahead limits using an
                 # evenly-spaced per-controller timestamp grid (eliminating 3:2 pulldown judder!)
-                if (not interactive) and ctrl.enabled and fps != 256:
+                if (not interactive) and fps != 256:
                     sched_tgt = self.scheduler.next_controller_ambient_target(
                         ctrl,
                         target_fps=fps,
@@ -1047,7 +1084,9 @@ class AmbientRendererMixin:
             if frames or custom_ts_frames:
                 if interactive:
                     all_imm = frames + [(c, d) for c, d, _ in custom_ts_frames]
-                    # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs)
+                    # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs).
+                    #    TetraNode FW >= 1.6.1 automatically flushes all queued lookahead slots on
+                    #    immediate DDP, so zero redundant lookahead overwrite packets are needed!
                     with self._tx_lock:
                         self.streamer.send_paced_frames(
                             all_imm,
@@ -1057,26 +1096,30 @@ class AmbientRendererMixin:
                             pace_window_sec=0.0,
                             immediate=True,
                         )
-                    # 2. Overwrite any <=2 still-future buffered lookahead slots in-place so zero old
-                    #    frames pop & flicker backwards during the first ~55 ms of a drag.
+                    # 2. One-shot legacy (<1.6.1) queue overwrite ONLY — never storm v1.6.1+ nodes
+                    #    or repeatedly re-inject 32 stale lookahead frames on every fade tick!
                     if self._idle_sent_targets:
                         live_future = self.scheduler.collect_live_future_targets(
                             list(self._idle_sent_targets), target_ms
                         )
                         self._idle_sent_targets.clear()
-                        for ts in live_future:
-                            self._idle_sent_targets.append(ts)
                         if live_future:
-                            with self._tx_lock:
-                                for ts in live_future:
-                                    self.streamer.send_paced_frames(
-                                        all_imm,
-                                        target_ms=ts,
-                                        brightness=255,
-                                        gamma=1.0,
-                                        pace_window_sec=0.0,
-                                        immediate=False,
-                                    )
+                            legacy_imm = [
+                                (c, d)
+                                for c, d in all_imm
+                                if not self._ctrl_supports_imm_flush(c, telem_map)
+                            ]
+                            if legacy_imm:
+                                with self._tx_lock:
+                                    for ts in live_future[:8]:
+                                        self.streamer.send_paced_frames(
+                                            legacy_imm,
+                                            target_ms=ts,
+                                            brightness=255,
+                                            gamma=1.0,
+                                            pace_window_sec=0.0,
+                                            immediate=False,
+                                        )
                 else:
                     pace_win = self.scheduler.compute_pace_window_sec(frame_period_us / 1_000_000.0)
                     with self._tx_lock:
@@ -1131,25 +1174,34 @@ class AmbientRendererMixin:
             )
 
         if interactive:
-            # Minimum 10 ms pacing (<= 100 Hz UDP ceiling), waking right on any pending sync
-            # holdoff release (<1 ms accuracy) or immediately on the next slider/toggle event.
-            min_gap_s = 0.010
-            frame_gap_s = 1.0 / max(60, fps)
+            # Rock-steady monotonic deadline pacing at 125-135 Hz (~7.4-8.0 ms spacing),
+            # waking immediately on any sync holdoff release (<1 ms accuracy) or slider drag!
+            frame_gap_s = 1.0 / float(max(60, interactive_hz))
+            t_after = time.monotonic()
+            next_dl = getattr(self, "_interactive_next_mono", 0.0)
+            if next_dl <= now_mono - 0.05 or next_dl <= 0.0:
+                next_dl = now_mono + frame_gap_s
+            else:
+                next_dl += frame_gap_s
+                if next_dl < t_after:
+                    next_dl = t_after + frame_gap_s
+            self._interactive_next_mono = next_dl
+
             next_hold = self._fader.next_hold_release_mono()
-            rem_min = min_gap_s - (time.monotonic() - now_mono)
-            if next_hold > 0.0:
-                rem_hold = next_hold - time.monotonic()
-                if rem_hold <= 0.0:
-                    rem_min = 0.0
-                else:
-                    rem_min = min(rem_min, rem_hold)
-            if rem_min > 0.001:
+            if next_hold > 0.0 and next_hold < next_dl:
+                next_dl = next_hold
+
+            # Short 2.5 ms floor prevents slider-spam bursts while letting autonomous fades
+            # glide at rock-steady 125-135 Hz with zero timing jitter.
+            min_dl = now_mono + 0.0025
+            if next_hold > 0.0 and next_hold < min_dl:
+                min_dl = next_hold
+            rem_min = min_dl - time.monotonic()
+            if rem_min > 0.0005:
                 self._stop.wait(timeout=rem_min)
             if not self._stop.is_set():
-                rem_frame = frame_gap_s - (time.monotonic() - now_mono)
-                if next_hold > 0.0:
-                    rem_frame = min(rem_frame, max(0.0, next_hold - time.monotonic()))
-                if rem_frame > 0.001:
+                rem_frame = next_dl - time.monotonic()
+                if rem_frame > 0.0005:
                     self._idle_wake.wait(timeout=rem_frame)
                     self._idle_wake.clear()
         else:

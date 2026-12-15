@@ -569,7 +569,15 @@ class ShimmerEffect:
         return out
 
 
-def render_solid_controller(controller: ControllerConfig, rgb: List[int]) -> bytes:
+def render_solid_controller(
+    controller: ControllerConfig,
+    rgb: List[int],
+    brightness: Optional[int] = None,
+    gamma: float = 1.0,
+    frame_idx: Optional[int] = None,
+    eff_fps: float = 200.0,
+    strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+) -> bytes:
     total_ch = controller.total_channels()
     if total_ch <= 0:
         return b""
@@ -579,6 +587,58 @@ def render_solid_controller(controller: ControllerConfig, rgb: List[int]) -> byt
     w_auto = min(r, g, b)
 
     buf = bytearray(total_ch)
+    if frame_idx is not None:
+        # Single-stage float gamma + global/strip/zone scaling + chroma-locked 2-phase temporal dither
+        bri_f = max(0.0, min(255.0, float(255 if brightness is None else brightness))) / 255.0
+        gam = float(gamma)
+        rf = (r / 255.0) ** gam if gam > 1.01 else (r / 255.0)
+        gf = (g / 255.0) ** gam if gam > 1.01 else (g / 255.0)
+        bf = (b / 255.0) ** gam if gam > 1.01 else (b / 255.0)
+        wf = min(rf, gf, bf)
+        base_scale = bri_f * 255.0
+        thresh = get_dither_threshold(int(frame_idx), eff_fps)
+        cursor = 0
+        for si, strip in enumerate(controller.strips):
+            if not strip.enabled or strip.count <= 0:
+                continue
+            bpp = strip.ddp_channels_per_led()
+            start = strip.start_channel if strip.start_channel >= 0 else cursor
+            if start < total_ch:
+                n_pix = min(strip.count, (total_ch - start) // bpp)
+                if bpp >= 5:
+                    ch_base = (rf - wf, gf - wf, bf - wf, wf, wf * 0.65)
+                elif bpp == 4:
+                    ch_base = (rf - wf, gf - wf, bf - wf, wf)
+                else:
+                    ch_base = (rf, gf, bf)
+                uni_s, px_s = (
+                    strip_scales[si]
+                    if (strip_scales is not None and si < len(strip_scales))
+                    else (1.0, None)
+                )
+                if px_s is None:
+                    sc = base_scale * (1.0 if uni_s is None else uni_s)
+                    if sc > 0.0:
+                        pix = bytes(
+                            0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
+                            for c in ch_base
+                        )
+                        buf[start : start + n_pix * bpp] = pix * n_pix
+                else:
+                    n_ch = len(ch_base)
+                    for p in range(n_pix):
+                        sc = base_scale * px_s[p]
+                        if sc <= 0.0:
+                            continue
+                        poff = start + p * bpp
+                        for c_i in range(n_ch):
+                            c = ch_base[c_i]
+                            buf[poff + c_i] = (
+                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
+                            )
+            cursor = start + strip.count * bpp
+        return bytes(buf)
+
     cursor = 0
     for strip in controller.strips:
         if not strip.enabled or strip.count <= 0:

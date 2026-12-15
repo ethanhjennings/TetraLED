@@ -332,3 +332,90 @@ def test_ordered_temporal_dithering_and_judder_free_per_controller_grid():
     assert min(gaps_us) >= 7_200 and max(gaps_us) <= 7_400 and (max(gaps_us) - min(gaps_us)) <= 10, (
         f"Per-node grid still juddery: {gaps_us[:10]}"
     )
+
+
+def test_smooth_on_off_fade_no_udp_storm_and_float_scale_precision():
+    """Verify On/Off fades never trigger a 32-slot UDP storm on v1.6.1+ nodes, preserve
+    float scale precision on dimmed strips, and stay in immediate mode through 800 ms+ fades."""
+    from tetramanager.effects import render_solid_controller
+    from tetramanager.engine import ShowEngine
+    from tetramanager.engine.channel_mapper import resolve_strip_scale_factors
+    from tetramanager.models import AppConfig, EffectOverride
+    from tetramanager.time_sync import master_clock_ms
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        c1 = ControllerConfig(
+            id="fw_node",
+            name="FrontWall",
+            ip="10.0.0.70",
+            enabled=True,
+            strips=[StripConfig(pin=16, count=10, strip_type="ws281x", color_order="RGB", brightness=65)],
+        )
+        cfg = AppConfig(
+            idle_mode="solid",
+            solid_color=[255, 136, 0],
+            global_brightness=157,
+            gamma=1.0,
+            power_on_ms=650,
+            power_off_ms=800,
+            controllers=[c1],
+        )
+        eng.config = cfg
+        eng._config_store.rev += 1
+        eng.controllers._telemetry["fw_node"] = ControllerTelemetry(
+            id="fw_node", online=True, fw="1.6.3", buf_cap=64, wire_time_us=5000, last_seen=time.time()
+        )
+
+        # 1. Float scale_map preserves fractional sub-1.0 fade tail (no coarse integer stair-step!)
+        eng._step_controller_fades(c1, 0.01, global_on_ms=650, global_off_ms=800)  # seed ON
+        c1.strips[0].power = False
+        frac_seen = False
+        sub1_seen = False
+        for _ in range(120):
+            s_map, _, _, fading = eng._step_controller_fades(
+                c1, 0.008, global_on_ms=650, global_off_ms=800
+            )
+            val = s_map["strip:fw_node:0"]
+            if 0.0 < val < 65.0 and abs(val - round(val)) > 0.05:
+                frac_seen = True
+            if 0.1 < val < 0.9:
+                sub1_seen = True
+        assert frac_seen, "scale_map lost fractional precision during incandescent fade!"
+        assert sub1_seen, "scale_map snapped to 0 prematurely instead of smoothly traversing (0.1..0.9)!"
+
+        # Solid renderer applies float strip scale + chroma-locked 2-phase dithering cleanly
+        c1.strips[0].power = True
+        scales = [resolve_strip_scale_factors(c1, 0, scale_map={"strip:fw_node:0": 1.3})]
+        f0 = render_solid_controller(c1, [255, 136, 0], brightness=157, gamma=1.0, frame_idx=0, eff_fps=135.0, strip_scales=scales)
+        f1 = render_solid_controller(c1, [255, 136, 0], brightness=157, gamma=1.0, frame_idx=1, eff_fps=135.0, strip_scales=scales)
+        # Red PWM = 1.3 * 157 / 255 = 0.80 -> f0(t=.25)=1, f1(t=.75)=1; Green = 0.80*(136/255)=0.427 -> f0=0, f1=1!
+        assert f0[0] == 1 and f1[0] == 1 and f0[1] == 0 and f1[1] == 1 and f0[2] == 0 and f1[2] == 0
+
+        # 2. v1.6.1+ node entering interactive mode after 32 lookahead frames sends ZERO overwrite storms!
+        now_ms = master_clock_ms()
+        eng._idle_sent_targets.clear()
+        for k in range(1, 33):
+            eng._idle_sent_targets.append((now_ms + k * 8) & 0xFFFFFFFF)
+
+        sent_calls: list[tuple[bool, int]] = []
+
+        def _cap(frames, target_ms, brightness=255, gamma=1.0, pace_window_sec=0.0, immediate=False):
+            sent_calls.append((bool(immediate), len(frames)))
+
+        eng.streamer.send_paced_frames = _cap  # type: ignore[assignment]
+        eng._notify_interactive_control(0.65)
+        # Simulate that initial 0.65s window already elapsed while 800 ms fade is STILL active!
+        eng._interactive_until_mono = time.monotonic() - 0.05
+        eng._fader.sync_power("pwr:strip:fw_node:0", True)
+        c1.strips[0].power = False  # trigger 800 ms OFF fade
+        eng._idle_wake.set()
+        for _ in range(3):
+            eng._idle_wake.set()
+            eng._run_idle_step()
+
+        imm_calls = [c for c in sent_calls if c[0]]
+        non_imm_calls = [c for c in sent_calls if not c[0]]
+        assert len(imm_calls) == 3, f"Expected 3 immediate fade frames (no mid-fade 300ms freeze!), got {sent_calls}"
+        assert len(non_imm_calls) == 0, f"Unexpected legacy overwrite storm on v1.6.3 node: {non_imm_calls}"
+        assert len(eng._idle_sent_targets) == 0, "Expected _idle_sent_targets cleared on interactive entry"

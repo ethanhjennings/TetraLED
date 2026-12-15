@@ -28,7 +28,7 @@ def get_strip_bri_lut(brightness: int, dither_frame_idx: Optional[int] = None) -
 def resolve_strip_scale_factors(
     ctrl: ControllerConfig,
     strip_idx: int,
-    scale_map: Optional[Dict[str, int]] = None,
+    scale_map: Optional[Dict[str, float]] = None,
     shared_pins: Optional[set] = None,
 ) -> Tuple[Optional[float], Optional[List[float]]]:
     """Resolve per-strip or per-pixel linear brightness scale (0.0..1.0) for single-stage float rendering.
@@ -194,7 +194,7 @@ def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
 def apply_strip_postprocess(
     ctrl: ControllerConfig,
     frame_data: bytes,
-    scale_map: Optional[Dict[str, int]] = None,
+    scale_map: Optional[Dict[str, float]] = None,
     dither_frame_idx: Optional[int] = None,
     skip_brightness: bool = False,
 ) -> bytes:
@@ -279,7 +279,7 @@ def apply_strip_postprocess(
                     masked = bytearray(end - start)  # Uncovered pixels stay strictly black (0)
                     for zi, zone in enumerate(s.zones):
                         if scale_map is not None:
-                            z_scale = scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0)
+                            z_scale = int(round(scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0)))
                         else:
                             z_scale = zone.brightness if zone.power else 0
                         if z_scale <= 0:
@@ -312,7 +312,7 @@ def apply_strip_postprocess(
                 else:
                     # 3. Apply output-level and node-level brightness / incandescent fade scaling
                     if scale_map is not None:
-                        eff_bri = scale_map.get(f"strip:{ctrl.id}:{si}", 0)
+                        eff_bri = int(round(scale_map.get(f"strip:{ctrl.id}:{si}", 0)))
                     else:
                         eff_bri = (s.brightness * ctrl.brightness) // 255
                     if eff_bri <= 0:
