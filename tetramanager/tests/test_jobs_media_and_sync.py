@@ -228,7 +228,7 @@ def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
                 HueChannelConfig(channel_id=1, name="HueB", light_id="lb", power=False),
             ],
         ).model_dump())
-        eng.update_settings({"hue_turn_on_lead_ms": 25})
+        eng.update_settings({"hue_turn_on_lead_ms": 90})
 
         # Capture Scene "Mixed" (strip0=ON, strip1=OFF, zone2=ON, hue0=ON, hue1=OFF)
         sc = eng.capture_scene("Mixed")
@@ -251,31 +251,21 @@ def test_fader_reversal_continuity_and_mixed_scene_hue_sync():
             h_off = eng._fader._power_hold.get("pwr:strip:sc_node:1")
             h_same = eng._fader._power_hold.get("pwr:zone:sc_node:2:0")
 
-        # Armed with closed-loop sync_token at 600ms safety ceiling; unchanged zone gets ZERO holdoff
-        assert h_on is not None and h_on[0] is True and h_on[2] > 0 and (h_on[1] - t_before) >= 0.55
-        assert h_off is not None and h_off[0] is False and h_off[2] == h_on[2]
+        # Fixed-offset Hue head-start: ON gets 90ms, OFF gets round(90*0.65)=58ms, unchanged gets ZERO
+        assert h_on is not None and h_on[0] is True and 0.06 <= (h_on[1] - t_before) <= 0.14
+        assert h_off is not None and h_off[0] is False and 0.03 <= (h_off[1] - t_before) <= 0.10
         assert h_same is None
-        tok = h_on[2]
 
-        # Stale token ACK must NEVER release the active sync barrier
-        eng.on_plugin_power_ack(tok - 1, post_ack_on_ms=0, post_ack_off_ms=0)
-        with eng._fader._lock:
-            assert eng._fader._power_hold["pwr:strip:sc_node:0"][1] == h_on[1]
-
-        # Matching Bridge HTTP 200 ACK dynamically trims ON -> +25ms and OFF -> +10ms!
-        t_ack = time.monotonic()
-        eng.on_plugin_power_ack(tok, post_ack_on_ms=25, post_ack_off_ms=10)
-        with eng._fader._lock:
-            h_on2 = eng._fader._power_hold["pwr:strip:sc_node:0"]
-            h_off2 = eng._fader._power_hold["pwr:strip:sc_node:1"]
-        assert 0.015 <= (h_on2[1] - t_ack) <= 0.045
-        assert 0.002 <= (h_off2[1] - t_ack) <= 0.025
+        # Setting hue_turn_on_lead_ms <= 0 disables LED holdoff completely (0 ms)
+        eng.update_settings({"hue_turn_on_lead_ms": 0})
+        assert hue_plug.get_power_sync_holdoff_ms(True) == 0
+        assert hue_plug.get_power_sync_holdoff_ms(False) == 0
 
         eng.streamer.close()
 
 
-def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
-    """Verify primary groupcast fires on_power_ack BEFORE follow-ups, and offline bulbs never stall toggles."""
+def test_hue_multicast_and_offline_bulb_stall_prevention():
+    """Verify Strategy 1B/1C multicast planning and 60s offline 207 bulb retry throttling."""
     from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer, plan_hue_grouped_sync
 
     # 1. Strategy 1B preserves single-frame Home/Room multicast even when offline bulbs lack last_lit_by_lid
@@ -294,16 +284,6 @@ def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
     assert indiv == []  # ZERO follow-up individual PUTs!
 
     # 2. Strategy 1C absorbs offline room outliers so unplugged desk lamps don't spawn individual 207 PUTs
-    all_t2 = {"e1": t_ent, "e2": t_ent, "e3": t_ent, "edison": t_ext, "desk_off": t_ext}
-    g_ops2, indiv2 = plan_hue_grouped_sync(
-        all_targets=all_t2,
-        changed_lids=set(all_t2.keys()),
-        durations_by_lid={k: 400 for k in all_t2},
-        bridge_groups=[("g_lr", frozenset(all_t2.keys()), "Room:Living Room")],
-        last_lit_by_lid={},
-        unreachable_lids=frozenset({"desk_off"}),
-    )
-    # 3/5 < 75%, add 4th ent bulb to hit >=75% majority (4/6 = 67%, 5/6 = 83%)
     all_t3 = {f"e{i}": t_ent for i in range(6)}
     all_t3["edison"] = t_ext
     all_t3["desk_off"] = t_ext
@@ -317,13 +297,9 @@ def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
     )
     assert len(g_ops3) == 1 and "desk_off" not in indiv3 and indiv3 == ["edison"]
 
-    # 3. _execute_grouped_clip_v2_batch fires on_power_ack IMMEDIATELY after primary grouped_light PUT
-    #    (BEFORE secondary individual PUTs) and throttles repeat offline 207 PUTs for 60s!
+    # 3. Standalone unreachable bulb returning 207 is throttled for 60s on subsequent toggles!
     events: list[str] = []
-    streamer = HueEntertainmentStreamer(
-        get_hue_config=lambda: HueConfig(),
-        on_power_ack=lambda tok, disp: events.append(f"ack:{tok}:{disp}"),
-    )
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: HueConfig())
     streamer._bridge_unreachable = frozenset({"desk_off"})
 
     class _FakeResp:
@@ -348,14 +324,9 @@ def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
         durations_by_lid={k: 400 for k in all_t3},
         caps_map={},
         bridge_groups=[("g_lr", frozenset(all_t3.keys()), "Room:Living Room")],
-        sync_token=77,
     )
-    # Primary group PUT fires -> ack:77:True fires IMMEDIATELY -> THEN edison follow-up runs!
-    assert events[0] == "put:grouped_light/g_lr"
-    assert events[1] == "ack:77:True"
-    assert events[2] == "put:light/edison"
+    assert events == ["put:grouped_light/g_lr", "put:light/edison"]
 
-    # Standalone unreachable bulb returning 207 is throttled for 60s on subsequent toggles!
     events.clear()
     streamer._execute_grouped_clip_v2_batch(
         client=_FakeClient(),
@@ -367,11 +338,10 @@ def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
         caps_map={},
         bridge_groups=[],
         defer_unreachable=False,
-        sync_token=88,
     )
     assert "put:light/l_offline" in events
     events.clear()
-    # Second toggle 10ms later skips l_offline completely (60s throttle) while still syncing l_ok & acking!
+    # Second toggle 10ms later skips l_offline completely (60s throttle) while still syncing l_ok!
     succ, _ = streamer._execute_grouped_clip_v2_batch(
         client=_FakeClient(),
         base="https://127.0.0.1",
@@ -382,23 +352,22 @@ def test_hue_closed_loop_ack_and_offline_bulb_stall_prevention():
         caps_map={},
         bridge_groups=[],
         defer_unreachable=False,
-        sync_token=89,
     )
-    assert "put:light/l_ok" in events and "ack:89:True" in events
+    assert "put:light/l_ok" in events
     assert "put:light/l_offline" not in events and "l_offline" in succ
 
 
-def test_hue_instant_snappy_zigbee_cooldown_and_supersede_abort():
-    """Verify Snappy plain OFF, Instant Home multicast, 1 Hz Zigbee cooldown, and supersede abort."""
+def test_hue_snappy_off_home_multicast_and_supersede_abort():
+    """Verify Snappy plain OFF, single-Home multicast, and supersede-abort state tracking."""
     from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer, plan_hue_grouped_sync
 
     # 1. Snappy (320ms) OFF stays on safe brightness-preserving plain `on: false`; Instant (0ms) uses dynamics
-    d_snappy, dyn_snappy = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 220, 320, 25, 100)
+    d_snappy, dyn_snappy = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 220, 320, 90, 100)
     assert d_snappy == 320 and dyn_snappy is False
-    d_inst, dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 0, 0, 25, 100)
+    d_inst, dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 0, 0, 90, 100)
     assert d_inst == 0 and dyn_inst is True
 
-    # 2. Ethan's real 16-bulb house on cold/post-Instant Turn-ON (9 online @ 74% + 4 online @ 84.5% + 3 offline):
+    # 2. 16-bulb house on cold/post-Instant Turn-ON (9 online @ 74% + 4 online @ 84.5% + 3 offline):
     #    MUST fire ONE SINGLE `Home[16]` multicast (zero colliding 2nd room groupcast!) + 4 online trims!
     t_lr = {"on": True, "brightness": 74.0, "mirek": 454}
     t_ext = {"on": True, "brightness": 84.5, "mirek": 454}
@@ -423,13 +392,9 @@ def test_hue_instant_snappy_zigbee_cooldown_and_supersede_abort():
     assert len(g_ops) == 1 and g_ops[0][0] == "g_home" and g_ops[0][4] is False
     assert set(indiv) == online_ext
 
-    # 3. 1 Hz Bridge Zigbee cooldown compensation + supersede abort recording `group_applied_out`
-    acks: list[tuple[int, bool, int]] = []
+    # 3. Supersede abort cancels stale outlier trims immediately & records `group_applied_out`
     puts: list[str] = []
-    streamer = HueEntertainmentStreamer(
-        get_hue_config=lambda: HueConfig(),
-        on_power_ack=lambda tok, disp, zb_ms=0: acks.append((tok, disp, zb_ms)),
-    )
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: HueConfig())
     streamer._bridge_unreachable = frozenset(offline_ext)
 
     class _Resp200:
@@ -445,13 +410,11 @@ def test_hue_instant_snappy_zigbee_cooldown_and_supersede_abort():
             short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
             puts.append(short)
             if short == "grouped_light/g_home":
-                # Simulate user clicking OFF immediately after Home groupcast completes
                 superseded[0] = True
             return _Resp200()
 
-    # First toggle (>1.05s since any prior groupcast) -> extra_zb_wait_ms == 0, aborts stale trims!
     group_applied: dict[str, dict] = {}
-    succ, _ = streamer._execute_grouped_clip_v2_batch(
+    streamer._execute_grouped_clip_v2_batch(
         client=_Client(),
         base="https://127.0.0.1",
         headers={},
@@ -461,67 +424,11 @@ def test_hue_instant_snappy_zigbee_cooldown_and_supersede_abort():
         caps_map={},
         bridge_groups=groups,
         abort_check=lambda: superseded[0],
-        sync_token=101,
         group_applied_out=group_applied,
     )
-    assert puts == ["grouped_light/g_home"], f"Stale outlier trims should have aborted immediately: {puts}"
-    assert acks == [(101, True, 0)]
-    # All 4 aborted online outliers MUST be recorded in group_applied so next OFF never skips them!
+    assert puts == ["grouped_light/g_home"]
     assert set(group_applied.keys()) == online_ext
     assert all(group_applied[lid] == t_lr for lid in online_ext)
-
-    # Rapid second toggle (<1.05s after first groupcast) -> reports positive 1 Hz Zigbee cooldown wait!
-    acks.clear()
-    puts.clear()
-    superseded[0] = False
-    all_off = {lid: {"on": False} for lid in all_16}
-    streamer._execute_grouped_clip_v2_batch(
-        client=_Client(),
-        base="https://127.0.0.1",
-        headers={},
-        all_targets=all_off,
-        changed_lids=set(all_16),
-        durations_by_lid={lid: 0 for lid in all_16},
-        caps_map={},
-        bridge_groups=groups,
-        off_dynamics_lids=set(all_16),
-        sync_token=102,
-    )
-    assert puts == ["grouped_light/g_home"]
-    assert len(acks) == 1 and acks[0][0] == 102 and acks[0][1] is True and 200 <= acks[0][2] <= 380
-
-    # After >= 1.10s gap, 1 Hz cooldown drops cleanly back to 0 ms!
-    acks.clear()
-    streamer._last_groupcast_mono = time.monotonic() - 1.25
-    streamer._execute_grouped_clip_v2_batch(
-        client=_Client(),
-        base="https://127.0.0.1",
-        headers={},
-        all_targets=all_off,
-        changed_lids=set(all_16),
-        durations_by_lid={lid: 0 for lid in all_16},
-        caps_map={},
-        bridge_groups=groups,
-        sync_token=103,
-    )
-    assert acks == [(103, True, 0)]
-
-    # 4. HuePlugin._handle_streamer_power_ack applies Instant OFF 0.85x scale + extra_zb_wait_ms
-    with tempfile.TemporaryDirectory() as tmp:
-        eng = ShowEngine(base_dir=tmp)
-        eng.enable_plugin("hue")
-        hue_plug = eng.plugins.get("hue")
-        assert hue_plug is not None
-        eng.update_settings({"power_on_ms": 0, "power_off_ms": 0, "hue_turn_on_lead_ms": 25})
-        seen_ack: list[tuple[int, int, int]] = []
-        orig_ack = eng.on_plugin_power_ack
-        eng.on_plugin_power_ack = lambda tok, post_ack_on_ms=0, post_ack_off_ms=None: seen_ack.append(
-            (tok, post_ack_on_ms, post_ack_off_ms)
-        )
-        hue_plug._handle_streamer_power_ack(55, True, extra_zb_wait_ms=150)
-        assert seen_ack == [(55, 175, 171)]  # 25+150=175 ON, round(25*0.85)+150=171 OFF
-        eng.on_plugin_power_ack = orig_ack
-        eng.streamer.close()
 
 
 def run_all() -> None:
@@ -530,8 +437,8 @@ def run_all() -> None:
     test_media_player_detection_and_state_clamping()
     test_security_envelopes_ota_and_controller_telemetry()
     test_fader_reversal_continuity_and_mixed_scene_hue_sync()
-    test_hue_closed_loop_ack_and_offline_bulb_stall_prevention()
-    test_hue_instant_snappy_zigbee_cooldown_and_supersede_abort()
+    test_hue_multicast_and_offline_bulb_stall_prevention()
+    test_hue_snappy_off_home_multicast_and_supersede_abort()
     print("tests/test_jobs_media_and_sync.py OK (7 tests)")
 
 

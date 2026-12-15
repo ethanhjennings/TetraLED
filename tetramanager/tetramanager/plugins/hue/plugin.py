@@ -67,10 +67,7 @@ class HuePlugin(LightProviderPlugin):
         self._has_ent_channels: bool = False
         self._show_lead_ms: int = 0
         self._last_static_idle_sig: Optional[Tuple[Any, ...]] = None
-        self.streamer = HueEntertainmentStreamer(
-            get_hue_config=self.get_config_snapshot,
-            on_power_ack=self._handle_streamer_power_ack,
-        )
+        self.streamer = HueEntertainmentStreamer(get_hue_config=self.get_config_snapshot)
 
     def _refresh_hot_cache(self) -> None:
         c = self.config
@@ -251,37 +248,14 @@ class HuePlugin(LightProviderPlugin):
     def get_private_member_ids(self) -> set[str]:
         return {f"hue:{ch.channel_id}" for ch in self.config.channels if ch.private}
 
-    def uses_power_ack_sync(self) -> bool:
-        return bool(
-            self.config.enabled
-            and self.config.bridge_ip
-            and self.config.channels
-            and int(self.engine.config.hue_turn_on_lead_ms) >= 0
-        )
-
     def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
-        if not self.uses_power_ack_sync():
+        if not self.config.enabled or not self.config.bridge_ip or not self.config.channels:
             return 0
-        # Safety ceiling (ms) while waiting for closed-loop Hue Bridge HTTP 200 ACK + any
-        # 1 Hz Zigbee groupcast cooldown; `_handle_streamer_power_ack` releases LEDs dynamically!
-        return 600
-
-    def _handle_streamer_power_ack(
-        self, sync_token: int, dispatched: bool, extra_zb_wait_ms: int = 0
-    ) -> None:
-        if sync_token <= 0:
-            return
-        if not dispatched:
-            self.engine.on_plugin_power_ack(sync_token, post_ack_on_ms=0, post_ack_off_ms=0)
-            return
-        extra = max(0, min(400, int(extra_zb_wait_ms)))
-        base_trim = max(0, int(self.engine.config.hue_turn_on_lead_ms))
-        trim_on = base_trim + extra
-        # Instant OFF cuts share the same Zigbee radio flight hop as Instant ON; smooth incandescent
-        # fade-outs start gently so a tighter 0.4x OFF trim avoids over-delaying LED decay onset.
-        off_scale = 0.85 if int(self.engine.config.power_off_ms) <= 50 else 0.4
-        trim_off = max(0, int(round(base_trim * off_scale))) + extra
-        self.engine.on_plugin_power_ack(sync_token, post_ack_on_ms=trim_on, post_ack_off_ms=trim_off)
+        lead = max(0, int(self.engine.config.hue_turn_on_lead_ms))
+        if lead <= 0:
+            return 0
+        # Hue bulbs wake from dark standby slightly slower on ON than dimming from awake on OFF
+        return lead if turning_on else int(round(lead * 0.65))
 
     def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
         if not self.config.enabled or not self.config.channels:
@@ -427,7 +401,7 @@ class HuePlugin(LightProviderPlugin):
             "xy": (x, y),
         }
 
-    def sync_static_snapshot(self, sync_token: int = 0) -> None:
+    def sync_static_snapshot(self) -> None:
         eng = self.engine
         with eng._state_lock:
             in_show = eng._mode in ("show", "sequencer")
@@ -435,14 +409,10 @@ class HuePlugin(LightProviderPlugin):
             cfg = eng.config
             hue_cfg = self.config
             if not hue_cfg.enabled:
-                if sync_token > 0:
-                    eng.on_plugin_power_ack(sync_token, 0, 0)
                 return
             ent_channels = hue_cfg.entertainment_channels()
             extra_channels = hue_cfg.extra_channels()
             if not ent_channels and not extra_channels:
-                if sync_token > 0:
-                    eng.on_plugin_power_ack(sync_token, 0, 0)
                 return
             global_eff = eng._global_effect_from_cfg(cfg)
             group_map = eng._build_group_effect_map(cfg.groups)
@@ -500,13 +470,7 @@ class HuePlugin(LightProviderPlugin):
                 ent_transitions=ent_transitions if ent_targets is not None else None,
                 extra_transitions=extra_transitions if extra_targets is not None else None,
                 turn_on_lead_ms=hue_on_lead_ms,
-                sync_token=sync_token if ent_targets is not None else 0,
             )
-            if sync_token > 0 and ent_targets is None:
-                # Extra-only / DTLS fallback doesn't route through unified native ACK barrier
-                eng.on_plugin_power_ack(sync_token, 0, 0)
-        elif sync_token > 0:
-            eng.on_plugin_power_ack(sync_token, 0, 0)
 
     # ------------------------------------------------------------------
     # Zero-Overhead 50 Hz Idle & Extra-Light Rendering

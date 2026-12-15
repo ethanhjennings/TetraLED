@@ -22,7 +22,7 @@ import struct
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -1009,13 +1009,8 @@ class HueEntertainmentStreamer:
     with automatic static-frame deduplication, native CLIP v2 full-brightness idle mode,
     and an independent CLIP v2 worker for non-Entertainment Hue lights."""
 
-    def __init__(
-        self,
-        get_hue_config,
-        on_power_ack: Optional[Callable[..., None]] = None,
-    ) -> None:
+    def __init__(self, get_hue_config) -> None:
         self._get_hue_config = get_hue_config
-        self._on_power_ack = on_power_ack
         self._lock = threading.Lock()
         self._queue: Deque[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = collections.deque(maxlen=160)
         self._stop = threading.Event()
@@ -1065,14 +1060,11 @@ class HueEntertainmentStreamer:
         self._last_unreach_retry_mono: Dict[str, float] = {}
         # Last known lit appearance per light_id (persists across OFF so preserved-ON multicast works)
         self._last_lit_by_lid: Dict[str, Dict[str, Any]] = {}
-        # Per-channel On/Off transition overrides (ms) + post-ACK sync trim (ms)
+        # Per-channel On/Off transition overrides (ms) + trigger sync head-start lead (ms)
         self._ent_transitions: Dict[int, Tuple[int, int]] = {}
         self._extra_transitions: Dict[int, Tuple[int, int]] = {}
-        self._turn_on_lead_ms: int = 25
-        self._pending_sync_token: int = 0
+        self._turn_on_lead_ms: int = 90
         self._last_target_submit_mono: float = 0.0
-        # Monotonic timestamp of the last Hue Bridge `grouped_light` PUT completion (for 1 Hz Zigbee cooldown)
-        self._last_groupcast_mono: float = 0.0
 
         # Independent CLIP v2 worker state for extra non-Entertainment Hue lights
         # Runs completely off the 50 Hz DTLS thread so extra lights stay responsive even during shows!
@@ -1160,20 +1152,6 @@ class HueEntertainmentStreamer:
             self._wake.set()
             self._extra_wake.set()
 
-    def _fire_power_ack(
-        self, sync_token: int, dispatched: bool, extra_zb_wait_ms: int = 0
-    ) -> None:
-        if sync_token > 0 and self._on_power_ack is not None:
-            try:
-                self._on_power_ack(sync_token, dispatched, extra_zb_wait_ms)
-            except TypeError:
-                try:
-                    self._on_power_ack(sync_token, dispatched)
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
     def submit_native_batch(
         self,
         ent_targets: Optional[Dict[int, Dict[str, Any]]] = None,
@@ -1182,7 +1160,6 @@ class HueEntertainmentStreamer:
         ent_transitions: Optional[Dict[int, Tuple[int, int]]] = None,
         extra_transitions: Optional[Dict[int, Tuple[int, int]]] = None,
         turn_on_lead_ms: Optional[int] = None,
-        sync_token: int = 0,
     ) -> None:
         """Atomically submit Entertainment + Extra native CLIP v2 targets together.
 
@@ -1192,7 +1169,6 @@ class HueEntertainmentStreamer:
         """
         cfg: HueConfig = self._get_hue_config()
         if not cfg.enabled or not cfg.bridge_ip or not cfg.username:
-            self._fire_power_ack(sync_token, False)
             return
 
         q_ent: Optional[Dict[int, Dict[str, Any]]] = None
@@ -1219,12 +1195,6 @@ class HueEntertainmentStreamer:
                 self._ent_transitions = dict(ent_transitions)
             if extra_transitions is not None:
                 self._extra_transitions = dict(extra_transitions)
-            if sync_token > 0:
-                self._pending_sync_token = int(sync_token)
-                # User actively toggled lights: cancel any leftover power-cut boot resync storms!
-                self._boot_resync_offsets.clear()
-                self._extra_boot_resync_offsets.clear()
-                wake_main = True
             if q_ent is not None:
                 mode_changed = self._desired_mode != "native_idle"
                 ent_changed = q_ent != self._native_targets
@@ -1627,23 +1597,10 @@ class HueEntertainmentStreamer:
         abort_check=None,
         off_dynamics_lids: Optional[set[str]] = None,
         defer_unreachable: bool = False,
-        sync_token: int = 0,
         group_applied_out: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Tuple[set[str], str]:
         """Dispatch changed Hue lights via `grouped_light` Zigbee multicasts + concurrent fallback."""
-        ack_fired = False
-        primary_http_ms = 0.0
-        primary_since_gc_ms = -1.0
-        primary_zb_wait_ms = 0
-
-        def _ack_once(dispatched: bool, extra_zb_wait_ms: int = 0) -> None:
-            nonlocal ack_fired
-            if not ack_fired and sync_token > 0:
-                ack_fired = True
-                self._fire_power_ack(sync_token, dispatched, extra_zb_wait_ms)
-
         if not changed_lids:
-            _ack_once(False)
             return (set(), "")
 
         off_dyn = off_dynamics_lids or set()
@@ -1671,12 +1628,10 @@ class HueEntertainmentStreamer:
         any_err = ""
         native_calls = 0
         group_calls = 0
-        indiv_planned_count = len(individual_lids)
 
         def _do_group_put(
             op: Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]
         ) -> Tuple[bool, frozenset[str], str, bool]:
-            nonlocal primary_http_ms, primary_since_gc_ms, primary_zb_wait_ms
             gid, covered_lids, target, dur_ms, power_only_on, label = op
             members = group_members_by_gid.get(gid, covered_lids)
             any_col = any(caps_map.get(m, (153, 500, True, True, True))[2] for m in members)
@@ -1694,30 +1649,12 @@ class HueEntertainmentStreamer:
                 send_off_dynamics=use_off_dyn,
             )
             try:
-                prev_gc = self._last_groupcast_mono
-                t_put0 = time.monotonic()
                 resp = client.put(
                     f"{base}/clip/v2/resource/grouped_light/{gid}",
                     headers=headers,
                     json=payload,
                 )
                 resp.raise_for_status()
-                t_put1 = time.monotonic()
-                self._last_groupcast_mono = t_put1
-                # Signify Hue Bridge BSB002 paces Zigbee APS groupcasts at ~1 Hz internally even
-                # when HTTP 200 OK returns immediately: compensate remaining cooldown on <1.05s toggles!
-                since_gc_s = (t_put1 - prev_gc) if prev_gc > 0.0 else 999.0
-                extra_zb_ms = (
-                    max(0, min(380, int(round((1.05 - since_gc_s) * 1000.0))))
-                    if (prev_gc > 0.0 and since_gc_s < 1.05)
-                    else 0
-                )
-                if not ack_fired:
-                    primary_http_ms = (t_put1 - t_put0) * 1000.0
-                    primary_since_gc_ms = (since_gc_s * 1000.0) if prev_gc > 0.0 else -1.0
-                    primary_zb_wait_ms = extra_zb_ms
-                # Release LED sync barrier the EXACT millisecond the primary Hue groupcast ACKs!
-                _ack_once(True, extra_zb_ms)
                 if group_applied_out is not None and target is not None:
                     for m in members:
                         if m not in covered_lids:
@@ -1736,138 +1673,115 @@ class HueEntertainmentStreamer:
                 )
                 return (False, covered_lids, f"Group {label} HTTP {exc.response.status_code}", is_429)
 
-        try:
-            # 1. Fire disjoint grouped_light Zigbee multicasts cleanly over the warm persistent TLS
-            # connection (sequential avoids Hue Bridge BSB002's TLS handshake stalls & Zigbee bursts).
-            for op in group_ops:
+        # 1. Fire disjoint grouped_light Zigbee multicasts cleanly over the warm persistent TLS
+        # connection (sequential avoids Hue Bridge BSB002's TLS handshake stalls & Zigbee bursts).
+        for op in group_ops:
+            if abort_check and abort_check():
+                return (succeeded, any_err)
+            ok, covered, err, is_429 = _do_group_put(op)
+            if ok:
+                succeeded |= covered
+                native_calls += 1
+                group_calls += 1
+            else:
+                if not is_429:
+                    fallback_lids |= covered
+                if err:
+                    any_err = err
+
+        # 2. Dispatch remaining / fallback individual lights (connected bulbs FIRST; skip
+        # known-unreachable/207 offline bulbs during rapid drags or within 60s cooldown so
+        # unplugged desk lamps NEVER stall live Hue toggles or clog the Bridge Zigbee queue!)
+        indiv_list = sorted(
+            (set(individual_lids) | fallback_lids) - succeeded,
+            key=lambda lid: (lid in unreachable_lids, lid),
+        )
+        if indiv_list and not (abort_check and abort_check()):
+            def _do_light_put(lid: str) -> Tuple[bool, str, str]:
                 if abort_check and abort_check():
-                    return (succeeded, any_err)
-                ok, covered, err, is_429 = _do_group_put(op)
-                if ok:
-                    succeeded |= covered
-                    native_calls += 1
-                    group_calls += 1
-                else:
-                    if not is_429:
-                        fallback_lids |= covered
-                    if err:
-                        any_err = err
-
-            # 2. Dispatch remaining / fallback individual lights (connected bulbs FIRST; skip
-            # known-unreachable/207 offline bulbs during rapid drags or within 60s cooldown so
-            # unplugged desk lamps NEVER stall live Hue toggles or clog the Bridge Zigbee queue!)
-            indiv_list = sorted(
-                (set(individual_lids) | fallback_lids) - succeeded,
-                key=lambda lid: (lid in unreachable_lids, lid),
-            )
-            indiv_planned_count = len(indiv_list)
-            if indiv_list and not (abort_check and abort_check()):
-                def _do_light_put(lid: str) -> Tuple[bool, str, str]:
-                    nonlocal primary_http_ms
-                    if abort_check and abort_check():
-                        return (False, lid, "")
-                    target = all_targets[lid]
-                    min_m, max_m, has_col, has_ct, has_dim = caps_map.get(
-                        lid, (153, 500, True, True, True)
+                    return (False, lid, "")
+                target = all_targets[lid]
+                min_m, max_m, has_col, has_ct, has_dim = caps_map.get(
+                    lid, (153, 500, True, True, True)
+                )
+                use_off_dyn = bool((not target.get("on", False)) and (lid in off_dyn))
+                payload = build_clip_v2_light_payload(
+                    target,
+                    duration_ms=durations_by_lid.get(lid, 100),
+                    min_m=min_m,
+                    max_m=max_m,
+                    supports_color=has_col,
+                    supports_ct=has_ct,
+                    supports_dimming=has_dim,
+                    send_off_dynamics=use_off_dyn,
+                )
+                try:
+                    resp = client.put(
+                        f"{base}/clip/v2/resource/light/{lid}",
+                        headers=headers,
+                        json=payload,
                     )
-                    use_off_dyn = bool((not target.get("on", False)) and (lid in off_dyn))
-                    payload = build_clip_v2_light_payload(
-                        target,
-                        duration_ms=durations_by_lid.get(lid, 100),
-                        min_m=min_m,
-                        max_m=max_m,
-                        supports_color=has_col,
-                        supports_ct=has_ct,
-                        supports_dimming=has_dim,
-                        send_off_dynamics=use_off_dyn,
-                    )
-                    try:
-                        t_l0 = time.monotonic()
-                        resp = client.put(
-                            f"{base}/clip/v2/resource/light/{lid}",
-                            headers=headers,
-                            json=payload,
-                        )
-                        resp.raise_for_status()
-                        if resp.status_code == 200:
-                            if not ack_fired:
-                                primary_http_ms = (time.monotonic() - t_l0) * 1000.0
-                            _ack_once(True, 0)
-                            with self._topo_lock:
-                                self._runtime_unreachable.pop(lid, None)
-                                self._last_unreach_retry_mono.pop(lid, None)
-                        elif resp.status_code == 207:
-                            # Offline/unreachable Zigbee bulb: cache & throttle retries to <=1/60s!
-                            now_207 = time.monotonic()
-                            with self._topo_lock:
-                                self._runtime_unreachable[lid] = now_207 + 60.0
-                                self._last_unreach_retry_mono[lid] = now_207
-                        if use_off_dyn:
-                            cleared_lit_lids.add(lid)
-                        return (True, lid, "")
-                    except httpx.HTTPStatusError as exc:
-                        logger.warning("Hue native PUT failed for light %s: %s", lid, exc)
-                        return (False, lid, f"Light {lid[:8]} HTTP {exc.response.status_code}")
-
-                conn_indiv = [lid for lid in indiv_list if lid not in unreachable_lids]
-                unreach_indiv: List[str] = []
-                if not defer_unreachable:
-                    for lid in indiv_list:
-                        if lid not in unreachable_lids:
-                            continue
+                    resp.raise_for_status()
+                    if resp.status_code == 200:
                         with self._topo_lock:
-                            last_try = self._last_unreach_retry_mono.get(lid, 0.0)
-                        if (now_m - last_try) < 60.0:
-                            # Recently failed/known offline: mark applied without blocking live bulbs!
-                            succeeded.add(lid)
-                        else:
-                            with self._topo_lock:
-                                self._last_unreach_retry_mono[lid] = now_m
-                            unreach_indiv.append(lid)
+                            self._runtime_unreachable.pop(lid, None)
+                            self._last_unreach_retry_mono.pop(lid, None)
+                    elif resp.status_code == 207:
+                        # Offline/unreachable Zigbee bulb: cache & throttle retries to <=1/60s!
+                        now_207 = time.monotonic()
+                        with self._topo_lock:
+                            self._runtime_unreachable[lid] = now_207 + 60.0
+                            self._last_unreach_retry_mono[lid] = now_207
+                    if use_off_dyn:
+                        cleared_lit_lids.add(lid)
+                    return (True, lid, "")
+                except httpx.HTTPStatusError as exc:
+                    logger.warning("Hue native PUT failed for light %s: %s", lid, exc)
+                    return (False, lid, f"Light {lid[:8]} HTTP {exc.response.status_code}")
 
-                for is_unreach_batch, batch in ((False, conn_indiv), (True, unreach_indiv)):
-                    if not batch or (abort_check and abort_check()):
+            conn_indiv = [lid for lid in indiv_list if lid not in unreachable_lids]
+            unreach_indiv: List[str] = []
+            if not defer_unreachable:
+                for lid in indiv_list:
+                    if lid not in unreachable_lids:
                         continue
-                    # Release LED sync barrier before ever touching slow offline bulbs!
-                    if is_unreach_batch:
-                        _ack_once(bool(succeeded), 0)
-                    # On Hue Bridge BSB002, a warm keep-alive TLS PUT takes ~10 ms whereas opening
-                    # a new parallel TLS socket takes ~130 ms. Reuse the warm socket sequentially for
-                    # <=6 connected lights; only parallelize large batches or slow unreachable retries.
-                    if (not is_unreach_batch and len(batch) <= 6) or len(batch) == 1:
-                        for lid in batch:
-                            if abort_check and abort_check():
-                                break
-                            ok, _, err = _do_light_put(lid)
+                    with self._topo_lock:
+                        last_try = self._last_unreach_retry_mono.get(lid, 0.0)
+                    if (now_m - last_try) < 60.0:
+                        # Recently failed/known offline: mark applied without blocking live bulbs!
+                        succeeded.add(lid)
+                    else:
+                        with self._topo_lock:
+                            self._last_unreach_retry_mono[lid] = now_m
+                        unreach_indiv.append(lid)
+
+            for is_unreach_batch, batch in ((False, conn_indiv), (True, unreach_indiv)):
+                if not batch or (abort_check and abort_check()):
+                    continue
+                # On Hue Bridge BSB002, a warm keep-alive TLS PUT takes ~10 ms whereas opening
+                # a new parallel TLS socket takes ~130 ms. Reuse the warm socket sequentially for
+                # <=6 connected lights; only parallelize large batches or slow unreachable retries.
+                if (not is_unreach_batch and len(batch) <= 6) or len(batch) == 1:
+                    for lid in batch:
+                        if abort_check and abort_check():
+                            break
+                        ok, _, err = _do_light_put(lid)
+                        if ok:
+                            succeeded.add(lid)
+                            native_calls += 1
+                        elif err:
+                            any_err = err
+                else:
+                    # Cap concurrency at 3 to stay comfortably within Hue Bridge BSB002's TLS limits
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
+                        futures = [pool.submit(_do_light_put, lid) for lid in batch]
+                        for fut in concurrent.futures.as_completed(futures):
+                            ok, lid, err = fut.result()
                             if ok:
                                 succeeded.add(lid)
                                 native_calls += 1
                             elif err:
                                 any_err = err
-                    else:
-                        # Cap concurrency at 3 to stay comfortably within Hue Bridge BSB002's TLS limits
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(batch))) as pool:
-                            futures = [pool.submit(_do_light_put, lid) for lid in batch]
-                            for fut in concurrent.futures.as_completed(futures):
-                                ok, lid, err = fut.result()
-                                if ok:
-                                    succeeded.add(lid)
-                                    native_calls += 1
-                                elif err:
-                                    any_err = err
-        finally:
-            _ack_once(bool(succeeded), 0)
-            if sync_token > 0:
-                logger.info(
-                    "Hue power sync tok=%d groups=%d indiv=%d http_ms=%.1f since_gc_ms=%.0f zb_wait_ms=%d aborted=%s",
-                    sync_token,
-                    group_calls,
-                    indiv_planned_count,
-                    primary_http_ms,
-                    primary_since_gc_ms,
-                    primary_zb_wait_ms,
-                    bool(abort_check and abort_check()),
-                )
 
         if native_calls:
             self.native_updates_sent += native_calls
@@ -1984,7 +1898,6 @@ class HueEntertainmentStreamer:
         extra_duration_ms: int = 100,
         came_from_dtls: bool = False,
         defer_unreachable: bool = False,
-        sync_token: int = 0,
     ) -> bool:
         """Push Entertainment + Extra static Hue states together via unified `grouped_light` multicast.
 
@@ -2077,7 +1990,6 @@ class HueEntertainmentStreamer:
                 with self._lock:
                     return (
                         self._desired_mode == "entertainment"
-                        or self._pending_sync_token > 0
                         or self._native_targets != ent_targets
                         or self._extra_targets != extra_targets
                     )
@@ -2097,7 +2009,6 @@ class HueEntertainmentStreamer:
                 abort_check=_abort_batch,
                 off_dynamics_lids=off_dynamics_lids,
                 defer_unreachable=defer_unreachable,
-                sync_token=sync_token,
                 group_applied_out=group_applied,
             )
 
@@ -2133,7 +2044,6 @@ class HueEntertainmentStreamer:
                 self._last_extra_sync_mono = now_m
             return True
         except Exception as exc:
-            self._fire_power_ack(sync_token, False)
             self.last_error = f"Native CLIP v2 sync failed: {exc}"
             logger.warning("Hue native idle sync failed: %s", exc)
             self._close_http()
@@ -2516,10 +2426,6 @@ class HueEntertainmentStreamer:
                 with self._lock:
                     self._queue.clear()
                     self._prev_frame = None
-                    dropped_tok = self._pending_sync_token
-                    self._pending_sync_token = 0
-                if dropped_tok > 0:
-                    self._fire_power_ack(dropped_tok, False)
                 self._smooth_state.clear()
                 self._last_applied_native.clear()
                 self._next_tick_us = 0
@@ -2532,8 +2438,6 @@ class HueEntertainmentStreamer:
                 native_targets = dict(self._native_targets) if desired_mode == "native_idle" else {}
                 extra_targets = dict(self._extra_targets) if desired_mode == "native_idle" else {}
                 extra_anim_chs = set(self._extra_animated_channels) if desired_mode == "native_idle" else set()
-                sync_token = self._pending_sync_token
-                self._pending_sync_token = 0
 
             # Wait briefly on boot for ShowEngine to tell us whether we're starting in static idle or streaming
             if not desired_mode:
@@ -2628,7 +2532,6 @@ class HueEntertainmentStreamer:
                     )
                     if needs_sync:
                         if now_mono < retry_after:
-                            self._fire_power_ack(sync_token, False)
                             self._wake.wait(timeout=0.25)
                             continue
                         # Fire power On/Off immediately so Hue starts in lockstep with ESP32 strips;
@@ -2638,7 +2541,6 @@ class HueEntertainmentStreamer:
                             and not boot_resync_due
                             and not any_power_changed
                             and not extra_to_send
-                            and sync_token <= 0
                             and (now_mono - self._last_native_sync_mono) < slider_cooldown
                         ):
                             self._wake.wait(timeout=max(0.005, slider_cooldown - (now_mono - self._last_native_sync_mono)))
@@ -2658,7 +2560,6 @@ class HueEntertainmentStreamer:
                             extra_duration_ms=extra_dur,
                             came_from_dtls=came_from_dtls,
                             defer_unreachable=defer_unreach,
-                            sync_token=sync_token,
                         ):
                             retry_after = time.monotonic() + 3.0
                             continue
@@ -2673,12 +2574,10 @@ class HueEntertainmentStreamer:
                             newer_arrived = (
                                 self._native_targets != native_targets
                                 or self._extra_targets != extra_targets
-                                or self._pending_sync_token > 0
                             )
                         if newer_arrived:
                             continue
                     else:
-                        self._fire_power_ack(sync_token, False)
                         if (
                             self.mode == "native_idle"
                             and self._http is not None
@@ -2695,8 +2594,6 @@ class HueEntertainmentStreamer:
                             except Exception:
                                 self._close_http()
                                 self._last_http_keepalive_mono = time.monotonic()
-                elif sync_token > 0:
-                    self._fire_power_ack(sync_token, False)
 
                 # If only extra static bulbs are waiting on cooldown (or deferred offline bulbs settling),
                 # wake right at the boundary instead of sleeping 0.5s!
@@ -2710,8 +2607,6 @@ class HueEntertainmentStreamer:
                 continue
 
             # Entertainment API v2 (DTLS 1.2 PSK) streaming mode
-            if sync_token > 0:
-                self._fire_power_ack(sync_token, False)
             if self.mode == "native_idle":
                 self._last_applied_native.clear()
                 self._close_http()
