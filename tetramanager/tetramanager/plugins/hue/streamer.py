@@ -697,15 +697,15 @@ def _xyb_changed(
     a: List[Tuple[int, float, float, float]],
     b: List[Tuple[int, float, float, float]],
 ) -> bool:
-    """Return True if any channel's CIE xy or brightness changed meaningfully."""
+    """Return True if any channel's CIE xy or brightness changed by >=1 Hue 16-bit step."""
     if len(a) != len(b):
         return True
     for (id1, x1, y1, b1), (id2, x2, y2, b2) in zip(a, b):
         if (
             id1 != id2
-            or abs(x1 - x2) > 0.00008
-            or abs(y1 - y2) > 0.00008
-            or abs(b1 - b2) > 0.00010
+            or abs(x1 - x2) > 0.00003
+            or abs(y1 - y2) > 0.00003
+            or abs(b1 - b2) > 0.000015
         ):
             return True
     return False
@@ -1108,6 +1108,18 @@ class HueEntertainmentStreamer:
         self.last_error: str = ""
         self.extra_last_error: str = ""
 
+        # Live DTLS streaming diagnostics (rolling ~2.5s window at 50 Hz, zero hot-path syscalls)
+        self._dtls_send_ts_us: Deque[int] = collections.deque(maxlen=150)
+        self._dtls_gap_ms: Deque[float] = collections.deque(maxlen=150)
+        self._dtls_ssl_write_ms: Deque[float] = collections.deque(maxlen=150)
+        self._dtls_margin_ms: Deque[float] = collections.deque(maxlen=150)
+        self._last_submit_mono: float = 0.0
+        self._dtls_queue_underruns: int = 0
+        self._dtls_dedup_skips: int = 0
+        self._dtls_reconnects: int = 0
+        self._dtls_last_margin_ms: Optional[float] = None
+        self._dtls_last_queue_depth: int = 0
+
     def start(self) -> None:
         self._stop.clear()
         if not (self._thread and self._thread.is_alive()):
@@ -1309,6 +1321,7 @@ class HueEntertainmentStreamer:
                 if self._prev_frame is not None and self._prev_frame[0] > target_us:
                     self._prev_frame = None
             self._queue.append((target_us, norm))
+            self._last_submit_mono = time.monotonic()
         if mode_changed or not self.connected:
             self._wake.set()
         if mode_changed:
@@ -1340,10 +1353,84 @@ class HueEntertainmentStreamer:
             self._desired_mode = "entertainment"
             self._queue.clear()
             self._prev_frame = (now_us, norm)
+            self._last_submit_mono = 0.0
             self._force_instant_send = True
         self._wake.set()
         if mode_changed:
             self._extra_wake.set()
+
+    def reset_dtls_stats(self) -> None:
+        """Reset rolling DTLS jitter/margin windows and underrun/dedup counters."""
+        with self._lock:
+            self._dtls_send_ts_us.clear()
+            self._dtls_gap_ms.clear()
+            self._dtls_ssl_write_ms.clear()
+            self._dtls_margin_ms.clear()
+            self._dtls_queue_underruns = 0
+            self._dtls_dedup_skips = 0
+            self._dtls_reconnects = 0
+            self._dtls_last_margin_ms = None
+            self._dtls_last_queue_depth = len(self._queue)
+
+    def get_dtls_stats(self, cfg: Optional[HueConfig] = None) -> Dict[str, Any]:
+        """Return live Hue Entertainment DTLS cadence, queue headroom, and underrun metrics."""
+        if cfg is None:
+            cfg = self._get_hue_config()
+        target_fps = max(5, min(50, int(cfg.max_fps)))
+        now_us = master_clock_us()
+        with self._lock:
+            ts_list = list(self._dtls_send_ts_us)
+            gaps = list(self._dtls_gap_ms)
+            writes = list(self._dtls_ssl_write_ms)
+            margins = list(self._dtls_margin_ms)
+            underruns = self._dtls_queue_underruns
+            dedup_skips = self._dtls_dedup_skips
+            reconnects = self._dtls_reconnects
+            last_margin = self._dtls_last_margin_ms
+            q_depth = self._dtls_last_queue_depth
+
+        recent_ts = [t for t in ts_list if (now_us - t) <= 2_000_000]
+        dtls_fps = 0.0
+        if len(recent_ts) >= 2:
+            span_s = (recent_ts[-1] - recent_ts[0]) / 1_000_000.0
+            if span_s > 0.05:
+                dtls_fps = round((len(recent_ts) - 1) / span_s, 1)
+
+        gap_avg_ms: Optional[float] = None
+        gap_p99_ms: Optional[float] = None
+        gap_max_ms: Optional[float] = None
+        if gaps:
+            s_gaps = sorted(gaps)
+            gap_avg_ms = round(sum(s_gaps) / len(s_gaps), 2)
+            p99_idx = min(len(s_gaps) - 1, int(math.ceil(0.99 * len(s_gaps))) - 1)
+            gap_p99_ms = round(s_gaps[max(0, p99_idx)], 2)
+            gap_max_ms = round(s_gaps[-1], 2)
+
+        ssl_avg_ms = round(sum(writes) / len(writes), 3) if writes else None
+        ssl_max_ms = round(max(writes), 3) if writes else None
+        q_min_margin = round(min(margins), 2) if margins else None
+        q_avg_margin = round(sum(margins) / len(margins), 2) if margins else None
+
+        return {
+            "dtls_fps": dtls_fps,
+            "target_fps": target_fps,
+            "target_period_ms": round(1000.0 / target_fps, 2),
+            "gap_avg_ms": gap_avg_ms,
+            "gap_p99_ms": gap_p99_ms,
+            "gap_max_ms": gap_max_ms,
+            "ssl_write_avg_ms": ssl_avg_ms,
+            "ssl_write_max_ms": ssl_max_ms,
+            "queue_depth": q_depth,
+            "queue_margin_ms": round(last_margin, 2) if last_margin is not None else None,
+            "queue_avg_margin_ms": q_avg_margin,
+            "queue_min_margin_ms": q_min_margin,
+            "queue_underruns": underruns,
+            "dedup_skips": dedup_skips,
+            "dtls_reconnects": reconnects,
+            "smoothing_ms": int(cfg.smoothing_ms),
+            "latency_offset_ms": int(cfg.latency_offset_ms),
+            "samples": len(gaps),
+        }
 
     def get_status(self) -> Dict[str, Any]:
         cfg: HueConfig = self._get_hue_config()
@@ -1369,6 +1456,7 @@ class HueEntertainmentStreamer:
             "power_confirms_sent": self.power_confirms_sent,
             "retries_sent": self.retries_sent,
             "bridge_groups_count": self.bridge_groups_count,
+            "dtls_stats": self.get_dtls_stats(cfg),
             "last_error": self.last_error or self.extra_last_error,
         }
 
@@ -2854,6 +2942,13 @@ class HueEntertainmentStreamer:
                 self._last_xyb_out = []
                 self._last_send_us = 0
                 self._last_sample_us = 0
+                with self._lock:
+                    self._dtls_send_ts_us.clear()
+                    self._dtls_gap_ms.clear()
+                    self._dtls_ssl_write_ms.clear()
+                    self._dtls_margin_ms.clear()
+                    self._dtls_last_margin_ms = None
+                    self._dtls_last_queue_depth = len(self._queue)
                 self.connected = True
                 self.mode = "entertainment"
                 self.last_error = ""
@@ -2946,6 +3041,21 @@ class HueEntertainmentStreamer:
                 self._prev_frame = self._queue.popleft()
             prev_f = self._prev_frame
             next_f = self._queue[0] if self._queue else None
+            q_len = len(self._queue)
+            self._dtls_last_queue_depth = q_len
+            if q_len > 0:
+                margin_ms = (self._queue[-1][0] - play_target_us) / 1000.0
+                self._dtls_last_margin_ms = margin_ms
+                self._dtls_margin_ms.append(margin_ms)
+            elif prev_f is not None:
+                margin_ms = (prev_f[0] - play_target_us) / 1000.0
+                self._dtls_last_margin_ms = margin_ms
+                # Count as a true producer underrun only while frames are actively streaming
+                # (submitted within 250 ms) and play_target_us overran the newest frame.
+                if self._last_submit_mono > 0.0 and (time.monotonic() - self._last_submit_mono) < 0.25:
+                    self._dtls_margin_ms.append(margin_ms)
+                    if play_target_us > prev_f[0]:
+                        self._dtls_queue_underruns += 1
 
         if prev_f is None:
             return None
@@ -3333,12 +3443,15 @@ class HueEntertainmentStreamer:
                 xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=eff_smooth)
                 # Static-frame deduplication: only transmit when changed, forced instant, or 1 Hz keepalive
                 if force_instant or _xyb_changed(xyb, self._last_xyb_out) or (now_us - self._last_send_us) >= 1_000_000:
-                    self._send_xyb(cfg.area_id, xyb)
+                    self._send_xyb(cfg.area_id, xyb, now_us=now_us)
                     self._last_xyb_out = xyb
                     self._last_send_us = now_us
+                else:
+                    with self._lock:
+                        self._dtls_dedup_skips += 1
             elif self._last_xyb_out and (now_us - self._last_send_us) >= 1_000_000:
                 # 1 Hz keepalive so Bridge does not auto-close the 10s Entertainment session
-                self._send_xyb(cfg.area_id, self._last_xyb_out)
+                self._send_xyb(cfg.area_id, self._last_xyb_out, now_us=now_us)
                 self._last_send_us = now_us
 
             # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config/flush)
@@ -3376,16 +3489,32 @@ class HueEntertainmentStreamer:
                 time.sleep(0.0002)
 
     def _send_xyb(
-        self, area_id: str, channels_xyb: List[Tuple[int, float, float, float]]
+        self,
+        area_id: str,
+        channels_xyb: List[Tuple[int, float, float, float]],
+        now_us: Optional[int] = None,
     ) -> None:
         if not self._dtls:
             return
         try:
             self._seq = (self._seq + 1) & 0xFF
             pkt = build_huestream_v2_xy_raw_packet(area_id, channels_xyb, seq=self._seq)
+            t0 = time.perf_counter()
             self._dtls.send(pkt)
+            write_ms = (time.perf_counter() - t0) * 1000.0
+            ts_us = now_us if now_us is not None else master_clock_us()
+            with self._lock:
+                if self._dtls_send_ts_us:
+                    gap_ms = (ts_us - self._dtls_send_ts_us[-1]) / 1000.0
+                    # Record active streaming gaps (ignore 1 Hz static keepalive intervals)
+                    if 0.0 < gap_ms < 500.0:
+                        self._dtls_gap_ms.append(gap_ms)
+                self._dtls_send_ts_us.append(ts_us)
+                self._dtls_ssl_write_ms.append(write_ms)
             self.packets_sent += 1
         except Exception as exc:
             self.last_error = str(exc)
+            with self._lock:
+                self._dtls_reconnects += 1
             logger.warning("Hue DTLS send error (will reconnect): %s", exc)
             self._disconnect()

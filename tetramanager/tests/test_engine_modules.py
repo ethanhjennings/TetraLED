@@ -67,10 +67,11 @@ def test_frame_scheduler_capacity_grids_and_future_targets():
             return True
 
     plugs = [_DummyPlugin()]
-    assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=False, show_plugins=plugs) == 60
+    assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=False, show_plugins=plugs) == 80
     assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=True, show_plugins=plugs) == 150
-    assert sched.compute_sequencer_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, show_plugins=plugs) == 65
+    assert sched.compute_sequencer_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, show_plugins=plugs) == 80
     assert sched.compute_bridge_lookahead_ms([c_big], requested_lookahead_ms=250, show_plugins=plugs, fps=100) == 80
+    assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=False, show_plugins=[]) == 55
 
     # Rational FPS grid maintains exact zero-drift cadence over 140 frames @ 140 Hz (1.000000 s exact!)
     t0_us = 10_000_000
@@ -507,4 +508,131 @@ def test_rgbcct_2x4_wash_dither_and_hardware_buffered_master_fade():
         assert all(not imm for imm, _, _ in buffered), f"Subsequent fade ticks must be hardware-buffered, got {captured}"
         for _, tgt_ms, now_ms in buffered:
             lead = ((tgt_ms - now_ms + 0x80000000) & 0xFFFFFFFF) - 0x80000000
-            assert 10 <= lead <= 55, f"Expected crisp ~40 ms hardware fade buffer, got lead={lead} ms"
+            assert 10 <= lead <= 75, f"Expected crisp ~40 ms hardware fade buffer, got lead={lead} ms"
+
+
+def test_hue_dtls_telemetry_headroom_and_congestion_diagnostics() -> None:
+    """Verify Hue DTLS queue headroom, underrun tracking, layout cache, and ping/verdict diagnostics."""
+    from tetramanager.plugins.hue.diagnostics import (
+        build_congestion_verdict,
+        parse_ping_output,
+    )
+    from tetramanager.plugins.hue.models import HueConfig
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer, _xyb_changed
+
+    # 1. Finer 16-bit brightness dedup threshold catches slow cosine breathing steps (0.00005)
+    assert not _xyb_changed([(0, 0.45000, 0.41000, 0.800000)], [(0, 0.45001, 0.41001, 0.800005)])
+    assert _xyb_changed([(0, 0.45000, 0.41000, 0.800000)], [(0, 0.45000, 0.41000, 0.800050)])
+
+    # 2. HueEntertainmentStreamer DTLS queue margin & underrun detection (zero false positives on hold!)
+    area = "c1ca146d-b169-44ed-b2ee-4f9e8bbd15e9"
+    cfg = HueConfig(
+        enabled=True,
+        bridge_ip="192.168.0.245",
+        area_id=area,
+        username="u",
+        client_key="00" * 16,
+        max_fps=50,
+        latency_offset_ms=60,
+        smoothing_ms=25,
+    )
+    hs = HueEntertainmentStreamer(lambda: cfg)
+    t0 = 10_000_000
+    # Submit 6 frames spaced by 5.4 ms (185 Hz producer) with +95 ms lookahead
+    for i in range(6):
+        hs.submit_frame(t0 + 60_000 + i * 5_405, [(0, 20.0 * i, 10.0, 5.0, 0.0, 0.0)])
+
+    # Sample at t0 + 65 ms -> queue still has ~22 ms headroom and 0 underruns
+    out = hs._sample_interpolated_frame(t0 + 65_000)
+    assert out is not None
+    st = hs.get_dtls_stats(cfg)
+    assert st["queue_underruns"] == 0
+    assert st["queue_depth"] >= 4
+    assert st["queue_margin_ms"] is not None and st["queue_margin_ms"] > 20.0
+
+    # Sample past the newest queued frame while actively streaming -> counts 1 real underrun!
+    out2 = hs._sample_interpolated_frame(t0 + 120_000)
+    assert out2 is not None
+    st2 = hs.get_dtls_stats(cfg)
+    assert st2["queue_underruns"] == 1
+    assert st2["queue_min_margin_ms"] is not None and st2["queue_min_margin_ms"] < 0.0
+
+    # After flush_and_hold (paused state), sampling in the future MUST NOT increment underruns
+    hs.flush_and_hold([(0, 100.0, 100.0, 100.0, 0.0, 0.0)])
+    hs._sample_interpolated_frame(t0 + 500_000)
+    assert hs.get_dtls_stats(cfg)["queue_underruns"] == 1
+
+    hs.reset_dtls_stats()
+    assert hs.get_dtls_stats(cfg)["queue_underruns"] == 0
+
+    # 3. Ping parser handles Linux iputils, Windows, and 100% packet loss outputs
+    linux_ping = (
+        "PING 192.168.0.245 (192.168.0.245) 56(84) bytes of data.\n"
+        "--- 192.168.0.245 ping statistics ---\n"
+        "20 packets transmitted, 20 received, 0% packet loss, time 952ms\n"
+        "rtt min/avg/max/mdev = 0.683/0.863/1.961/0.192 ms\n"
+    )
+    p_lin = parse_ping_output(linux_ping)
+    assert p_lin["ok"] is True and p_lin["loss_pct"] == 0.0
+    assert p_lin["avg_ms"] == 0.86 and p_lin["max_ms"] == 1.96 and p_lin["jitter_ms"] == 0.19
+
+    win_ping = (
+        "Packets: Sent = 4, Received = 4, Lost = 0 (0% loss),\n"
+        "Minimum = 1ms, Maximum = 5ms, Average = 2ms\n"
+    )
+    p_win = parse_ping_output(win_ping)
+    assert p_win["ok"] is True and p_win["avg_ms"] == 2.0 and p_win["max_ms"] == 5.0
+
+    dead_ping = "20 packets transmitted, 0 received, 100% packet loss, time 1000ms\n"
+    p_dead = parse_ping_output(dead_ping)
+    assert p_dead["ok"] is False and p_dead["loss_pct"] == 100.0
+
+    # 4. Congestion verdict cleanly isolates Pi vs. LAN vs. Hue Bridge / Zigbee RF
+    clean_v = build_congestion_verdict(
+        hue_mode="entertainment",
+        dtls_stats={"queue_underruns": 0, "queue_min_margin_ms": 25.0, "gap_max_ms": 21.0, "target_period_ms": 20.0, "target_fps": 40, "smoothing_ms": 25},
+        bridge_ping={"ok": True, "sent": 20, "received": 20, "loss_pct": 0.0, "avg_ms": 0.86, "max_ms": 1.9, "jitter_ms": 0.2},
+        router_ping={"ok": True, "sent": 20, "received": 20, "loss_pct": 0.0, "avg_ms": 0.5, "max_ms": 0.9, "jitter_ms": 0.1},
+        esp_pings=[{"name": "Back-Wall", "ok": True, "loss_pct": 0.0, "avg_ms": 5.2, "max_ms": 13.7}],
+        bridge_rf={"ok": True, "zigbee_channel": "channel_25", "ent_bulbs_disconnected": [], "stream_proxy_is_bridge": False},
+        host_net={"interfaces": [{"name": "eth0", "tx_dropped": 0, "tx_errors": 0}], "load_1m": 0.25, "cpu_count": 4},
+    )
+    assert clean_v["level"] == "ok"
+    assert "Zigbee RF" in clean_v["headline"]
+
+    underrun_v = build_congestion_verdict(
+        hue_mode="entertainment",
+        dtls_stats={"queue_underruns": 4, "queue_min_margin_ms": -3.2, "gap_max_ms": 21.0, "target_period_ms": 20.0, "target_fps": 50, "smoothing_ms": 0},
+        bridge_ping={"ok": True, "sent": 20, "received": 20, "loss_pct": 0.0, "avg_ms": 0.86, "max_ms": 1.9, "jitter_ms": 0.2},
+        router_ping=None,
+        esp_pings=[],
+        bridge_rf=None,
+        host_net={"interfaces": [], "load_1m": 0.3, "cpu_count": 4},
+    )
+    assert underrun_v["level"] == "warn"
+    assert "ran dry 4 time" in underrun_v["headline"]
+
+    lan_loss_v = build_congestion_verdict(
+        hue_mode="entertainment",
+        dtls_stats={"queue_underruns": 0, "queue_min_margin_ms": 28.0, "gap_max_ms": 20.4, "target_period_ms": 20.0, "target_fps": 40, "smoothing_ms": 25},
+        bridge_ping={"ok": True, "sent": 20, "received": 17, "loss_pct": 15.0, "avg_ms": 1.1, "max_ms": 4.2, "jitter_ms": 0.8},
+        router_ping=None,
+        esp_pings=[],
+        bridge_rf=None,
+        host_net={"interfaces": [], "load_1m": 0.3, "cpu_count": 4},
+    )
+    assert lan_loss_v["level"] == "error"
+    assert "packet loss" in lan_loss_v["headline"]
+
+    # 5. O(1) cached home room layout reuses object on unchanged config and invalidates on _cfg_rev bump
+    from tetramanager.engine import ShowEngine
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        l1 = eng._get_cached_home_room_layout(eng.config)
+        l2 = eng._get_cached_home_room_layout(eng.config)
+        assert l1 is l2
+        eng._config_store.rev += 1
+        l3 = eng._get_cached_home_room_layout(eng.config)
+        assert l3 is not None and eng._home_room_layout_key[1] == eng._cfg_rev
+

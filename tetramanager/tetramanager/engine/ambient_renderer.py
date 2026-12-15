@@ -305,6 +305,24 @@ class AmbientRendererMixin:
         self._idle_wake.set()
         return {"active": self._studio_preview_active, "target_id": self._studio_preview_target}
 
+    def _get_cached_home_room_layout(self: ShowEngine, cfg: AppConfig):
+        """O(1) cached RoomLayout for the 185 Hz custom-effect hot loop (zero per-tick string churn)."""
+        smap = self.sequencer._spatial_map
+        key = (
+            id(cfg),
+            self._cfg_rev,
+            smap.updated_at,
+            smap.mapped_leds,
+            len(self.plugins.show_plugins),
+        )
+        cached = getattr(self, "_home_room_layout", None)
+        if cached is not None and getattr(self, "_home_room_layout_key", ()) == key:
+            return cached
+        layout = self.sequencer.get_room_layout(cfg)
+        self._home_room_layout = layout
+        self._home_room_layout_key = key
+        return layout
+
     def _render_custom_effect_wire_buffer(
         self: ShowEngine,
         ctrl: ControllerConfig,
@@ -327,7 +345,7 @@ class AmbientRendererMixin:
             return bytes(total_ch)
 
         cfg = self.config
-        layout = self.sequencer.get_room_layout(cfg)
+        layout = self._get_cached_home_room_layout(cfg)
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
         allow_128hz = ctrl.estimated_wire_time_us() < 3400
         dt_val = 1.0 / max(10, fps)
@@ -418,7 +436,7 @@ class AmbientRendererMixin:
         if eff_def is None:
             return np.zeros((m, 3), dtype=np.float32)
         cfg = self.config
-        layout = self.sequencer.get_room_layout(cfg)
+        layout = self._get_cached_home_room_layout(cfg)
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
         u_1d = np.linspace(0.0, 1.0, m, dtype=np.float32) if m > 1 else np.array([0.5], dtype=np.float32)
         pts = np.zeros((m, 3), dtype=np.float32)

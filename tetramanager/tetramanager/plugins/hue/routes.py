@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from ...models import EffectOverride, TransitionConfig
 from ...plugin_host import validate_lan_ip
+from .diagnostics import run_hue_network_probe
 from .models import HueChannelConfig
 from .streamer import (
     discover_hue_bridges,
@@ -74,6 +75,19 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         h = plugin.get_config_snapshot()
         return {"config": _safe_cfg(h, is_guest=is_guest), "status": plugin.get_status()}
+
+    @router.post("/api/hue/network-probe")
+    async def api_hue_network_probe(request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            raise HTTPException(status_code=403, detail="Admin access required for network diagnostics")
+        return await run_hue_network_probe(plugin)
+
+    @router.post("/api/hue/dtls-stats/reset")
+    async def api_hue_reset_dtls_stats(request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            raise HTTPException(status_code=403, detail="Admin access required")
+        plugin.streamer.reset_dtls_stats()
+        return {"ok": True, "status": plugin.get_status()}
 
     @router.post("/api/hue/discover")
     async def api_discover_hue():

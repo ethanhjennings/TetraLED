@@ -95,6 +95,8 @@ class ShowEngine(
         # Hot-path cache for _run_idle_step() (invalidated automatically when _cfg_rev or custom effects advance)
         self._idle_cfg_cache_rev: Tuple[int, int] = (-1, -1)
         self._idle_cfg_cache: Optional[Tuple[Any, ...]] = None
+        self._home_room_layout_key: Tuple[Any, ...] = ()
+        self._home_room_layout: Any = None
 
         self.security = SecurityManager(base_dir=base_dir)
         self.plugins = PluginHost(self)
@@ -436,11 +438,16 @@ class ShowEngine(
             if "node_frame_interp" in updates:
                 for c in self.config.controllers:
                     c.frame_interp = bool(self.config.node_frame_interp)
-            self.media.video_output = self.config.hdmi_video_output
-            self.media.set_black_screen(self.config.hdmi_black_screen)
-            self.media.set_volume(self.config.volume)
-            self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
-            self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
+            if "hdmi_video_output" in updates:
+                self.media.video_output = self.config.hdmi_video_output
+            if "hdmi_black_screen" in updates:
+                self.media.set_black_screen(self.config.hdmi_black_screen)
+            if "volume" in updates:
+                self.media.set_volume(self.config.volume)
+            if "media_audio_delay_ms" in updates:
+                self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
+            if "bridge_idle_timeout_sec" in updates:
+                self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
             if "idle_mode" in updates:
                 self.ddp_bridge.clear_active()
                 self._was_bridge_active = False

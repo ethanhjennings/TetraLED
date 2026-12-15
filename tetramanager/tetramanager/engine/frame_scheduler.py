@@ -290,7 +290,9 @@ class FrameScheduler:
             pl = int(sp.get_show_lead_ms())
             if pl > plugin_lead:
                 plugin_lead = pl
-        ambient_cap = max(55, min(90, plugin_lead + 15))
+        # Keep >=35 ms producer buffer margin above the plugin pre-fire lead (e.g. Hue latency_offset_ms)
+        # so HueEntertainmentStreamer._queue never runs dry between ShowEngine ticks.
+        ambient_cap = max(55, min(125, plugin_lead + 35)) if plugin_lead > 0 else 55
         return min(max_safe, ambient_cap)
 
     def compute_sequencer_lookahead_ms(
@@ -308,7 +310,7 @@ class FrameScheduler:
             (int(p.get_show_lead_ms()) for p in show_plugins if p.has_active_show_lights()),
             default=0,
         )
-        plugin_needs = max(65, min(90, plugin_lead + 15)) if plugin_lead > 0 else 65
+        plugin_needs = max(65, min(125, plugin_lead + 35)) if plugin_lead > 0 else 65
         return min(max_safe, plugin_needs)
 
     def compute_show_lookahead_ms(
@@ -339,7 +341,7 @@ class FrameScheduler:
                 lead = int(plugin.get_show_lead_ms())
                 if lead > max_plugin_lead:
                     max_plugin_lead = lead
-        return min(max_safe, max(80, max_plugin_lead + 20))
+        return min(max_safe, max(80, max_plugin_lead + 35))
 
     def advance_idle_grid(
         self,

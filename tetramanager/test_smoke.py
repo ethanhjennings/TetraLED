@@ -282,7 +282,7 @@ def test_huestream_v2_packet() -> None:
     assert s3[0][3] == 1.0
 
     # Static-frame deduplication + native CLIP v2 helpers
-    assert not _xyb_changed([(0, 0.45000, 0.41000, 0.80000)], [(0, 0.45003, 0.41003, 0.80005)])
+    assert not _xyb_changed([(0, 0.45000, 0.41000, 0.800000)], [(0, 0.45001, 0.41001, 0.800005)])
     assert _xyb_changed([(0, 0.4500, 0.4100, 0.8000)], [(0, 0.4500, 0.4100, 0.8005)])
     assert 248 <= warmth_to_mirek(0.0) <= 255
     assert 368 <= warmth_to_mirek(0.733) <= 372

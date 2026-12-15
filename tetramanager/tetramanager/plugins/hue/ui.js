@@ -11,6 +11,9 @@
   let fadeSlotRoot = null;
   let wiredCard = false;
   let wiredFade = false;
+  let diagPollTimer = null;
+  let lastProbeReport = null;
+  let probeBusy = false;
 
   function ensureSettingsPaneDom(mountEl) {
     if (!mountEl) return null;
@@ -97,6 +100,23 @@
             <button type="button" class="btn btn-sm btn-subtle" onclick="window.openSettingsSubtab && window.openSettingsSubtab('nodes')">Open Node Settings &rarr;</button>
           </div>
           <div id="hueChannelsList" class="strip-leaf-list" style="margin-top:10px;"></div>
+
+          <div id="hueDiagSection" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+              <div>
+                <div style="font-weight:600; font-size:0.9rem;">Stream &amp; Network Congestion Diagnostics</div>
+                <div class="muted" style="font-size:0.76rem;">
+                  Isolates Pi DTLS timing &amp; queue underruns vs. LAN/Wi-Fi jitter vs. Hue Bridge / Zigbee RF.
+                </div>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btnHueResetDtls" class="btn btn-sm btn-subtle">Reset Counters</button>
+                <button type="button" id="btnHueRunProbe" class="btn btn-primary btn-sm">Run Network &amp; Hue Probe</button>
+              </div>
+            </div>
+            <div id="hueDtlsLiveGrid" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px;"></div>
+            <div id="hueProbeOutput" style="margin-top:10px;"></div>
+          </div>
         </div>
       `;
       mountEl.appendChild(el);
@@ -201,6 +221,207 @@
       await saveHueConfig();
       if (checked) await syncAllHueLights(false);
     });
+    settingsCardRoot.querySelector("#btnHueRunProbe")?.addEventListener("click", runNetworkProbe);
+    settingsCardRoot.querySelector("#btnHueResetDtls")?.addEventListener("click", async () => {
+      try {
+        const res = await host.api("/api/hue/dtls-stats/reset", { method: "POST" });
+        if (hueState && res?.status) hueState.status = res.status;
+        renderDtlsDiagnostics();
+        host.toast("Hue DTLS diagnostic counters reset");
+      } catch (e) {
+        host.toast("Reset failed: " + e.message);
+      }
+    });
+    ensureDiagPollTimer();
+  }
+
+  function ensureDiagPollTimer() {
+    if (diagPollTimer) return;
+    diagPollTimer = window.setInterval(() => {
+      if (!settingsCardRoot || !settingsCardRoot.isConnected || settingsCardRoot.offsetParent === null) return;
+      if (!hueState?.config?.enabled) return;
+      if (hueState?.status?.mode !== "entertainment") return;
+      loadState();
+    }, 2000);
+  }
+
+  async function runNetworkProbe() {
+    if (probeBusy || !settingsCardRoot) return;
+    probeBusy = true;
+    const btn = settingsCardRoot.querySelector("#btnHueRunProbe");
+    const outEl = settingsCardRoot.querySelector("#hueProbeOutput");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Probing LAN & Hue (~1s)...";
+    }
+    if (outEl) {
+      outEl.innerHTML = `<div class="muted" style="font-size:0.8rem;">Running 20-packet concurrent latency probes to Router, Hue Bridge, and ESP32 nodes + reading Bridge Zigbee status...</div>`;
+    }
+    try {
+      lastProbeReport = await host.api("/api/hue/network-probe", { method: "POST" });
+      if (hueState && lastProbeReport?.dtls_stats && hueState.status) {
+        hueState.status.dtls_stats = lastProbeReport.dtls_stats;
+      }
+      renderDtlsDiagnostics();
+      renderProbeReport();
+    } catch (e) {
+      if (outEl) {
+        outEl.innerHTML = `<div style="color:#ff8c9d; font-size:0.82rem;">Probe failed: ${host.esc(e.message || String(e))}</div>`;
+      }
+      host.toast("Network probe failed: " + e.message);
+    } finally {
+      probeBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Run Network & Hue Probe";
+      }
+    }
+  }
+
+  function renderDtlsDiagnostics() {
+    if (!settingsCardRoot || !hueState) return;
+    const grid = settingsCardRoot.querySelector("#hueDtlsLiveGrid");
+    if (!grid) return;
+    const esc = host.esc;
+    const st = hueState.status || {};
+    const d = st.dtls_stats || {};
+    const streaming = st.mode === "entertainment";
+
+    const fmtMs = (v) => (v === null || v === undefined ? "—" : `${Number(v).toFixed(1)} ms`);
+    const fmtSubMs = (v) => (v === null || v === undefined ? "—" : `${Number(v).toFixed(2)} ms`);
+    const underruns = Number(d.queue_underruns || 0);
+    const minMargin = d.queue_min_margin_ms;
+    const marginWarn = streaming && minMargin !== null && minMargin !== undefined && Number(minMargin) < 8;
+    const gapWarn = streaming && d.gap_max_ms !== null && d.gap_max_ms !== undefined && Number(d.gap_max_ms) > Math.max(38, (d.target_period_ms || 20) * 1.7);
+
+    const tile = (label, val, sub, tone = "") => {
+      const border = tone === "bad"
+        ? "rgba(255,92,114,0.5)"
+        : tone === "warn"
+        ? "rgba(255,193,7,0.45)"
+        : tone === "ok"
+        ? "rgba(62,224,143,0.35)"
+        : "var(--border)";
+      const valColor = tone === "bad" ? "#ff8c9d" : tone === "warn" ? "#ffd166" : tone === "ok" ? "#6ff2b2" : "inherit";
+      return `
+        <div style="padding:8px 10px; border-radius:8px; background:rgba(255,255,255,0.03); border:1px solid ${border};">
+          <div class="muted" style="font-size:0.7rem; text-transform:uppercase; letter-spacing:0.04em;">${esc(label)}</div>
+          <div style="font-size:0.96rem; font-weight:600; margin-top:2px; color:${valColor};">${val}</div>
+          <div class="muted" style="font-size:0.72rem; margin-top:2px;">${sub}</div>
+        </div>
+      `;
+    };
+
+    const rateVal = streaming ? `${Number(d.dtls_fps || 0).toFixed(1)} / ${d.target_fps || 40} Hz` : "Idle (CLIP v2)";
+    const rateSub = streaming
+      ? `Target ${d.target_period_ms || 20} ms · Smooth ${d.smoothing_ms ?? 0} ms`
+      : "Start Breathing Test or a Show to stream DTLS";
+    const gapVal = streaming && d.gap_avg_ms != null ? `${Number(d.gap_avg_ms).toFixed(1)} ms` : "—";
+    const gapSub = streaming && d.gap_p99_ms != null
+      ? `p99 ${fmtMs(d.gap_p99_ms)} · max ${fmtMs(d.gap_max_ms)}`
+      : "Inter-packet TX cadence";
+    const marginVal = streaming && d.queue_margin_ms != null ? `${Number(d.queue_margin_ms).toFixed(1)} ms` : "—";
+    const marginSub = streaming
+      ? `min ${fmtMs(minMargin)} · queued ${d.queue_depth ?? 0} frames`
+      : `Lead offset ${d.latency_offset_ms ?? 60} ms`;
+    const underVal = `${underruns}`;
+    const underSub = `Dedup skips ${d.dedup_skips ?? 0} · Reconnects ${d.dtls_reconnects ?? 0}`;
+    const sslVal = d.ssl_write_avg_ms != null ? fmtSubMs(d.ssl_write_avg_ms) : "—";
+    const sslSub = d.ssl_write_max_ms != null ? `max ${fmtSubMs(d.ssl_write_max_ms)} (OpenSSL UDP)` : "DTLS syscall time";
+
+    grid.innerHTML = [
+      tile("DTLS TX Rate", esc(rateVal), esc(rateSub), streaming ? "ok" : ""),
+      tile("TX Gap (Avg)", esc(gapVal), esc(gapSub), gapWarn ? "warn" : streaming && d.gap_avg_ms != null ? "ok" : ""),
+      tile("Queue Headroom", esc(marginVal), esc(marginSub), marginWarn ? "warn" : streaming && d.queue_margin_ms != null ? "ok" : ""),
+      tile("Queue Underruns", esc(underVal), esc(underSub), underruns > 0 ? "bad" : streaming ? "ok" : ""),
+      tile("DTLS Send Time", esc(sslVal), esc(sslSub), ""),
+    ].join("");
+  }
+
+  function renderProbeReport() {
+    if (!settingsCardRoot || !lastProbeReport) return;
+    const outEl = settingsCardRoot.querySelector("#hueProbeOutput");
+    if (!outEl) return;
+    const esc = host.esc;
+    const r = lastProbeReport;
+    const v = r.verdict || {};
+    const bannerStyle = v.level === "error"
+      ? "background:rgba(255,92,114,0.12); border:1px solid rgba(255,92,114,0.45); color:#ffb3be;"
+      : v.level === "warn"
+      ? "background:rgba(255,193,7,0.11); border:1px solid rgba(255,193,7,0.42); color:#ffe08a;"
+      : "background:rgba(62,224,143,0.10); border:1px solid rgba(62,224,143,0.38); color:#8ff5c4;";
+
+    const fmtPingRow = (label, p, extra = "") => {
+      if (!p) return "";
+      const loss = Number(p.loss_pct ?? 100);
+      const lossColor = loss > 0 ? "#ff8c9d" : "#6ff2b2";
+      const avg = p.avg_ms != null ? `${Number(p.avg_ms).toFixed(2)} ms` : "—";
+      const mx = p.max_ms != null ? `${Number(p.max_ms).toFixed(2)} ms` : "—";
+      const jit = p.jitter_ms != null ? `${Number(p.jitter_ms).toFixed(2)} ms` : "—";
+      return `
+        <tr style="border-top:1px solid var(--border);">
+          <td style="padding:5px 8px; font-weight:500;">${esc(label)} <span class="muted" style="font-size:0.72rem;">${esc(p.ip || "")}</span></td>
+          <td style="padding:5px 8px; color:${lossColor}; font-weight:600;">${loss.toFixed(1)}% <span class="muted" style="font-weight:400;">(${p.received ?? 0}/${p.sent ?? 0})</span></td>
+          <td style="padding:5px 8px;">${esc(avg)}</td>
+          <td style="padding:5px 8px;">${esc(mx)}</td>
+          <td style="padding:5px 8px;">${esc(jit)}</td>
+          <td style="padding:5px 8px; font-size:0.74rem;" class="muted">${extra}</td>
+        </tr>
+      `;
+    };
+
+    const rows = [];
+    if (r.router_ping) rows.push(fmtPingRow("Router (Gateway)", r.router_ping, "Wired LAN"));
+    if (r.bridge_ping) rows.push(fmtPingRow("Philips Hue Bridge", r.bridge_ping, r.bridge_rf?.clip_rtt_ms != null ? `CLIP v2 ${r.bridge_rf.clip_rtt_ms} ms` : "Wired LAN"));
+    for (const ep of r.esp_pings || []) {
+      const bits = [];
+      if (ep.rssi != null) bits.push(`${ep.rssi} dBm`);
+      if (ep.fps != null) bits.push(`${ep.fps} Hz`);
+      if (ep.drops != null) bits.push(`${ep.drops} drops`);
+      rows.push(fmtPingRow(ep.name || ep.id, ep, esc(bits.join(" · "))));
+    }
+
+    const rf = r.bridge_rf || {};
+    const hostNet = r.host_net || {};
+    const ifaceSummary = (hostNet.interfaces || [])
+      .map((i) => `${i.name}: ${i.tx_dropped} TX drops / ${i.tx_errors} err`)
+      .join(" · ") || "n/a";
+    const zigbeeBits = rf.ok
+      ? `Zigbee <strong>${esc((rf.zigbee_channel || "unknown").replace("channel_", "Ch "))}</strong> · Proxy: <strong>${esc(rf.stream_proxy_node || "Auto")}</strong> (${esc(rf.stream_proxy_mode || "auto")}) · Ent Bulbs Connected: <strong>${rf.ent_bulbs_connected}/${rf.ent_bulbs_total}</strong>${rf.unreachable_bulbs?.length ? ` · Offline Extra: ${esc(rf.unreachable_bulbs.join(", "))}` : ""}`
+      : esc(rf.error || "Hue Bridge Zigbee status unavailable");
+
+    const notes = [...(v.findings || []), ...(v.recommendations || [])];
+    const notesHtml = notes.length
+      ? `<ul style="margin:6px 0 0 18px; padding:0; font-size:0.78rem; line-height:1.45;">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>`
+      : "";
+
+    outEl.innerHTML = `
+      <div style="padding:10px 12px; border-radius:8px; ${bannerStyle} font-size:0.82rem;">
+        <div style="font-weight:600;">${esc(v.headline || "Probe complete")}</div>
+        ${notesHtml}
+      </div>
+      <div style="margin-top:8px; font-size:0.76rem; color:var(--muted); display:flex; flex-wrap:wrap; gap:10px;">
+        <span>${zigbeeBits}</span>
+        <span>Pi Load: <strong>${hostNet.load_1m ?? "—"}</strong> · NIC: <strong>${esc(ifaceSummary)}</strong></span>
+      </div>
+      ${rows.length ? `
+        <div style="margin-top:8px; overflow-x:auto; border:1px solid var(--border); border-radius:8px;">
+          <table style="width:100%; border-collapse:collapse; font-size:0.78rem; text-align:left;">
+            <thead>
+              <tr style="background:rgba(255,255,255,0.03); color:var(--muted);">
+                <th style="padding:6px 8px;">Target</th>
+                <th style="padding:6px 8px;">Loss</th>
+                <th style="padding:6px 8px;">Avg</th>
+                <th style="padding:6px 8px;">Max</th>
+                <th style="padding:6px 8px;">Jitter</th>
+                <th style="padding:6px 8px;">Notes</th>
+              </tr>
+            </thead>
+            <tbody>${rows.join("")}</tbody>
+          </table>
+        </div>
+      ` : ""}
+    `;
   }
 
   async function syncAllHueLights(silent = false) {
@@ -448,6 +669,8 @@
         }
         chList.innerHTML = htmlParts.join("");
       }
+      renderDtlsDiagnostics();
+      if (lastProbeReport) renderProbeReport();
     }
   }
 
@@ -719,6 +942,10 @@
       }
     },
     unmount() {
+      if (diagPollTimer) {
+        window.clearInterval(diagPollTimer);
+        diagPollTimer = null;
+      }
       if (settingsCardRoot && settingsCardRoot.parentNode) settingsCardRoot.parentNode.removeChild(settingsCardRoot);
       if (nodesGroupRoot && nodesGroupRoot.parentNode) nodesGroupRoot.parentNode.removeChild(nodesGroupRoot);
       if (fadeSlotRoot && fadeSlotRoot.parentNode) fadeSlotRoot.parentNode.removeChild(fadeSlotRoot);

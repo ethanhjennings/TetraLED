@@ -63,6 +63,8 @@ class HuePlugin(LightProviderPlugin):
         self._last_fade_mono: float = 0.0
         # Lock-free precomputed hot-path tuples (refreshed only on config mutation)
         self._ent_channels: Tuple[HueChannelConfig, ...] = ()
+        self._full_ent_channels: Tuple[HueChannelConfig, ...] = ()
+        self._ent_target_ids: List[str] = []
         self._extra_channels: Tuple[HueChannelConfig, ...] = ()
         self._has_ent_channels: bool = False
         self._show_lead_ms: int = 0
@@ -74,6 +76,10 @@ class HuePlugin(LightProviderPlugin):
         ent = tuple(ch for ch in c.channels if ch.in_entertainment)
         extra = tuple(ch for ch in c.channels if not ch.in_entertainment)
         self._ent_channels = ent
+        self._full_ent_channels = tuple(
+            ch.model_copy(update={"power": True, "brightness": 255}) for ch in ent
+        )
+        self._ent_target_ids = [f"hue:{ch.channel_id}" for ch in ent]
         self._extra_channels = extra
         self._has_ent_channels = bool(c.enabled and ent)
         self._show_lead_ms = int(c.latency_offset_ms) if self._has_ent_channels else 0
@@ -565,7 +571,7 @@ class HuePlugin(LightProviderPlugin):
         hue_due = (
             (self.streamer.mode == "native_idle" or (target_us - self._last_idle_us) >= 19_500)
             if interactive
-            else (fps <= 100 or (target_us - self._last_idle_us) >= 9_500)
+            else (fps <= 190 or (target_us - self._last_idle_us) >= 5_000)
         )
         if not hue_due:
             return
@@ -715,7 +721,9 @@ class HuePlugin(LightProviderPlugin):
                 self.streamer.submit_frame(target_us, zeros)
             return
 
-        full_channels = [ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels]
+        full_channels = self._full_ent_channels or [
+            ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels
+        ]
 
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
@@ -737,14 +745,8 @@ class HuePlugin(LightProviderPlugin):
                     self.streamer.submit_frame(target_us, out_f)
                 return
 
-        vctrl = ControllerConfig(
-            id="hue-virtual",
-            name="Hue",
-            ip="127.0.0.1",
-            fseq_start_channel=hue_cfg.fseq_start_channel,
-            strips=[StripConfig(pin=16, count=n, strip_type="fw1906", color_order="RGB", start_channel=0)],
-        )
-        lut = build_brightness_gamma_lut(global_brightness, gamma)
+        vctrl: Optional[ControllerConfig] = None
+        lut: Optional[bytes] = None
         rendered_tables: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
 
         for eid, eff in unique_effs.items():
@@ -764,7 +766,7 @@ class HuePlugin(LightProviderPlugin):
 
             if eff.mode == "custom_effect":
                 rgb_m = eng._render_custom_effect_rgb_samples(
-                    eff, [f"hue:{ch.channel_id}" for ch in channels], t_sec, fps=50
+                    eff, self._ent_target_ids or [f"hue:{ch.channel_id}" for ch in channels], t_sec, fps=50
                 )
                 scale_g = global_brightness / 255.0
                 rendered_tables[eid] = [
@@ -800,6 +802,16 @@ class HuePlugin(LightProviderPlugin):
                     rows_rb.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
                 rendered_tables[eid] = rows_rb
                 continue
+
+            if vctrl is None:
+                vctrl = ControllerConfig(
+                    id="hue-virtual",
+                    name="Hue",
+                    ip="127.0.0.1",
+                    fseq_start_channel=hue_cfg.fseq_start_channel,
+                    strips=[StripConfig(pin=16, count=n, strip_type="fw1906", color_order="RGB", start_channel=0)],
+                )
+                lut = build_brightness_gamma_lut(global_brightness, gamma)
 
             if eff.mode == "warm_white_shimmer":
                 raw = eng.shimmer_effect.render_controller(vctrl, t_sec, eff.warm_white, gamma)
