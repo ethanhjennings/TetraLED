@@ -60,6 +60,16 @@ class EffectOverride(BaseModel):
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
 
 
+class TransitionConfig(BaseModel):
+    """Optional per-light or per-group On/Off fade timing override (ms).
+
+    None for either field inherits from parent Group -> Global `power_on_ms` / `power_off_ms`.
+    0 snaps instantaneously.
+    """
+    on_ms: Optional[int] = Field(default=None, ge=0, le=10000)
+    off_ms: Optional[int] = Field(default=None, ge=0, le=10000)
+
+
 class LightGroup(BaseModel):
     """User-defined group of LED strips, zones, and/or Philips Hue bulbs."""
     id: str = Field(default="")
@@ -73,6 +83,7 @@ class LightGroup(BaseModel):
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
     effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
     private: bool = False
 
 
@@ -113,6 +124,7 @@ class StripZone(BaseModel):
     brightness: int = Field(default=255, ge=0, le=255)
     reversed: bool = False
     effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
     private: bool = False
 
 
@@ -135,6 +147,7 @@ class StripConfig(BaseModel):
     # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
     zones: List[StripZone] = Field(default_factory=list)
     effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
     private: bool = False
 
     @model_validator(mode="before")
@@ -359,6 +372,7 @@ class HueChannelConfig(BaseModel):
     # Optional 1-based xLights channel override (0 = auto-packed sequentially from hue.fseq_start_channel; entertainment only)
     fseq_start_channel: int = Field(default=0, ge=0)
     effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
     private: bool = False
     in_entertainment: bool = True
     light_id: str = Field(default="")
@@ -422,6 +436,7 @@ class KasaDeviceConfig(BaseModel):
     power: bool = False
     brightness: int = Field(default=255, ge=0, le=255)
     effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
     private: bool = False
     supports_dimming: bool = False
     supports_color: bool = False
@@ -440,6 +455,9 @@ class KasaConfig(BaseModel):
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
+    power_on_ms: int = Field(default=420, ge=0, le=10000)
+    power_off_ms: int = Field(default=550, ge=0, le=10000)
+    hue_turn_on_lead_ms: int = Field(default=80, ge=0, le=300)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)

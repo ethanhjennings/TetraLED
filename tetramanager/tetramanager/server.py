@@ -51,6 +51,7 @@ from .models import (
     ShowItem,
     StripConfig,
     TimelineClip,
+    TransitionConfig,
     XlightsEffectRule,
 )
 from .sequencer_effects import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG
@@ -155,6 +156,8 @@ class StripStatePatch(BaseModel):
     name: Optional[str] = None
     effect: Optional[EffectOverride] = None
     clear_effect: bool = False
+    transition: Optional[TransitionConfig] = None
+    clear_transition: bool = False
     private: Optional[bool] = None
     live: bool = False
 
@@ -164,6 +167,8 @@ class GroupStatePatch(BaseModel):
     brightness: Optional[int] = None
     effect: Optional[EffectOverride] = None
     clear_effect: bool = False
+    transition: Optional[TransitionConfig] = None
+    clear_transition: bool = False
     apply_to_members: bool = False
     live: bool = False
 
@@ -1565,8 +1570,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     ):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights or change privacy")
+            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit fade timing")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1588,6 +1593,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -1610,8 +1617,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     ):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights or change privacy")
+            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit fade timing")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1630,6 +1637,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 guest_mode=is_guest,
                 defer_save=req.live,
@@ -1806,8 +1815,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def api_patch_hue_channel(channel_id: int, req: StripStatePatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights or change privacy")
+            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Hue lights, change privacy, or edit fade timing")
             h_cur = engine.get_hue_config_snapshot()
             ch_cur = next((c for c in h_cur.channels if c.channel_id == channel_id), None)
             if ch_cur is not None and ch_cur.private:
@@ -1820,6 +1829,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -1916,8 +1927,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def api_patch_kasa_device(device_id: str, req: StripStatePatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         if is_guest:
-            if req.name is not None or req.private is not None:
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Kasa devices or change privacy")
+            if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
             k_cur = engine.get_kasa_config_snapshot()
             d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
             if d_cur is not None and d_cur.private:
@@ -1930,6 +1941,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -1999,6 +2012,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.patch("/api/groups/{group_id}/state")
     async def api_patch_group_state(group_id: str, req: GroupStatePatch, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest and (req.transition is not None or req.clear_transition):
+            raise HTTPException(status_code=403, detail="Guest Mode cannot edit group fade timing")
         try:
             _grp_kwargs = dict(
                 group_id=group_id,
@@ -2006,6 +2021,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 brightness=req.brightness,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 apply_to_members=req.apply_to_members,
                 guest_mode=is_guest,
                 defer_save=req.live,
@@ -3084,8 +3101,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             cid = str(payload.get("controller_id", ""))
             si = int(payload.get("strip_index", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index")})
-            if is_guest and (req.name is not None or req.private is not None):
-                raise PermissionError("Guest Mode cannot rename lights or change privacy")
+            if is_guest and (req.name is not None or req.private is not None or req.transition is not None or req.clear_transition):
+                raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit fade timing")
             _kw = dict(
                 controller_id=cid,
                 strip_index=si,
@@ -3094,6 +3111,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 guest_mode=is_guest,
                 defer_save=req.live,
@@ -3108,8 +3127,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             zi = int(payload.get("zone_index", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index", "zone_index")})
             if is_guest:
-                if req.name is not None or req.private is not None:
-                    raise PermissionError("Guest Mode cannot rename lights or change privacy")
+                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                    raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit fade timing")
                 cfg = engine.get_config()
                 c = next((x for x in cfg.controllers if x.id == cid), None)
                 if c is not None:
@@ -3128,6 +3147,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -3139,8 +3160,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             ch_id = int(payload.get("channel_id", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k != "channel_id"})
             if is_guest:
-                if req.name is not None or req.private is not None:
-                    raise PermissionError("Guest Mode cannot rename Hue lights or change privacy")
+                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                    raise PermissionError("Guest Mode cannot rename Hue lights, change privacy, or edit fade timing")
                 h_cur = engine.get_hue_config_snapshot()
                 ch_cur = next((c for c in h_cur.channels if c.channel_id == ch_id), None)
                 if ch_cur is not None and ch_cur.private:
@@ -3152,6 +3173,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -3164,8 +3187,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             did = str(payload.get("device_id", ""))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k != "device_id"})
             if is_guest:
-                if req.name is not None or req.private is not None:
-                    raise PermissionError("Guest Mode cannot rename Kasa devices or change privacy")
+                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                    raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade timing")
                 k_cur = engine.get_kasa_config_snapshot()
                 d_cur = next((d for d in k_cur.devices if d.id == did), None)
                 if d_cur is not None and d_cur.private:
@@ -3177,6 +3200,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 name=req.name,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 private=req.private,
                 defer_save=req.live,
             )
@@ -3202,12 +3227,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if msg_type == "group.state":
             gid = str(payload.get("group_id", ""))
             req = GroupStatePatch(**{k: v for k, v in payload.items() if k != "group_id"})
+            if is_guest and (req.transition is not None or req.clear_transition):
+                raise PermissionError("Guest Mode cannot edit group fade timing")
             _kw = dict(
                 group_id=gid,
                 power=req.power,
                 brightness=req.brightness,
                 effect=req.effect,
                 clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
                 apply_to_members=req.apply_to_members,
                 guest_mode=is_guest,
                 defer_save=req.live,

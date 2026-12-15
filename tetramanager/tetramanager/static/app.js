@@ -46,6 +46,7 @@ const briTimers = {};
 const groupBriTimers = {};
 let effModalTarget = null;
 let effModalDraft = null;
+let effModalTransition = null;
 let effModalTimer = null;
 let securityState = null;
 let authRole = "admin";
@@ -458,6 +459,12 @@ function syncControlsFromConfig() {
   document.getElementById("hdmiBlackScreenToggle").checked = appConfig.hdmi_black_screen !== false;
   const interpEl = document.getElementById("nodeFrameInterpToggle");
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
+  const pOn = appConfig.power_on_ms ?? 420;
+  const pOff = appConfig.power_off_ms ?? 550;
+  const hLead = appConfig.hue_turn_on_lead_ms ?? 80;
+  setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
+  setSliderIfIdle(document.getElementById("powerOffMsSlider"), pOff, document.getElementById("powerOffMsVal"), fmtFadeMs(pOff));
+  setSliderIfIdle(document.getElementById("hueTurnOnLeadSlider"), hLead, document.getElementById("hueTurnOnLeadVal"), `${hLead} ms`);
 
   const ww = appConfig.warm_white;
   setSliderIfIdle(
@@ -601,6 +608,32 @@ bindSlider(
 );
 bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
+function fmtFadeMs(ms) {
+  const n = Math.max(0, Math.round(+ms || 0));
+  if (n === 0) return "0 ms (Instant)";
+  if (n >= 1000) return +(n / 1000).toFixed(2) + " s";
+  return n + " ms";
+}
+function fmtFadeShort(tr) {
+  if (!tr || (tr.on_ms == null && tr.off_ms == null)) return "";
+  const f = (v) => (v == null ? "—" : v === 0 ? "0ms" : v >= 1000 ? +(v / 1000).toFixed(1) + "s" : v + "ms");
+  if (tr.on_ms != null && tr.off_ms != null && tr.on_ms === tr.off_ms) return `Fade ${f(tr.on_ms)}`;
+  return `Fade ${f(tr.on_ms)}/${f(tr.off_ms)}`;
+}
+bindSlider("powerOnMsSlider", "powerOnMsVal", (v) => fmtFadeMs(v), (v) => ({ power_on_ms: Math.round(+v) }));
+bindSlider("powerOffMsSlider", "powerOffMsVal", (v) => fmtFadeMs(v), (v) => ({ power_off_ms: Math.round(+v) }));
+bindSlider("hueTurnOnLeadSlider", "hueTurnOnLeadVal", (v) => Math.round(+v) + " ms", (v) => ({ hue_turn_on_lead_ms: Math.round(+v) }));
+window.applyGlobalFadePreset = function (onMs, offMs) {
+  const sOn = document.getElementById("powerOnMsSlider");
+  const sOff = document.getElementById("powerOffMsSlider");
+  if (sOn) sOn.value = onMs;
+  if (sOff) sOff.value = offMs;
+  const vOn = document.getElementById("powerOnMsVal");
+  const vOff = document.getElementById("powerOffMsVal");
+  if (vOn) vOn.textContent = fmtFadeMs(onMs);
+  if (vOff) vOff.textContent = fmtFadeMs(offMs);
+  scheduleSettingsPatch({ power_on_ms: onMs, power_off_ms: offMs }, false);
+};
 bindSlider("wwBriSlider", "wwBriVal", (v) => v, (v) => ({ warm_white: { brightness: +v } }));
 bindSlider("wwWarmthSlider", "wwWarmthVal", (v) => v + "%", (v) => ({ warm_white: { warmth: +v / 100 } }));
 bindSlider("smIntSlider", "smIntVal", (v) => v + "%", (v) => ({ shimmer: { intensity: +v / 100 } }));
@@ -1127,6 +1160,7 @@ function getAllHomeLights() {
           power: c.enabled && s.power !== false,
           brightness: s.brightness ?? 255,
           effect: s.effect || null,
+          transition: s.transition || null,
           ownPrivate,
           parentPrivate,
           isPrivate: ownPrivate || parentPrivate,
@@ -1151,6 +1185,7 @@ function getAllHomeLights() {
             power: c.enabled && s.power !== false && z.power !== false,
             brightness: z.brightness ?? 255,
             effect: z.effect || null,
+            transition: z.transition || null,
             ownPrivate,
             parentPrivate,
             isPrivate: ownPrivate || parentPrivate,
@@ -1183,6 +1218,7 @@ function getAllHomeLights() {
         power: ch.power !== false,
         brightness: ch.brightness ?? 255,
         effect: ch.effect || null,
+        transition: ch.transition || null,
         ownPrivate,
         parentPrivate: false,
         isPrivate: ownPrivate,
@@ -1212,6 +1248,7 @@ function getAllHomeLights() {
         power: !!kd.power,
         brightness: kd.brightness ?? 255,
         effect: kd.effect || null,
+        transition: kd.transition || null,
         ownPrivate,
         parentPrivate: false,
         isPrivate: ownPrivate,
@@ -1230,6 +1267,21 @@ function findGroupOverrideForLight(targetId) {
   let match = null;
   for (const g of groups) {
     if (hasCustomEffect(g.effect) && (g.members || []).includes(targetId)) {
+      match = g;
+    }
+  }
+  return match;
+}
+
+function hasCustomTransition(tr) {
+  return !!(tr && (tr.on_ms != null || tr.off_ms != null));
+}
+
+function findGroupTransitionForLight(targetId) {
+  const groups = (appConfig && appConfig.groups) || [];
+  let match = null;
+  for (const g of groups) {
+    if (hasCustomTransition(g.transition) && (g.members || []).includes(targetId)) {
       match = g;
     }
   }
@@ -1449,9 +1501,10 @@ function renderHomeGroups() {
     const customEff = hasCustomEffect(g.effect);
     const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
     const dotSt = effectDotStyle(g.effect);
+    const fadeLabel = hasCustomTransition(g.transition) ? fmtFadeShort(g.transition) : "";
     const allMembersPrivate = !g.private && members.length > 0 && members.every((m) => m.isPrivate);
-    const sig = `${g.name}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${g.private ? 1 : 0}|${allMembersPrivate ? 1 : 0}`;
-    return { g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, allMembersPrivate, sig };
+    const sig = `${g.name}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${allMembersPrivate ? 1 : 0}`;
+    return { g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel, allMembersPrivate, sig };
   });
 
   // Fast-path: patch switch + brightness in place so CSS slide transitions NEVER snap/abort
@@ -1477,11 +1530,14 @@ function renderHomeGroups() {
   }
 
   grid.innerHTML = items
-    .map(({ g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, allMembersPrivate, sig }) => {
+    .map(({ g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel, allMembersPrivate, sig }) => {
       const privBadge = g.private
         ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
         : allMembersPrivate
         ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
+        : "";
+      const fadeBadge = fadeLabel
+        ? `<span class="badge admin-only" style="font-size:0.68rem; padding:1px 6px;" title="Custom On/Off fade timing">${esc(fadeLabel)}</span>`
         : "";
       return `
         <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"} ${g.private || allMembersPrivate ? "is-private-tile" : ""}" data-group-id="${esc(g.id)}" data-tile-sig="${esc(sig)}">
@@ -1490,6 +1546,7 @@ function renderHomeGroups() {
               <div class="strip-tile-name">
                 <span class="group-badge">${members.length}</span>
                 <span class="txt">${esc(g.name)}</span>
+                ${fadeBadge}
                 ${privBadge}
               </div>
               <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
@@ -1881,24 +1938,53 @@ function syncEffectModalUi() {
   const effFps = Math.max(10, Math.min(200, Math.round(Number(d.test_fps >= 10 ? d.test_fps : (appConfig?.warm_white?.fps || 40)))));
   setSliderIfIdle(document.getElementById("effTestFpsSlider"), effFps, document.getElementById("effTestFpsVal"), effFps + " Hz");
   setSliderIfIdle(document.getElementById("effSolidColorPicker"), rgbToHex(d.solid_color, "#ffbe64"));
+
+  // Per-light / Per-group On/Off Fade Speed (Admin only)
+  const trSec = document.getElementById("effTransitionSection");
+  if (trSec && effModalTransition) {
+    const tr = effModalTransition;
+    const isCustom = !!tr.custom;
+    document.querySelectorAll("#effTrModePills .pill").forEach((p) => {
+      p.classList.toggle("active", p.dataset.trMode === (isCustom ? "custom" : "inherit"));
+    });
+    document.getElementById("effTrInheritNote")?.classList.toggle("hidden", isCustom);
+    document.getElementById("effTrCustomControls")?.classList.toggle("hidden", !isCustom);
+    setSliderIfIdle(document.getElementById("effTrOnSlider"), tr.on_ms, document.getElementById("effTrOnVal"), fmtFadeMs(tr.on_ms));
+    setSliderIfIdle(document.getElementById("effTrOffSlider"), tr.off_ms, document.getElementById("effTrOffVal"), fmtFadeMs(tr.off_ms));
+  }
 }
 
-function pushEffectModalLive(immediate = false) {
+function pushEffectModalLive(immediate = false, scope = "effect") {
   if (!effModalTarget || !effModalDraft) return;
   const target = { ...effModalTarget };
   const draft = JSON.parse(JSON.stringify(effModalDraft));
+  const trDraft = effModalTransition ? { ...effModalTransition } : null;
   const isClear = !draft.mode || draft.mode === "global";
 
   liveDispatch(
-    `effModal:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId}`,
-    { target, draft, isClear },
+    `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId}`,
+    { target, draft, trDraft, isClear, scope },
     async (item, isLive) => {
       try {
         activeSceneId = "";
         const t = item.target;
         const d = item.draft;
+        const tr = item.trDraft;
         const clr = item.isClear;
-        const baseBody = { effect: clr ? null : d, clear_effect: clr };
+        const baseBody = {};
+        if (item.scope === "effect" || item.scope === "both") {
+          baseBody.effect = clr ? null : d;
+          baseBody.clear_effect = clr;
+        }
+        if ((item.scope === "transition" || item.scope === "both") && tr && authRole !== "guest") {
+          if (tr.custom) {
+            baseBody.transition = { on_ms: Math.round(tr.on_ms), off_ms: Math.round(tr.off_ms) };
+            baseBody.clear_transition = false;
+          } else {
+            baseBody.transition = null;
+            baseBody.clear_transition = true;
+          }
+        }
         if (isLive) baseBody.live = true;
 
         if (t.kind === "group") {
@@ -1942,7 +2028,7 @@ function pushEffectModalLive(immediate = false) {
         }
         if (!isLive) renderHomeScenes();
       } catch (err) {
-        toast("Effect update failed: " + err.message);
+        toast("Update failed: " + err.message);
       }
     },
     { final: !!immediate }
@@ -1953,6 +2039,11 @@ window.openLightEffectEditor = function (targetId) {
   const light = getAllHomeLights().find((l) => l.id === targetId);
   if (!light) return;
   const grpOv = findGroupOverrideForLight(targetId);
+  const grpTr = findGroupTransitionForLight(targetId);
+  const gOn = appConfig?.power_on_ms ?? 420;
+  const gOff = appConfig?.power_off_ms ?? 550;
+  const inhOn = grpTr?.transition?.on_ms ?? gOn;
+  const inhOff = grpTr?.transition?.off_ms ?? gOff;
   effModalTarget = {
     kind: light.kind,
     id: light.id,
@@ -1964,6 +2055,11 @@ window.openLightEffectEditor = function (targetId) {
     name: light.name,
   };
   effModalDraft = mergeEffectDraft(light.effect);
+  effModalTransition = {
+    custom: hasCustomTransition(light.transition),
+    on_ms: light.transition?.on_ms ?? inhOn,
+    off_ms: light.transition?.off_ms ?? inhOff,
+  };
   document.getElementById("effModalTitle").textContent = `Effect · ${light.name}`;
   document.getElementById("effModalSub").textContent = grpOv
     ? `${light.parent} · Currently inherits "${grpOv.name}" (${describeEffect(grpOv.effect)}) when set to Follow`
@@ -1971,6 +2067,14 @@ window.openLightEffectEditor = function (targetId) {
   const inheritLbl = grpOv ? `Follow Group (${grpOv.name})` : "Follow Global";
   document.getElementById("effInheritPill").textContent = inheritLbl;
   document.getElementById("btnEffResetGlobal").textContent = inheritLbl;
+  const trInhPill = document.getElementById("effTrInheritPill");
+  const trInhNote = document.getElementById("effTrInheritNote");
+  if (trInhPill) trInhPill.textContent = grpTr ? `Follow Group (${grpTr.name})` : "Follow Global";
+  if (trInhNote) {
+    trInhNote.textContent = grpTr
+      ? `Inherits ${fmtFadeMs(inhOn)} on / ${fmtFadeMs(inhOff)} off from "${grpTr.name}".`
+      : `Inherits ${fmtFadeMs(gOn)} on / ${fmtFadeMs(gOff)} off from Global settings.`;
+  }
   document.getElementById("effGroupApplyRow").classList.add("hidden");
   syncEffectModalUi();
   document.getElementById("effectModal").classList.remove("hidden");
@@ -1979,12 +2083,23 @@ window.openLightEffectEditor = function (targetId) {
 window.openGroupEffectEditor = function (groupId) {
   const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === groupId);
   if (!grp) return;
+  const gOn = appConfig?.power_on_ms ?? 420;
+  const gOff = appConfig?.power_off_ms ?? 550;
   effModalTarget = { kind: "group", groupId: grp.id, name: grp.name };
   effModalDraft = mergeEffectDraft(grp.effect);
+  effModalTransition = {
+    custom: hasCustomTransition(grp.transition),
+    on_ms: grp.transition?.on_ms ?? gOn,
+    off_ms: grp.transition?.off_ms ?? gOff,
+  };
   document.getElementById("effModalTitle").textContent = `Group Effect · ${grp.name}`;
   document.getElementById("effModalSub").textContent = `${(grp.members || []).length} light(s) · Changes apply live`;
   document.getElementById("effInheritPill").textContent = "Follow Global";
   document.getElementById("btnEffResetGlobal").textContent = "Follow Global";
+  const trInhPill = document.getElementById("effTrInheritPill");
+  const trInhNote = document.getElementById("effTrInheritNote");
+  if (trInhPill) trInhPill.textContent = "Follow Global";
+  if (trInhNote) trInhNote.textContent = `Inherits ${fmtFadeMs(gOn)} on / ${fmtFadeMs(gOff)} off from Global settings.`;
   document.getElementById("effGroupApplyRow").classList.remove("hidden");
   syncEffectModalUi();
   document.getElementById("effectModal").classList.remove("hidden");
@@ -2085,6 +2200,42 @@ document.getElementById("effSolidColorPicker")?.addEventListener("change", (e) =
   pushEffectModalLive(true);
 });
 
+// Per-light / Per-group On/Off Fade Speed controls (Admin only)
+document.querySelectorAll("#effTrModePills .pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    if (!effModalTransition) return;
+    effModalTransition.custom = pill.dataset.trMode === "custom";
+    syncEffectModalUi();
+    pushEffectModalLive(true, "transition");
+  });
+});
+
+window.applyModalFadePreset = function (onMs, offMs) {
+  if (!effModalTransition) return;
+  effModalTransition.custom = true;
+  effModalTransition.on_ms = onMs;
+  effModalTransition.off_ms = offMs;
+  syncEffectModalUi();
+  pushEffectModalLive(true, "transition");
+};
+
+["effTrOnSlider", "effTrOffSlider"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const key = id === "effTrOnSlider" ? "on_ms" : "off_ms";
+  const valId = id === "effTrOnSlider" ? "effTrOnVal" : "effTrOffVal";
+  const handle = (isFinal) => {
+    if (!effModalTransition) return;
+    effModalTransition.custom = true;
+    effModalTransition[key] = Math.round(+el.value);
+    const vEl = document.getElementById(valId);
+    if (vEl) vEl.textContent = fmtFadeMs(effModalTransition[key]);
+    pushEffectModalLive(isFinal, "transition");
+  };
+  el.addEventListener("input", () => handle(false));
+  el.addEventListener("change", () => handle(true));
+});
+
 function countLogicalStrips(ctrl) {
   let n = 0;
   for (const s of ctrl.strips || []) {
@@ -2170,6 +2321,10 @@ function renderLightEffectRow(light) {
   const clearBtn = ownCustom
     ? `<button type="button" class="effect-clear-btn" title="Reset to inherit effect" onclick="clearLightEffect('${light.kind}', '${esc(idArg)}', ${light.stripIdx ?? -1}, ${light.zoneIdx ?? -1}, ${light.channelId ?? -1})">&times;</button>`
     : "";
+  const fadeLbl = hasCustomTransition(light.transition) ? fmtFadeShort(light.transition) : "";
+  const fadeTag = fadeLbl
+    ? `<span class="badge admin-only" style="font-size:0.66rem; padding:1px 5px; flex-shrink:0;" title="Custom On/Off fade timing">${esc(fadeLbl)}</span>`
+    : "";
 
   return `
     <div class="tile-effect-row">
@@ -2177,6 +2332,7 @@ function renderLightEffectRow(light) {
         <span class="effect-dot" style="${dotStyle}"></span>
         <span class="eff-label">${esc(label)}</span>
       </button>
+      ${fadeTag}
       ${clearBtn}
       ${privBtn}
     </div>`;
@@ -2189,7 +2345,8 @@ function _lightTileSig(l) {
     : grpOv
     ? `grp:${grpOv.name}:${describeEffect(grpOv.effect)}:${effectDotStyle(grpOv.effect)}`
     : "global";
-  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${effSig}`;
+  const trSig = hasCustomTransition(l.transition) ? fmtFadeShort(l.transition) : "";
+  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${effSig}|${trSig}`;
 }
 
 function renderHomeStrips() {

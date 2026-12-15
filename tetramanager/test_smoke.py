@@ -2602,6 +2602,180 @@ def test_live_slider_zero_lag_and_coalesced_save() -> None:
     print("test_live_slider_zero_lag_and_coalesced_save OK")
 
 
+def test_configurable_transitions_and_hue_slider_sync():
+    """Verify Light -> Group -> Global On/Off fade inheritance, Guest 403, Hue lead compensation, and 207 deferral."""
+    import time as _time
+    from fastapi.testclient import TestClient
+    from tetramanager.engine import IncandescentFader, ShowEngine
+    from tetramanager.hue_streamer import (
+        HueEntertainmentStreamer,
+        build_clip_v2_grouped_light_payload,
+        build_clip_v2_light_payload,
+        plan_hue_grouped_sync,
+    )
+    from tetramanager.models import (
+        ControllerConfig,
+        HueChannelConfig,
+        HueConfig,
+        LightGroup,
+        StripConfig,
+        TransitionConfig,
+    )
+    from tetramanager.server import create_app
+
+    # 1. IncandescentFader custom durations & 0ms instant snap
+    fader = IncandescentFader()
+    assert fader.step_power("k_fast", False, 0.01) == 0.0
+    assert fader.step_power("k_fast", True, 0.01, on_sec=0.0) == 1.0
+    assert fader.step_power("k_fast", False, 0.01, off_sec=0.0) == 0.0
+    assert fader.step_power("k_slow", False, 0.01) == 0.0
+    mid = fader.step_power("k_slow", True, 0.10, on_sec=2.0)
+    assert 0.0 < mid < 0.05  # 2s ramp barely started at 100ms
+
+    # 2. Hue CLIP v2 dynamics & ignition lead compensation
+    d_on, off_dyn = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 420, 550, 80, 100)
+    assert d_on == 340 and off_dyn is False  # 420 - 80ms Hue ignition lead
+    d_inst, off_dyn_inst = HueEntertainmentStreamer._calc_power_transition_ms(False, True, 0, 0, 80, 100)
+    assert d_inst == 0 and off_dyn_inst is False
+    d_off_nat, off_dyn_nat = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 550, 80, 100)
+    assert off_dyn_nat is False  # 350..650ms uses safe plain `on: false`
+    d_off_cut, off_dyn_cut = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 0, 80, 100)
+    assert d_off_cut == 0 and off_dyn_cut is True
+    d_off_slow, off_dyn_slow = HueEntertainmentStreamer._calc_power_transition_ms(True, False, 420, 2000, 80, 100)
+    assert d_off_slow == 1940 and off_dyn_slow is True
+
+    assert build_clip_v2_light_payload({"on": False}, duration_ms=0, send_off_dynamics=False) == {"on": {"on": False}}
+    assert build_clip_v2_light_payload({"on": False}, duration_ms=0, send_off_dynamics=True) == {
+        "on": {"on": False},
+        "dynamics": {"duration": 0},
+    }
+    assert build_clip_v2_grouped_light_payload(
+        None, duration_ms=340, power_only_on=True, send_on_dynamics=True
+    ) == {"on": {"on": True}, "dynamics": {"duration": 340}}
+
+    # 3. plan_hue_grouped_sync splits groupcast when custom fade durations diverge > 120ms
+    tgt_on = {"on": True, "brightness": 80.0, "mirek": 320}
+    g_ops_same, indiv_same = plan_hue_grouped_sync(
+        all_targets={"l1": tgt_on, "l2": tgt_on},
+        changed_lids={"l1", "l2"},
+        durations_by_lid={"l1": 340, "l2": 340},
+        bridge_groups=[("g_room", frozenset({"l1", "l2"}), "Room")],
+    )
+    assert len(g_ops_same) == 1 and not indiv_same
+
+    g_ops_diff, indiv_diff = plan_hue_grouped_sync(
+        all_targets={"l1": tgt_on, "l2": tgt_on},
+        changed_lids={"l1", "l2"},
+        durations_by_lid={"l1": 0, "l2": 2000},
+        bridge_groups=[("g_room", frozenset({"l1", "l2"}), "Room")],
+    )
+    assert len(g_ops_diff) == 0 and set(indiv_diff) == {"l1", "l2"}
+
+    # 4. _execute_grouped_clip_v2_batch defers 207-unreachable bulbs during active slider drags
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        eng.security.set_ui_password("AdminFade!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        calls: list[tuple[str, dict]] = []
+
+        class _FakeResp:
+            def __init__(self, code=200):
+                self.status_code = code
+
+            def raise_for_status(self):
+                pass
+
+        class _FakeClient:
+            def put(self, url, headers=None, json=None):
+                calls.append((url, json))
+                return _FakeResp(207 if "l_off" in url else 200)
+
+        # First non-deferred sync caches l_off as runtime-unreachable via HTTP 207
+        succ1, _ = eng.hue._execute_grouped_clip_v2_batch(
+            client=_FakeClient(),
+            base="https://127.0.0.1",
+            headers={},
+            all_targets={"l_ok": tgt_on, "l_off": tgt_on},
+            changed_lids={"l_ok", "l_off"},
+            durations_by_lid={"l_ok": 120, "l_off": 120},
+            caps_map={},
+            bridge_groups=[],
+            defer_unreachable=False,
+        )
+        assert succ1 == {"l_ok", "l_off"}
+        assert "l_off" in eng.hue._runtime_unreachable
+
+        # Active slider drag (`defer_unreachable=True`) skips offline l_off completely!
+        calls.clear()
+        succ2, _ = eng.hue._execute_grouped_clip_v2_batch(
+            client=_FakeClient(),
+            base="https://127.0.0.1",
+            headers={},
+            all_targets={"l_ok": tgt_on, "l_off": tgt_on},
+            changed_lids={"l_ok", "l_off"},
+            durations_by_lid={"l_ok": 120, "l_off": 120},
+            caps_map={},
+            bridge_groups=[],
+            defer_unreachable=True,
+        )
+        assert succ2 == {"l_ok"}
+        assert len(calls) == 1 and "l_ok" in calls[0][0]
+
+        # 5. Transition inheritance (Light -> Group -> Global) + API/WS persistence + Guest 403
+        eng.upsert_controller(ControllerConfig(
+            id="tr_node",
+            name="Fade Node",
+            ip="127.0.0.1",
+            enabled=True,
+            strips=[
+                StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0),
+                StripConfig(pin=17, count=10, strip_type="ws281x", start_channel=30),
+            ],
+        ))
+        eng.update_hue_config(HueConfig(
+            enabled=True,
+            bridge_ip="127.0.0.1",
+            username="u",
+            client_key="0" * 32,
+            area_id="a1",
+            channels=[HueChannelConfig(channel_id=0, name="Desk Lamp", light_id="lid_0", power=True)],
+        ).model_dump())
+        eng.upsert_group(LightGroup(
+            id="grp_fade",
+            name="Desk Group",
+            members=["strip:tr_node:0", "strip:tr_node:1", "hue:0"],
+        ))
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "AdminFade!1"}).status_code == 200
+        assert admin.patch("/api/settings", json={"power_on_ms": 600, "power_off_ms": 800, "hue_turn_on_lead_ms": 95}).status_code == 200
+        assert admin.patch("/api/groups/grp_fade/state", json={"transition": {"on_ms": 1500, "off_ms": 2000}, "apply_to_members": True}).status_code == 200
+        assert admin.patch("/api/controllers/tr_node/strips/0", json={"transition": {"on_ms": 0, "off_ms": 100}}).status_code == 200
+
+        cfg = eng.get_config()
+        assert cfg.power_on_ms == 600 and cfg.power_off_ms == 800 and cfg.hue_turn_on_lead_ms == 95
+        g_map = eng._build_group_transition_map(cfg.groups)
+        # Strip 0 uses own override (0, 100); Strip 1 inherits group (1500, 2000); ungrouped inherits global (600, 800)
+        assert eng._resolve_transition(cfg.controllers[0].strips[0].transition, "strip:tr_node:0", g_map, cfg.power_on_ms, cfg.power_off_ms) == (0, 100)
+        assert eng._resolve_transition(cfg.controllers[0].strips[1].transition, "strip:tr_node:1", g_map, cfg.power_on_ms, cfg.power_off_ms) == (1500, 2000)
+        assert eng._resolve_transition(None, "strip:other:0", g_map, cfg.power_on_ms, cfg.power_off_ms) == (600, 800)
+
+        # Guest Mode MUST be blocked (403) from changing global, group, or per-light fade timings
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+        assert guest.patch("/api/settings", json={"power_on_ms": 0}).status_code == 403
+        assert guest.patch("/api/controllers/tr_node/strips/0", json={"transition": {"on_ms": 50, "off_ms": 50}}).status_code == 403
+        assert guest.patch("/api/hue/channels/0", json={"clear_transition": True}).status_code == 403
+        assert guest.patch("/api/groups/grp_fade/state", json={"transition": {"on_ms": 50, "off_ms": 50}}).status_code == 403
+        # Guest can still toggle power & brightness cleanly!
+        assert guest.patch("/api/controllers/tr_node/strips/0", json={"brightness": 180}).status_code == 200
+
+        eng.streamer.close()
+    print("test_configurable_transitions_and_hue_slider_sync OK")
+
+
 if __name__ == "__main__":
     test_fseq_v2_zlib()
     test_time_sync_structs()
@@ -2622,4 +2796,5 @@ if __name__ == "__main__":
     test_xlights_effects_models_and_sequence_import()
     test_sequencer_realtime_pause_and_freeze()
     test_live_slider_zero_lag_and_coalesced_save()
+    test_configurable_transitions_and_hue_slider_sync()
     print("ALL SMOKE TESTS PASSED")

@@ -53,6 +53,7 @@ from .models import (
     ShowItem,
     SHOW_PROGRESS_STAGES,
     StripConfig,
+    TransitionConfig,
 )
 from .security import SecurityManager, VALID_SEC_MODES
 from .sequencer_engine import SequencerManager
@@ -78,7 +79,14 @@ class IncandescentFader:
         self._power: Dict[str, float] = {}
         self._slider: Dict[str, float] = {}
 
-    def step_power(self, key: str, is_on: bool, dt_sec: float) -> float:
+    def step_power(
+        self,
+        key: str,
+        is_on: bool,
+        dt_sec: float,
+        on_sec: Optional[float] = None,
+        off_sec: Optional[float] = None,
+    ) -> float:
         """Advance power state for `key` and return linear optical gain in [0.0, 1.0]."""
         target = 1.0 if is_on else 0.0
         cur = self._power.get(key)
@@ -86,10 +94,12 @@ class IncandescentFader:
             self._power[key] = target
             return target
         dt = max(0.0, min(0.15, float(dt_sec)))
+        eff_on = self.POWER_ON_SEC if on_sec is None else max(0.0, float(on_sec))
+        eff_off = self.POWER_OFF_SEC if off_sec is None else max(0.0, float(off_sec))
         if target > cur:
-            cur = min(1.0, cur + dt / self.POWER_ON_SEC)
+            cur = 1.0 if eff_on <= 0.001 else min(1.0, cur + dt / eff_on)
         elif target < cur:
-            cur = max(0.0, cur - dt / self.POWER_OFF_SEC)
+            cur = 0.0 if eff_off <= 0.001 else max(0.0, cur - dt / eff_off)
         self._power[key] = cur
         if cur <= 0.0:
             return 0.0
@@ -681,6 +691,8 @@ class ShowEngine:
                         prev = cand
                 if ch.effect is None and prev is not None and prev.effect is not None:
                     ch.effect = prev.effect.model_copy(deep=True)
+                if ch.transition is None and prev is not None and prev.transition is not None:
+                    ch.transition = prev.transition.model_copy(deep=True)
             self.config.hue = new_hue
             self._save_config_obj(self.config)
             saved = self.config.hue.model_copy(deep=True)
@@ -694,6 +706,16 @@ class ShowEngine:
             return None
         return effect
 
+    @staticmethod
+    def _normalize_transition(
+        transition: Optional[TransitionConfig], clear_transition: bool = False
+    ) -> Optional[TransitionConfig]:
+        if clear_transition or transition is None:
+            return None
+        if transition.on_ms is None and transition.off_ms is None:
+            return None
+        return transition
+
     def update_hue_channel(
         self,
         channel_id: int,
@@ -702,6 +724,8 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
         private: Optional[bool] = None,
         defer_save: bool = False,
     ) -> HueConfig:
@@ -717,12 +741,16 @@ class ShowEngine:
                 ch.name = str(name).strip() or ch.name
             if clear_effect or effect is not None:
                 ch.effect = self._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                ch.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 ch.private = bool(private)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.hue.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
+        elif power is not None:
+            self._idle_wake.set()
         self._sync_extra_hue_static_snapshot()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -743,6 +771,8 @@ class ShowEngine:
                 prev = prev_by_id.get(dev.id)
                 if dev.effect is None and prev is not None and prev.effect is not None:
                     dev.effect = prev.effect.model_copy(deep=True)
+                if dev.transition is None and prev is not None and prev.transition is not None:
+                    dev.transition = prev.transition.model_copy(deep=True)
             self.config.kasa = new_kasa
             self._save_config_obj(self.config)
             saved = self.config.kasa.model_copy(deep=True)
@@ -758,6 +788,8 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
         private: Optional[bool] = None,
         defer_save: bool = False,
     ) -> KasaConfig:
@@ -773,6 +805,8 @@ class ShowEngine:
                 dev.name = str(name).strip() or dev.name
             if clear_effect or effect is not None:
                 dev.effect = self._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                dev.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 dev.private = bool(private)
             rev, payload = self._next_config_payload_unlocked(self.config)
@@ -845,11 +879,15 @@ class ShowEngine:
                             s_old = existing.strips[si]
                             if s_new.effect is None and s_old.effect is not None:
                                 s_new.effect = s_old.effect
+                            if s_new.transition is None and s_old.transition is not None:
+                                s_new.transition = s_old.transition
                             for zi, z_new in enumerate(s_new.zones):
                                 if zi < len(s_old.zones):
                                     z_old = s_old.zones[zi]
                                     if z_new.effect is None and z_old.effect is not None:
                                         z_new.effect = z_old.effect
+                                    if z_new.transition is None and z_old.transition is not None:
+                                        z_new.transition = z_old.transition
                     self.config.controllers[idx] = ctrl
                     found = True
                     break
@@ -967,7 +1005,9 @@ class ShowEngine:
                     return target.model_copy(deep=True)
             target.enabled = bool(enabled)
             self._save_config_obj(self.config)
-            return target.model_copy(deep=True)
+            saved = target.model_copy(deep=True)
+        self._idle_wake.set()
+        return saved
 
     def set_controller_brightness(
         self,
@@ -1016,6 +1056,8 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
         private: Optional[bool] = None,
         defer_save: bool = False,
     ) -> ControllerConfig:
@@ -1037,12 +1079,16 @@ class ShowEngine:
                 zone.name = str(name).strip() or zone.name
             if clear_effect or effect is not None:
                 zone.effect = self._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                zone.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 zone.private = bool(private)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
+        elif power is not None:
+            self._idle_wake.set()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1055,6 +1101,8 @@ class ShowEngine:
         name: Optional[str] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
         private: Optional[bool] = None,
         guest_mode: bool = False,
         defer_save: bool = False,
@@ -1097,6 +1145,8 @@ class ShowEngine:
                     saved = target.model_copy(deep=True)
                     if defer_save or brightness is not None or clear_effect or effect is not None:
                         self._notify_interactive_control()
+                    elif power is not None:
+                        self._idle_wake.set()
                     self._persist_config_payload(rev, payload, defer_save=defer_save)
                     return saved
             if power is not None:
@@ -1107,12 +1157,16 @@ class ShowEngine:
                 strip.name = str(name).strip()
             if clear_effect or effect is not None:
                 strip.effect = self._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                strip.transition = self._normalize_transition(transition, clear_transition)
             if private is not None:
                 strip.private = bool(private)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
+        elif power is not None:
+            self._idle_wake.set()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1130,6 +1184,7 @@ class ShowEngine:
                 deduped.append(m)
         group.members = deduped
         group.effect = self._normalize_effect(group.effect)
+        group.transition = self._normalize_transition(group.transition)
         with self._cfg_lock:
             for idx, existing in enumerate(self.config.groups):
                 if existing.id == group.id:
@@ -1156,6 +1211,7 @@ class ShowEngine:
         brightness: Optional[int],
         clear_member_effect: bool,
         blackout_targets: List[ControllerConfig],
+        clear_member_transition: bool = False,
     ) -> None:
         parts = member_id.split(":")
         if len(parts) == 2 and parts[0] == "hue":
@@ -1171,6 +1227,8 @@ class ShowEngine:
                     ch.brightness = max(0, min(255, int(brightness)))
                 if clear_member_effect:
                     ch.effect = None
+                if clear_member_transition:
+                    ch.transition = None
         elif len(parts) == 2 and parts[0] == "kasa":
             did = parts[1]
             kd = next((d for d in self.config.kasa.devices if d.id == did), None)
@@ -1181,6 +1239,8 @@ class ShowEngine:
                     kd.brightness = max(0, min(255, int(brightness)))
                 if clear_member_effect:
                     kd.effect = None
+                if clear_member_transition:
+                    kd.transition = None
         elif len(parts) == 3 and parts[0] == "strip":
             cid = parts[1]
             try:
@@ -1207,6 +1267,8 @@ class ShowEngine:
                 strip.brightness = max(0, min(255, int(brightness)))
             if clear_member_effect:
                 strip.effect = None
+            if clear_member_transition:
+                strip.transition = None
         elif len(parts) == 4 and parts[0] == "zone":
             cid = parts[1]
             try:
@@ -1237,6 +1299,8 @@ class ShowEngine:
                 zone.brightness = max(0, min(255, int(brightness)))
             if clear_member_effect:
                 zone.effect = None
+            if clear_member_transition:
+                zone.transition = None
 
     def update_group_state(
         self,
@@ -1245,6 +1309,8 @@ class ShowEngine:
         brightness: Optional[int] = None,
         effect: Optional[EffectOverride] = None,
         clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
         apply_to_members: bool = False,
         guest_mode: bool = False,
         defer_save: bool = False,
@@ -1264,7 +1330,11 @@ class ShowEngine:
                 grp.brightness = max(0, min(255, int(brightness)))
             if clear_effect or effect is not None:
                 grp.effect = self._normalize_effect(effect, clear_effect)
+            if clear_transition or transition is not None:
+                grp.transition = self._normalize_transition(transition, clear_transition)
             if power is not None or brightness is not None or apply_to_members:
+                clear_tr_mem = bool(apply_to_members and (clear_transition or transition is not None))
+                clear_eff_mem = bool(apply_to_members and (clear_effect or effect is not None))
                 for member_id in grp.members:
                     if guest_mode and member_id in priv_ids:
                         continue
@@ -1272,13 +1342,16 @@ class ShowEngine:
                         member_id=member_id,
                         power=power,
                         brightness=brightness,
-                        clear_member_effect=apply_to_members,
+                        clear_member_effect=clear_eff_mem,
                         blackout_targets=blackout_targets,
+                        clear_member_transition=clear_tr_mem,
                     )
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = grp.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
+        elif power is not None:
+            self._idle_wake.set()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
@@ -1316,6 +1389,7 @@ class ShowEngine:
                 g.effect = None
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
+        self._idle_wake.set()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
         self._write_config_payload(rev, payload)
@@ -1424,6 +1498,7 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
+        self._idle_wake.set()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
         self._write_config_payload(rev, payload)
@@ -1691,6 +1766,7 @@ class ShowEngine:
             rev, payload = self._next_config_payload_unlocked(cfg)
             saved = cfg.model_copy(deep=True)
 
+        self._idle_wake.set()
         self._sync_extra_hue_static_snapshot()
         self._sync_kasa_static_snapshot()
         self._write_config_payload(rev, payload)
@@ -2008,6 +2084,42 @@ class ShowEngine:
             return g_eff
         return global_eff
 
+    @staticmethod
+    def _build_group_transition_map(groups: List[LightGroup]) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        tmap: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        for g in groups:
+            tr = g.transition
+            if tr is None or (tr.on_ms is None and tr.off_ms is None):
+                continue
+            for m in g.members:
+                prev_on, prev_off = tmap.get(m, (None, None))
+                tmap[m] = (
+                    tr.on_ms if tr.on_ms is not None else prev_on,
+                    tr.off_ms if tr.off_ms is not None else prev_off,
+                )
+        return tmap
+
+    @staticmethod
+    def _resolve_transition(
+        own: Optional[TransitionConfig],
+        target_id: str,
+        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]],
+        global_on_ms: int,
+        global_off_ms: int,
+    ) -> Tuple[int, int]:
+        g_on, g_off = group_tr_map.get(target_id, (None, None)) if group_tr_map else (None, None)
+        on_ms = (
+            own.on_ms
+            if (own is not None and own.on_ms is not None)
+            else (g_on if g_on is not None else global_on_ms)
+        )
+        off_ms = (
+            own.off_ms
+            if (own is not None and own.off_ms is not None)
+            else (g_off if g_off is not None else global_off_ms)
+        )
+        return (max(0, min(10000, int(on_ms))), max(0, min(10000, int(off_ms))))
+
     @classmethod
     def _effect_required_fps(cls, eff: EffectOverride, base_fps: int) -> int:
         if eff.mode == "shimmer":
@@ -2146,6 +2258,9 @@ class ShowEngine:
         dt_sec: float,
         group_map: Optional[Dict[str, EffectOverride]] = None,
         global_eff: Optional[EffectOverride] = None,
+        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
+        global_on_ms: int = 420,
+        global_off_ms: int = 550,
     ) -> Tuple[Dict[str, int], Dict[str, EffectOverride], bool, bool]:
         """Advance incandescent power & snappy slider envelopes for all lights on `ctrl`.
 
@@ -2170,7 +2285,12 @@ class ShowEngine:
                     else:
                         eff = None
                         is_on = bool(ctrl.enabled and s.power and z.power)
-                    pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, dt_sec)
+                    on_ms, off_ms = self._resolve_transition(
+                        z.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                    )
+                    pwr_gain = self._fader.step_power(
+                        f"pwr:{tid}", is_on, dt_sec, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
+                    )
                     target_bri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
                     smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
                     if (
@@ -2197,7 +2317,12 @@ class ShowEngine:
                 else:
                     eff = None
                     is_on = bool(ctrl.enabled and s.power)
-                pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, dt_sec)
+                on_ms, off_ms = self._resolve_transition(
+                    s.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                )
+                pwr_gain = self._fader.step_power(
+                    f"pwr:{tid}", is_on, dt_sec, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
+                )
                 target_bri = (s.brightness * ctrl.brightness) / 255.0
                 smooth_bri = self._fader.step_slider(f"bri:{tid}", target_bri, dt_sec)
                 if (
@@ -2704,6 +2829,10 @@ class ShowEngine:
             all_controllers = [c for c in cfg.controllers if c.ip]
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            hue_on_lead_ms = int(cfg.hue_turn_on_lead_ms)
             fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
             raw_global_brightness = cfg.global_brightness
             raw_ww_brightness = cfg.warm_white.brightness
@@ -2741,7 +2870,13 @@ class ShowEngine:
             if ctrl.id in active_previews:
                 continue
             s_map, e_map, should_send, c_fading = self._step_controller_fades(
-                ctrl, dt_sec, group_map=group_map, global_eff=global_eff
+                ctrl,
+                dt_sec,
+                group_map=group_map,
+                global_eff=global_eff,
+                group_tr_map=group_tr_map,
+                global_on_ms=global_on_ms,
+                global_off_ms=global_off_ms,
             )
             if c_fading:
                 any_fade_active = True
@@ -2752,11 +2887,9 @@ class ShowEngine:
         is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe")
         interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
 
-        # Keep fades buttery smooth (>= 40 Hz) and interactive slider drags locked at >= 60 Hz
-        if interactive and fps < 60:
+        # Keep fades and interactive slider drags locked at >= 60 Hz for silky motion
+        if (interactive or any_fade_active) and fps < 60 and not is_sync_test:
             fps = 60
-        elif any_fade_active and fps < 40 and not is_sync_test:
-            fps = 40
 
         # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-256 Hz.
         # In normal ambient modes, cap idle lookahead tight (~55-90 ms) so cold slider taps & toggles
@@ -2938,6 +3071,10 @@ class ShowEngine:
                 gamma=gamma,
                 is_fading=(self._idle_fade_start_mono > 0.0),
                 flush_immediate=interactive,
+                group_tr_map=group_tr_map,
+                global_on_ms=global_on_ms,
+                global_off_ms=global_off_ms,
+                hue_on_lead_ms=hue_on_lead_ms,
             )
 
         # Gentle LAN control for TP-Link Kasa devices (throttled to <= 10 Hz here; worker enforces safe <= 1.25 Hz for animations)
@@ -2951,6 +3088,9 @@ class ShowEngine:
                 global_brightness=global_brightness,
                 raw_global_brightness=raw_global_brightness,
                 gamma=gamma,
+                group_tr_map=group_tr_map,
+                global_on_ms=global_on_ms,
+                global_off_ms=global_off_ms,
             )
 
         if interactive:
@@ -3498,16 +3638,25 @@ class ShowEngine:
                 return
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            hue_on_lead_ms = int(cfg.hue_turn_on_lead_ms)
             native_gb = cfg.global_brightness
             gamma = cfg.gamma
 
         lut = build_brightness_gamma_lut(native_gb, gamma)
 
         extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
+        extra_transitions: Dict[int, Tuple[int, int]] = {}
         if extra_channels:
             extra_targets = {}
             for ch in extra_channels:
-                eff = self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
+                tid = f"hue:{ch.channel_id}"
+                extra_transitions[ch.channel_id] = self._resolve_transition(
+                    ch.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                )
+                eff = self._resolve_effect(ch.effect, tid, group_map, global_eff)
                 if eff.mode in ("off", "solid", "warm_white_shimmer") or not ch.power or ch.brightness <= 0 or native_gb <= 0:
                     extra_targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
                 else:
@@ -3519,6 +3668,7 @@ class ShowEngine:
                     }
 
         ent_targets: Optional[Dict[int, Dict[str, Any]]] = None
+        ent_transitions: Dict[int, Tuple[int, int]] = {}
         if (not in_show) and hue_cfg.native_static_idle and hue_cfg.area_id and ent_channels:
             ent_effs = [
                 self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
@@ -3528,13 +3678,21 @@ class ShowEngine:
                 (not ch.power) or eff.mode in ("off", "solid", "warm_white_shimmer")
                 for ch, eff in zip(ent_channels, ent_effs)
             ):
-                ent_targets = {
-                    ch.channel_id: self._compute_hue_static_native_target(ch, eff, native_gb, lut)
-                    for ch, eff in zip(ent_channels, ent_effs)
-                }
+                ent_targets = {}
+                for ch, eff in zip(ent_channels, ent_effs):
+                    ent_targets[ch.channel_id] = self._compute_hue_static_native_target(ch, eff, native_gb, lut)
+                    ent_transitions[ch.channel_id] = self._resolve_transition(
+                        ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+                    )
 
         if ent_targets is not None or extra_targets is not None:
-            self.hue.submit_native_batch(ent_targets=ent_targets, extra_targets=extra_targets)
+            self.hue.submit_native_batch(
+                ent_targets=ent_targets,
+                extra_targets=extra_targets,
+                ent_transitions=ent_transitions if ent_targets is not None else None,
+                extra_transitions=extra_transitions if extra_targets is not None else None,
+                turn_on_lead_ms=hue_on_lead_ms,
+            )
 
     @staticmethod
     def _compute_kasa_static_target(
@@ -3587,11 +3745,19 @@ class ShowEngine:
                 return
             global_eff = self._global_effect_from_cfg(cfg)
             group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
             native_gb = cfg.global_brightness
 
         targets: Dict[str, Dict[str, Any]] = {}
+        transitions: Dict[str, Tuple[int, int]] = {}
         for dev in active_devs:
-            eff = self._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
+            tid = f"kasa:{dev.id}"
+            transitions[dev.id] = self._resolve_transition(
+                dev.transition, tid, group_tr_map, global_on_ms, global_off_ms
+            )
+            eff = self._resolve_effect(dev.effect, tid, group_map, global_eff)
             if (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not dev.power or native_gb <= 0:
                 targets[dev.id] = self._compute_kasa_static_target(dev, eff, native_gb)
             else:
@@ -3603,7 +3769,7 @@ class ShowEngine:
                     if dev.supports_ct:
                         t["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
                     targets[dev.id] = t
-        self.kasa.submit_targets(targets)
+        self.kasa.submit_targets(targets, transitions=transitions)
 
     def _submit_kasa_idle_frame(
         self,
@@ -3614,6 +3780,9 @@ class ShowEngine:
         global_brightness: int,
         raw_global_brightness: int,
         gamma: float,
+        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
+        global_on_ms: int = 420,
+        global_off_ms: int = 550,
     ) -> None:
         """Drive Kasa LAN plugs, dimmers & bulbs (strictly non-show; relays never chatter)."""
         active_devs = [d for d in kasa_cfg.devices if d.ip and not d.unsupported_reason]
@@ -3706,7 +3875,13 @@ class ShowEngine:
                         t_item["hsv"] = (h, s)
                     targets[dev.id] = t_item
 
-        self.kasa.submit_targets(targets, animated_ids=animated_ids)
+        transitions = {
+            dev.id: self._resolve_transition(
+                dev.transition, f"kasa:{dev.id}", group_tr_map, global_on_ms, global_off_ms
+            )
+            for dev in active_devs
+        }
+        self.kasa.submit_targets(targets, animated_ids=animated_ids, transitions=transitions)
 
     def _compute_extra_hue_idle_targets(
         self,
@@ -3830,6 +4005,10 @@ class ShowEngine:
         is_fading: bool = False,
         raw_global_brightness: Optional[int] = None,
         flush_immediate: bool = False,
+        group_tr_map: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None,
+        global_on_ms: int = 420,
+        global_off_ms: int = 550,
+        hue_on_lead_ms: int = 80,
     ) -> None:
         native_gb = raw_global_brightness if raw_global_brightness is not None else global_brightness
 
@@ -3837,6 +4016,7 @@ class ShowEngine:
         extra_channels = hue_cfg.extra_channels()
         extra_targets: Optional[Dict[int, Dict[str, Any]]] = None
         extra_animated: set[int] = set()
+        extra_transitions: Dict[int, Tuple[int, int]] = {}
         if extra_channels:
             extra_targets, extra_animated = self._compute_extra_hue_idle_targets(
                 hue_cfg=hue_cfg,
@@ -3848,13 +4028,22 @@ class ShowEngine:
                 raw_global_brightness=native_gb,
                 gamma=gamma,
             )
+            for ch in extra_channels:
+                extra_transitions[ch.channel_id] = self._resolve_transition(
+                    ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+                )
 
         # 2. Entertainment Area bulbs: native CLIP v2 during static idle, 50 Hz DTLS for effects
         channels = hue_cfg.entertainment_channels()
         n = len(channels)
         if n <= 0:
             if extra_targets is not None:
-                self.hue.submit_extra_native(extra_targets, animated_channels=extra_animated)
+                self.hue.submit_extra_native(
+                    extra_targets,
+                    animated_channels=extra_animated,
+                    transitions=extra_transitions,
+                    turn_on_lead_ms=hue_on_lead_ms,
+                )
             return
 
         now_mono = time.monotonic()
@@ -3865,11 +4054,17 @@ class ShowEngine:
         )
         self._last_hue_fade_mono = now_mono
 
-        # Resolve per-bulb effect (individual override -> group override -> global mode)
+        # Resolve per-bulb effect & transition (individual override -> group override -> global)
         bulb_effs: List[EffectOverride] = [
             self._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
             for ch in channels
         ]
+        ent_transitions: Dict[int, Tuple[int, int]] = {
+            ch.channel_id: self._resolve_transition(
+                ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+            )
+            for ch in channels
+        }
 
         def _is_static_eff(eff: EffectOverride) -> bool:
             return eff.mode in ("off", "solid", "warm_white_shimmer")
@@ -3893,12 +4088,20 @@ class ShowEngine:
                 ent_targets=targets,
                 extra_targets=extra_targets,
                 extra_animated=extra_animated if extra_targets is not None else None,
+                ent_transitions=ent_transitions,
+                extra_transitions=extra_transitions if extra_targets is not None else None,
+                turn_on_lead_ms=hue_on_lead_ms,
             )
             return
 
         # Entertainment is entering/running DTLS -> hand extra lights to the independent extra worker
         if extra_targets is not None:
-            self.hue.submit_extra_native(extra_targets, animated_channels=extra_animated)
+            self.hue.submit_extra_native(
+                extra_targets,
+                animated_channels=extra_animated,
+                transitions=extra_transitions,
+                turn_on_lead_ms=hue_on_lead_ms,
+            )
 
         # Entertainment DTLS path: apply matching per-bulb incandescent On/Off & snappy slider envelopes!
         bulb_scales: List[float] = []
@@ -3909,7 +4112,10 @@ class ShowEngine:
             is_on = bool(ch.power and eff.mode != "off")
             if eff.mode != "off":
                 self._last_active_eff[tid] = eff
-            pwr_gain = self._fader.step_power(f"pwr:{tid}", is_on, hue_dt)
+            on_ms, off_ms = ent_transitions[ch.channel_id]
+            pwr_gain = self._fader.step_power(
+                f"pwr:{tid}", is_on, hue_dt, on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0
+            )
             smooth_bri = self._fader.step_slider(f"bri:{tid}", float(ch.brightness), hue_dt)
             scale_f = max(0.0, min(1.0, pwr_gain * (smooth_bri / 255.0)))
             bulb_scales.append(scale_f)

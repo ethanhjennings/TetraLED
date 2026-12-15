@@ -494,6 +494,7 @@ class KasaManager:
 
         self._targets: Dict[str, Dict[str, Any]] = {}
         self._animated_ids: set[str] = set()
+        self._transitions: Dict[str, Tuple[int, int]] = {}
         self._last_applied: Dict[str, Dict[str, Any]] = {}
         self._last_static_sync_mono: float = 0.0
         self._last_anim_sync_mono: float = 0.0
@@ -526,6 +527,7 @@ class KasaManager:
         self,
         targets: Dict[str, Dict[str, Any]],
         animated_ids: Optional[set[str]] = None,
+        transitions: Optional[Dict[str, Tuple[int, int]]] = None,
     ) -> None:
         cfg = self._get_kasa_config()
         if not cfg.enabled or not cfg.devices:
@@ -533,6 +535,8 @@ class KasaManager:
         quantized = {str(did): quantize_kasa_target(t) for did, t in targets.items()}
         anim_set = set(animated_ids) if animated_ids else set()
         with self._lock:
+            if transitions is not None:
+                self._transitions = dict(transitions)
             changed = (quantized != self._targets) or (anim_set != self._animated_ids)
             if changed:
                 self._targets = quantized
@@ -599,6 +603,7 @@ class KasaManager:
                 with self._lock:
                     targets = dict(self._targets)
                     anim_ids = set(self._animated_ids)
+                    tr_map = dict(self._transitions)
 
                 if not targets:
                     await asyncio.to_thread(self._wake.wait, 0.5)
@@ -684,10 +689,11 @@ class KasaManager:
                     prev_on = bool(prev.get("on", False)) if prev is not None else None
                     new_on = bool(tgt.get("on", False))
 
+                    on_ms, off_ms = tr_map.get(did, (420, 550))
                     if not new_on:
-                        ch_dur = 550 if prev_on is True else send_dur
+                        ch_dur = off_ms if prev_on is True else send_dur
                     elif prev_on is False:
-                        ch_dur = 280
+                        ch_dur = on_ms
                     else:
                         ch_dur = send_dur
 
