@@ -475,6 +475,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
   }
 
   function renderSidebarAndDynamicPanes() {
+    if (authRole === "guest") return;
     const linksEl = document.getElementById("settingsSidebarPluginLinks");
     const panesEl = document.getElementById("settingsDynamicPluginPanes");
     const nodesWrap = document.getElementById("pluginLightNodesWrap");
@@ -3229,7 +3230,7 @@ function isLegacyNodeFw(fwStr) {
 
 function renderNodesTree() {
   const wrap = document.getElementById("nodesTree");
-  if (!wrap) return;
+  if (!wrap || authRole === "guest") return;
 
   if (!controllersCache.length) {
     wrap.innerHTML = `<div class="card muted">No TetraNodes found yet. Power on a TetraNode on the same Wi-Fi, or click <strong>+ Add Node</strong>.</div>`;
@@ -3241,11 +3242,11 @@ function renderNodesTree() {
       const c = item.config;
       const t = item.telemetry;
       const online = !!(t && t.online);
-      const rtt = t ? (t.rtt_us / 1000).toFixed(2) + " ms" : "—";
-      const skew = t ? t.skew_ppm.toFixed(1) + " ppm" : "—";
-      const buf = t ? `${t.buf_depth}/${t.buf_cap} (${t.lead_ms}ms)` : "—";
-      const drops = t ? `${t.dropped_late}/${t.dropped_full}` : "—";
-      const rssi = t ? `${t.rssi} dBm` : "—";
+      const rtt = Number.isFinite(t?.rtt_us) ? (t.rtt_us / 1000).toFixed(2) + " ms" : "—";
+      const skew = Number.isFinite(t?.skew_ppm) ? t.skew_ppm.toFixed(1) + " ppm" : "—";
+      const buf = t && t.buf_cap != null ? `${t.buf_depth}/${t.buf_cap} (${t.lead_ms}ms)` : "—";
+      const drops = t && t.dropped_late != null ? `${t.dropped_late}/${t.dropped_full}` : "—";
+      const rssi = Number.isFinite(t?.rssi) ? `${t.rssi} dBm` : "—";
       const fw = t && t.fw ? `v${t.fw}` : "";
       const syncBadge =
         online && t.synced
@@ -5845,9 +5846,20 @@ function initWebSocketBridge() {
   if (!window.TetraWS) return;
   const pill = document.getElementById("wsStatusPill");
   const txt = document.getElementById("wsStatusText");
+  let wsWasDisconnected = false;
   window.TetraWS.on("connection", ({ connected, rttMs }) => {
     if (pill) pill.classList.toggle("live", !!connected);
     if (txt) txt.textContent = connected ? (rttMs ? `WS · ${rttMs}ms` : "WS LIVE") : "HTTP";
+    if (!connected) {
+      wsWasDisconnected = true;
+    } else if (wsWasDisconnected && !authRequiredLocked) {
+      wsWasDisconnected = false;
+      loadConfig().catch(() => {});
+      loadControllers().catch(() => {});
+      window.TetraPlugins?.syncWithServer().catch(() => {});
+      window.loadCustomEffectsCatalog?.().catch(() => {});
+      if (authRole !== "guest") loadAutoGroupsStatus().catch(() => {});
+    }
   });
   window.TetraWS.on("status", (st) => {
     if (!authRequiredLocked) applyStatusPayload(st);
