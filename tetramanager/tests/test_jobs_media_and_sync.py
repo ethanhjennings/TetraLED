@@ -431,6 +431,164 @@ def test_hue_snappy_off_home_multicast_and_supersede_abort():
     assert all(group_applied[lid] == t_lr for lid in online_ext)
 
 
+def test_hue_off_retries_confirm_reassert_and_state_verify():
+    """Verify Hue OFF retry on HTTP 429 + unicast fallback, TLS reconnect retry, confirm re-assert, and Bridge verify."""
+    import httpx
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+
+    # 1. Persistent HTTP 429 on grouped_light -> retries + falls back to acknowledged unicast PUTs (never drops OFF!)
+    events: list[str] = []
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: HueConfig(enabled=True, bridge_ip="127.0.0.1", username="u"))
+    streamer._sleep_abortable = lambda _s, _a=None: False  # type: ignore[assignment]
+
+    class _FakeResp:
+        def __init__(self, code=200, body=None, url="https://127.0.0.1/clip/v2/resource/grouped_light/g_home"):
+            self.status_code = code
+            self._body = body if body is not None else {"data": [], "errors": []}
+            self._req = httpx.Request("PUT", url)
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    f"HTTP {self.status_code}",
+                    request=self._req,
+                    response=httpx.Response(self.status_code, request=self._req),
+                )
+
+    class _Client429:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            events.append(f"put:{short}")
+            if short.startswith("grouped_light/"):
+                return _FakeResp(429, url=url)
+            return _FakeResp(200, url=url)
+
+    targets_off = {"l1": {"on": False}, "l2": {"on": False}}
+    succ, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_Client429(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=targets_off,
+        changed_lids={"l1", "l2"},
+        durations_by_lid={"l1": 800, "l2": 800},
+        caps_map={},
+        bridge_groups=[("g_home", frozenset({"l1", "l2"}), "Home")],
+    )
+    assert events.count("put:grouped_light/g_home") == 3  # initial + 2 retries
+    assert "put:light/l1" in events and "put:light/l2" in events  # fell back to acknowledged unicast!
+    assert succ == {"l1", "l2"}
+    assert streamer.retries_sent >= 2
+
+    # 2. Stale keep-alive TransportError reconnects & retries cleanly on grouped_light, collecting confirm_ops
+    events.clear()
+    reconnected = [0]
+    first_eof = [True]
+
+    class _ClientEOF:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            events.append(f"put:{short}")
+            if first_eof[0]:
+                first_eof[0] = False
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return _FakeResp(200, url=url)
+
+    def _reconn():
+        reconnected[0] += 1
+        return _ClientEOF()
+
+    confirm_raw: list = []
+    succ2, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_ClientEOF(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=targets_off,
+        changed_lids={"l1", "l2"},
+        durations_by_lid={"l1": 800, "l2": 800},
+        caps_map={},
+        bridge_groups=[("g_home", frozenset({"l1", "l2"}), "Home")],
+        group_confirm_out=confirm_raw,
+        reconnect_fn=_reconn,
+    )
+    assert reconnected[0] == 1 and succ2 == {"l1", "l2"}
+    assert len(confirm_raw) == 1 and confirm_raw[0][1] == {"on": {"on": False}}
+
+    # 3. Groupcast confirmation re-assert & closed-loop Bridge verify repair ONLY stuck connected bulb
+    sent_puts: list[tuple[str, dict]] = []
+
+    class _VerifyClient:
+        def get(self, url, headers=None):
+            return _FakeResp(
+                200,
+                body={
+                    "data": [
+                        {"id": "l1", "on": {"on": False}},   # already OFF
+                        {"id": "l2", "on": {"on": True}},    # stuck ON (missed Zigbee groupcast!)
+                        {"id": "l_off", "on": {"on": True}}, # known unreachable offline bulb (skip!)
+                    ]
+                },
+                url=url,
+            )
+
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            sent_puts.append((short, dict(json or {})))
+            return _FakeResp(200, url=url)
+
+    cfg = HueConfig(enabled=True, bridge_ip="127.0.0.1", username="u", area_id="a1")
+    streamer._http = _VerifyClient()  # type: ignore[assignment]
+    streamer._channel_lights_key = ("127.0.0.1", "a1")
+    streamer._channel_lights = {
+        0: [("l1", 153, 500, True, True, True)],
+        1: [("l2", 153, 500, True, True, True)],
+    }
+    streamer._bridge_topo_key = ("127.0.0.1", "u")
+    streamer._bridge_caps = {
+        "l1": (153, 500, True, True, True),
+        "l2": (153, 500, True, True, True),
+        "l_off": (153, 500, True, True, True),
+    }
+    streamer._bridge_unreachable = frozenset({"l_off"})
+
+    # 3a. Confirmation re-assert sends idempotent grouped_light OFF
+    streamer._run_group_confirm_reassert(
+        cfg, [(confirm_raw[0][0], confirm_raw[0][1], confirm_raw[0][2], confirm_raw[0][3])]
+    )
+    assert streamer.power_confirms_sent == 1
+    assert sent_puts[-1] == ("grouped_light/g_home", {"on": {"on": False}})
+
+    # 3b. Closed-loop verify repairs ONLY l2 via acknowledged unicast PUT (ignores l1 & unreachable l_off!)
+    sent_puts.clear()
+    repaired = streamer._verify_and_repair_power_states(
+        cfg,
+        ent_targets={0: {"on": False}, 1: {"on": False}},
+        extra_channels=[HueChannelConfig(channel_id=100, name="Unplugged", light_id="l_off", in_entertainment=False)],
+        extra_targets={100: {"on": False}},
+    )
+    assert repaired == 1
+    assert sent_puts == [("light/l2", {"on": {"on": False}})]
+
+    # 4. force_power_resync causes _sync_unified_native to re-transmit even when _last_applied_native matches!
+    sent_puts.clear()
+    streamer._desired_mode = "native_idle"
+    streamer._native_targets = {0: {"on": False}, 1: {"on": False}}
+    streamer._bridge_groups = [("g_home", frozenset({"l1", "l2"}), "Home")]
+    streamer._last_applied_native = {0: {"on": False}, 1: {"on": False}}
+    ok = streamer._sync_unified_native(
+        cfg,
+        ent_targets={0: {"on": False}, 1: {"on": False}},
+        extra_channels=[],
+        extra_targets={},
+        force_all=True,
+    )
+    assert ok is True
+    assert ("grouped_light/g_home", {"on": {"on": False}}) in sent_puts
+    assert streamer._pending_group_confirm is not None and streamer._pending_state_verify is not None
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -439,7 +597,8 @@ def run_all() -> None:
     test_fader_reversal_continuity_and_mixed_scene_hue_sync()
     test_hue_multicast_and_offline_bulb_stall_prevention()
     test_hue_snappy_off_home_multicast_and_supersede_abort()
-    print("tests/test_jobs_media_and_sync.py OK (7 tests)")
+    test_hue_off_retries_confirm_reassert_and_state_verify()
+    print("tests/test_jobs_media_and_sync.py OK (8 tests)")
 
 
 if __name__ == "__main__":

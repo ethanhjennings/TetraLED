@@ -238,6 +238,8 @@ class HuePlugin(LightProviderPlugin):
             self.engine._notify_interactive_control()
         elif power is not None:
             self.engine._idle_wake.set()
+        if power is not None:
+            self.streamer.force_power_resync({channel_id})
         self.sync_static_snapshot()
         self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -302,6 +304,7 @@ class HuePlugin(LightProviderPlugin):
             return False
         if power is not None:
             ch.power = bool(power)
+            self.streamer.force_power_resync({ch_id})
         if brightness is not None:
             ch.brightness = max(0, min(255, int(brightness)))
         if clear_effect:
@@ -328,6 +331,7 @@ class HuePlugin(LightProviderPlugin):
                 continue
             ch.power = target_on
         self._last_static_idle_sig = None
+        self.streamer.force_power_resync()
         self.on_config_persisted()
 
     def capture_scene_lights(self) -> Dict[str, SceneLightState]:
@@ -355,6 +359,7 @@ class HuePlugin(LightProviderPlugin):
                 ch.effect = ls.effect.model_copy(deep=True) if ls.effect else None
             else:
                 ch.effect = None
+        self.streamer.force_power_resync()
         self.on_config_persisted()
 
     # ------------------------------------------------------------------
