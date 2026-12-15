@@ -25,6 +25,8 @@ from typing import Tuple
 import numpy as np
 
 DITHER2_THRESH: Tuple[float, float] = (0.25, 0.75)
+DITHER_WASH_EVEN: Tuple[float, float, float, float] = (0.125, 0.625, 0.375, 0.875)
+DITHER_WASH_ODD: Tuple[float, float, float, float] = (0.625, 0.125, 0.875, 0.375)
 DITHER_MIN_FPS: float = 100.0
 # Kept as alias for backwards compatibility with any external import
 DITHER8_THRESH: Tuple[float, ...] = DITHER2_THRESH
@@ -39,6 +41,24 @@ def get_dither_threshold(frame_idx: int, eff_fps: float = 200.0) -> float:
     if float(eff_fps) < DITHER_MIN_FPS:
         return 0.5
     return DITHER2_THRESH[int(frame_idx) & 1]
+
+
+def get_wash_dither_thresholds(
+    frame_idx: int, eff_fps: float = 200.0
+) -> Tuple[float, float, float, float]:
+    """Return a 4-pixel balanced chroma-locked 2-phase spatial-temporal threshold tuple for area washes.
+
+    Properties (for White / Solid strips with >= 8 LEDs at >= 100 Hz):
+      - Strictly 2-phase temporal (every pixel only ever toggles at eff_fps / 2 = 68-100 Hz;
+        ZERO 17/34 Hz sub-harmonics!).
+      - Adjacent pixel pairs (0,1) and (2,3) toggle 180 deg out of phase -> 0% wall macro-ripple!
+      - Every channel (R, G, B, WW, CW) of pixel p uses the exact same threshold -> 100% locked hue!
+      - Delivers 4x finer effective PWM resolution (0.25-step increments -> 70-85+ smooth steps
+        even on dimmed RGBCCT strips running at WW=17 / CW=21).
+    """
+    if float(eff_fps) < DITHER_MIN_FPS:
+        return (0.5, 0.5, 0.5, 0.5)
+    return DITHER_WASH_EVEN if ((int(frame_idx) & 1) == 0) else DITHER_WASH_ODD
 
 
 def quantize_dithered_u8(

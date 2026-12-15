@@ -196,6 +196,7 @@ class ShowEngine(
         self._interactive_until_mono: float = 0.0
         self._interactive_fade_max_mono: float = 0.0
         self._interactive_next_mono: float = 0.0
+        self._flush_idle_queue_once: bool = False
         self._idle_sent_targets: Deque[int] = deque(maxlen=32)
         self._seq_frame_lock = threading.Lock()
         self._seq_sent_targets: Deque[int] = deque(maxlen=24)
@@ -290,6 +291,16 @@ class ShowEngine(
         fade_cap = now_m + max(2.5, float(window_sec) + 2.5)
         if fade_cap > self._interactive_fade_max_mono:
             self._interactive_fade_max_mono = fade_cap
+        self._idle_wake.set()
+
+    def _notify_fade_transition(self) -> None:
+        """Start an autonomous On/Off or scene fade with a 1-shot immediate buffer flush
+        followed by hardware-timed ~40 ms jitter-buffered frames (eliminating Wi-Fi jitter
+        and RMT collisions on long 6.5-6.9 ms RGBCCT strips!)."""
+        self._flush_idle_queue_once = True
+        self._interactive_until_mono = 0.0
+        self._interactive_fade_max_mono = 0.0
+        self._interactive_next_mono = 0.0
         self._idle_wake.set()
 
     # ------------------------------------------------------------------
@@ -581,13 +592,13 @@ class ShowEngine(
                     target.enabled = (target.enabled and any_on) or bool(enabled)
                     rev, payload = self._next_config_payload_unlocked(self.config)
                     saved = target.model_copy(deep=True)
-                    self._notify_interactive_control(0.65)
+                    self._notify_fade_transition()
                     self._write_config_payload(rev, payload)
                     return saved
             target.enabled = bool(enabled)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = target.model_copy(deep=True)
-        self._notify_interactive_control(0.65)
+        self._notify_fade_transition()
         self._write_config_payload(rev, payload)
         return saved
 
@@ -670,7 +681,7 @@ class ShowEngine(
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
-            self._notify_interactive_control(0.65)
+            self._notify_fade_transition()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -748,7 +759,7 @@ class ShowEngine(
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
         elif power is not None:
-            self._notify_interactive_control(0.65)
+            self._notify_fade_transition()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1173,7 +1184,7 @@ class ShowEngine(
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control(max(0.25, 0.65 + max_hold_s) if max_hold_s > 0 else 0.25)
         elif power is not None:
-            self._notify_interactive_control(0.65 + max_hold_s)
+            self._notify_fade_transition()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -1431,7 +1442,7 @@ class ShowEngine(
             saved = cfg.model_copy(deep=True)
 
         self.sync_plugin_static_snapshots()
-        self._notify_interactive_control(0.65 + max_hold_s)
+        self._notify_fade_transition()
         self._write_config_payload(rev, payload)
         return saved
 
@@ -1678,7 +1689,7 @@ class ShowEngine(
             saved = cfg.model_copy(deep=True)
 
         self.sync_plugin_static_snapshots()
-        self._notify_interactive_control(0.65 + max_hold_s)
+        self._notify_fade_transition()
         self._write_config_payload(rev, payload)
         return saved
 

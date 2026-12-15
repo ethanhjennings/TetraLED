@@ -384,15 +384,20 @@ def test_smooth_on_off_fade_no_udp_storm_and_float_scale_precision():
         assert frac_seen, "scale_map lost fractional precision during incandescent fade!"
         assert sub1_seen, "scale_map snapped to 0 prematurely instead of smoothly traversing (0.1..0.9)!"
 
-        # Solid renderer applies float strip scale + chroma-locked 2-phase dithering cleanly
+        # Solid renderer applies float strip scale + 2x4 balanced chroma-locked wash dithering cleanly
         c1.strips[0].power = True
         scales = [resolve_strip_scale_factors(c1, 0, scale_map={"strip:fw_node:0": 1.3})]
         f0 = render_solid_controller(c1, [255, 136, 0], brightness=157, gamma=1.0, frame_idx=0, eff_fps=135.0, strip_scales=scales)
         f1 = render_solid_controller(c1, [255, 136, 0], brightness=157, gamma=1.0, frame_idx=1, eff_fps=135.0, strip_scales=scales)
-        # Red PWM = 1.3 * 157 / 255 = 0.80 -> f0(t=.25)=1, f1(t=.75)=1; Green = 0.80*(136/255)=0.427 -> f0=0, f1=1!
-        assert f0[0] == 1 and f1[0] == 1 and f0[1] == 0 and f1[1] == 1 and f0[2] == 0 and f1[2] == 0
+        # Red PWM = 0.80 -> 3/4 pixels lit on BOTH even & odd frames (0% macro-ripple!)
+        # Green PWM = 0.427 -> 2/4 pixels lit on BOTH even & odd frames, and R >= G >= B on every pixel!
+        assert sum(f0[p * 3] for p in range(4)) == 3 and sum(f1[p * 3] for p in range(4)) == 3
+        assert sum(f0[p * 3 + 1] for p in range(4)) == 2 and sum(f1[p * 3 + 1] for p in range(4)) == 2
+        for p in range(10):
+            assert f0[p * 3] >= f0[p * 3 + 1] >= f0[p * 3 + 2] == 0
+            assert f1[p * 3] >= f1[p * 3 + 1] >= f1[p * 3 + 2] == 0
 
-        # 2. v1.6.1+ node entering interactive mode after 32 lookahead frames sends ZERO overwrite storms!
+        # 2. v1.6.1+ node entering interactive slider mode after 32 lookahead frames sends ZERO overwrite storms!
         now_ms = master_clock_ms()
         eng._idle_sent_targets.clear()
         for k in range(1, 33):
@@ -419,3 +424,82 @@ def test_smooth_on_off_fade_no_udp_storm_and_float_scale_precision():
         assert len(imm_calls) == 3, f"Expected 3 immediate fade frames (no mid-fade 300ms freeze!), got {sent_calls}"
         assert len(non_imm_calls) == 0, f"Unexpected legacy overwrite storm on v1.6.3 node: {non_imm_calls}"
         assert len(eng._idle_sent_targets) == 0, "Expected _idle_sent_targets cleared on interactive entry"
+
+
+def test_rgbcct_2x4_wash_dither_and_hardware_buffered_master_fade():
+    """Verify 2x4 balanced wash dither gives 4x sub-bit resolution with 0% macro-ripple on dimmed
+    FW1906 RGBCCT walls, and autonomous Master On/Off fades flush once then run hardware-buffered."""
+    from tetramanager.effects import WarmWhiteShimmerEffect
+    from tetramanager.engine import ShowEngine
+    from tetramanager.engine.channel_mapper import resolve_strip_scale_factors
+    from tetramanager.models import AppConfig, WarmWhiteConfig
+    from tetramanager.time_sync import master_clock_ms
+
+    # 1. 114-LED FW1906 RGBCCT Back-Wall (bri=63, GBRI=157 -> WW=17.45, CW=21.33):
+    #    Every 4-pixel patch yields 0.25 PWM resolution with 0% frame-to-frame macro-ripple!
+    c_bw = ControllerConfig(
+        id="bw",
+        name="BackWall",
+        ip="10.0.0.39",
+        enabled=True,
+        strips=[StripConfig(pin=16, count=114, strip_type="fw1906", color_order="RGB", brightness=63)],
+    )
+    ww_eff = WarmWhiteShimmerEffect()
+    ww_cfg = WarmWhiteConfig(brightness=255, warmth=0.0, fps=185)
+    distinct_levels: set[float] = set()
+    for step in range(40):
+        # Sweep WW from 0.0 up to ~4.0 in fine float fade increments
+        scale_val = (step / 40.0) * 14.0
+        scales = [resolve_strip_scale_factors(c_bw, 0, scale_map={"strip:bw:0": scale_val})]
+        b0 = ww_eff.render_controller(c_bw, 0.0, ww_cfg, brightness=157, frame_idx=0, eff_fps=136.0, strip_scales=scales)
+        b1 = ww_eff.render_controller(c_bw, 0.0, ww_cfg, brightness=157, frame_idx=1, eff_fps=136.0, strip_scales=scales)
+        # Adjacent 4-LED block sums MUST match between even & odd frames (0% wall macro-ripple!)
+        ww_sum0 = sum(b0[p * 5 + 3] for p in range(4))
+        ww_sum1 = sum(b1[p * 5 + 3] for p in range(4))
+        cw_sum0 = sum(b0[p * 5 + 4] for p in range(4))
+        cw_sum1 = sum(b1[p * 5 + 4] for p in range(4))
+        assert ww_sum0 == ww_sum1, f"WW macro-ripple detected at step={step}: {ww_sum0} vs {ww_sum1}"
+        assert cw_sum0 == cw_sum1, f"CW macro-ripple detected at step={step}: {cw_sum0} vs {cw_sum1}"
+        distinct_levels.add(ww_sum0 + cw_sum0)
+    # 2x4 wash dither yields many more smooth sub-bit steps across [0..4] than plain integer (<=9)
+    assert len(distinct_levels) >= 18, f"Expected >=18 fine sub-bit wash steps, got {len(distinct_levels)}"
+
+    # 2. Autonomous Master Power toggle flushes once (immediate=True), then streams hardware-buffered
+    #    timestamped frames (immediate=False, <=45 ms lookahead) so 6.9 ms FW1906 walls never jitter!
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        eng.config = AppConfig(
+            idle_mode="warm_white_shimmer",
+            warm_white=WarmWhiteConfig(brightness=255, warmth=0.0, fps=185),
+            global_brightness=157,
+            gamma=1.0,
+            lookahead_ms=300,
+            power_on_ms=650,
+            power_off_ms=800,
+            controllers=[c_bw],
+        )
+        eng._config_store.rev += 1
+        eng.controllers._telemetry["bw"] = ControllerTelemetry(
+            id="bw", online=True, fw="1.6.3", buf_cap=64, wire_time_us=6866, last_seen=time.time()
+        )
+        eng._step_controller_fades(c_bw, 0.01, global_on_ms=650, global_off_ms=800)  # seed ON
+
+        captured: list[tuple[bool, int, int]] = []
+
+        def _cap(frames, target_ms, brightness=255, gamma=1.0, pace_window_sec=0.0, immediate=False):
+            captured.append((bool(immediate), int(target_ms), master_clock_ms()))
+
+        eng.streamer.send_paced_frames = _cap  # type: ignore[assignment]
+        eng.set_master_power(False)
+
+        for _ in range(5):
+            eng._idle_wake.set()
+            eng._run_idle_step()
+
+        assert len(captured) >= 3, f"Expected >=3 fade frames emitted, got {captured}"
+        assert captured[0][0] is True, f"Tick 0 must send 1-shot immediate flush, got {captured}"
+        buffered = captured[1:]
+        assert all(not imm for imm, _, _ in buffered), f"Subsequent fade ticks must be hardware-buffered, got {captured}"
+        for _, tgt_ms, now_ms in buffered:
+            lead = ((tgt_ms - now_ms + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+            assert 10 <= lead <= 55, f"Expected crisp ~40 ms hardware fade buffer, got lead={lead} ms"

@@ -10,7 +10,7 @@ import colorsys
 import math
 from typing import Dict, List, Optional, Tuple
 
-from .dither import get_dither_threshold
+from .dither import get_dither_threshold, get_wash_dither_thresholds
 from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 
@@ -50,9 +50,12 @@ class WarmWhiteShimmerEffect:
         cct_amber_g = max(0.0, (w - 0.65) / 0.35) * 0.10
 
         if frame_idx is not None:
-            # Chroma-locked 2-phase temporal dithering directly in linear LED PWM space
+            # Chroma-locked 2-phase temporal (or 2x4 balanced spatial-temporal for >=8 LED washes)
+            # dithering directly in linear LED PWM space -> 4x finer steps on dimmed RGBCCT walls!
             base_scale255 = level * 255.0
-            thresh = get_dither_threshold(int(frame_idx), eff_fps)
+            fidx = int(frame_idx)
+            thresh_1 = get_dither_threshold(fidx, eff_fps)
+            thresh_4 = get_wash_dither_thresholds(fidx, eff_fps)
             cursor = 0
             for si, strip in enumerate(controller.strips):
                 if not strip.enabled or strip.count <= 0:
@@ -74,25 +77,44 @@ class WarmWhiteShimmerEffect:
                         if (strip_scales is not None and si < len(strip_scales))
                         else (1.0, None)
                     )
+                    use_wash4 = n_pix >= 8
                     if px_s is None:
                         sc = base_scale255 * (1.0 if uni_s is None else uni_s)
                         if sc > 0.0:
-                            pix = bytes(
-                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
-                                for c in ch_base
-                            )
-                            buf[start : start + n_pix * bpp] = pix * n_pix
+                            if use_wash4:
+                                tile = bytearray(4 * bpp)
+                                for p_i in range(4):
+                                    t_p = thresh_4[p_i]
+                                    poff = p_i * bpp
+                                    for c_i, c in enumerate(ch_base):
+                                        tile[poff + c_i] = (
+                                            0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
+                                        )
+                                tile_b = bytes(tile)
+                                full_reps = n_pix // 4
+                                rem_pix = n_pix & 3
+                                span_full = full_reps * 4 * bpp
+                                buf[start : start + span_full] = tile_b * full_reps
+                                if rem_pix > 0:
+                                    buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
+                            else:
+                                pix = bytes(
+                                    0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh_1)))
+                                    for c in ch_base
+                                )
+                                buf[start : start + n_pix * bpp] = pix * n_pix
                     else:
                         n_ch = len(ch_base)
                         for p in range(n_pix):
                             sc = base_scale255 * px_s[p]
                             if sc <= 0.0:
                                 continue
+                            t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                             poff = start + p * bpp
                             for c_i in range(n_ch):
                                 c = ch_base[c_i]
                                 buf[poff + c_i] = (
-                                    0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
+                                    0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
                                 )
                 cursor = start + strip.count * bpp
             return bytes(buf)
@@ -596,7 +618,9 @@ def render_solid_controller(
         bf = (b / 255.0) ** gam if gam > 1.01 else (b / 255.0)
         wf = min(rf, gf, bf)
         base_scale = bri_f * 255.0
-        thresh = get_dither_threshold(int(frame_idx), eff_fps)
+        fidx = int(frame_idx)
+        thresh_1 = get_dither_threshold(fidx, eff_fps)
+        thresh_4 = get_wash_dither_thresholds(fidx, eff_fps)
         cursor = 0
         for si, strip in enumerate(controller.strips):
             if not strip.enabled or strip.count <= 0:
@@ -616,25 +640,44 @@ def render_solid_controller(
                     if (strip_scales is not None and si < len(strip_scales))
                     else (1.0, None)
                 )
+                use_wash4 = n_pix >= 8
                 if px_s is None:
                     sc = base_scale * (1.0 if uni_s is None else uni_s)
                     if sc > 0.0:
-                        pix = bytes(
-                            0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
-                            for c in ch_base
-                        )
-                        buf[start : start + n_pix * bpp] = pix * n_pix
+                        if use_wash4:
+                            tile = bytearray(4 * bpp)
+                            for p_i in range(4):
+                                t_p = thresh_4[p_i]
+                                poff = p_i * bpp
+                                for c_i, c in enumerate(ch_base):
+                                    tile[poff + c_i] = (
+                                        0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
+                                    )
+                            tile_b = bytes(tile)
+                            full_reps = n_pix // 4
+                            rem_pix = n_pix & 3
+                            span_full = full_reps * 4 * bpp
+                            buf[start : start + span_full] = tile_b * full_reps
+                            if rem_pix > 0:
+                                buf[start + span_full : start + n_pix * bpp] = tile_b[: rem_pix * bpp]
+                        else:
+                            pix = bytes(
+                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh_1)))
+                                for c in ch_base
+                            )
+                            buf[start : start + n_pix * bpp] = pix * n_pix
                 else:
                     n_ch = len(ch_base)
                     for p in range(n_pix):
                         sc = base_scale * px_s[p]
                         if sc <= 0.0:
                             continue
+                        t_p = thresh_4[p & 3] if use_wash4 else thresh_1
                         poff = start + p * bpp
                         for c_i in range(n_ch):
                             c = ch_base[c_i]
                             buf[poff + c_i] = (
-                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + thresh)))
+                                0 if c <= 0.0 else (255 if c * sc >= 255.0 else min(255, int(c * sc + t_p)))
                             )
             cursor = start + strip.count * bpp
         return bytes(buf)

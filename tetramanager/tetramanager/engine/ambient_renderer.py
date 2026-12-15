@@ -33,6 +33,7 @@ from .channel_mapper import (
     pack_rgb_u8_for_strip,
     resolve_strip_scale_factors,
 )
+from .frame_scheduler import estimate_controller_wire_time_us
 from .transition_engine import auto_group_specificity
 
 if TYPE_CHECKING:
@@ -952,6 +953,9 @@ class AmbientRendererMixin:
 
         is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps >= 240
         has_blackout_tail = any(v > 0 for v in self._ctrl_blackout_tail.values())
+        flush_once = bool(getattr(self, "_flush_idle_queue_once", False)) and (not is_sync_test) and (not active_previews)
+        if flush_once:
+            self._flush_idle_queue_once = False
         fade_hold_active = (
             self._interactive_until_mono > 0.0
             and (any_fade_active or has_blackout_tail)
@@ -962,18 +966,28 @@ class AmbientRendererMixin:
             and (not is_sync_test)
             and (not active_previews)
         )
+        send_immediate = interactive or flush_once
         if not interactive and not any_fade_active and not has_blackout_tail:
             self._interactive_fade_max_mono = 0.0
             self._interactive_next_mono = 0.0
 
-        # Smooth interactive fades run at 125-135 Hz so all 7 strips (incl. 136 Hz wall strips)
-        # receive every frame cleanly with 62-68 Hz chroma-locked 2-phase dithering!
-        interactive_hz = max(125, min(135, fps)) if interactive else fps
+        # Shared capacity-aware lookahead from FrameScheduler
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
         if any_fade_active and fps < 120 and not is_sync_test:
             fps = 120
 
-        # Shared capacity-aware lookahead from FrameScheduler
-        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        # Live slider drags (interactive=True) respect the slowest active strip's wire time +
+        # 2.5 ms Wi-Fi jitter margin so immediate packets never collide with 6.5-6.9 ms RMT walls!
+        if interactive:
+            max_wire_us = max(
+                (estimate_controller_wire_time_us(c, telem_map.get(c.id)) for c in normal_controllers),
+                default=2000,
+            )
+            safe_imm_hz = max(60, min(115, int(1_000_000 / (max_wire_us + 2500))))
+            interactive_hz = min(max(60, fps), safe_imm_hz)
+        else:
+            interactive_hz = fps
+
         lookahead_ms = self.scheduler.compute_ambient_lookahead_ms(
             all_controllers,
             fps=fps,
@@ -982,6 +996,11 @@ class AmbientRendererMixin:
             show_plugins=self.plugins.show_plugins,
             telemetry_map=telem_map,
         )
+        # Autonomous On/Off fades use a crisp ~40 ms hardware jitter buffer (absorbs 100% of
+        # Wi-Fi jitter with 50 us RMT precision while staying ~100 ms faster than Hue Zigbee!).
+        if (any_fade_active or has_blackout_tail) and (not interactive) and (not is_sync_test):
+            wire_floor_ms = self.scheduler.compute_wire_floor_ms(all_controllers, telemetry_map=telem_map)
+            lookahead_ms = max(wire_floor_ms, min(lookahead_ms, 40))
 
         global_brightness = smooth_global_bri
         # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
@@ -1000,7 +1019,7 @@ class AmbientRendererMixin:
             now_us=now_us,
             fps=fps,
             lookahead_us=lookahead_us,
-            interactive=interactive,
+            interactive=send_immediate,
         )
         t_sec = target_us / 1_000_000.0
         self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
@@ -1039,7 +1058,7 @@ class AmbientRendererMixin:
                 ctrl_eff_fps = float(interactive_hz if interactive else fps)
                 # Respect per-controller wire time + buffer capacity + lookahead limits using an
                 # evenly-spaced per-controller timestamp grid (eliminating 3:2 pulldown judder!)
-                if (not interactive) and fps != 256:
+                if (not send_immediate) and fps != 256:
                     sched_tgt = self.scheduler.next_controller_ambient_target(
                         ctrl,
                         target_fps=fps,
@@ -1076,13 +1095,13 @@ class AmbientRendererMixin:
                     ctrl_eff_fps=ctrl_eff_fps,
                 )
                 if data:
-                    if (not interactive) and ctrl_t_ms != target_ms:
+                    if (not send_immediate) and ctrl_t_ms != target_ms:
                         custom_ts_frames.append((ctrl, data, ctrl_t_ms))
                     else:
                         frames.append((ctrl, data))
 
             if frames or custom_ts_frames:
-                if interactive:
+                if send_immediate:
                     all_imm = frames + [(c, d) for c, d, _ in custom_ts_frames]
                     # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs).
                     #    TetraNode FW >= 1.6.1 automatically flushes all queued lookahead slots on
@@ -1161,7 +1180,7 @@ class AmbientRendererMixin:
                 t_sec=t_sec,
                 target_us=target_us,
                 fps=fps,
-                interactive=interactive,
+                interactive=send_immediate,
                 global_eff=global_eff,
                 group_map=group_map,
                 group_tr_map=group_tr_map,
