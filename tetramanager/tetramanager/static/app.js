@@ -30,6 +30,7 @@ let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
 let activeShowId = "";
+let activeShowPaused = false;
 let activeSceneId = "";
 let _masterAnimUntil = 0;
 let _deferredHomeRenderTimer = null;
@@ -1299,7 +1300,11 @@ async function setMasterPower(targetPower) {
   if (desired && appConfig && appConfig.idle_mode === "off") {
     updateIdleModeUi("warm_white_shimmer");
   }
-  if (!desired) activeShowId = "";
+  if (!desired) {
+    activeShowId = "";
+    activeShowPaused = false;
+    renderHomeShows();
+  }
   activeSceneId = "";
 
   try {
@@ -1348,15 +1353,19 @@ function applyStatusPayload(st) {
   const npCard = document.getElementById("nowPlayingCard");
   const seek = document.getElementById("seekBar");
   const btnPause = document.getElementById("btnPause");
+  const prevShowId = activeShowId;
+  const prevShowPaused = activeShowPaused;
 
   if (st.mode === "sequencer") {
     activeShowId = "";
+    activeShowPaused = false;
     npCard?.classList.add("hidden");
     badge.textContent = `Sequencer Live · ${st.fps} Hz`;
   } else if (st.mode === "show" && st.active_show) {
-    badge.textContent = `Playing · ${st.active_show.name}`;
+    badge.textContent = `${st.paused ? "Paused" : "Playing"} · ${st.active_show.name}`;
     npCard.classList.remove("hidden");
     activeShowId = st.active_show.id || "";
+    activeShowPaused = !!st.paused;
     const srvAv = Math.round(Number(st.active_show.av_offset_ms) || 0);
     document.getElementById("npTitle").textContent = st.active_show.name;
     const mediaTag = st.active_show.media_file
@@ -1384,6 +1393,7 @@ function applyStatusPayload(st) {
     }
   } else if (st.mode === "bridge" && st.bridge) {
     activeShowId = "";
+    activeShowPaused = false;
     npCard.classList.add("hidden");
     const src = st.bridge.source_ip || "xLights";
     if (st.bridge.streaming) {
@@ -1394,6 +1404,7 @@ function applyStatusPayload(st) {
     }
   } else {
     activeShowId = "";
+    activeShowPaused = false;
     npCard.classList.add("hidden");
     if (st.active_scene_id !== undefined && st.active_scene_id !== activeSceneId) {
       activeSceneId = st.active_scene_id || "";
@@ -1420,6 +1431,9 @@ function applyStatusPayload(st) {
   if (typeof window.onSequencerStatusTick === "function") {
     window.onSequencerStatusTick(st);
   }
+  if (activeShowId !== prevShowId || activeShowPaused !== prevShowPaused) {
+    renderHomeShows();
+  }
   syncMasterPowerToggle();
 }
 
@@ -1433,18 +1447,22 @@ async function pollStatus() {
 }
 
 document.getElementById("btnStop").addEventListener("click", async () => {
-  await api("/api/playback/stop", { method: "POST" });
-  toast("Show stopped");
-  pollStatus();
+  await stopQuickShow();
 });
 
 document.getElementById("btnPause").addEventListener("click", async (e) => {
   const paused = e.target.dataset.paused !== "1";
-  await api("/api/playback/pause", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paused }),
-  });
+  activeShowPaused = paused;
+  renderHomeShows();
+  try {
+    await api("/api/playback/pause", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused }),
+    });
+  } catch (err) {
+    toast("Pause failed: " + err.message);
+  }
   pollStatus();
 });
 
@@ -4085,13 +4103,18 @@ window.onShowProgressChange = async function (showId, progress) {
   }
 };
 
-function renderShows() {
+const QUICK_ICON_PLAY = `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><polygon points="2.5,1.5 10.5,6 2.5,10.5"/></svg>`;
+const QUICK_ICON_PAUSE = `<svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="1.5" width="3" height="9" rx="0.7"/><rect x="7" y="1.5" width="3" height="9" rx="0.7"/></svg>`;
+const QUICK_ICON_STOP = `<svg width="11" height="11" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1.2"/></svg>`;
+
+function renderHomeShows() {
   const shows = (appConfig && appConfig.shows) || [];
   const stageRank = Object.fromEntries(SHOW_PROGRESS_STAGES.map((p, idx) => [p.id, idx]));
 
   // Home tab quick-play shows (only playable shows with an attached .fseq, ordered Finished -> Idea)
   const homeSec = document.getElementById("homeShowsSection");
   const homeList = document.getElementById("homeShowsList");
+  if (!homeSec || !homeList) return;
   const playableShows = shows
     .filter((s) => !!s.fseq_file)
     .slice()
@@ -4103,16 +4126,27 @@ function renderShows() {
       .map((s) => {
         const prog = s.progress || "finished";
         const meta = showProgressMeta(prog);
+        const isActive = activeShowId === s.id;
+        const isPlaying = isActive && !activeShowPaused;
+        const cardCls = isActive
+          ? isPlaying
+            ? "quick-show-card is-playing"
+            : "quick-show-card is-playing is-paused"
+          : "quick-show-card";
         return `
-        <div class="quick-show-card">
+        <div class="${cardCls}">
           <div class="quick-show-meta">
             <span class="prog-dot prog-${esc(prog)}" title="${esc(meta.label)}"></span>
             <strong title="${esc(s.name)} (${esc(meta.label)})">${esc(s.name)}</strong>
             ${s.private ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>` : ""}
           </div>
           <div class="btn-row">
-            <button class="btn btn-primary btn-sm" onclick="playShow('${esc(s.id)}', false)">&#9654;</button>
-            <button class="btn btn-sm" onclick="playShow('${esc(s.id)}', true)">&#128257;</button>
+            <button type="button" class="btn btn-primary btn-sm quick-show-btn" title="${isPlaying ? "Pause" : isActive ? "Resume" : "Play"}" aria-label="${isPlaying ? "Pause" : isActive ? "Resume" : "Play"} ${esc(s.name)}" onclick="toggleQuickShow('${esc(s.id)}')">${isPlaying ? QUICK_ICON_PAUSE : QUICK_ICON_PLAY}</button>
+            ${
+              isActive
+                ? `<button type="button" class="btn btn-danger btn-sm quick-show-btn" title="Stop" aria-label="Stop ${esc(s.name)}" onclick="stopQuickShow()">${QUICK_ICON_STOP}</button>`
+                : ""
+            }
           </div>
         </div>`;
       })
@@ -4120,6 +4154,11 @@ function renderShows() {
   } else {
     homeSec.classList.add("hidden");
   }
+}
+
+function renderShows() {
+  const shows = (appConfig && appConfig.shows) || [];
+  renderHomeShows();
 
   // Filter pills with per-stage counts
   const filterBar = document.getElementById("showProgressFilters");
@@ -4261,17 +4300,54 @@ window.editShow = async function (showId) {
 };
 
 window.playShow = async function (showId, loop) {
+  activeShowId = showId;
+  activeShowPaused = false;
+  renderHomeShows();
   try {
     await api("/api/playback/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ show_id: showId, loop }),
+      body: JSON.stringify({ show_id: showId, loop: !!loop }),
     });
     toast(loop ? "Show looping" : "Show started");
     pollStatus();
   } catch (e) {
     toast("Start failed: " + e.message);
+    pollStatus();
   }
+};
+
+window.toggleQuickShow = async function (showId) {
+  if (activeShowId === showId) {
+    const nextPaused = !activeShowPaused;
+    activeShowPaused = nextPaused;
+    renderHomeShows();
+    try {
+      await api("/api/playback/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paused: nextPaused }),
+      });
+    } catch (e) {
+      toast((nextPaused ? "Pause" : "Resume") + " failed: " + e.message);
+    }
+    pollStatus();
+    return;
+  }
+  await playShow(showId, false);
+};
+
+window.stopQuickShow = async function () {
+  activeShowId = "";
+  activeShowPaused = false;
+  renderHomeShows();
+  try {
+    await api("/api/playback/stop", { method: "POST" });
+    toast("Show stopped");
+  } catch (e) {
+    toast("Stop failed: " + e.message);
+  }
+  pollStatus();
 };
 
 window.deleteShow = async function (showId) {

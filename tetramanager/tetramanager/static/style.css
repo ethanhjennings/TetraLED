@@ -580,6 +580,23 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.quick-show-card.is-playing {
+  border-color: rgba(56, 228, 255, 0.48);
+  box-shadow: 0 0 14px rgba(56, 228, 255, 0.1);
+}
+.quick-show-card.is-playing.is-paused {
+  border-color: rgba(255, 196, 86, 0.45);
+  box-shadow: 0 0 12px rgba(255, 196, 86, 0.08);
+}
+.quick-show-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 5px 8px;
 }
 
 /* ---------------- Nodes -> GPIOs -> Strips Tree ---------------- */
