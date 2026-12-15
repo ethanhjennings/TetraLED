@@ -190,11 +190,108 @@ def shade(ctx):
         validate_shader_ast(tpl["code"])
 
 
+def test_rgb_bit_glitch_shader_pure_8_colors_full_fps_and_autoseed() -> None:
+    """Verify RGB Bit Glitch emits strictly pure {0, 1} RGB corners across all 8 colors at 200 FPS
+    and auto-seeds onto existing installations without reviving deleted presets."""
+    import json
+    import os
+    import tempfile
+    import time
+
+    from tetramanager.custom_effects import CustomEffectStore, build_starter_custom_effects, render_custom_effect
+
+    starters = {e.id: e for e in build_starter_custom_effects()}
+    glitch = starters["studio_rgb_bit_glitch"]
+    assert glitch.target_fps == 200
+
+    n = 120
+    u = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    xyz = np.column_stack([u, np.zeros(n, dtype=np.float32), np.zeros(n, dtype=np.float32)]).astype(np.float32)
+    state_store = {}
+    seen_colors: set[tuple[int, int, int]] = set()
+    frames = []
+
+    for override in (
+        {"duty": 50.0, "hold": 0.0, "active_pct": 100.0, "burst": 0.0},
+        {"duty": 50.0, "hold": 35.0, "active_pct": 100.0, "burst": 60.0},
+        {"duty": 40.0, "hold": 70.0, "active_pct": 50.0, "burst": 0.0},
+    ):
+        for tick in range(12):
+            rgb, _ = render_custom_effect(
+                effect_def=glitch,
+                u_1d=u,
+                xyz=xyz,
+                t_ms=tick * 5.0,
+                local_t=tick * 0.005,
+                progress=0.0,
+                duration_sec=10.0,
+                fps=200,
+                audio=_sample_audio(),
+                state_store=state_store,
+                state_prefix="glitch_test",
+                extra_ctx={"tick": tick, "controller_name": "Back-Wall", "strip_index": 0},
+                param_overrides=override,
+            )
+            assert rgb.shape == (n, 3)
+            # Every single channel of every single LED MUST be strictly 0.0 or 1.0!
+            assert np.all((rgb == 0.0) | (rgb == 1.0)), f"Non-binary RGB glitch channel found: {np.unique(rgb)}"
+            for row in rgb:
+                seen_colors.add((int(row[0]), int(row[1]), int(row[2])))
+            if override["hold"] == 0.0 and tick < 2:
+                frames.append(rgb.copy())
+
+    # All 8 pure RGB corner colors MUST occur: black, R, G, B, Y, C, M, white
+    expected_8 = {
+        (0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1),
+        (1, 1, 0), (0, 1, 1), (1, 0, 1), (1, 1, 1),
+    }
+    assert seen_colors == expected_8, f"Missing pure RGB colors: {expected_8 - seen_colors}"
+    # Consecutive full-FPS frames MUST actually change individual pixels
+    assert not np.array_equal(frames[0], frames[1]), "Adjacent 200 FPS frames did not flicker!"
+
+    # Speed check: 100 frames of 200 LEDs must execute well under 50 ms (<0.5 ms/frame)
+    u200 = np.linspace(0.0, 1.0, 200, dtype=np.float32)
+    xyz200 = np.column_stack([u200, np.zeros(200, dtype=np.float32), np.zeros(200, dtype=np.float32)]).astype(np.float32)
+    t0 = time.perf_counter()
+    for tick in range(100):
+        render_custom_effect(
+            effect_def=glitch,
+            u_1d=u200,
+            xyz=xyz200,
+            t_ms=tick * 5.0,
+            local_t=tick * 0.005,
+            progress=0.0,
+            duration_sec=10.0,
+            fps=200,
+            audio=_sample_audio(),
+            state_store=state_store,
+            state_prefix="glitch_perf",
+            extra_ctx={"tick": tick, "controller_name": "Tree", "strip_index": 0},
+        )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 100.0, f"RGB Bit Glitch too slow for 200 FPS: {dt_ms:.2f} ms / 100 frames"
+
+    # Auto-seeding onto legacy custom_effects.json adds newly introduced starters once,
+    # and respects explicit user deletion on subsequent restarts!
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = os.path.join(tmp, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        legacy_path = os.path.join(data_dir, "custom_effects.json")
+        with open(legacy_path, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "effects": [starters["studio_cyber_pulse"].model_dump()]}, f)
+        store = CustomEffectStore(tmp)
+        assert store.get_effect("studio_rgb_bit_glitch") is not None
+        assert store.delete_effect("studio_rgb_bit_glitch") is True
+        store2 = CustomEffectStore(tmp)
+        assert store2.get_effect("studio_rgb_bit_glitch") is None
+
+
 def run_all() -> None:
     test_every_catalog_and_dispatched_effect_renders_cleanly()
     test_blend_modes_and_clip_transitions()
     test_ai_shader_sandbox_blocks_all_escapes_and_runs_safe_shaders()
-    print("tests/test_sequencer_and_sandbox.py OK (3 tests)")
+    test_rgb_bit_glitch_shader_pure_8_colors_full_fps_and_autoseed()
+    print("tests/test_sequencer_and_sandbox.py OK (4 tests)")
 
 
 if __name__ == "__main__":

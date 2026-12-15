@@ -495,6 +495,119 @@ def build_starter_custom_effects() -> List[CustomEffectDef]:
             created_at=now,
             updated_at=now,
         ),
+        CustomEffectDef(
+            id="studio_rgb_bit_glitch",
+            name="RGB Bit Glitch",
+            description=(
+                "Full-framerate per-LED digital glitch where each light's R, G, and B channels "
+                "flicker independently between 0 and 1 across all 8 pure RGB colors "
+                "(black, red, green, blue, yellow, cyan, magenta, white)."
+            ),
+            category="High-Energy",
+            accent_color="#00ffff",
+            target_fps=200,
+            layers=[
+                EffectLayerDef(
+                    id="l_rgb_bit_glitch",
+                    name="Binary RGB Channel Flicker",
+                    source_kind="shader",
+                    shader_code=(
+                        "def shade(ctx):\n"
+                        "    p = ctx['params']\n"
+                        "    n = int(ctx['count'])\n"
+                        "    if n <= 0:\n"
+                        "        return (0.0, 0.0, 0.0)\n"
+                        "\n"
+                        "    duty = max(0.05, min(0.95, float(p.get('duty', 50.0)) / 100.0))\n"
+                        "    hold = max(0.0, min(0.95, float(p.get('hold', 35.0)) / 100.0))\n"
+                        "    active_p = max(0.05, min(1.0, float(p.get('active_pct', 100.0)) / 100.0))\n"
+                        "    burst = max(0.0, min(1.0, float(p.get('burst', 0.0)) / 100.0))\n"
+                        "\n"
+                        "    is_hue_arr = ctx['is_hue']\n"
+                        "    if float(is_hue_arr.max()) > 0.5:\n"
+                        "        hold = hold * 0.4\n"
+                        "\n"
+                        "    step = float(int(ctx.get('tick', ctx['frame'])) % 4096)\n"
+                        "    s_off = float(int(ctx.get('strip_index', 0)) * 73.13 + len(str(ctx.get('controller_name', ''))) * 17.31)\n"
+                        "    base = mod(ctx['idx'] * 1.1731 + ctx['x'] * 19.37 + ctx['y'] * 31.73 + ctx['z'] * 47.11 + s_off, 1024.0)\n"
+                        "\n"
+                        "    # Three decorrelated independent [0, 1) hashes per LED for R, G, and B channels\n"
+                        "    hr = fract(sin((base + step * 1.6180339) * 12.9898 + 1.234) * 43758.5453)\n"
+                        "    hg = fract(sin((base + step * 2.7182818) * 78.2331 + 5.678) * 29781.3179)\n"
+                        "    hb = fract(sin((base + step * 3.1415926) * 39.4257 + 9.012) * 51827.7131)\n"
+                        "\n"
+                        "    nr = where(hr < duty, 1.0, 0.0)\n"
+                        "    ng = where(hg < duty, 1.0, 0.0)\n"
+                        "    nb = where(hb < duty, 1.0, 0.0)\n"
+                        "\n"
+                        "    st = ctx['state']\n"
+                        "    if hold > 0.005:\n"
+                        "        pr = st.get('r')\n"
+                        "        pg = st.get('g')\n"
+                        "        pb = st.get('b')\n"
+                        "        if pr is not None and pg is not None and pb is not None and len(pr) == n:\n"
+                        "            flip_p = 1.0 - hold\n"
+                        "            gr = fract(sin((base + step * 4.6692016) * 27.1828 + 3.11) * 37159.173)\n"
+                        "            gg = fract(sin((base + step * 5.2360679) * 53.7191 + 7.22) * 41923.817)\n"
+                        "            gb = fract(sin((base + step * 6.2831853) * 91.1373 + 2.33) * 47291.419)\n"
+                        "            r = where(gr < flip_p, nr, pr)\n"
+                        "            g = where(gg < flip_p, ng, pg)\n"
+                        "            b = where(gb < flip_p, nb, pb)\n"
+                        "        else:\n"
+                        "            r, g, b = nr, ng, nb\n"
+                        "    else:\n"
+                        "        r, g, b = nr, ng, nb\n"
+                        "\n"
+                        "    # Optional digital bus-tear burst (strictly pure 0.0 / 1.0 RGB bits)\n"
+                        "    if burst > 0.01:\n"
+                        "        fb = float(fract(sin(step * 91.731 + s_off * 0.37) * 43758.5453))\n"
+                        "        if fb < burst * 0.28:\n"
+                        "            u = ctx['u']\n"
+                        "            b_pos = float(fract(sin(step * 17.31 + s_off) * 19381.7))\n"
+                        "            b_len = 0.08 + 0.28 * burst\n"
+                        "            in_tear = abs(u - b_pos) < (b_len * 0.5)\n"
+                        "            mr = 1.0 if float(fract(sin(step * 13.7 + 1.1) * 15731.3)) < 0.5 else 0.0\n"
+                        "            mg = 1.0 if float(fract(sin(step * 29.3 + 2.2) * 21911.7)) < 0.5 else 0.0\n"
+                        "            mb = 1.0 if float(fract(sin(step * 47.9 + 3.3) * 31337.9)) < 0.5 else 0.0\n"
+                        "            r = where(in_tear, mr, r)\n"
+                        "            g = where(in_tear, mg, g)\n"
+                        "            b = where(in_tear, mb, b)\n"
+                        "\n"
+                        "    if active_p < 0.995:\n"
+                        "        ha = fract(sin((base + step * 1.4142135) * 63.1729 + 4.56) * 31991.531)\n"
+                        "        act = ha < active_p\n"
+                        "        r = where(act, r, 0.0)\n"
+                        "        g = where(act, g, 0.0)\n"
+                        "        b = where(act, b, 0.0)\n"
+                        "\n"
+                        "    st['r'] = r\n"
+                        "    st['g'] = g\n"
+                        "    st['b'] = b\n"
+                        "    return (r, g, b)\n"
+                    ),
+                    palette=TimelinePalette(
+                        colors=["#000000", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#00ffff", "#ff00ff", "#ffffff"],
+                        active=[0, 1, 2, 3, 4, 5, 6, 7],
+                    ),
+                    blend_mode="normal",
+                    opacity=1.0,
+                ),
+            ],
+            sliders=[
+                ShaderParamSpec(id="duty", label="Channel On Density", type="slider", min=5.0, max=95.0, step=5.0, default=50.0, unit="%"),
+                ShaderParamSpec(id="hold", label="Flicker Hold", type="slider", min=0.0, max=95.0, step=5.0, default=35.0, unit="%"),
+                ShaderParamSpec(id="active_pct", label="Active LEDs", type="slider", min=5.0, max=100.0, step=5.0, default=100.0, unit="%"),
+                ShaderParamSpec(id="burst", label="Glitch Tear", type="slider", min=0.0, max=100.0, step=5.0, default=0.0, unit="%"),
+            ],
+            slider_values={
+                "duty": 50.0,
+                "hold": 35.0,
+                "active_pct": 100.0,
+                "burst": 0.0,
+            },
+            created_at=now,
+            updated_at=now,
+        ),
     ]
 
 
@@ -506,15 +619,21 @@ class CustomEffectStore:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self._lock = threading.RLock()
         self._effects: Dict[str, CustomEffectDef] = {}
+        self._seeded_starters: set[str] = set()
         self._rev: int = 0
         self._load()
 
     def _load(self) -> None:
+        loaded = False
+        has_seeded_field = False
         if os.path.isfile(self.path):
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 items = raw.get("effects", raw) if isinstance(raw, dict) else raw
+                if isinstance(raw, dict) and isinstance(raw.get("seeded_starters"), list):
+                    self._seeded_starters = {str(x) for x in raw["seeded_starters"] if x}
+                    has_seeded_field = True
                 if isinstance(items, list):
                     for item in items:
                         try:
@@ -523,19 +642,37 @@ class CustomEffectStore:
                                 self._effects[eff.id] = eff
                         except Exception as exc:
                             logger.warning("Skipping invalid custom effect entry: %s", exc)
-                    return
+                    loaded = True
             except Exception as exc:
                 logger.warning("Failed loading custom_effects.json: %s", exc)
 
-        # Seed curated starter presets on fresh installation
-        for eff in build_starter_custom_effects():
-            self._effects[eff.id] = eff
-        self._save_locked()
+        dirty = False
+        starters = build_starter_custom_effects()
+        if not loaded:
+            # Seed curated starter presets on fresh installation
+            for eff in starters:
+                self._effects[eff.id] = eff
+                self._seeded_starters.add(eff.id)
+            dirty = True
+        else:
+            if not has_seeded_field:
+                self._seeded_starters.update(self._effects.keys())
+                dirty = True
+            # Auto-seed newly added built-in starters once on upgrades without reviving user-deleted ones
+            for eff in starters:
+                if eff.id not in self._effects and eff.id not in self._seeded_starters:
+                    self._effects[eff.id] = eff
+                    self._seeded_starters.add(eff.id)
+                    dirty = True
+
+        if dirty:
+            self._save_locked()
 
     def _save_locked(self) -> None:
         tmp = self.path + ".tmp"
         payload = {
             "version": 1,
+            "seeded_starters": sorted(self._seeded_starters),
             "effects": [e.model_dump() for e in self._effects.values()],
         }
         with open(tmp, "w", encoding="utf-8") as f:
