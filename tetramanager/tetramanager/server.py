@@ -110,6 +110,7 @@ class PowerRequest(BaseModel):
 
 class MasterPowerRequest(BaseModel):
     power: bool
+    restore_last: bool = False
 
 
 class BrightnessRequest(BaseModel):
@@ -1049,6 +1050,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
         ]
         out["shows"] = [s.model_dump() for s in cfg_obj.shows if not s.private]
+        priv_group_keys = {f"group:{gid}" for gid in priv_gids}
+        out["master_power_memory"] = {
+            k: bool(v)
+            for k, v in (cfg_obj.master_power_memory or {}).items()
+            if k not in priv_ids and k not in priv_group_keys
+        }
         return out
 
     def _dump_config_for_role(cfg_obj: AppConfig, is_guest: bool) -> Dict[str, Any]:
@@ -1520,7 +1527,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.post("/api/lights/master-power")
     async def api_master_power(req: MasterPowerRequest, request: Request):
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
-        saved = engine.set_master_power(req.power, guest_mode=is_guest)
+        saved = engine.set_master_power(
+            req.power, guest_mode=is_guest, restore_last=bool(req.restore_last)
+        )
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         d = _dump_config_for_role(saved, is_guest)
         return {"ok": True, "power": bool(req.power), "config": d}
@@ -2180,7 +2189,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         if msg_type == "lights.master_power":
             pwr = bool(payload.get("power", False))
-            saved = await asyncio.to_thread(engine.set_master_power, pwr, is_guest)
+            restore_last = bool(payload.get("restore_last", False))
+            saved = await asyncio.to_thread(engine.set_master_power, pwr, is_guest, restore_last)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             return {
                 "ok": True,

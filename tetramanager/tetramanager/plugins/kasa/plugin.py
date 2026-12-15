@@ -282,6 +282,15 @@ class KasaPlugin(LightProviderPlugin):
             kd.effect = None
         self.on_config_persisted()
 
+    def get_member_power_states(self, guest_mode: bool = False) -> Dict[str, bool]:
+        if not self.config.enabled or not self.config.devices:
+            return {}
+        return {
+            f"kasa:{kd.id}": bool(kd.power)
+            for kd in self.config.devices
+            if not kd.unsupported_reason and not (guest_mode and kd.private)
+        }
+
     def set_master_power(self, power: bool, guest_mode: bool = False) -> None:
         target_on = bool(power)
         for kd in self.config.devices:
@@ -291,6 +300,20 @@ class KasaPlugin(LightProviderPlugin):
                 continue
             kd.power = target_on
         self.on_config_persisted()
+
+    def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
+        lit = 0
+        for kd in self.config.devices:
+            if kd.unsupported_reason:
+                continue
+            if guest_mode and kd.private:
+                continue
+            want = bool(memory.get(f"kasa:{kd.id}", False))
+            kd.power = want
+            if want:
+                lit += 1
+        self.on_config_persisted()
+        return lit
 
     def capture_scene_lights(self) -> Dict[str, SceneLightState]:
         out: Dict[str, SceneLightState] = {}

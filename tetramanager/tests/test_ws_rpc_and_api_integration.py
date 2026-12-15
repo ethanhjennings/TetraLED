@@ -202,10 +202,137 @@ def test_extracted_routers_admin_access_and_guest_isolation():
         eng.streamer.close()
 
 
+def test_master_power_remembers_last_state_and_no_off_pills():
+    """Verify Master Toggle OFF->ON restores last active lights while All On turns everything on, with guest privacy."""
+    import os
+    from tetramanager.models import HueChannelConfig, HueConfig, KasaConfig, KasaDeviceConfig
+
+    html_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "tetramanager",
+        "static",
+        "index.html",
+    )
+    html_src = open(html_path, "r", encoding="utf-8").read()
+    assert 'data-mode="off"' not in html_src, "Off mode pill should be removed from UI"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        eng.security.set_ui_password("MemAdm!1", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # Two public LED strips (strip 0 ON, strip 1 OFF) + one private LED controller (ON)
+        eng.upsert_controller(ControllerConfig(
+            id="mp_pub",
+            name="PublicLED",
+            ip="192.168.0.61",
+            enabled=True,
+            strips=[
+                StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0, power=True),
+                StripConfig(pin=17, count=10, strip_type="ws281x", start_channel=30, power=False),
+            ],
+        ))
+        eng.upsert_controller(ControllerConfig(
+            id="mp_priv",
+            name="PrivateLED",
+            ip="192.168.0.62",
+            enabled=True,
+            private=True,
+            strips=[StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0, power=True)],
+        ))
+        eng.enable_plugin("hue")
+        eng.plugins.get("hue").update_config(HueConfig(
+            enabled=True,
+            bridge_ip="192.168.0.245",
+            username="u",
+            client_key="0" * 32,
+            area_id="a1",
+            channels=[
+                HueChannelConfig(channel_id=0, name="HueOn", light_id="l0", power=True),
+                HueChannelConfig(channel_id=1, name="HueOff", light_id="l1", power=False),
+                HueChannelConfig(channel_id=2, name="HuePriv", light_id="l2", power=True, private=True),
+            ],
+        ).model_dump())
+        eng.enable_plugin("kasa")
+        eng.plugins.get("kasa").update_config(KasaConfig(
+            enabled=True,
+            devices=[
+                KasaDeviceConfig(id="k_on", name="KasaOn", ip="192.168.0.81", power=True),
+                KasaDeviceConfig(id="k_off", name="KasaOff", ip="192.168.0.82", power=False),
+            ],
+        ).model_dump())
+
+        admin = TestClient(app)
+        guest = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "MemAdm!1"}).status_code == 200
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # 1. Admin Master OFF snapshots mixed ON/OFF states (and double-OFF preserves memory!)
+        r_off = admin.post("/api/lights/master-power", json={"power": False})
+        assert r_off.status_code == 200
+        mem = r_off.json()["config"]["master_power_memory"]
+        assert mem["strip:mp_pub:0"] is True and mem["strip:mp_pub:1"] is False
+        assert mem["strip:mp_priv:0"] is True
+        assert mem["hue:0"] is True and mem["hue:1"] is False and mem["hue:2"] is True
+        assert mem["kasa:k_on"] is True and mem["kasa:k_off"] is False
+
+        # Second OFF while already off MUST NOT wipe remembered ON lights!
+        r_off2 = admin.post("/api/lights/master-power", json={"power": False})
+        assert r_off2.json()["config"]["master_power_memory"]["strip:mp_pub:0"] is True
+
+        # Guest config MUST NOT see private keys in master_power_memory
+        g_cfg = guest.get("/api/config").json()
+        assert "strip:mp_priv:0" not in g_cfg["master_power_memory"]
+        assert "hue:2" not in g_cfg["master_power_memory"]
+        assert g_cfg["master_power_memory"]["strip:mp_pub:0"] is True
+
+        # 2. Admin Master Toggle ON (restore_last=True) restores ONLY the lights that were ON!
+        r_res = admin.post("/api/lights/master-power", json={"power": True, "restore_last": True})
+        assert r_res.status_code == 200
+        cfg_after = eng.get_config()
+        c_pub = next(c for c in cfg_after.controllers if c.id == "mp_pub")
+        c_priv = next(c for c in cfg_after.controllers if c.id == "mp_priv")
+        assert c_pub.enabled is True and c_pub.strips[0].power is True and c_pub.strips[1].power is False
+        assert c_priv.enabled is True and c_priv.strips[0].power is True
+        hue_chs = {c.channel_id: c.power for c in eng.plugins.get("hue").config.channels}
+        assert hue_chs == {0: True, 1: False, 2: True}
+        kasa_devs = {d.id: d.power for d in eng.plugins.get("kasa").config.devices}
+        assert kasa_devs == {"k_on": True, "k_off": False}
+
+        # 3. Guest Master OFF -> Guest Master Toggle ON restores public lights while leaving private lights untouched!
+        assert guest.post("/api/lights/master-power", json={"power": False}).status_code == 200
+        assert next(c for c in eng.get_config().controllers if c.id == "mp_priv").enabled is True
+        assert eng.plugins.get("hue").config.channels[2].power is True
+        assert guest.post("/api/lights/master-power", json={"power": True, "restore_last": True}).status_code == 200
+        c_pub2 = next(c for c in eng.get_config().controllers if c.id == "mp_pub")
+        assert c_pub2.strips[0].power is True and c_pub2.strips[1].power is False
+        assert eng.plugins.get("hue").config.channels[0].power is True
+        assert eng.plugins.get("hue").config.channels[1].power is False
+
+        # 4. "All On" button (restore_last=False) turns EVERY visible light ON!
+        assert admin.post("/api/lights/master-power", json={"power": True, "restore_last": False}).status_code == 200
+        c_pub3 = next(c for c in eng.get_config().controllers if c.id == "mp_pub")
+        assert c_pub3.strips[0].power is True and c_pub3.strips[1].power is True
+        assert all(c.power for c in eng.plugins.get("hue").config.channels)
+        assert all(d.power for d in eng.plugins.get("kasa").config.devices)
+
+        # 5. Empty memory fallback: Master Toggle ON with empty memory turns all visible lights ON
+        eng.set_master_power(False)
+        with eng._cfg_lock:
+            eng.config.master_power_memory = {}
+        eng.set_master_power(True, restore_last=True)
+        c_pub4 = next(c for c in eng.get_config().controllers if c.id == "mp_pub")
+        assert c_pub4.strips[0].power is True and c_pub4.strips[1].power is True
+
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_ws_auth_cswsh_and_admin_guest_rbac()
     test_extracted_routers_admin_access_and_guest_isolation()
-    print("tests/test_ws_rpc_and_api_integration.py OK (2 tests)")
+    test_master_power_remembers_last_state_and_no_off_pills()
+    print("tests/test_ws_rpc_and_api_integration.py OK (3 tests)")
 
 
 if __name__ == "__main__":

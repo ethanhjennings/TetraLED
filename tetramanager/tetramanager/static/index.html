@@ -33,7 +33,7 @@
         <span>Master <strong id="globalBriPct">100%</strong></span>
         <input id="globalBriSlider" type="range" min="0" max="255" value="255" />
       </label>
-      <label class="master-power-switch" id="masterPowerSwitchWrap" title="Master Power — toggle all visible lights ON or OFF">
+      <label class="master-power-switch" id="masterPowerSwitchWrap" title="Master Power — turn all visible lights OFF or restore your last active lights">
         <input id="masterPowerToggle" type="checkbox" aria-label="Master Power" />
         <span class="master-power-slider"></span>
       </label>
@@ -127,7 +127,6 @@
             <button class="pill" data-mode="solid">Solid</button>
             <button class="pill" data-mode="rainbow">Rainbow</button>
             <button class="pill" data-mode="custom_effect">Studio FX</button>
-            <button class="pill" data-mode="off">Off</button>
           </div>
           <div id="customOverridesBar" class="overrides-bar hidden">
             <span id="customOverridesText" class="badge badge-warn">0 custom</span>
@@ -1691,7 +1690,6 @@
         <button type="button" class="pill" data-mode="solid">Solid</button>
         <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
         <button type="button" class="pill" data-mode="custom_effect">Studio FX</button>
-        <button type="button" class="pill" data-mode="off">Off</button>
       </div>
 
       <label id="effGroupApplyRow" class="checkbox-row hidden" style="margin-top:10px;">

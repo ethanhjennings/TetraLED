@@ -177,6 +177,10 @@ class LightProviderPlugin(ABC):
     def set_master_power(self, power: bool, guest_mode: bool = False) -> None:
         pass
 
+    def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
+        """Restore per-light power states from `memory`; returns count of lights turned ON."""
+        return 0
+
     def capture_scene_lights(self) -> Dict[str, SceneLightState]:
         return {}
 

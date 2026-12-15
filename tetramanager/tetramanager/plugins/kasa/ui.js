@@ -399,9 +399,11 @@
     renderNodeCards(mountEl) {
       renderNodesList(mountEl);
     },
-    setAllPowerLocal(desired) {
+    setAllPowerLocal(desired, powerMap = null) {
       if (kasaState?.config?.devices) {
-        for (const kd of kasaState.config.devices) kd.power = !!desired;
+        for (const kd of kasaState.config.devices) {
+          kd.power = powerMap ? !!powerMap[`kasa:${kd.id}`] : !!desired;
+        }
       }
     },
     getHomeLights() {

@@ -613,9 +613,11 @@
     onConfigSynced() {
       syncFadeSettingUi();
     },
-    setAllPowerLocal(desired) {
+    setAllPowerLocal(desired, powerMap = null) {
       if (hueState?.config?.channels) {
-        for (const ch of hueState.config.channels) ch.power = !!desired;
+        for (const ch of hueState.config.channels) {
+          ch.power = powerMap ? !!powerMap[`hue:${ch.channel_id}`] : !!desired;
+        }
       }
     },
     getHomeLights() {

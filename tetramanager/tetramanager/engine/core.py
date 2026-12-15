@@ -404,6 +404,7 @@ class ShowEngine(
                     "enabled_plugins",
                     "plugins_initialized",
                     "plugin_configs",
+                    "master_power_memory",
                 ):
                     if key in ("warm_white", "shimmer") and isinstance(val, dict):
                         merged[key].update(val)
@@ -1194,8 +1195,52 @@ class ShowEngine(
         self._write_config_payload(rev, payload)
         return saved
 
-    def set_master_power(self, power: bool, guest_mode: bool = False) -> AppConfig:
-        """Atomically toggle all visible lights ON or OFF (strictly public-only in Guest Mode)."""
+    def _snapshot_visible_power_states_unlocked(
+        self, cfg: AppConfig, guest_mode: bool = False
+    ) -> Tuple[Dict[str, bool], Dict[str, bool]]:
+        """Return `(light_states, group_states)` for all lights/groups visible to the current role."""
+        lights: Dict[str, bool] = {}
+        for ctrl in cfg.controllers:
+            if guest_mode and self.is_controller_fully_private(ctrl):
+                continue
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if guest_mode and (ctrl.private or s.private):
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if guest_mode and z.private:
+                            continue
+                        lights[f"zone:{ctrl.id}:{si}:{zi}"] = bool(ctrl.enabled and s.power and z.power)
+                else:
+                    lights[f"strip:{ctrl.id}:{si}"] = bool(ctrl.enabled and s.power)
+        for plugin in self.plugins.active_plugins:
+            lights.update(plugin.get_member_power_states(guest_mode=guest_mode))
+
+        priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+        groups: Dict[str, bool] = {}
+        for g in cfg.groups:
+            if guest_mode and (
+                g.private or (g.members and all(m in priv_ids for m in g.members))
+            ):
+                continue
+            groups[f"group:{g.id}"] = bool(g.power)
+        return lights, groups
+
+    def set_master_power(
+        self, power: bool, guest_mode: bool = False, restore_last: bool = False
+    ) -> AppConfig:
+        """Atomically toggle all visible lights ON or OFF (strictly public-only in Guest Mode).
+
+        - Turning OFF snapshots the pre-OFF light/group power states into `cfg.master_power_memory`
+          (whenever at least one visible light was ON, preserving private entries in Guest Mode).
+        - Turning ON with `restore_last=True` (the header Master Toggle) restores the remembered
+          per-light/group states if any remembered visible light is ON, otherwise falls back to
+          turning all visible lights ON.
+        - Turning ON with `restore_last=False` (the "All On" button) always turns every visible
+          light ON.
+        """
         target_on = bool(power)
         if not target_on:
             should_stop_show = False
@@ -1211,23 +1256,42 @@ class ShowEngine(
             cfg = self.config
             before_led = self._snapshot_led_power_states(cfg)
             before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode)
+            vis_lights, vis_groups = self._snapshot_visible_power_states_unlocked(cfg, guest_mode=guest_mode)
+
+            if not target_on and any(vis_lights.values()):
+                if guest_mode:
+                    # Only update public light/group entries so Guest Mode never wipes Admin's private memory
+                    mem = dict(cfg.master_power_memory or {})
+                    mem.update(vis_lights)
+                    mem.update(vis_groups)
+                    cfg.master_power_memory = mem
+                else:
+                    cfg.master_power_memory = {**vis_lights, **vis_groups}
+
+            mem_snapshot = dict(cfg.master_power_memory or {})
+            do_restore = bool(
+                target_on
+                and restore_last
+                and any(mem_snapshot.get(mid, False) for mid in vis_lights)
+            )
+
             if target_on and cfg.idle_mode == "off":
                 cfg.idle_mode = "warm_white_shimmer"
 
-            for ctrl in cfg.controllers:
-                if guest_mode and self.is_controller_fully_private(ctrl):
-                    continue
-                active_strips = [s for s in ctrl.strips if s.enabled and s.count > 0]
-                single_logical = (
-                    sum(len(s.zones) if s.zones else 1 for s in active_strips) == 1
-                )
-
-                if guest_mode and self.controller_has_any_private(ctrl):
+            if do_restore:
+                for ctrl in cfg.controllers:
+                    if guest_mode and self.is_controller_fully_private(ctrl):
+                        continue
+                    active_strips = [
+                        (si, s) for si, s in enumerate(ctrl.strips) if s.enabled and s.count > 0
+                    ]
+                    if not active_strips:
+                        continue
                     was_disabled = not ctrl.enabled
                     any_on = False
-                    for s in active_strips:
-                        if s.private:
-                            if was_disabled and target_on:
+                    for si, s in active_strips:
+                        if guest_mode and s.private:
+                            if was_disabled:
                                 s.power = False
                             elif s.power:
                                 any_on = True
@@ -1235,50 +1299,111 @@ class ShowEngine(
                         if s.zones:
                             strip_was_off = was_disabled or (not s.power)
                             strip_any_on = False
-                            for z in s.zones:
-                                if z.private:
-                                    if strip_was_off and target_on:
+                            for zi, z in enumerate(s.zones):
+                                if guest_mode and z.private:
+                                    if strip_was_off:
                                         z.power = False
                                 else:
-                                    z.power = target_on
+                                    z.power = bool(mem_snapshot.get(f"zone:{ctrl.id}:{si}:{zi}", False))
                                 if z.power:
                                     strip_any_on = True
                             s.power = strip_any_on
                             if s.power:
                                 any_on = True
                         else:
-                            s.power = target_on
+                            s.power = bool(mem_snapshot.get(f"strip:{ctrl.id}:{si}", False))
                             if s.power:
                                 any_on = True
-                    ctrl.enabled = any_on
-                else:
-                    if target_on:
+                    single_logical = (
+                        sum(len(s.zones) if s.zones else 1 for _, s in active_strips) == 1
+                    )
+                    if any_on:
                         ctrl.enabled = True
-                        for s in active_strips:
-                            s.power = True
-                            for z in s.zones:
-                                z.power = True
-                    elif single_logical:
+                    elif single_logical and not (guest_mode and self.controller_has_any_private(ctrl)):
                         ctrl.enabled = False
                     else:
-                        ctrl.enabled = True
+                        ctrl.enabled = any_on
+
+                for plugin in self.plugins.active_plugins:
+                    plugin.restore_power_states(mem_snapshot, guest_mode=guest_mode)
+
+                priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+                for g in cfg.groups:
+                    if guest_mode and (
+                        g.private or (g.members and all(m in priv_ids for m in g.members))
+                    ):
+                        continue
+                    pub_members = [m for m in g.members if not (guest_mode and m in priv_ids)]
+                    if pub_members:
+                        g.power = any(mem_snapshot.get(m, False) for m in pub_members)
+                    else:
+                        g.power = bool(mem_snapshot.get(f"group:{g.id}", False))
+            else:
+                for ctrl in cfg.controllers:
+                    if guest_mode and self.is_controller_fully_private(ctrl):
+                        continue
+                    active_strips = [s for s in ctrl.strips if s.enabled and s.count > 0]
+                    single_logical = (
+                        sum(len(s.zones) if s.zones else 1 for s in active_strips) == 1
+                    )
+
+                    if guest_mode and self.controller_has_any_private(ctrl):
+                        was_disabled = not ctrl.enabled
+                        any_on = False
                         for s in active_strips:
+                            if s.private:
+                                if was_disabled and target_on:
+                                    s.power = False
+                                elif s.power:
+                                    any_on = True
+                                continue
                             if s.zones:
+                                strip_was_off = was_disabled or (not s.power)
+                                strip_any_on = False
                                 for z in s.zones:
-                                    z.power = False
+                                    if z.private:
+                                        if strip_was_off and target_on:
+                                            z.power = False
+                                    else:
+                                        z.power = target_on
+                                    if z.power:
+                                        strip_any_on = True
+                                s.power = strip_any_on
+                                if s.power:
+                                    any_on = True
                             else:
-                                s.power = False
+                                s.power = target_on
+                                if s.power:
+                                    any_on = True
+                        ctrl.enabled = any_on
+                    else:
+                        if target_on:
+                            ctrl.enabled = True
+                            for s in active_strips:
+                                s.power = True
+                                for z in s.zones:
+                                    z.power = True
+                        elif single_logical:
+                            ctrl.enabled = False
+                        else:
+                            ctrl.enabled = True
+                            for s in active_strips:
+                                if s.zones:
+                                    for z in s.zones:
+                                        z.power = False
+                                else:
+                                    s.power = False
 
-            for plugin in self.plugins.active_plugins:
-                plugin.set_master_power(target_on, guest_mode=guest_mode)
+                for plugin in self.plugins.active_plugins:
+                    plugin.set_master_power(target_on, guest_mode=guest_mode)
 
-            priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
-            for g in cfg.groups:
-                if guest_mode and (
-                    g.private or (g.members and all(m in priv_ids for m in g.members))
-                ):
-                    continue
-                g.power = target_on
+                priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+                for g in cfg.groups:
+                    if guest_mode and (
+                        g.private or (g.members and all(m in priv_ids for m in g.members))
+                    ):
+                        continue
+                    g.power = target_on
 
             self._active_scene_id = ""
             if before_plugins:

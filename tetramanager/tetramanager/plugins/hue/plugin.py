@@ -334,6 +334,20 @@ class HuePlugin(LightProviderPlugin):
         self.streamer.force_power_resync()
         self.on_config_persisted()
 
+    def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
+        lit = 0
+        for ch in self.config.channels:
+            if guest_mode and ch.private:
+                continue
+            want = bool(memory.get(f"hue:{ch.channel_id}", False))
+            ch.power = want
+            if want:
+                lit += 1
+        self._last_static_idle_sig = None
+        self.streamer.force_power_resync()
+        self.on_config_persisted()
+        return lit
+
     def capture_scene_lights(self) -> Dict[str, SceneLightState]:
         out: Dict[str, SceneLightState] = {}
         for ch in self.config.channels:

@@ -706,10 +706,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
         } catch (_) {}
       }
     },
-    setAllPowerLocal(desired) {
+    setAllPowerLocal(desired, powerMap = null) {
       for (const mod of this.getEnabledModules()) {
         try {
-          mod.setAllPowerLocal?.(desired);
+          mod.setAllPowerLocal?.(desired, powerMap);
         } catch (_) {}
       }
     },
@@ -1220,6 +1220,14 @@ function isLightEffectivelyOn(l) {
   return effMode !== "off";
 }
 
+function resolveMasterRestoreMap() {
+  const mem = appConfig && appConfig.master_power_memory;
+  if (!mem || typeof mem !== "object") return null;
+  const lights = getAllHomeLights();
+  if (lights.some((l) => !!mem[l.id])) return mem;
+  return null;
+}
+
 function syncMasterPowerToggle(force = false) {
   const el = document.getElementById("masterPowerToggle");
   const wrap = document.getElementById("masterPowerSwitchWrap");
@@ -1229,34 +1237,66 @@ function syncMasterPowerToggle(force = false) {
   const anyOn = !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
   if (el.checked !== anyOn) el.checked = anyOn;
   if (wrap) {
-    wrap.title = anyOn
-      ? "Master Power: ON — click to turn all visible lights OFF"
-      : "Master Power: OFF — click to turn all visible lights ON";
+    if (anyOn) {
+      wrap.title = "Master Power: ON — click to turn all visible lights OFF (remembers current lights)";
+    } else if (resolveMasterRestoreMap()) {
+      wrap.title = "Master Power: OFF — click to restore your last active lights";
+    } else {
+      wrap.title = "Master Power: OFF — click to turn all visible lights ON";
+    }
   }
 }
 
-function animateVisibleSwitchesInPlace(targetPower) {
+function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
   const desired = !!targetPower;
-  for (const gridId of ["homeStripsGrid", "homeGroupsGrid"]) {
-    const grid = document.getElementById(gridId);
-    if (!grid) continue;
-    grid.querySelectorAll(".strip-tile").forEach((tile) => {
+  const stripsGrid = document.getElementById("homeStripsGrid");
+  if (stripsGrid) {
+    stripsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
+      const lid = tile.dataset.lightId || "";
+      const on = powerMap ? !!powerMap[lid] : desired;
       const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-      if (cb && cb.checked !== desired) cb.checked = desired;
-      tile.classList.toggle("is-on", desired);
-      tile.classList.toggle("is-off", !desired);
+      if (cb && cb.checked !== on) cb.checked = on;
+      tile.classList.toggle("is-on", on);
+      tile.classList.toggle("is-off", !on);
+    });
+  }
+  const groupsGrid = document.getElementById("homeGroupsGrid");
+  if (groupsGrid) {
+    const groupsById = new Map(((appConfig && appConfig.groups) || []).map((g) => [g.id, g]));
+    groupsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
+      const gid = tile.dataset.groupId || "";
+      let on = desired;
+      if (powerMap) {
+        const g = groupsById.get(gid);
+        const members = (g && g.members) || [];
+        on = members.length ? members.some((m) => !!powerMap[m]) : !!powerMap[`group:${gid}`];
+      }
+      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+      if (cb && cb.checked !== on) cb.checked = on;
+      tile.classList.toggle("is-on", on);
+      tile.classList.toggle("is-off", !on);
     });
   }
   const nodesEl = document.getElementById("nodesList");
-  if (nodesEl) {
+  if (nodesEl && !powerMap) {
     nodesEl.querySelectorAll('.node-card .power-switch input[type="checkbox"]').forEach((cb) => {
       if (cb.checked !== desired) cb.checked = desired;
     });
   }
 }
 
-function applyOptimisticMasterPowerCaches(targetPower) {
+function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
   const desired = !!targetPower;
+  if (!desired && appConfig) {
+    // Optimistically snapshot currently visible ON states before turning OFF
+    const lights = getAllHomeLights();
+    if (lights.some((l) => !!l.power)) {
+      const mem = {};
+      for (const l of lights) mem[l.id] = !!l.power;
+      for (const g of appConfig.groups || []) mem[`group:${g.id}`] = !!g.power;
+      appConfig.master_power_memory = mem;
+    }
+  }
   if (desired && appConfig && appConfig.idle_mode === "off") {
     appConfig.idle_mode = "warm_white_shimmer";
   }
@@ -1265,7 +1305,27 @@ function applyOptimisticMasterPowerCaches(targetPower) {
     if (!c) continue;
     const activeStrips = (c.strips || []).filter((s) => s.enabled && s.count > 0);
     const logicalCount = activeStrips.reduce((acc, s) => acc + ((s.zones && s.zones.length) ? s.zones.length : 1), 0);
-    if (desired) {
+    if (powerMap) {
+      let ctrlAny = false;
+      (c.strips || []).forEach((s, si) => {
+        if (!s.enabled || s.count <= 0) return;
+        const sIdx = s.strip_idx != null ? s.strip_idx : si;
+        if (s.zones && s.zones.length) {
+          let stripAny = false;
+          s.zones.forEach((z, zi) => {
+            const zIdx = z.zone_idx != null ? z.zone_idx : zi;
+            z.power = !!powerMap[`zone:${c.id}:${sIdx}:${zIdx}`];
+            if (z.power) stripAny = true;
+          });
+          s.power = stripAny;
+          if (stripAny) ctrlAny = true;
+        } else {
+          s.power = !!powerMap[`strip:${c.id}:${sIdx}`];
+          if (s.power) ctrlAny = true;
+        }
+      });
+      c.enabled = ctrlAny;
+    } else if (desired) {
       c.enabled = true;
       for (const s of activeStrips) {
         s.power = true;
@@ -1283,20 +1343,29 @@ function applyOptimisticMasterPowerCaches(targetPower) {
       }
     }
   }
-  window.TetraPlugins?.setAllPowerLocal(desired);
+  window.TetraPlugins?.setAllPowerLocal(desired, powerMap);
   if (appConfig && Array.isArray(appConfig.groups)) {
-    for (const g of appConfig.groups) g.power = desired;
+    for (const g of appConfig.groups) {
+      if (powerMap) {
+        const members = g.members || [];
+        g.power = members.length ? members.some((m) => !!powerMap[m]) : !!powerMap[`group:${g.id}`];
+      } else {
+        g.power = desired;
+      }
+    }
   }
 }
 
-async function setMasterPower(targetPower) {
+async function setMasterPower(targetPower, { restoreLast = false } = {}) {
   const desired = !!targetPower;
+  const useRestore = desired && !!restoreLast;
+  const powerMap = useRestore ? resolveMasterRestoreMap() : null;
   const masterEl = document.getElementById("masterPowerToggle");
   if (masterEl && masterEl.checked !== desired) masterEl.checked = desired;
   // Hold full DOM rebuilds briefly so every toggle plays the exact same smooth slide as a manual click
   _masterAnimUntil = performance.now() + 230;
-  animateVisibleSwitchesInPlace(desired);
-  applyOptimisticMasterPowerCaches(desired);
+  animateVisibleSwitchesInPlace(desired, powerMap);
+  applyOptimisticMasterPowerCaches(desired, powerMap);
   if (desired && appConfig && appConfig.idle_mode === "off") {
     updateIdleModeUi("warm_white_shimmer");
   }
@@ -1311,7 +1380,7 @@ async function setMasterPower(targetPower) {
     const res = await api("/api/lights/master-power", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ power: desired }),
+      body: JSON.stringify({ power: desired, restore_last: useRestore }),
     });
     if (res && res.config) {
       appConfig = res.config;
@@ -1331,11 +1400,11 @@ async function setMasterPower(targetPower) {
 }
 
 document.getElementById("masterPowerToggle")?.addEventListener("change", (e) => {
-  setMasterPower(e.target.checked);
+  setMasterPower(e.target.checked, { restoreLast: e.target.checked });
 });
 
-document.getElementById("btnAllStripsOn")?.addEventListener("click", () => setMasterPower(true));
-document.getElementById("btnAllStripsOff")?.addEventListener("click", () => setMasterPower(false));
+document.getElementById("btnAllStripsOn")?.addEventListener("click", () => setMasterPower(true, { restoreLast: false }));
+document.getElementById("btnAllStripsOff")?.addEventListener("click", () => setMasterPower(false, { restoreLast: false }));
 
 // ---------------- Live Status Polling (WebSocket Push + HTTP Fallback) ----------------
 function applyStatusPayload(st) {
