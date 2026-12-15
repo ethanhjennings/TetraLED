@@ -357,10 +357,14 @@ def test_all_idle_effects_across_strip_types_and_preview():
     peak_i = px10_vals.index(max(px10_vals))
     ramp = px10_vals[:peak_i]
     for a, b in zip(ramp, ramp[1:]):
-        if a <= 6:
+        if a <= 3:
             assert b - a <= 2, f"Fast Chase ramp jumped too sharply at dark entry: {a} -> {b}"
         elif a <= 12:
             assert b - a <= 4, f"Fast Chase ramp jumped too sharply: {a} -> {b}"
+    avgs = [(ramp[i] + ramp[i + 1]) * 0.5 for i in range(len(ramp) - 1)]
+    for a, b in zip(avgs, avgs[1:]):
+        if a <= 6.0:
+            assert b - a <= 2.0, f"Fast Chase 2-frame averaged dark ramp jumped too sharply: {a} -> {b}"
 
 
 def run_all() -> None:

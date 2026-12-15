@@ -240,34 +240,77 @@ def test_channel_mapper_rgb_rgbw_5ch_and_postprocess():
 
 
 def test_ordered_temporal_dithering_and_judder_free_per_controller_grid():
-    """Verify universal 8-phase float dithering (including custom shaders) and judder-free per-node grids."""
+    """Verify chroma-locked 2-phase temporal dithering (zero color noise, zero spatial gaps,
+    auto-disabled below 100 Hz) and judder-free per-controller timestamp grids."""
+    from tetramanager.effects import render_fast_chase_controller
     from tetramanager.engine import dither_float_to_u8, pack_rgb_float_dithered, quantize_dithered_u8
+    from tetramanager.engine.channel_mapper import resolve_strip_scale_factors
 
-    # 1. Exact endpoints & exact integers NEVER sparkle or droop across all 8 phases
+    # 1. Exact endpoints & exact integers NEVER sparkle or droop
     for ph in range(8):
         assert quantize_dithered_u8(0.0, 0, 0, ph) == 0
         assert quantize_dithered_u8(255.0, 0, 0, ph) == 255
         assert quantize_dithered_u8(200.0, 3, 1, ph) == 200
 
-    # 2. Fractional PWM 0.5 alternates 1,0,1,0 (100 Hz @ 200 FPS); 0.25 emits exact 2/8 pulses
-    half_seq = [quantize_dithered_u8(0.5, 0, 0, ph) for ph in range(8)]
-    qtr_seq = [quantize_dithered_u8(0.25, 0, 0, ph) for ph in range(8)]
+    # 2. Fractional PWM 0.5 alternates strictly 0,1,0,1 (68-100 Hz @ 136-200 FPS)
+    #    and switches to flicker-free nearest rounding when eff_fps < 100 Hz
+    half_seq = [quantize_dithered_u8(0.5, 0, 0, ph, eff_fps=200.0) for ph in range(8)]
     assert half_seq == [0, 1, 0, 1, 0, 1, 0, 1], f"Expected alternating 0/1 for 0.5, got {half_seq}"
-    assert sum(qtr_seq) == 2, f"Expected 2/8 duty cycle for 0.25, got {qtr_seq}"
+    low_fps_seq = [quantize_dithered_u8(0.5, 0, 0, ph, eff_fps=60.0) for ph in range(4)]
+    assert low_fps_seq == [1, 1, 1, 1], f"Expected flicker-free rounding <100 Hz, got {low_fps_seq}"
+    # Dim sub-0.25 values stay strictly 0 (zero 17-25 Hz zombie strobe!)
+    sub_qtr = [quantize_dithered_u8(0.15, 0, 0, ph, eff_fps=200.0) for ph in range(8)]
+    assert sub_qtr == [0] * 8, f"Expected clean black below 0.25, got {sub_qtr}"
 
-    # 3. Vectorized float shader dithering eliminates dark-end gamma crush!
-    #    Float 0.05 with gamma=2.2, brightness=128 -> linear PWM = (0.05**2.2) * 128 = 0.176 -> ~1-2 pulses / 8 frames
+    # 3. Chroma-lock invariant: neutral gray/white NEVER flashes green/magenta/yellow!
     s_rgb = StripConfig(pin=16, count=4, strip_type="ws281x", color_order="GRB")
-    dark_f = np.full((4, 3), 0.05, dtype=np.float32)
-    pulses = sum(pack_rgb_float_dithered(dark_f, s_rgb, frame_idx=ph, brightness=128, gamma=2.2)[0] for ph in range(8))
-    assert pulses >= 1, "Dark-end custom shader crushed to 0 despite float temporal dithering!"
-    # Exact black float 0.0 stays strictly 0 across all 8 phases
+    dark_f = np.full((4, 3), 0.08, dtype=np.float32)  # (0.08^2.2)*128 = 0.495 -> clean 0/1 white!
+    pulses = 0
+    for ph in range(4):
+        packed = pack_rgb_float_dithered(dark_f, s_rgb, frame_idx=ph, brightness=128, gamma=2.2, eff_fps=200.0)
+        for p in range(4):
+            r, g, b = packed[p * 3 : p * 3 + 3]
+            assert r == g == b, f"Chroma split on neutral white pixel at ph={ph}: {(r, g, b)}"
+        pulses += packed[0]
+    assert pulses == 2, f"Expected exact 50% duty cycle (2/4) for PWM ~0.5, got {pulses}"
+    # Exact black float 0.0 stays strictly 0 across all phases
     zero_f = np.zeros((4, 3), dtype=np.float32)
-    for ph in range(8):
+    for ph in range(4):
         assert pack_rgb_float_dithered(zero_f, s_rgb, frame_idx=ph, brightness=255, gamma=2.2) == bytes(12)
         assert dither_float_to_u8(np.zeros((4, 3), dtype=np.float32), ph).max() == 0
 
-    # 4. Per-controller judder-free timestamp grid for wire-limited strip @ 200 Hz (no 5ms/10ms 3:2 pulldown!)
+    # 4. Fast Chase dim tail on a dimmed wall strip (brightness=65) must have ZERO chroma glitches
+    #    (no stray green/yellow/magenta pixels) and ZERO dark gaps along the dim red tail!
+    c_fw = ControllerConfig(
+        id="fw",
+        name="FrontWall",
+        ip="10.0.0.11",
+        enabled=True,
+        strips=[StripConfig(pin=16, count=106, strip_type="ws281x", color_order="RGB", brightness=65)],
+    )
+    scales = [resolve_strip_scale_factors(c_fw, 0)]
+    for ph in range(8):
+        raw = render_fast_chase_controller(
+            c_fw, t_sec=1.234, speed=0.25, gamma=1.0, brightness=255,
+            frame_idx=ph, wire_ready=True, eff_fps=145.6, strip_scales=scales,
+        )
+        post = apply_strip_postprocess(c_fw, raw, skip_brightness=True)
+        for p in range(106):
+            r, g, b = post[p * 3 : p * 3 + 3]
+            # Leading white/cyan edge must never split into pure green (0,1,0) or pure blue (0,0,1)
+            assert not (r == 0 and g == 1 and b == 0), f"Stray pure-green glitch at px={p}, ph={ph}"
+            assert not (r == 0 and g == 0 and b == 1), f"Stray pure-blue glitch at px={p}, ph={ph}"
+            # Dim red tail (max <= 8, red-dominant) must be pure crimson (zero green/yellow/magenta speckle!)
+            if 1 <= r <= 8 and max(g, b) <= 8 and r > max(g, b):
+                assert g == 0 and b == 0, f"Chromatic tail speckle at px={p}, ph={ph}: {(r, g, b)}"
+            # No 1-pixel dark gap (lit, 0, lit) inside a smooth tail
+            if 0 < p < 105:
+                prev_r = post[(p - 1) * 3]
+                next_r = post[(p + 1) * 3]
+                if prev_r > 0 and r == 0 and next_r > 0:
+                    assert False, f"Dark gap inside tail at px={p}, ph={ph}: prev={prev_r}, cur=0, next={next_r}"
+
+    # 5. Per-controller judder-free timestamp grid for wire-limited strip @ 200 Hz (no 5ms/10ms 3:2 pulldown!)
     sched = FrameScheduler()
     c_wall = ControllerConfig(
         id="wall",

@@ -2,41 +2,83 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..dither import DITHER8_THRESH, dither_float_to_u8, quantize_dithered_u8
+from ..dither import dither_float_to_u8, get_dither_threshold, quantize_dithered_u8
 from ..models import ControllerConfig, StripConfig
 
 _STRIP_LUT_CACHE: Dict[int, bytes] = {}
-_STRIP_DITHER_LUT_CACHE: Dict[Tuple[int, int], bytes] = {}
 
 
 def get_strip_bri_lut(brightness: int, dither_frame_idx: Optional[int] = None) -> bytes:
     """Return a cached 256-byte linear scaling lookup table for `brightness` (0..255).
 
-    When `dither_frame_idx` is supplied and `0 < brightness < 255`, returns an 8-phase
-    temporally dithered LUT applied at C `bytes.translate()` speed so fades never step at the bottom!
+    Uses clean nearest-integer rounding (never double-dithers already-quantized frames).
     """
     b = max(0, min(255, int(brightness)))
-    if dither_frame_idx is not None and 0 < b < 255:
-        phase = int(dither_frame_idx) & 7
-        key = (b, phase)
-        dlut = _STRIP_DITHER_LUT_CACHE.get(key)
-        if dlut is None:
-            thresh = DITHER8_THRESH[phase]
-            dlut = bytes(
-                0 if v == 0 else min(255, int((v * b) / 255.0 + thresh))
-                for v in range(256)
-            )
-            _STRIP_DITHER_LUT_CACHE[key] = dlut
-        return dlut
     lut = _STRIP_LUT_CACHE.get(b)
     if lut is None:
-        lut = bytes((v * b) // 255 for v in range(256))
+        lut = bytes(0 if v == 0 else min(255, (v * b + 127) // 255) for v in range(256))
         _STRIP_LUT_CACHE[b] = lut
     return lut
+
+
+def resolve_strip_scale_factors(
+    ctrl: ControllerConfig,
+    strip_idx: int,
+    scale_map: Optional[Dict[str, int]] = None,
+    shared_pins: Optional[set] = None,
+) -> Tuple[Optional[float], Optional[List[float]]]:
+    """Resolve per-strip or per-pixel linear brightness scale (0.0..1.0) for single-stage float rendering.
+
+    Returns `(uniform_scale, None)` when every pixel on the strip shares one scale factor
+    (zero per-pixel overhead), or `(None, per_pixel_scales)` when zones have differing
+    brightnesses or uncovered black regions.
+    """
+    s = ctrl.strips[strip_idx]
+    n = max(0, int(s.count))
+    if not s.enabled or n <= 0:
+        return (0.0, None)
+    if not s.zones:
+        if scale_map is not None:
+            eff_bri = float(scale_map.get(f"strip:{ctrl.id}:{strip_idx}", 0)) / 255.0
+        else:
+            eff_bri = (
+                (float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0)
+                if s.power
+                else 0.0
+            )
+        return (max(0.0, min(1.0, eff_bri)), None)
+
+    px_scales = [0.0] * n
+    for zi, zone in enumerate(s.zones):
+        if scale_map is not None:
+            z_eff = float(scale_map.get(f"zone:{ctrl.id}:{strip_idx}:{zi}", 0)) / 255.0
+        else:
+            z_eff = (
+                (float(zone.brightness) * float(s.brightness) * float(ctrl.brightness))
+                / (255.0 * 255.0 * 255.0)
+                if (s.power and zone.power)
+                else 0.0
+            )
+        if z_eff <= 0.0:
+            continue
+        z_eff = min(1.0, z_eff)
+        z_start = max(0, min(n, int(zone.start_led)))
+        z_stop = max(z_start, min(n, int(zone.stop_led)))
+        for px in range(z_start, z_stop):
+            if z_eff > px_scales[px]:
+                px_scales[px] = z_eff
+
+    first = px_scales[0]
+    if all(v == first for v in px_scales):
+        return (first, None)
+    shared = shared_pins if shared_pins is not None else ctrl.shared_pins()
+    if s.reversed and s.pin in shared:
+        px_scales.reverse()
+    return (None, px_scales)
 
 
 def pack_rgb_float_dithered(
@@ -46,11 +88,16 @@ def pack_rgb_float_dithered(
     brightness: int = 255,
     gamma: float = 1.0,
     enable_dither: bool = True,
+    eff_fps: float = 200.0,
+    pixel_scales: Optional[List[float]] = None,
+    uniform_scale: float = 1.0,
 ) -> bytes:
     """Convert float32 `[0, 1]` RGB directly to standardized logical DDP bytes with float gamma,
-    float brightness, float white-extraction, and 8-phase spatio-temporal dithering.
+    float global + strip/zone brightness, float white-extraction, and single-stage chroma-locked
+    2-phase temporal dithering.
 
-    Eliminates dark-end gamma crush and 8-bit stair-stepping for ALL Custom Effects & AI Shaders.
+    Eliminates dark-end gamma crush, double-quantization, and chromatic dither artifacts for ALL
+    Custom Effects & AI Shaders.
     """
     cnt = strip.count
     arr_f = np.asarray(rgb_f, dtype=np.float32)
@@ -63,14 +110,22 @@ def pack_rgb_float_dithered(
     arr_f = np.clip(arr_f, 0.0, 1.0)
     if gamma > 1.01:
         arr_f = np.power(arr_f, float(gamma), dtype=np.float32)
-    bri_scale = max(0.0, min(255.0, float(brightness)))
+    bri_scale = max(0.0, min(255.0, float(brightness))) * max(0.0, min(1.0, float(uniform_scale)))
     if bri_scale <= 0.0:
         return bytes(cnt * strip.ddp_channels_per_led())
-    pwm = arr_f * bri_scale
+    if pixel_scales is not None and len(pixel_scales) == cnt:
+        sc = np.asarray(pixel_scales, dtype=np.float32)[:, None] * np.float32(bri_scale)
+        pwm = arr_f * sc
+    else:
+        pwm = arr_f * np.float32(bri_scale)
 
     bpp = strip.ddp_channels_per_led()
     if bpp == 3:
-        u8 = dither_float_to_u8(pwm, frame_idx) if enable_dither else np.clip(np.round(pwm), 0.0, 255.0).astype(np.uint8)
+        u8 = (
+            dither_float_to_u8(pwm, frame_idx, eff_fps=eff_fps)
+            if enable_dither
+            else np.clip(np.round(pwm), 0.0, 255.0).astype(np.uint8)
+        )
         return np.ascontiguousarray(u8, dtype=np.uint8).tobytes()
 
     r = pwm[:, 0]
@@ -90,7 +145,11 @@ def pack_rgb_float_dithered(
         out_f[:, 1] = g - w
         out_f[:, 2] = b - w
         out_f[:, 3] = w
-    u8 = dither_float_to_u8(out_f, frame_idx) if enable_dither else np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
+    u8 = (
+        dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
+        if enable_dither
+        else np.clip(np.round(out_f), 0.0, 255.0).astype(np.uint8)
+    )
     return u8.tobytes()
 
 
@@ -137,15 +196,25 @@ def apply_strip_postprocess(
     frame_data: bytes,
     scale_map: Optional[Dict[str, int]] = None,
     dither_frame_idx: Optional[int] = None,
+    skip_brightness: bool = False,
 ) -> bytes:
     """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
     logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
-    fade scales (0..255) per strip/zone instead of raw binary power/brightness."""
+    fade scales (0..255) per strip/zone instead of raw binary power/brightness.
+    When `skip_brightness=True`, brightness/masking was already applied in float before
+    single-stage dithering, so only shared-pin and zone pixel reversals are executed."""
     if not frame_data:
         return frame_data
 
     shared = ctrl.shared_pins()
-    if scale_map is not None:
+    if skip_brightness:
+        needs_work = any(
+            s.enabled
+            and s.count > 0
+            and ((s.reversed and s.pin in shared) or any(z.reversed for z in s.zones))
+            for s in ctrl.strips
+        )
+    elif scale_map is not None:
         needs_work = any(v < 255 for v in scale_map.values()) or any(
             s.enabled and s.count > 0 and (bool(s.zones) or (s.reversed and s.pin in shared))
             for s in ctrl.strips
@@ -173,7 +242,7 @@ def apply_strip_postprocess(
         end = min(start + span, total_len)
 
         if start < total_len:
-            if scale_map is None and (not s.power or s.brightness <= 0 or ctrl.brightness <= 0):
+            if (not skip_brightness) and scale_map is None and (not s.power or s.brightness <= 0 or ctrl.brightness <= 0):
                 out[start:end] = bytes(end - start)
             else:
                 # 1. Apply software reversal if multiple outputs share one GPIO pin
@@ -185,6 +254,25 @@ def apply_strip_postprocess(
                         dst_o = p * bpp
                         rev[dst_o : dst_o + bpp] = seg[src_o : src_o + bpp]
                     out[start:end] = rev
+
+                if skip_brightness:
+                    # Only zone pixel reversals remain (brightness & uncovered zones already applied in float)
+                    if any(z.reversed for z in s.zones):
+                        seg = bytearray(out[start:end])
+                        for zone in s.zones:
+                            if not zone.reversed:
+                                continue
+                            z_start = max(0, min(s.count, zone.start_led))
+                            z_stop = max(z_start, min(s.count, zone.stop_led))
+                            z_len = z_stop - z_start
+                            for k in range(z_len):
+                                dst_off = (z_start + k) * bpp
+                                src_off = start + (z_stop - 1 - k) * bpp
+                                if src_off + bpp <= end and dst_off + bpp <= len(seg):
+                                    seg[dst_off : dst_off + bpp] = out[src_off : src_off + bpp]
+                        out[start:end] = seg
+                    cursor = start + span
+                    continue
 
                 # 2. Apply logical strips (zones) on this GPIO output if any are defined
                 if s.zones:
@@ -200,11 +288,7 @@ def apply_strip_postprocess(
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        z_lut = (
-                            get_strip_bri_lut(z_scale, dither_frame_idx=dither_frame_idx)
-                            if z_scale < 255
-                            else None
-                        )
+                        z_lut = get_strip_bri_lut(z_scale) if z_scale < 255 else None
                         z_len = z_stop - z_start
                         for k in range(z_len):
                             dst_px = z_start + k
@@ -223,7 +307,7 @@ def apply_strip_postprocess(
                     if scale_map is None:
                         eff_bri = (s.brightness * ctrl.brightness) // 255
                         if eff_bri < 255:
-                            lut = get_strip_bri_lut(eff_bri, dither_frame_idx=dither_frame_idx)
+                            lut = get_strip_bri_lut(eff_bri)
                             out[start:end] = bytes(out[start:end]).translate(lut)
                 else:
                     # 3. Apply output-level and node-level brightness / incandescent fade scaling
@@ -234,7 +318,7 @@ def apply_strip_postprocess(
                     if eff_bri <= 0:
                         out[start:end] = bytes(end - start)
                     elif eff_bri < 255:
-                        lut = get_strip_bri_lut(eff_bri, dither_frame_idx=dither_frame_idx)
+                        lut = get_strip_bri_lut(eff_bri)
                         out[start:end] = bytes(out[start:end]).translate(lut)
 
         cursor = start + span

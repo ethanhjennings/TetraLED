@@ -148,6 +148,7 @@ class ShowEngine(
         self._command_seq: int = 0
         self._pending_seek: Optional[float] = None
         self._idle_shimmer_frame: int = 0
+        self._ctrl_dither_frame: Dict[str, int] = {}
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0

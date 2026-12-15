@@ -499,21 +499,21 @@ class DdpReceiver {
 
                     const uint8_t* a = _lastFrame;
                     const uint8_t* b = nextData;
-                    // 8-phase ordered spatio-temporal Bayer dither in [16..240]/256:
-                    // exact 0 stays 0, exact 255 stays 255, while fractional sub-frame blends
-                    // (e.g. slow 0 -> 1 transitions) dither flicker-free at 140-300 Hz!
-                    static const uint8_t kDither8[8] = {16U, 144U, 80U, 208U, 48U, 176U, 112U, 240U};
-                    uint32_t dPhase = (_interpFrames + (uint32_t)dueK) & 7U;
+                    int64_t effFps = (1000000LL * (int64_t)subdiv + (dtUs >> 1)) / dtUs;
+                    if (effFps > 1000LL) effFps = 1000LL;
+                    // Chroma-locked 2-phase temporal dither (0.25 / 0.75 = 64 / 192) when
+                    // effective FPS >= 100 Hz; clean nearest-integer rounding (128) below 100 Hz.
+                    // Identical bias across all channels & pixels preserves exact hue & monotonicity!
+                    uint32_t bias = (effFps >= 100LL)
+                        ? (((_interpFrames & 1U) == 0U) ? 64U : 192U)
+                        : 128U;
                     for (size_t i = 0; i < copyLen; i++) {
                       uint32_t acc = (uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256;
-                      uint32_t bias = kDither8[(dPhase + (uint32_t)(i * 3U)) & 7U];
                       uint32_t v = (acc + bias) >> 8;
                       outBuf[i] = (v > 255U) ? 255U : (uint8_t)v;
                     }
 
                     _interpSubIdx = dueK;
-                    int64_t effFps = (1000000LL * (int64_t)subdiv + (dtUs >> 1)) / dtUs;
-                    if (effFps > 1000LL) effFps = 1000LL;
                     _interpFps = (uint16_t)effFps;
                     _lastInterpLocalUs = esp_timer_get_time();
                     outIsInterp = true;

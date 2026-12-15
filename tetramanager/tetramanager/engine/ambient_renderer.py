@@ -31,6 +31,7 @@ from .channel_mapper import (
     get_strip_bri_lut,
     pack_rgb_float_dithered,
     pack_rgb_u8_for_strip,
+    resolve_strip_scale_factors,
 )
 from .transition_engine import auto_group_specificity
 
@@ -300,6 +301,8 @@ class AmbientRendererMixin:
         global_brightness: int = 255,
         gamma: float = 1.0,
         frame_idx: int = 0,
+        eff_fps: float = 200.0,
+        strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     ) -> bytes:
         """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
         total_ch = ctrl.total_channels()
@@ -324,6 +327,14 @@ class AmbientRendererMixin:
             start = s.start_channel if s.start_channel >= 0 else cursor
             span = s.count * bpp
             end = min(start + span, total_ch)
+            uni_s, px_s = (
+                strip_scales[si]
+                if (strip_scales is not None and si < len(strip_scales))
+                else (1.0, None)
+            )
+            if px_s is None and uni_s is not None and uni_s <= 0.0:
+                cursor = max(cursor, start + span)
+                continue
             s_key = f"strip:{ctrl.id}:{si}"
             u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx = (
                 self.channel_mapper.get_cached_strip_geom(layout, s_key, s.count)
@@ -367,6 +378,9 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 gamma=gamma,
                 enable_dither=True,
+                eff_fps=eff_fps,
+                pixel_scales=px_s,
+                uniform_scale=1.0 if uni_s is None else uni_s,
             )
             if start < total_ch:
                 copy_len = min(len(packed), end - start)
@@ -441,9 +455,11 @@ class AmbientRendererMixin:
         current_tick: int,
         fps: int,
         ctrl_eff_fps: Optional[float] = None,
+        strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     ) -> bytes:
         """Render `ctrl` under a single EffectOverride and return wire-ready (dithered + brightness+gamma) bytes."""
         mode = eff.mode
+        node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
         if mode == "shimmer":
             return self.rich_shimmer_effect.render_controller(
                 ctrl,
@@ -457,7 +473,7 @@ class AmbientRendererMixin:
             return bytes(ctrl.total_channels())
 
         if mode == "custom_effect":
-            # Float gamma + brightness + 8-phase spatio-temporal dithering applied directly in float32
+            # Float gamma + global/strip brightness + chroma-locked 2-phase temporal dither in float32
             return self._render_custom_effect_wire_buffer(
                 ctrl,
                 eff,
@@ -467,6 +483,8 @@ class AmbientRendererMixin:
                 global_brightness=global_brightness,
                 gamma=gamma,
                 frame_idx=shimmer_frame,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
             )
         if mode == "warm_white_shimmer":
             return self.shimmer_effect.render_controller(
@@ -476,10 +494,11 @@ class AmbientRendererMixin:
                 gamma=1.0,
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
             )
         if mode == "fast_chase":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-            node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
             # Only quantize t_sec when requested chase_fps is strictly below this node's actual
             # delivery rate (preserves exact lower-FPS tests without causing 3:2 pulldown judder!)
             quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
@@ -492,10 +511,11 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
                 wire_ready=True,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
             )
         if mode == "chase_strobe":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
-            node_fps = float(ctrl_eff_fps if ctrl_eff_fps is not None else fps)
             quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
             return render_chase_strobe_controller(
                 ctrl,
@@ -506,6 +526,8 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 frame_idx=shimmer_frame,
                 wire_ready=True,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
             )
         if mode == "rainbow":
             return render_rainbow_controller(
@@ -514,6 +536,8 @@ class AmbientRendererMixin:
                 brightness=global_brightness,
                 gamma=gamma,
                 frame_idx=shimmer_frame,
+                eff_fps=node_fps,
+                strip_scales=strip_scales,
             )
         if mode == "sync_strobe":
             raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
@@ -597,6 +621,40 @@ class AmbientRendererMixin:
         # Fast path: all active strips & zones on this controller share one effect!
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
+            float_scaled = False
+            strip_scales = None
+            if sole_eff.mode in (
+                "fast_chase",
+                "chase_strobe",
+                "custom_effect",
+                "warm_white_shimmer",
+                "rainbow",
+            ):
+                # Check for overlapping zones (rare); when non-overlapping, apply strip/zone
+                # brightness in float BEFORE single-stage quantization to avoid double-quantization!
+                has_overlap = False
+                for s in ctrl.strips:
+                    if len(s.zones) > 1 and s.count > 0:
+                        seen = bytearray(s.count)
+                        for z in s.zones:
+                            zs = max(0, min(s.count, z.start_led))
+                            ze = max(zs, min(s.count, z.stop_led))
+                            for px in range(zs, ze):
+                                if seen[px]:
+                                    has_overlap = True
+                                    break
+                                seen[px] = 1
+                            if has_overlap:
+                                break
+                    if has_overlap:
+                        break
+                if not has_overlap:
+                    shared = ctrl.shared_pins()
+                    strip_scales = [
+                        resolve_strip_scale_factors(ctrl, si, scale_map, shared)
+                        for si in range(len(ctrl.strips))
+                    ]
+                    float_scaled = True
             wire = self._render_effect_wire_buffer(
                 ctrl,
                 sole_eff,
@@ -608,9 +666,13 @@ class AmbientRendererMixin:
                 current_tick,
                 fps,
                 ctrl_eff_fps=ctrl_eff_fps,
+                strip_scales=strip_scales,
             )
             return apply_strip_postprocess(
-                ctrl, wire, scale_map=scale_map, dither_frame_idx=shimmer_frame
+                ctrl,
+                wire,
+                scale_map=scale_map,
+                skip_brightness=float_scaled,
             )
 
         # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
@@ -663,11 +725,7 @@ class AmbientRendererMixin:
                                     rev[do : do + bpp] = seg[so : so + bpp]
                                 seg = rev
                             if eff_bri < 255:
-                                seg = bytearray(
-                                    bytes(seg).translate(
-                                        get_strip_bri_lut(eff_bri, dither_frame_idx=shimmer_frame)
-                                    )
-                                )
+                                seg = bytearray(bytes(seg).translate(get_strip_bri_lut(eff_bri)))
                             out[start:end] = seg
                 else:
                     masked = bytearray(end - start)
@@ -956,6 +1014,14 @@ class AmbientRendererMixin:
                         continue
                     c_us, ctrl_t_ms, ctrl_eff_fps = sched_tgt
                     ctrl_t_sec = c_us / 1_000_000.0
+                # Strictly monotonic per-controller emitted frame counter so 2-phase temporal
+                # dithering NEVER skips phases or aliases on wire-limited controllers (136-169 Hz)!
+                ctrl_dmap = getattr(self, "_ctrl_dither_frame", None)
+                if ctrl_dmap is not None:
+                    ctrl_fidx = ctrl_dmap.get(ctrl.id, 0)
+                    ctrl_dmap[ctrl.id] = (ctrl_fidx + 1) & 0xFFFF
+                else:
+                    ctrl_fidx = f_idx
                 s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl,
@@ -963,7 +1029,7 @@ class AmbientRendererMixin:
                     global_brightness=global_brightness,
                     gamma=gamma,
                     wire_lut=wire_lut,
-                    shimmer_frame=f_idx,
+                    shimmer_frame=ctrl_fidx,
                     current_tick=current_tick,
                     fps=fps,
                     group_map=group_map,
