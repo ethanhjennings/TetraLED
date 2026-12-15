@@ -435,6 +435,66 @@ def build_starter_custom_effects() -> List[CustomEffectDef]:
             created_at=now,
             updated_at=now,
         ),
+        CustomEffectDef(
+            id="studio_breathing_test",
+            name="Breathing Test",
+            description="Synchronized perceptual cosine breathing test across all LED strips and Hue bulbs for comparing fade smoothness.",
+            category="Test & Calibration",
+            accent_color="#ffb86c",
+            target_fps=185,
+            layers=[
+                EffectLayerDef(
+                    id="l_breath",
+                    name="Cosine Breath Shader",
+                    source_kind="shader",
+                    shader_code=(
+                        "def shade(ctx):\n"
+                        "    p = ctx['params']\n"
+                        "    period = max(0.3, float(p.get('period', 4.0)))\n"
+                        "    min_b = max(0.0, min(1.0, float(p.get('min_bri', 0.0)) / 100.0))\n"
+                        "    max_b = max(min_b, min(1.0, float(p.get('max_bri', 100.0)) / 100.0))\n"
+                        "    curve = max(0.5, min(3.5, float(p.get('curve', 2.2))))\n"
+                        "    drift = max(0.0, min(1.0, float(p.get('color_drift', 0.0))))\n"
+                        "    phase = 0.5 - 0.5 * cos(ctx['local_t'] * (tau / period))\n"
+                        "    env = min_b + (max_b - min_b) * (phase ** curve)\n"
+                        "    n = len(ctx['u'])\n"
+                        "    if drift > 0.01:\n"
+                        "        h = np.full(n, fract(ctx['local_t'] * 0.08 * drift), dtype=np.float32)\n"
+                        "        s = np.ones(n, dtype=np.float32)\n"
+                        "        v = np.full(n, float(env), dtype=np.float32)\n"
+                        "        rgb = hsv(h, s, v)\n"
+                        "        return (rgb[:, 0], rgb[:, 1], rgb[:, 2])\n"
+                        "    c = hex_rgb(str(p.get('color', '#ffb86c')))\n"
+                        "    e = float(env)\n"
+                        "    return (\n"
+                        "        np.full(n, c[0] * e, dtype=np.float32),\n"
+                        "        np.full(n, c[1] * e, dtype=np.float32),\n"
+                        "        np.full(n, c[2] * e, dtype=np.float32),\n"
+                        "    )\n"
+                    ),
+                    blend_mode="normal",
+                    opacity=1.0,
+                ),
+            ],
+            sliders=[
+                ShaderParamSpec(id="period", label="Breath Cycle", type="slider", min=0.5, max=12.0, step=0.1, default=4.0, unit="s"),
+                ShaderParamSpec(id="min_bri", label="Min Brightness", type="slider", min=0.0, max=50.0, step=1.0, default=0.0, unit="%"),
+                ShaderParamSpec(id="max_bri", label="Max Brightness", type="slider", min=10.0, max=100.0, step=1.0, default=100.0, unit="%"),
+                ShaderParamSpec(id="curve", label="Curve Gamma", type="slider", min=1.0, max=3.5, step=0.05, default=2.2),
+                ShaderParamSpec(id="color", label="Color", type="color", default="#ffb86c"),
+                ShaderParamSpec(id="color_drift", label="Hue Drift", type="slider", min=0.0, max=1.0, step=0.05, default=0.0),
+            ],
+            slider_values={
+                "period": 4.0,
+                "min_bri": 0.0,
+                "max_bri": 100.0,
+                "curve": 2.2,
+                "color": "#ffb86c",
+                "color_drift": 0.0,
+            },
+            created_at=now,
+            updated_at=now,
+        ),
     ]
 
 
