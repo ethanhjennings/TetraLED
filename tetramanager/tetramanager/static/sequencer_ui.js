@@ -210,11 +210,12 @@
       try {
         if (window.TetraWS && window.TetraWS.connected) {
           try {
-            await window.TetraWS.call("seq.patch_project", {
+            const wsRes = await window.TetraWS.call("seq.patch_project", {
               project,
               persist: doPersist,
               t_ms: isPlaying ? undefined : playheadMs,
             });
+            if (wsRes && wsRes.revision && project) project.revision = wsRes.revision;
             if (!_hotPatchPending) _projectDirty = false;
             return;
           } catch {}
@@ -225,7 +226,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(project),
           })
-            .then(() => { if (!_hotPatchPending) _projectDirty = false; })
+            .then((r) => {
+              if (r && r.project && r.project.revision && project) project.revision = r.project.revision;
+              if (!_hotPatchPending) _projectDirty = false;
+            })
             .catch(() => {});
         }
       } finally {
@@ -2207,11 +2211,14 @@
     document.getElementById("btnSeqSettings")?.addEventListener("click", () => openProjectModal(false));
     document.getElementById("btnSeqSave")?.addEventListener("click", async () => {
       if (!project) return;
-      await api("/api/sequencer/projects", {
+      const saveRes = await api("/api/sequencer/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(project),
       });
+      if (saveRes && saveRes.project && saveRes.project.revision) {
+        project.revision = saveRes.project.revision;
+      }
       toast(`Saved "${project.name}"`);
     });
     document.getElementById("btnSeqPlay")?.addEventListener("click", togglePlay);
@@ -2443,17 +2450,26 @@
       const target_fps = +(document.getElementById("bakeTargetFps")?.value || project.fps || 60);
       document.getElementById("seqBakeProgressWrap")?.classList.remove("hidden");
       try {
-        await api("/api/sequencer/projects", {
+        const preSave = await api("/api/sequencer/projects", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(project),
         });
+        if (preSave && preSave.project && preSave.project.revision) {
+          project.revision = preSave.project.revision;
+        }
         const res = await api(`/api/sequencer/projects/${encodeURIComponent(project.id)}/bake`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ filename, create_show, show_name, target_fps }),
         });
-        toast(`Baked ${res.file.filename} (${res.file.frames} frames @ ${res.file.fps} Hz)!`);
+        if (res && res.project_revision && project) {
+          project.revision = res.project_revision;
+        }
+        if (res && res.show && res.show.id && project) {
+          project.linked_show_id = res.show.id;
+        }
+        toast(`Baked ${res.file.filename} (${res.file.frames} frames @ ${res.file.fps} Hz, ${res.file.step_ms} ms/frame)!`);
         if (typeof loadConfig === "function") loadConfig();
         if (typeof loadFiles === "function") loadFiles();
       } catch (err) {

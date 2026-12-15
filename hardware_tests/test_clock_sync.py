@@ -11,8 +11,12 @@ def evaluate_clock_sync(summary: WindowSummary) -> Dict[str, Any]:
     failures: List[str] = []
     warnings: List[str] = []
 
+    if summary.missing_nodes:
+        failures.append(f"Unresponsive enabled TetraNode(s): {', '.join(summary.missing_nodes)}")
+
     if not summary.nodes:
-        return {"name": "clock_sync", "passed": False, "failures": ["No TetraNodes responded"], "warnings": []}
+        failures.append("No TetraNodes responded")
+        return {"name": "clock_sync", "passed": False, "failures": failures, "warnings": warnings}
 
     for n in summary.nodes.values():
         if not n.synced_all:

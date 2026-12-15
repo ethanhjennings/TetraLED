@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import struct
 import threading
 import time
@@ -339,92 +340,143 @@ def pack_rgb_to_fseq_frame(rgb_u8: np.ndarray, layout: RoomLayout) -> bytes:
     return buf.tobytes()
 
 
+def compute_fseq_step_ms(fps: int) -> int:
+    """Return the exact integer millisecond step representable in an FSEQ v2 header (5..250 ms)."""
+    return max(5, min(250, int(round(1000.0 / max(10, min(250, int(fps)))))))
+
+
+class ProjectRevisionConflictError(RuntimeError):
+    """Raised when saving a SequenceProject with a stale optimistic revision."""
+
+    def __init__(self, expected_revision: int, current_revision: int) -> None:
+        self.expected_revision = int(expected_revision)
+        self.current_revision = int(current_revision)
+        super().__init__(
+            f"Project revision conflict (expected {self.expected_revision}, current {self.current_revision})"
+        )
+
+
 def write_fseq_v2_zlib(
     dest_path: str,
     channel_count: int,
     fps: int,
     frames_bytes_iter: Callable[[], Any],
     frame_count: int,
+    step_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Write a standard xLights FSEQ v2.0 zlib-compressed sequence file atomically."""
-    step_ms = max(5, min(250, int(round(1000.0 / max(10, fps)))))
-    block_frames = max(1, min(128, fps * 2))  # ~2 sec per zlib block for fast seeking
-    compressed_blocks: List[Tuple[int, bytes]] = []
-
-    buf = bytearray()
-    block_start = 0
-    written_frames = 0
-    for frame_bytes in frames_bytes_iter():
-        buf.extend(frame_bytes)
-        written_frames += 1
-        if (written_frames - block_start) >= block_frames:
-            comp = zlib.compress(bytes(buf), level=6)
-            compressed_blocks.append((block_start, comp))
-            buf.clear()
-            block_start = written_frames
-    if buf:
-        comp = zlib.compress(bytes(buf), level=6)
-        compressed_blocks.append((block_start, comp))
-
-    num_blocks = len(compressed_blocks)
-    # 32-byte fixed header + 8 bytes per compression block entry
-    data_offset = 32 + num_blocks * 8
-    header = struct.pack(
-        "<4sHBBHIIBBBBBBQ",
-        b"PSEQ",
-        data_offset,
-        0,                  # minor
-        2,                  # major v2
-        32,                 # variable header offset (no var headers)
-        channel_count,
-        written_frames,
-        step_ms,
-        0,                  # flags
-        2,                  # compression = zlib
-        min(255, num_blocks) if num_blocks <= 255 else 0,
-        0,                  # sparse ranges
-        0,                  # flags2
-        int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF,
+    """Write a standard xLights FSEQ v2.0 zlib-compressed sequence file atomically in O(1 block) RAM."""
+    actual_step_ms = (
+        max(5, min(250, int(step_ms)))
+        if step_ms is not None
+        else compute_fseq_step_ms(fps)
     )
-    # Note: FSEQ v2 stores num_blocks in uint8 (max 255 blocks); if >255 blocks, coalesce into larger blocks
-    if num_blocks > 255:
-        all_raw = b"".join(zlib.decompress(c) for _, c in compressed_blocks)
-        new_bf = (written_frames + 253) // 254
-        compressed_blocks = []
-        for s_f in range(0, written_frames, new_bf):
-            e_f = min(written_frames, s_f + new_bf)
-            sl = all_raw[s_f * channel_count : e_f * channel_count]
-            compressed_blocks.append((s_f, zlib.compress(sl, level=6)))
-        num_blocks = len(compressed_blocks)
+    est_frames = max(1, int(frame_count))
+    # Guarantee <= 254 compression blocks upfront (FSEQ v2 stores num_blocks as uint8 <= 255)
+    # so even huge multi-hour high-FPS exports never need to decompress back into RAM!
+    min_bf_for_cap = (est_frames + 253) // 254
+    block_frames = max(1, min(128, max(10, int(fps)) * 2), min_bf_for_cap)
+
+    block_meta: List[Tuple[int, int]] = []  # (first_frame_idx, compressed_byte_len)
+    tmp_blocks = f"{dest_path}.blk.{uuid.uuid4().hex[:8]}"
+    tmp_repack = ""
+    tmp_out = f"{dest_path}.tmp.{uuid.uuid4().hex[:8]}"
+
+    try:
+        buf = bytearray()
+        block_start = 0
+        written_frames = 0
+        with open(tmp_blocks, "wb") as bf:
+            for frame_bytes in frames_bytes_iter():
+                buf.extend(frame_bytes)
+                written_frames += 1
+                if (written_frames - block_start) >= block_frames:
+                    comp = zlib.compress(bytes(buf), level=6)
+                    bf.write(comp)
+                    block_meta.append((block_start, len(comp)))
+                    buf.clear()
+                    block_start = written_frames
+            if buf:
+                comp = zlib.compress(bytes(buf), level=6)
+                bf.write(comp)
+                block_meta.append((block_start, len(comp)))
+                buf.clear()
+
+        data_src_path = tmp_blocks
+        num_blocks = len(block_meta)
+
+        # Streaming safety fallback if an iterator yielded unexpectedly more frames than `frame_count`
+        # predicted and exceeded 255 blocks: stream-repack block-by-block with O(1 block) RAM!
+        if num_blocks > 255 and channel_count > 0:
+            new_bf = (written_frames + 253) // 254
+            new_chunk_bytes = new_bf * channel_count
+            tmp_repack = f"{dest_path}.rpk.{uuid.uuid4().hex[:8]}"
+            new_meta: List[Tuple[int, int]] = []
+            pending = bytearray()
+            out_frame_cursor = 0
+            with open(tmp_blocks, "rb") as src_f, open(tmp_repack, "wb") as dst_f:
+                for _, comp_len in block_meta:
+                    raw_part = zlib.decompress(src_f.read(comp_len))
+                    pending.extend(raw_part)
+                    while len(pending) >= new_chunk_bytes:
+                        comp = zlib.compress(bytes(pending[:new_chunk_bytes]), level=6)
+                        dst_f.write(comp)
+                        new_meta.append((out_frame_cursor, len(comp)))
+                        del pending[:new_chunk_bytes]
+                        out_frame_cursor += new_bf
+                if pending:
+                    comp = zlib.compress(bytes(pending), level=6)
+                    dst_f.write(comp)
+                    new_meta.append((out_frame_cursor, len(comp)))
+                    pending.clear()
+            block_meta = new_meta
+            num_blocks = len(block_meta)
+            data_src_path = tmp_repack
+
+        # 32-byte fixed header + 8 bytes per compression block entry
         data_offset = 32 + num_blocks * 8
         header = struct.pack(
             "<4sHBBHIIBBBBBBQ",
-            b"PSEQ", data_offset, 0, 2, 32, channel_count, written_frames, step_ms,
-            0, 2, num_blocks, 0, 0, int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF,
+            b"PSEQ",
+            data_offset,
+            0,                  # minor
+            2,                  # major v2
+            32,                 # variable header offset (no var headers)
+            channel_count,
+            written_frames,
+            actual_step_ms,
+            0,                  # flags
+            2,                  # compression = zlib
+            num_blocks,
+            0,                  # sparse ranges
+            0,                  # flags2
+            int(time.time() * 1000) & 0xFFFFFFFFFFFFFFFF,
         )
 
-    tmp = f"{dest_path}.tmp.{uuid.uuid4().hex[:8]}"
-    try:
-        with open(tmp, "wb") as f:
-            f.write(header)
-            for first_f, comp in compressed_blocks:
-                f.write(struct.pack("<II", first_f, len(comp)))
-            for _, comp in compressed_blocks:
-                f.write(comp)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, dest_path)
-    except Exception:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
+        with open(tmp_out, "wb") as out_f:
+            out_f.write(header)
+            for first_f, comp_len in block_meta:
+                out_f.write(struct.pack("<II", first_f, comp_len))
+            with open(data_src_path, "rb") as data_f:
+                shutil.copyfileobj(data_f, out_f, 256 * 1024)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_out, dest_path)
+    finally:
+        for p in (tmp_blocks, tmp_repack, tmp_out):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     return {
         "filename": os.path.basename(dest_path),
         "channels": channel_count,
         "frames": written_frames,
-        "fps": round(1000.0 / step_ms, 2),
-        "duration_sec": round((written_frames * step_ms) / 1000.0, 2),
+        "fps": round(1000.0 / actual_step_ms, 2),
+        "step_ms": actual_step_ms,
+        "blocks": num_blocks,
+        "duration_sec": round((written_frames * actual_step_ms) / 1000.0, 2),
         "size_bytes": os.path.getsize(dest_path),
     }
 
@@ -651,7 +703,12 @@ class SequencerManager:
             ci += 1
         return tracks
 
-    def save_project(self, proj: SequenceProject, cfg: Optional[AppConfig] = None) -> SequenceProject:
+    def save_project(
+        self,
+        proj: SequenceProject,
+        cfg: Optional[AppConfig] = None,
+        expected_revision: Optional[int] = None,
+    ) -> SequenceProject:
         if not proj.id:
             proj.id = f"seq_{uuid.uuid4().hex[:10]}"
         if not proj.tracks and cfg is not None:
@@ -660,10 +717,24 @@ class SequencerManager:
             proj.media_type = detect_media_type(proj.media_file)
         else:
             proj.media_type = "none"
-        proj.updated_at = time.time()
         path = self._project_path(proj.id)
-        tmp = path + ".tmp"
+        tmp = f"{path}.tmp.{uuid.uuid4().hex[:8]}"
         with self._lock:
+            if os.path.isfile(path):
+                cur_rev = 1
+                try:
+                    with open(path, "r", encoding="utf-8") as rf:
+                        cur_rev = max(1, int(json.load(rf).get("revision", 1)))
+                except Exception:
+                    cur_rev = 1
+                if expected_revision is not None and int(expected_revision) != cur_rev:
+                    raise ProjectRevisionConflictError(int(expected_revision), cur_rev)
+                proj.revision = cur_rev + 1
+            else:
+                if expected_revision is not None and int(expected_revision) not in (0, 1):
+                    raise ProjectRevisionConflictError(int(expected_revision), 0)
+                proj.revision = max(1, int(proj.revision or 1))
+            proj.updated_at = time.time()
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(proj.model_dump_json(indent=2))
                 f.flush()
@@ -679,6 +750,25 @@ class SequencerManager:
                     self._active_sampler.beat_offset_ms = float(proj.beat_offset_ms)
                     self._active_sampler._parse_stem_cues(proj.stem_cues)
             return proj.model_copy(deep=True)
+
+    def set_project_linked_show(self, project_id: str, show_id: str) -> Optional[SequenceProject]:
+        """Atomically update ONLY `linked_show_id` on the latest persisted project (never clobbers concurrent edits)."""
+        with self._lock:
+            try:
+                latest = self.load_project(project_id)
+            except KeyError:
+                return None
+            if latest.linked_show_id == show_id:
+                return latest
+            latest.linked_show_id = show_id
+            return self.save_project(latest)
+
+    def set_project_stem_cues(self, project_id: str, stem_cues: Dict[str, Any]) -> SequenceProject:
+        """Atomically update ONLY `stem_cues` on the latest persisted project."""
+        with self._lock:
+            latest = self.load_project(project_id)
+            latest.stem_cues = stem_cues
+            return self.save_project(latest)
 
     def delete_project(self, project_id: str) -> bool:
         path = self._project_path(project_id)
@@ -1002,7 +1092,10 @@ class SequencerManager:
         """Bake full SequenceProject to standard xLights .fseq v2 zlib file at `target_fps` (or project.fps)."""
         layout = self.get_room_layout(cfg)
         fps = max(10, min(250, int(target_fps or proj.fps)))
-        step_ms = 1000.0 / fps
+        # FSEQ v2 stores `step_ms` as an integer uint8 (5..250 ms): compute the exact representable
+        # integer step BEFORE rendering so exported cues never drift against music!
+        actual_step_ms = compute_fseq_step_ms(fps)
+        step_ms = float(actual_step_ms)
         total_frames = max(1, int(math.ceil(proj.duration_ms / step_ms)))
 
         analysis = self.analyze_project_media(proj.media_file) if proj.media_file else {"has_audio": False, "bpm": proj.bpm}
@@ -1037,4 +1130,6 @@ class SequencerManager:
                         last_report = now
                         progress_cb(f_idx + 1, total_frames)
 
-        return write_fseq_v2_zlib(dest, layout.fseq_channel_count, fps, _gen, total_frames)
+        return write_fseq_v2_zlib(
+            dest, layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
+        )

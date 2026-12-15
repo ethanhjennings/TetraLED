@@ -3250,6 +3250,44 @@ class ShowEngine:
             "master_clock_ms": master_clock_ms(),
         }
 
+    @staticmethod
+    def estimate_controller_buf_cap(ctrl: ControllerConfig) -> int:
+        """Match TetraNode ESP32 `DdpReceiver::reconfigure` slot allocation (`73728 / ch`, clamped 8..64)."""
+        ch = max(64, min(6144, int(ctrl.total_channels() or 64)))
+        return max(8, min(64, 73728 // ch))
+
+    def _compute_safe_lookahead_ms(
+        self,
+        controllers: List[ControllerConfig],
+        fps: float,
+        requested_lookahead_ms: int,
+    ) -> int:
+        """Compute fleet-safe lookahead (ms) bounded by every controller's real `buf_cap`, FPS & wire time."""
+        eff_fps = max(1.0, float(fps))
+        step_ms = 1000.0 / eff_fps
+        req = max(20, int(requested_lookahead_ms))
+        if not controllers:
+            return min(req, max(45, int(46.0 * step_ms)))
+
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        fleet_max_ms = req
+        for ctrl in controllers:
+            if not ctrl.enabled:
+                continue
+            est_cap = self.estimate_controller_buf_cap(ctrl)
+            t = telem_map.get(ctrl.id)
+            if t is not None and int(getattr(t, "buf_cap", 0)) >= 8:
+                cap = min(int(t.buf_cap), 64)
+            else:
+                cap = est_cap
+            # Reserve 2 slots + 15% jitter headroom so ESP32 ring buffers NEVER overflow
+            safe_slots = max(3, int((cap - 2) * 0.85))
+            ctrl_max_ms = int(safe_slots * step_ms)
+            if ctrl_max_ms < fleet_max_ms:
+                fleet_max_ms = ctrl_max_ms
+
+        return max(20, min(req, fleet_max_ms))
+
     # ------------------------------------------------------------------
     # Main streaming loop (dedicated real-time thread)
     # ------------------------------------------------------------------
@@ -3474,7 +3512,10 @@ class ShowEngine:
                     self._show_fps = float(fps)
 
                 cfg = self.get_config()
-                max_safe_la = max(45, 46_000 // max(1, fps))
+                seq_ctrls = [c for c in cfg.controllers if c.enabled and c.ip]
+                max_safe_la = self._compute_safe_lookahead_ms(
+                    seq_ctrls, fps=fps, requested_lookahead_ms=cfg.lookahead_ms
+                )
                 # Keep interactive Sequencer lookahead ultra-tight (<=65 ms, or plugin show lead + 15 ms up to 90 ms)
                 # so pressing Pause freezes ESP32 + show plugins with zero perceptible overshoot.
                 plugin_lead = max(
@@ -3482,7 +3523,7 @@ class ShowEngine:
                     default=0,
                 )
                 plugin_needs = max(65, min(90, plugin_lead + 15)) if plugin_lead > 0 else 65
-                la_ms = min(cfg.lookahead_ms, max_safe_la, plugin_needs)
+                la_ms = min(max_safe_la, plugin_needs)
                 render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
 
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, render_ms, cfg)
@@ -3625,10 +3666,11 @@ class ShowEngine:
         if (interactive or any_fade_active) and fps < 60 and not is_sync_test:
             fps = 60
 
-        # Keep <= 46 frames in flight so 64-slot ESP32 ring buffers never drop at 160-256 Hz.
-        # In normal ambient modes, cap idle lookahead tight (~55-90 ms) so cold slider taps & toggles
-        # never wait behind 250 ms of queued frames (while precision sync tests keep full lookahead).
-        max_safe_lookahead_ms = max(80, 46_000 // max(1, fps))
+        # Capacity-aware lookahead: respect every enabled controller's real ESP32 buf_cap
+        # (from telemetry or 73728 // channels fallback) so high-FPS / high-channel strips never overflow!
+        max_safe_lookahead_ms = self._compute_safe_lookahead_ms(
+            all_controllers, fps=fps, requested_lookahead_ms=cfg_lookahead_ms
+        )
         if not is_sync_test:
             plugin_lead = 0
             for _sp in self.plugins.show_plugins:
@@ -3636,9 +3678,9 @@ class ShowEngine:
                 if _pl > plugin_lead:
                     plugin_lead = _pl
             ambient_la_cap = max(55, min(90, plugin_lead + 15))
-            lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms, ambient_la_cap)
+            lookahead_ms = min(max_safe_lookahead_ms, ambient_la_cap)
         else:
-            lookahead_ms = min(cfg_lookahead_ms, max_safe_lookahead_ms)
+            lookahead_ms = max_safe_lookahead_ms
 
         global_brightness = smooth_global_bri
         # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
@@ -3881,20 +3923,17 @@ class ShowEngine:
             self._show_fps = reader.header.fps
             self._show_pos_sec = 0.0
 
-        # Launch audio or HDMI video via mpv if attached
-        media_active = False
+        # Defer media launch by `init_lookahead_us` so frames 0..N prefill ESP32 jitter buffers
+        # BEFORE t=0 and frame 0 latches in lockstep with media t=0.000s (zero skipped intro frames!).
+        media_path: Optional[str] = None
+        media_is_video = False
         if show.media_file:
             media_path = os.path.join(self.media_dir, show.media_file)
-            is_video = (show.media_type == "video") or (
+            media_is_video = (show.media_type == "video") or (
                 show.media_type == "none" and detect_media_type(show.media_file) == "video"
             )
-            cfg = self.get_config()
-            media_active = self.media.play(
-                media_path,
-                is_video=is_video,
-                volume=cfg.volume,
-                audio_delay_ms=cfg.media_audio_delay_ms,
-            )
+        media_active = False
+        media_launched = False
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -3904,24 +3943,56 @@ class ShowEngine:
         try:
             with self._cfg_lock:
                 init_global_av_ms = self.config.av_offset_ms
+                init_lookahead_req = self.config.lookahead_ms
+                init_ctrls = [c for c in self.config.controllers if c.enabled and c.ip]
+                init_volume = self.config.volume
+                init_media_audio_delay_ms = self.config.media_audio_delay_ms
             with self._state_lock:
                 init_show_av_ms = (
                     self._active_show.av_offset_ms
                     if self._active_show is not None
                     else show.av_offset_ms
                 )
+            step_us = max(1_000, int(round(step_ms * 1000.0)))
+            init_safe_la_ms = self._compute_safe_lookahead_ms(
+                init_ctrls, fps=reader.header.fps, requested_lookahead_ms=init_lookahead_req
+            )
+            init_lookahead_us = init_safe_la_ms * 1000
             prev_total_av_offset_us = (init_global_av_ms + init_show_av_ms) * 1000
-            # Show origin on master clock (microseconds when show t=0 occurred)
-            show_origin_us = master_clock_us() + prev_total_av_offset_us
+            # Show origin on master clock (microseconds when show t=0 will physically latch on LEDs).
+            # Prefilling ahead by `init_lookahead_us` ensures frame 0 (and short clips < lookahead) play in full!
+            t0_us = master_clock_us()
+            show_origin_us = t0_us + init_lookahead_us + prev_total_av_offset_us
+            media_launch_pi_us = t0_us + init_lookahead_us
             last_media_poll = 0.0
             pll_lock_snaps = 0  # Allow 2 quick initial snaps (~0.5s & ~1.0s) as VLC settles
             pll_err_ema_us = 0.0
             pll_big_err_streak = 0
             # Cap per-poll PLL slew to <= 8% of one frame (max 1.0 ms) so VLC's ~250 ms
             # timestamp quantization can never compress frame spacing into RMT wire time.
-            max_pll_slew_us = min(1_000, max(250, int(step_ms * 1000 * 0.08)))
+            max_pll_slew_us = min(1_000, max(250, int(step_us * 0.08)))
             last_sent_frame = -1
             pause_started_us: Optional[int] = None
+
+            def _launch_media_if_needed(
+                vol: int, audio_delay_ms: int, start_seek_sec: Optional[float] = None, start_paused: bool = False
+            ) -> None:
+                nonlocal media_active, media_launched, last_media_poll
+                if not media_path or media_launched:
+                    return
+                media_launched = True
+                media_active = self.media.play(
+                    media_path,
+                    is_video=media_is_video,
+                    volume=vol,
+                    audio_delay_ms=audio_delay_ms,
+                )
+                if media_active:
+                    if start_seek_sec is not None and start_seek_sec > 0.05:
+                        self.media.seek(start_seek_sec)
+                    if start_paused:
+                        self.media.pause(True)
+                    last_media_poll = time.monotonic()
 
             while not self._stop.is_set():
                 with self._state_lock:
@@ -3939,29 +4010,21 @@ class ShowEngine:
 
                 now_us = master_clock_us()
 
-                # Handle pause cleanly without losing position
-                if paused:
-                    if pause_started_us is None:
-                        pause_started_us = now_us
-                    time.sleep(0.05)
-                    continue
-                elif pause_started_us is not None:
-                    show_origin_us += now_us - pause_started_us
-                    pause_started_us = None
-                    pll_err_ema_us = 0.0
-                    pll_big_err_streak = 0
-
                 # Lightweight reference snapshot under lock (avoids deep-copying AppConfig at 100+ Hz)
                 with self._cfg_lock:
                     cfg = self.config
                     controllers = [c for c in cfg.controllers if c.ip]
                     global_brightness = cfg.global_brightness
                     gamma = cfg.gamma
-                    lookahead_ms = cfg.lookahead_ms
+                    req_lookahead_ms = cfg.lookahead_ms
                     global_av_offset_ms = cfg.av_offset_ms
                     media_audio_delay_ms = cfg.media_audio_delay_ms
                     volume = cfg.volume
 
+                enabled_ctrls = [c for c in controllers if c.enabled]
+                lookahead_ms = self._compute_safe_lookahead_ms(
+                    enabled_ctrls, fps=reader.header.fps, requested_lookahead_ms=req_lookahead_ms
+                )
                 total_av_offset_us = (global_av_offset_ms + active_show_av_ms) * 1000
                 lookahead_us = lookahead_ms * 1000
 
@@ -3975,14 +4038,48 @@ class ShowEngine:
                     if delta_us > 0:
                         last_sent_frame = -1
 
-                # Handle manual seek (preserving current A/V offset)
+                # Process manual seek BEFORE the pause branch so seeking while paused is NEVER discarded!
                 if pending_seek is not None:
-                    show_origin_us = now_us - int(pending_seek * 1_000_000) + total_av_offset_us
-                    last_sent_frame = -1
+                    seek_sec = max(0.0, min(duration_sec, float(pending_seek)))
+                    show_origin_us = now_us - int(seek_sec * 1_000_000) + total_av_offset_us
+                    seek_idx = min(frame_count - 1, max(0, int((seek_sec * 1_000_000) // step_us)))
+                    last_sent_frame = seek_idx - 1
                     pll_lock_snaps = 0
                     pll_err_ema_us = 0.0
                     pll_big_err_streak = 0
                     last_media_poll = time.monotonic()
+                    with self._state_lock:
+                        self._show_pos_sec = seek_sec
+                    if media_path and not media_launched:
+                        _launch_media_if_needed(
+                            volume, media_audio_delay_ms, start_seek_sec=seek_sec, start_paused=paused
+                        )
+                    if paused:
+                        # Anchor pause clock at the new seek position so resume starts right here!
+                        pause_started_us = now_us
+                        try:
+                            preview_raw = reader.read_frame(seek_idx)
+                            self._send_fseq_frame(preview_raw, now_us, immediate=True, flush_hue=True)
+                        except Exception:
+                            pass
+
+                # Handle pause cleanly without losing position (or pending seeks!)
+                if paused:
+                    if pause_started_us is None:
+                        pause_started_us = now_us
+                    time.sleep(0.05)
+                    continue
+                elif pause_started_us is not None:
+                    paused_dur_us = now_us - pause_started_us
+                    show_origin_us += paused_dur_us
+                    media_launch_pi_us += paused_dur_us
+                    pause_started_us = None
+                    pll_err_ema_us = 0.0
+                    pll_big_err_streak = 0
+
+                # Launch deferred media right when frame 0's preroll reaches physical LED latch time
+                if media_path and not media_launched and now_us >= media_launch_pi_us:
+                    _launch_media_if_needed(volume, media_audio_delay_ms)
 
                 current_show_us = now_us - show_origin_us
                 with self._state_lock:
@@ -3990,51 +4087,63 @@ class ShowEngine:
 
                 # Determine the lookahead frame to transmit right now
                 future_show_us = current_show_us + lookahead_us
-                target_frame_idx = int(future_show_us // (step_ms * 1000))
-
-                if target_frame_idx >= frame_count:
-                    if current_show_us >= int(duration_sec * 1_000_000):
-                        if loop_enabled:
-                            show_origin_us = master_clock_us() + total_av_offset_us
-                            last_sent_frame = -1
-                            pll_lock_snaps = 0
-                            pll_err_ema_us = 0.0
-                            pll_big_err_streak = 0
-                            if show.media_file:
-                                media_path = os.path.join(self.media_dir, show.media_file)
-                                is_video = (show.media_type == "video") or (
-                                    detect_media_type(show.media_file) == "video"
-                                )
-                                media_active = self.media.play(
-                                    media_path,
-                                    is_video=is_video,
-                                    volume=volume,
-                                    audio_delay_ms=media_audio_delay_ms,
-                                )
-                            continue
-                        # Show completed cleanly
-                        break
-                    time.sleep(0.01)
-                    continue
-
-                if target_frame_idx <= last_sent_frame:
-                    # Wait until next frame boundary enters our lookahead window
-                    next_frame_show_us = (last_sent_frame + 1) * step_ms * 1000
-                    wait_us = (next_frame_show_us - lookahead_us) - current_show_us
+                if future_show_us < 0:
+                    wait_us = -future_show_us
                     if wait_us > 1500:
                         self._stop.wait(timeout=min(0.02, (wait_us - 1000) / 1_000_000.0))
                     else:
                         time.sleep(0.0002)
                     continue
 
-                # Avoid sending burst of skipped frames after a seek
-                if target_frame_idx > last_sent_frame + 1 and last_sent_frame >= 0:
-                    send_idx = target_frame_idx
+                target_frame_idx = int(future_show_us // step_us)
+
+                if target_frame_idx >= frame_count and last_sent_frame >= frame_count - 1:
+                    if current_show_us >= int(duration_sec * 1_000_000):
+                        if loop_enabled:
+                            t_loop_us = master_clock_us()
+                            show_origin_us = t_loop_us + lookahead_us + total_av_offset_us
+                            media_launch_pi_us = t_loop_us + lookahead_us
+                            media_launched = False
+                            media_active = False
+                            if media_path:
+                                self.media.stop()
+                            last_sent_frame = -1
+                            pll_lock_snaps = 0
+                            pll_err_ema_us = 0.0
+                            pll_big_err_streak = 0
+                            continue
+                        # Show completed cleanly after all frames physically played
+                        break
+                    time.sleep(0.01)
+                    continue
+
+                capped_target_idx = min(frame_count - 1, target_frame_idx)
+                if capped_target_idx <= last_sent_frame:
+                    # Wait until next frame boundary enters our lookahead window (or media preroll expires)
+                    next_frame_show_us = (last_sent_frame + 1) * step_us
+                    wait_us = (next_frame_show_us - lookahead_us) - current_show_us
+                    if media_path and not media_launched:
+                        wait_us = min(wait_us, max(0, media_launch_pi_us - now_us))
+                    if wait_us > 1500:
+                        self._stop.wait(timeout=min(0.02, (wait_us - 1000) / 1_000_000.0))
+                    else:
+                        time.sleep(0.0002)
+                    continue
+
+                # Prefill sequentially from frame 0 at startup (or from seek_idx after seek) while
+                # jumping forward if we ever fall behind mid-show to prevent burst catch-up storms.
+                if last_sent_frame < 0:
+                    send_idx = 0
+                elif capped_target_idx == last_sent_frame + 1:
+                    send_idx = capped_target_idx
+                elif current_show_us < 0:
+                    # Still inside startup preroll: emit every frame 0..capped_target_idx in order
+                    send_idx = last_sent_frame + 1
                 else:
-                    send_idx = max(0, target_frame_idx)
+                    send_idx = capped_target_idx
 
                 raw_frame = reader.read_frame(send_idx)
-                frame_target_pi_us = show_origin_us + send_idx * step_ms * 1000
+                frame_target_pi_us = show_origin_us + send_idx * step_us
                 frame_target_ms = (frame_target_pi_us // 1000) & 0xFFFFFFFF
 
                 smooth_show_bri = int(

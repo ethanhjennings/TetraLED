@@ -28,6 +28,7 @@ from .models import (
     XlightsEffectRule,
 )
 from .sequencer_effects import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG
+from .sequencer_engine import ProjectRevisionConflictError
 from .spatial_mapper import (
     SpatialCalibrationSession,
     decode_graycode_video,
@@ -183,9 +184,27 @@ def create_sequencer_router(
         }
 
     @router.post("/api/sequencer/projects")
-    async def save_sequencer_project(proj: SequenceProject):
+    async def save_sequencer_project(
+        proj: SequenceProject,
+        request: Request,
+        expected_revision: Optional[int] = Query(default=None),
+    ):
+        if expected_revision is None:
+            hdr_rev = request.headers.get("X-Project-Revision")
+            if hdr_rev is not None and hdr_rev.strip().isdigit():
+                expected_revision = int(hdr_rev.strip())
         cfg = engine.get_config()
-        saved = engine.sequencer.save_project(proj, cfg=cfg)
+        try:
+            saved = engine.sequencer.save_project(proj, cfg=cfg, expected_revision=expected_revision)
+        except ProjectRevisionConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "revision_conflict",
+                    "expected_revision": exc.expected_revision,
+                    "current_revision": exc.current_revision,
+                },
+            )
         active = engine.sequencer.get_active_project()
         if active is None or active.id == saved.id:
             await asyncio.to_thread(engine.sequencer.set_active_project, saved)
@@ -219,8 +238,10 @@ def create_sequencer_router(
             raise HTTPException(status_code=400, detail=f"Invalid JSON stem cues file: {exc}")
         if not isinstance(parsed, dict):
             raise HTTPException(status_code=400, detail="Stem cues JSON must be an object mapping stem names to event lists")
-        proj.stem_cues = parsed
-        saved = engine.sequencer.save_project(proj)
+        try:
+            saved = engine.sequencer.set_project_stem_cues(project_id, parsed)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         return {"ok": True, "stems": list(parsed.keys()), "project": saved.model_dump()}
 
     @router.post("/api/sequencer/projects/{project_id}/analyze-video")
@@ -372,26 +393,34 @@ def create_sequencer_router(
             engine.sequencer.bake_project_to_fseq, proj, cfg, req.filename, _prog, req.target_fps
         )
         show_out = None
+        updated_rev = None
         if req.create_show:
-            show_id = proj.linked_show_id or f"show_{proj.id}"
-            existing_show = next((s for s in cfg.shows if s.id == show_id), None)
+            # Refresh latest cfg & project after long bake so concurrent edits are NEVER overwritten!
+            latest_cfg = engine.get_config()
+            latest_proj = None
+            try:
+                latest_proj = engine.sequencer.load_project(project_id)
+            except KeyError:
+                latest_proj = proj
+            show_id = (latest_proj.linked_show_id if latest_proj else proj.linked_show_id) or f"show_{proj.id}"
+            existing_show = next((s for s in latest_cfg.shows if s.id == show_id), None)
             show_obj = ShowItem(
                 id=show_id,
-                name=(req.show_name or proj.name or "Baked Sequence").strip(),
+                name=(req.show_name or (latest_proj.name if latest_proj else proj.name) or "Baked Sequence").strip(),
                 fseq_file=str(info["filename"]),
                 media_file=proj.media_file,
                 media_type=proj.media_type,
                 av_offset_ms=proj.av_offset_ms,
                 progress=(existing_show.progress if existing_show else req.progress),  # type: ignore[arg-type]
-                notes=proj.notes,
+                notes=(latest_proj.notes if latest_proj else proj.notes),
                 private=(existing_show.private if existing_show else False),
             )
             saved_show = engine.upsert_show(show_obj)
-            proj.linked_show_id = saved_show.id
-            engine.sequencer.save_project(proj)
+            linked_proj = engine.sequencer.set_project_linked_show(project_id, saved_show.id)
+            updated_rev = linked_proj.revision if linked_proj is not None else None
             show_out = saved_show.model_dump()
             await ws_hub.broadcast_event("state_changed", {"scope": "config"})
-        return {"ok": True, "file": info, "show": show_out}
+        return {"ok": True, "file": info, "show": show_out, "project_revision": updated_rev}
 
     # ------------------------------------------------------------------
     # xLights Sequence (.xsq/.zip) & Model (rgbeffects/.xmodel) Importer

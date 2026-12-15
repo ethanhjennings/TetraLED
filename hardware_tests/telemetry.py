@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
+import ssl
 import statistics
 import time
 import urllib.error
@@ -12,44 +14,93 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
-def _http_json(url: str, method: str = "GET", body: Optional[dict] = None, timeout: float = 3.0) -> Any:
+def _build_opener(verify_tls: bool = False) -> urllib.request.OpenerDirector:
+    cj = http.cookiejar.CookieJar()
+    handlers: List[Any] = [urllib.request.HTTPCookieProcessor(cj)]
+    if not verify_tls:
+        ctx = ssl._create_unverified_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers)
+
+
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: Optional[dict] = None,
+    timeout: float = 3.0,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> Any:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Accept": "application/json"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
+    with open_fn(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 class TetraLabClient:
-    """HTTP client talking to TetraManager (Pi) and directly to each ESP32 TetraNode."""
+    """HTTP/HTTPS client talking to TetraManager (Pi) and directly to each ESP32 TetraNode."""
 
-    def __init__(self, pi_url: str = "http://192.168.0.53:8080", timeout: float = 3.0) -> None:
+    def __init__(
+        self,
+        pi_url: str = "http://192.168.0.53:8080",
+        timeout: float = 3.0,
+        password: Optional[str] = None,
+        verify_tls: bool = False,
+    ) -> None:
         self.pi_url = pi_url.rstrip("/")
         self.timeout = timeout
+        self._opener = _build_opener(verify_tls=verify_tls)
+        if password:
+            self.login(password)
+
+    def login(self, password: str) -> Dict[str, Any]:
+        return _http_json(
+            f"{self.pi_url}/api/auth/login",
+            method="POST",
+            body={"password": password},
+            timeout=self.timeout,
+            opener=self._opener,
+        )
 
     def get_status(self) -> Dict[str, Any]:
-        return _http_json(f"{self.pi_url}/api/status", timeout=self.timeout)
+        return _http_json(f"{self.pi_url}/api/status", timeout=self.timeout, opener=self._opener)
 
     def get_config(self) -> Dict[str, Any]:
-        return _http_json(f"{self.pi_url}/api/config", timeout=self.timeout)
+        return _http_json(f"{self.pi_url}/api/config", timeout=self.timeout, opener=self._opener)
 
     def patch_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
-        return _http_json(f"{self.pi_url}/api/settings", method="PATCH", body=updates, timeout=self.timeout)
+        return _http_json(
+            f"{self.pi_url}/api/settings",
+            method="PATCH",
+            body=updates,
+            timeout=self.timeout,
+            opener=self._opener,
+        )
 
     def get_controllers(self) -> List[Dict[str, Any]]:
-        res = _http_json(f"{self.pi_url}/api/controllers", timeout=self.timeout)
+        res = _http_json(f"{self.pi_url}/api/controllers", timeout=self.timeout, opener=self._opener)
         return res.get("controllers", [])
 
     def get_hue_status(self) -> Dict[str, Any]:
-        return _http_json(f"{self.pi_url}/api/hue/status", timeout=self.timeout)
+        try:
+            return _http_json(f"{self.pi_url}/api/hue/status", timeout=self.timeout, opener=self._opener)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                # Fresh install or Hue plugin disabled -> cleanly report disabled instead of aborting!
+                return {
+                    "config": {"enabled": False},
+                    "status": {"connected": False, "mode": "disabled", "packets_sent": 0, "native_updates_sent": 0},
+                }
+            raise
 
     def poll_node_direct(self, ip: str) -> Optional[Dict[str, Any]]:
         if not ip:
             return None
         try:
-            return _http_json(f"http://{ip}/api/status", timeout=min(2.0, self.timeout))
+            return _http_json(f"http://{ip}/api/status", timeout=min(2.0, self.timeout), opener=self._opener)
         except Exception:
             return None
 
@@ -146,6 +197,8 @@ class WindowSummary:
     media_backend: str
     inter_node_frame_ts_spread_ms_max: int
     nodes: Dict[str, NodeWindowSummary] = field(default_factory=dict)
+    expected_node_ids: List[str] = field(default_factory=list)
+    missing_nodes: List[str] = field(default_factory=list)
 
 
 def collect_window(
@@ -156,6 +209,10 @@ def collect_window(
     """Poll the live fleet over `duration_sec` and aggregate delta & jitter metrics."""
     controllers = client.get_controllers()
     cfg_by_id = {c["config"]["id"]: c["config"] for c in controllers}
+    expected_enabled = [
+        c["config"] for c in controllers if c.get("config", {}).get("enabled") and c.get("config", {}).get("ip")
+    ]
+    expected_node_ids = [str(c["id"]) for c in expected_enabled]
 
     snapshots: List[Dict[str, Any]] = []
     t_start = time.monotonic()
@@ -270,6 +327,14 @@ def collect_window(
             uptime_s_last=uptimes[-1],
         )
 
+    missing_nodes: List[str] = []
+    for nid in expected_node_ids:
+        if nid not in node_summaries:
+            cfg = cfg_by_id.get(nid, {})
+            lbl = str(cfg.get("name") or nid)
+            ip = str(cfg.get("ip") or "")
+            missing_nodes.append(f"{lbl} ({ip})" if ip else lbl)
+
     return WindowSummary(
         duration_sec=round(actual_dur, 2),
         sample_count=len(snapshots),
@@ -288,4 +353,6 @@ def collect_window(
         media_backend=str(last_pi.get("media_backend", "none")),
         inter_node_frame_ts_spread_ms_max=max_ts_spread,
         nodes=node_summaries,
+        expected_node_ids=expected_node_ids,
+        missing_nodes=missing_nodes,
     )

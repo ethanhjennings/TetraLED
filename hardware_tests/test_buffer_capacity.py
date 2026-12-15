@@ -11,8 +11,12 @@ def evaluate_buffer_and_health(summary: WindowSummary) -> Dict[str, Any]:
     failures: List[str] = []
     warnings: List[str] = []
 
+    if summary.missing_nodes:
+        failures.append(f"Unresponsive enabled TetraNode(s): {', '.join(summary.missing_nodes)}")
+
     if not summary.nodes:
-        return {"name": "buffer_and_health", "passed": False, "failures": ["No TetraNodes responded"], "warnings": []}
+        failures.append("No TetraNodes responded")
+        return {"name": "buffer_and_health", "passed": False, "failures": failures, "warnings": warnings}
 
     expected_depth = (summary.lookahead_ms * summary.target_fps) / 1000.0
 

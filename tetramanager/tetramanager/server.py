@@ -2326,15 +2326,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if not isinstance(raw_proj, dict):
                     raise ValueError("Missing project payload")
                 proj_obj = SequenceProject.model_validate(raw_proj)
+                saved_rev = None
                 if bool(payload.get("persist", False)):
-                    await asyncio.to_thread(engine.sequencer.save_project, proj_obj, engine.get_config())
+                    saved_proj = await asyncio.to_thread(engine.sequencer.save_project, proj_obj, engine.get_config())
+                    saved_rev = saved_proj.revision
                 else:
                     # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
                     with engine.sequencer._lock:
                         engine.sequencer._active_project = proj_obj
                 if "t_ms" in payload:
                     await asyncio.to_thread(engine.sequencer_scrub, float(payload["t_ms"]), None, True)
-                return {"ok": True}
+                return {"ok": True, "revision": saved_rev}
 
         raise ValueError(f"Unknown WebSocket RPC method '{msg_type}'")
 

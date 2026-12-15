@@ -716,6 +716,7 @@ class SequenceProject(BaseModel):
     markers: List[TimelineMarker] = Field(default_factory=list)
     saved_palettes: List[Dict[str, object]] = Field(default_factory=list)
     notes: str = Field(default="")
+    revision: int = Field(default=1, ge=1)
     updated_at: float = 0.0
 
 

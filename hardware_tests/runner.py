@@ -15,6 +15,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -53,21 +54,27 @@ def render_markdown_report(
     now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     overall_pass = all(c["passed"] for c in checks) and all(r["delivery"]["passed"] for r in sweep_rows)
 
+    expected_cnt = len(baseline.expected_node_ids) or len(baseline.nodes)
+    node_count_str = f"{len(baseline.nodes)}/{expected_cnt}"
     lines: List[str] = [
         f"# TetraLED Hardware Validation Report ({now_str})",
         "",
         f"- **Coordinator:** `{pi_url}`",
         f"- **Overall Result:** **{'PASS' if overall_pass else 'FAIL'}**",
-        f"- **Active Nodes:** `{len(baseline.nodes)}` | **Baseline FPS:** `{baseline.target_fps:.0f} Hz` (Pi actual `{baseline.pi_effective_fps:.1f} Hz`) | **Lookahead:** `{baseline.lookahead_ms} ms`",
+        f"- **Active Nodes:** `{node_count_str}` | **Baseline FPS:** `{baseline.target_fps:.0f} Hz` (Pi actual `{baseline.pi_effective_fps:.1f} Hz`) | **Lookahead:** `{baseline.lookahead_ms} ms`",
         f"- **Inter-Node Frame Alignment Spread (max):** `{baseline.inter_node_frame_ts_spread_ms_max} ms`",
-        f"- **Philips Hue:** `{'CONNECTED' if baseline.hue_connected_all else 'DISCONNECTED'}` (`mode={baseline.hue_mode}`, `{baseline.hue_effective_fps:.1f} Hz` DTLS)",
+        f"- **Philips Hue:** `{'CONNECTED' if baseline.hue_connected_all else ('DISABLED' if not baseline.hue_enabled else 'DISCONNECTED')}` (`mode={baseline.hue_mode}`, `{baseline.hue_effective_fps:.1f} Hz` DTLS)",
         f"- **HDMI / Audio Backend:** `{baseline.media_backend}` (`ready={baseline.mpv_available}`)",
+    ]
+    if baseline.missing_nodes:
+        lines.append(f"- **Missing / Unresponsive Enabled Nodes:** `{', '.join(baseline.missing_nodes)}`")
+    lines.extend([
         "",
         "## Check Summary",
         "",
         "| Suite | Result | Details |",
         "|---|---|---|",
-    ]
+    ])
 
     for c in checks:
         status = "PASS" if c["passed"] else "FAIL"
@@ -108,7 +115,12 @@ def render_markdown_report(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="TetraLED hardware-in-the-loop validation suite")
-    parser.add_argument("--pi", default="http://192.168.0.53:8080", help="TetraManager base URL")
+    parser.add_argument("--pi", default="https://192.168.0.53", help="TetraManager base URL")
+    parser.add_argument(
+        "--password",
+        default=os.environ.get("TETRALED_PASSWORD", ""),
+        help="Optional TetraManager UI admin password (or set TETRALED_PASSWORD)",
+    )
     parser.add_argument("--duration", type=float, default=10.0, help="Measurement window in seconds")
     parser.add_argument("--interval", type=float, default=1.0, help="Telemetry polling interval in seconds")
     parser.add_argument(
@@ -119,7 +131,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent / "reports")
     args = parser.parse_args()
 
-    client = TetraLabClient(args.pi)
+    client = TetraLabClient(args.pi, password=args.password or None)
     print(f"[HIL] Running baseline read-only validation on {args.pi} for {args.duration:.1f}s...")
     baseline = collect_window(client, duration_sec=args.duration, sample_interval=args.interval)
 

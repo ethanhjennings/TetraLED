@@ -12,6 +12,7 @@ import test_smoke
 from tests import (
     test_ddp_and_effects,
     test_jobs_media_and_sync,
+    test_reliability_and_hil,
     test_sequencer_and_sandbox,
     test_ws_rpc_and_api_integration,
 )
@@ -34,6 +35,7 @@ def main() -> None:
         test_sequencer_and_sandbox,
         test_ws_rpc_and_api_integration,
         test_jobs_media_and_sync,
+        test_reliability_and_hil,
     )
     unit_count = 0
     for mod in suites:

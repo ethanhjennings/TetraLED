@@ -1,5 +1,6 @@
 #pragma once
 
+#ifndef TETRA_HOST_TEST
 #include <Arduino.h>
 #include <esp_timer.h>
 #include <lwip/sockets.h>
@@ -7,6 +8,7 @@
 #include <errno.h>
 #include "config.h"
 #include "security.h"
+#endif
 
 #define DDP_PORT            4048
 #define DDP_FLAG1_VER_MASK  0xC0
@@ -42,12 +44,15 @@ class DdpReceiver {
         _sec(nullptr),
         _mutex(nullptr),
         _frameBytes(900),
+        _expectedFrameBytes(900),
         _slotCount(0),
         _slotPool(nullptr),
         _slots(nullptr),
         _stagingBuf(nullptr),
         _stagingTs(0),
         _stagingValid(false),
+        _stagingRangeCount(0),
+        _stagingOverflowed(false),
         _immStaging(nullptr),
         _immFrame(nullptr),
         _immPending(false),
@@ -115,12 +120,15 @@ class DdpReceiver {
   }
 
   bool reconfigure(size_t frameChannels) {
+    size_t expected = frameChannels;
+    if (expected > MAX_TOTAL_CHANNELS) expected = MAX_TOTAL_CHANNELS;
     if (frameChannels < 64) frameChannels = 64;
     if (frameChannels > MAX_TOTAL_CHANNELS) frameChannels = MAX_TOTAL_CHANNELS;
 
     if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
     freeBuffers();
 
+    _expectedFrameBytes = expected;
     _frameBytes = frameChannels;
     size_t cap = 73728 / _frameBytes;
     if (cap < 8) cap = 8;
@@ -142,6 +150,8 @@ class DdpReceiver {
         _slots[i].data = _slotPool + (i * _frameBytes);
       }
       _stagingValid = false;
+      _stagingRangeCount = 0;
+      _stagingOverflowed = false;
       _immPending = false;
       _lastFrameValid = false;
       _interpSubIdx = 0;
@@ -167,6 +177,99 @@ class DdpReceiver {
 
   size_t frameBytes() const { return _frameBytes; }
 
+  // Process one raw UDP DDP (or TSDP-wrapped) datagram into the staging/jitter buffer.
+  // Exposed publicly so both Core-0 socket polling and host-side C++ simulation tests run identical code.
+  void processPacket(uint8_t* pkt, size_t n, uint32_t currentPiMs, bool isSynced) {
+    if (!pkt || n < 10 || !_stagingBuf) return;
+
+    const uint8_t* ddpPtr = pkt;
+    size_t ddpLen = n;
+
+    if (pkt[0] == TSDP_MAGIC_0 && pkt[1] == TSDP_MAGIC_1) {
+      if (!_sec || !_sec->unwrapSecureDdp(pkt, n, ddpPtr, ddpLen)) {
+        return;
+      }
+    } else if (_sec && _sec->requiresAuth()) {
+      _sec->recordPlaintextDdpRejected();
+      return;
+    }
+
+    if (ddpLen < 10) return;
+    _rxPackets++;
+    _lastPacketLocalUs = esp_timer_get_time();
+
+    uint8_t flags1 = ddpPtr[0];
+    if ((flags1 & DDP_FLAG1_VER_MASK) != DDP_FLAG1_VER1) return;
+
+    bool hasTimecode = (flags1 & DDP_FLAG1_TIMECODE) != 0;
+    bool isPush = (flags1 & DDP_FLAG1_PUSH) != 0;
+    size_t hdrLen = hasTimecode ? 14 : 10;
+    if (ddpLen < hdrLen) return;
+
+    uint32_t offset = ((uint32_t)ddpPtr[4] << 24) | ((uint32_t)ddpPtr[5] << 16) |
+                      ((uint32_t)ddpPtr[6] << 8)  | (uint32_t)ddpPtr[7];
+    uint16_t dataLen = ((uint16_t)ddpPtr[8] << 8) | (uint16_t)ddpPtr[9];
+    if (hdrLen + dataLen > ddpLen) {
+      dataLen = (uint16_t)(ddpLen - hdrLen);
+    }
+
+    const uint8_t* payload = ddpPtr + hdrLen;
+
+    if (hasTimecode) {
+      uint32_t targetMs = ((uint32_t)ddpPtr[10] << 24) | ((uint32_t)ddpPtr[11] << 16) |
+                          ((uint32_t)ddpPtr[12] << 8)  | (uint32_t)ddpPtr[13];
+
+      if (_stagingValid && targetMs != _stagingTs) {
+        // Previous timestamped frame started arriving but never got PUSH before a newer frame arrived
+        _framesIncomplete++;
+      }
+      if (!_stagingValid || targetMs != _stagingTs) {
+        _stagingTs = targetMs;
+        _stagingValid = true;
+        _stagingRangeCount = 0;
+        _stagingOverflowed = false;
+      }
+
+      if (offset < _frameBytes && dataLen > 0) {
+        size_t copyLen = dataLen;
+        if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
+        memcpy(_stagingBuf + offset, payload, copyLen);
+        addStagingRange((uint32_t)offset, (uint32_t)(offset + copyLen));
+      }
+
+      if (isPush) {
+        if (isStagingComplete()) {
+          if (isSynced) {
+            _lastLeadMs = (int32_t)(targetMs - currentPiMs);
+          }
+          commitTimestampedFrame(targetMs, _stagingBuf);
+          _rxFrames++;
+        } else {
+          // One or more UDP fragments were dropped before PUSH: reject torn frame & count packet loss!
+          _framesIncomplete++;
+        }
+        _stagingValid = false;
+        _stagingRangeCount = 0;
+        _stagingOverflowed = false;
+      }
+    } else {
+      // Legacy immediate DDP (backwards compatible with vanilla xLights)
+      if (offset < _frameBytes && dataLen > 0) {
+        size_t copyLen = dataLen;
+        if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
+        memcpy(_immStaging + offset, payload, copyLen);
+      }
+      if (isPush) {
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+          memcpy(_immFrame, _immStaging, _frameBytes);
+          _immPending = true;
+          xSemaphoreGive(_mutex);
+        }
+        _rxFrames++;
+      }
+    }
+  }
+
   // Drain all waiting UDP DDP packets (called continuously from Core 0)
   void poll(uint32_t currentPiMs, bool isSynced) {
     if (_sock < 0) return;
@@ -180,83 +283,7 @@ class DdpReceiver {
       int n = recvfrom(_sock, pkt, sizeof(pkt), 0, (struct sockaddr*)&from, &fromLen);
       if (n < 10) break;
       processed++;
-
-      const uint8_t* ddpPtr = pkt;
-      size_t ddpLen = (size_t)n;
-
-      if (pkt[0] == TSDP_MAGIC_0 && pkt[1] == TSDP_MAGIC_1) {
-        if (!_sec || !_sec->unwrapSecureDdp(pkt, (size_t)n, ddpPtr, ddpLen)) {
-          continue;
-        }
-      } else if (_sec && _sec->requiresAuth()) {
-        _sec->recordPlaintextDdpRejected();
-        continue;
-      }
-
-      if (ddpLen < 10) continue;
-      _rxPackets++;
-      _lastPacketLocalUs = esp_timer_get_time();
-
-      uint8_t flags1 = ddpPtr[0];
-      if ((flags1 & DDP_FLAG1_VER_MASK) != DDP_FLAG1_VER1) continue;
-
-      bool hasTimecode = (flags1 & DDP_FLAG1_TIMECODE) != 0;
-      bool isPush = (flags1 & DDP_FLAG1_PUSH) != 0;
-      size_t hdrLen = hasTimecode ? 14 : 10;
-      if (ddpLen < hdrLen) continue;
-
-      uint32_t offset = ((uint32_t)ddpPtr[4] << 24) | ((uint32_t)ddpPtr[5] << 16) |
-                        ((uint32_t)ddpPtr[6] << 8)  | (uint32_t)ddpPtr[7];
-      uint16_t dataLen = ((uint16_t)ddpPtr[8] << 8) | (uint16_t)ddpPtr[9];
-      if (hdrLen + dataLen > ddpLen) {
-        dataLen = (uint16_t)(ddpLen - hdrLen);
-      }
-
-      const uint8_t* payload = ddpPtr + hdrLen;
-
-      if (hasTimecode) {
-        uint32_t targetMs = ((uint32_t)ddpPtr[10] << 24) | ((uint32_t)ddpPtr[11] << 16) |
-                            ((uint32_t)ddpPtr[12] << 8)  | (uint32_t)ddpPtr[13];
-
-        if (_stagingValid && targetMs != _stagingTs) {
-          // Previous timestamped frame started arriving but never got PUSH before a newer frame arrived
-          _framesIncomplete++;
-        }
-        if (!_stagingValid || targetMs != _stagingTs) {
-          _stagingTs = targetMs;
-          _stagingValid = true;
-        }
-
-        if (offset < _frameBytes && dataLen > 0) {
-          size_t copyLen = dataLen;
-          if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
-          memcpy(_stagingBuf + offset, payload, copyLen);
-        }
-
-        if (isPush) {
-          if (isSynced) {
-            _lastLeadMs = (int32_t)(targetMs - currentPiMs);
-          }
-          commitTimestampedFrame(targetMs, _stagingBuf);
-          _stagingValid = false;
-          _rxFrames++;
-        }
-      } else {
-        // Legacy immediate DDP (backwards compatible with vanilla xLights)
-        if (offset < _frameBytes && dataLen > 0) {
-          size_t copyLen = dataLen;
-          if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
-          memcpy(_immStaging + offset, payload, copyLen);
-        }
-        if (isPush) {
-          if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-            memcpy(_immFrame, _immStaging, _frameBytes);
-            _immPending = true;
-            xSemaphoreGive(_mutex);
-          }
-          _rxFrames++;
-        }
-      }
+      processPacket(pkt, (size_t)n, currentPiMs, isSynced);
     }
   }
 
@@ -542,16 +569,26 @@ class DdpReceiver {
     uint8_t* data;
   };
 
+  struct ByteRange {
+    uint16_t start;
+    uint16_t end;
+  };
+  static const size_t MAX_STAGING_RANGES = 32;
+
   int _sock;
   TetraSecurity* _sec;
   SemaphoreHandle_t _mutex;
   size_t _frameBytes;
+  size_t _expectedFrameBytes;
   size_t _slotCount;
   uint8_t* _slotPool;
   FrameSlot* _slots;
   uint8_t* _stagingBuf;
   uint32_t _stagingTs;
   bool _stagingValid;
+  ByteRange _stagingRanges[MAX_STAGING_RANGES];
+  uint8_t _stagingRangeCount;
+  bool _stagingOverflowed;
   uint8_t* _immStaging;
   uint8_t* _immFrame;
   bool _immPending;
@@ -646,15 +683,61 @@ class DdpReceiver {
     return true;
   }
 
+  void addStagingRange(uint32_t start, uint32_t end) {
+    if (end <= start || _stagingOverflowed) return;
+    uint16_t s = (uint16_t)start;
+    uint16_t e = (uint16_t)end;
+
+    // Insert sorted by `start` and merge any overlapping or directly adjacent intervals in-place
+    size_t pos = 0;
+    while (pos < _stagingRangeCount && _stagingRanges[pos].end < s) {
+      pos++;
+    }
+    if (pos < _stagingRangeCount && _stagingRanges[pos].start <= e) {
+      if (s < _stagingRanges[pos].start) _stagingRanges[pos].start = s;
+      if (e > _stagingRanges[pos].end) _stagingRanges[pos].end = e;
+      size_t nxt = pos + 1;
+      while (nxt < _stagingRangeCount && _stagingRanges[nxt].start <= _stagingRanges[pos].end) {
+        if (_stagingRanges[nxt].end > _stagingRanges[pos].end) {
+          _stagingRanges[pos].end = _stagingRanges[nxt].end;
+        }
+        nxt++;
+      }
+      size_t removed = nxt - (pos + 1);
+      if (removed > 0) {
+        for (size_t k = nxt; k < _stagingRangeCount; k++) {
+          _stagingRanges[k - removed] = _stagingRanges[k];
+        }
+        _stagingRangeCount = (uint8_t)(_stagingRangeCount - removed);
+      }
+      return;
+    }
+    if (_stagingRangeCount >= MAX_STAGING_RANGES) {
+      _stagingOverflowed = true;
+      return;
+    }
+    for (size_t k = _stagingRangeCount; k > pos; k--) {
+      _stagingRanges[k] = _stagingRanges[k - 1];
+    }
+    _stagingRanges[pos] = {s, e};
+    _stagingRangeCount++;
+  }
+
+  bool isStagingComplete() const {
+    if (_stagingOverflowed || _stagingRangeCount != 1) return false;
+    if (_stagingRanges[0].start != 0) return false;
+    if (_expectedFrameBytes > 0 && _stagingRanges[0].end < _expectedFrameBytes) return false;
+    return _stagingRanges[0].end > 0;
+  }
+
   void commitTimestampedFrame(uint32_t targetMs, const uint8_t* data) {
     if (!_mutex || !_slots) return;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
 
-    // 1. Overwrite if this exact timestamp is already queued
+    // 1. Overwrite if this exact timestamp is already queued; otherwise locate free slot & furthest-future slot
     int freeIdx = -1;
-    int oldestIdx = 0;
-    uint32_t oldestTs = 0;
-    bool haveOldest = false;
+    int newestIdx = -1;
+    uint32_t newestTs = 0;
 
     for (size_t i = 0; i < _slotCount; i++) {
       if (_slots[i].occupied) {
@@ -663,10 +746,9 @@ class DdpReceiver {
           xSemaphoreGive(_mutex);
           return;
         }
-        if (!haveOldest || (int32_t)(_slots[i].targetMs - oldestTs) < 0) {
-          oldestIdx = (int)i;
-          oldestTs = _slots[i].targetMs;
-          haveOldest = true;
+        if (newestIdx < 0 || (int32_t)(_slots[i].targetMs - newestTs) > 0) {
+          newestIdx = (int)i;
+          newestTs = _slots[i].targetMs;
         }
       } else if (freeIdx < 0) {
         freeIdx = (int)i;
@@ -675,9 +757,14 @@ class DdpReceiver {
 
     int slot = freeIdx;
     if (slot < 0) {
-      // Queue full: evict oldest frame
-      slot = oldestIdx;
+      // Queue full: NEVER evict the soonest-to-play frame (which causes a 100% starvation
+      // cascade when lookahead > buf_cap!). Drop furthest-future frames so near-term frames play smoothly.
       _droppedFull++;
+      if (newestIdx < 0 || (int32_t)(targetMs - newestTs) >= 0) {
+        xSemaphoreGive(_mutex);
+        return;
+      }
+      slot = newestIdx;
     }
 
     _slots[slot].occupied = true;
