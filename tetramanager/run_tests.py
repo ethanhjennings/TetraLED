@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_smoke
 from tests import (
     test_ddp_and_effects,
+    test_engine_modules,
     test_jobs_media_and_sync,
     test_reliability_and_hil,
     test_sequencer_and_sandbox,
@@ -32,6 +33,7 @@ def main() -> None:
     print("=== Running Unit & Integration Suite (tests/) ===")
     suites = (
         test_ddp_and_effects,
+        test_engine_modules,
         test_sequencer_and_sandbox,
         test_ws_rpc_and_api_integration,
         test_jobs_media_and_sync,

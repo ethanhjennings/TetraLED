@@ -1,0 +1,238 @@
+"""Dedicated unit tests for modular `tetramanager.engine` components:
+FrameScheduler, ShowPlaybackClock, ConfigurationStore, and ChannelMapper."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+from tetramanager.engine import (
+    ChannelMapper,
+    ConfigurationStore,
+    FrameScheduler,
+    ShowPlaybackClock,
+    apply_strip_postprocess,
+    estimate_controller_buf_cap,
+    estimate_controller_wire_time_us,
+    extract_controller_fseq_frame,
+    max_controller_fps,
+    pack_rgb_u8_for_strip,
+)
+from tetramanager.models import AppConfig, ControllerConfig, ControllerTelemetry, StripConfig, StripZone
+
+
+def test_frame_scheduler_capacity_grids_and_future_targets():
+    """Verify shared FrameScheduler capacity math, rational FPS grids, and uint32 wrap filtering."""
+    sched = FrameScheduler()
+    c_small = ControllerConfig(
+        id="sm",
+        name="Small",
+        ip="10.0.0.1",
+        enabled=True,
+        strips=[StripConfig(pin=16, count=100, strip_type="ws281x", start_channel=0)],
+    )
+    c_big = ControllerConfig(
+        id="big",
+        name="Big",
+        ip="10.0.0.2",
+        enabled=True,
+        strips=[StripConfig(pin=16, count=1200, strip_type="ws281x", start_channel=0)],
+    )
+    assert estimate_controller_buf_cap(c_small) == 64
+    assert estimate_controller_buf_cap(c_big) == 20
+    assert estimate_controller_wire_time_us(c_small) >= 3000
+    assert max_controller_fps(c_small) > 200.0
+
+    # Fleet safe lookahead must be constrained by the tightest enabled controller
+    assert sched.compute_safe_lookahead_ms([c_small, c_big], fps=100, requested_lookahead_ms=250) == 150
+    assert sched.compute_safe_lookahead_ms([c_small, c_big], fps=40, requested_lookahead_ms=250) == 250
+
+    # Live telemetry buf_cap & wire_time_us override static estimates
+    tmap = {
+        "big": ControllerTelemetry(id="big", online=True, buf_cap=12, wire_time_us=18_500, last_seen=time.time())
+    }
+    assert sched.compute_safe_lookahead_ms([c_small, c_big], fps=100, requested_lookahead_ms=250, telemetry_map=tmap) == 80
+    assert sched.compute_wire_floor_ms([c_small, c_big], telemetry_map=tmap) == 29  # ceil(18.5) + 10
+
+    # Ambient / Sequencer / Bridge lookahead policies share the same fleet capacity bound
+    class _DummyPlugin:
+        def get_show_lead_ms(self) -> int:
+            return 45
+
+        def has_active_show_lights(self) -> bool:
+            return True
+
+    plugs = [_DummyPlugin()]
+    assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=False, show_plugins=plugs) == 60
+    assert sched.compute_ambient_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, is_sync_test=True, show_plugins=plugs) == 150
+    assert sched.compute_sequencer_lookahead_ms([c_big], fps=100, requested_lookahead_ms=250, show_plugins=plugs) == 65
+    assert sched.compute_bridge_lookahead_ms([c_big], requested_lookahead_ms=250, show_plugins=plugs, fps=100) == 80
+
+    # Rational FPS grid maintains exact zero-drift cadence over 140 frames @ 140 Hz (1.000000 s exact!)
+    t0_us = 10_000_000
+    first_us, _, _ = sched.advance_idle_grid(t0_us, fps=140, lookahead_us=60_000, interactive=False)
+    last_us = first_us
+    for step_i in range(1, 141):
+        sim_now = t0_us + (step_i * 1_000_000) // 140
+        last_us, _, _ = sched.advance_idle_grid(sim_now, fps=140, lookahead_us=60_000, interactive=False)
+    assert last_us - first_us == 1_000_000, f"140 Hz grid drifted: {last_us - first_us} us"
+
+    # Interactive mode switches to immediate zero-lookahead and resets grid for clean resnap
+    t_int, _, _ = sched.advance_idle_grid(20_000_000, fps=60, lookahead_us=60_000, interactive=True)
+    assert t_int == 20_000_000
+    assert sched.next_idle_target_us == 0
+
+    # uint32 wrap-around future-target filtering
+    wrap_now = 0xFFFFFFF0
+    targets = [0xFFFFFFE5, 0xFFFFFFF8, 0x00000010, 0x00000010, 0x00000500, 0xFFFFFF00]
+    live = sched.collect_live_future_targets(targets, wrap_now)
+    assert live == [0xFFFFFFE5, 0xFFFFFFF8, 0x00000010]
+
+
+def test_show_playback_clock_preroll_pause_seek_and_media_pll():
+    """Verify ShowPlaybackClock zero-skip preroll, pause-seek, A/V offset, and non-shadowing media PLL."""
+    # 1. Short 200 ms show (8 frames @ 40 FPS, step=25ms) with 250 ms lookahead -> sends ALL 8 frames 0..7!
+    t0 = 1_000_000
+    la = 250_000
+    clk = ShowPlaybackClock(
+        step_time_ms=25,
+        frame_count=8,
+        duration_sec=0.200,
+        t0_us=t0,
+        init_lookahead_us=la,
+        init_total_av_offset_us=0,
+    )
+    assert clk.should_launch_media(t0) is False
+    assert clk.should_launch_media(t0 + la) is True
+
+    emitted: list[int] = []
+    now = t0
+    for _ in range(20):
+        dec = clk.next_frame_decision(now, lookahead_us=la)
+        if dec.action == "send":
+            emitted.append(dec.frame_idx)
+            assert dec.target_pi_us == clk.show_origin_us + dec.frame_idx * 25_000
+            clk.mark_frame_sent(dec.frame_idx)
+        elif dec.action == "wait_next":
+            now += max(1_000, dec.wait_us)
+        elif dec.action == "wait_drain":
+            now += 50_000
+        elif dec.action == "complete":
+            break
+    assert emitted == list(range(8)), f"Expected all 8 frames 0..7, got {emitted}"
+
+    # 2. Pause -> seek to 3.0s -> wait 2.0s paused -> resume -> MUST emit frame 60 (3.0s @ 20 FPS), NOT frame 0!
+    clk2 = ShowPlaybackClock(
+        step_time_ms=50,
+        frame_count=200,
+        duration_sec=10.0,
+        t0_us=5_000_000,
+        init_lookahead_us=200_000,
+        init_total_av_offset_us=0,
+    )
+    clk2.on_pause(5_100_000)
+    seek_sec, seek_idx = clk2.apply_seek(3.0, now_us=5_200_000, total_av_offset_us=0, paused=True)
+    assert abs(seek_sec - 3.0) < 1e-6 and seek_idx == 60
+    assert clk2.pause_started_us == 5_200_000
+    # Unpause 2 full seconds later
+    clk2.on_resume(7_200_000)
+    assert abs(clk2.current_position_sec(7_200_000) - 3.0) < 1e-6
+    dec_after = clk2.next_frame_decision(7_200_000, lookahead_us=200_000)
+    assert dec_after.action == "send" and dec_after.frame_idx == 60
+
+    # 3. Media PLL: 2 initial locks, gentle rate-limited slew, AND frame_step_us MUST remain immutable!
+    orig_step_us = clk2.frame_step_us
+    clk2.apply_media_pll(media_pos_sec=3.02, poll_now_us=7_220_000, total_av_offset_us=0)
+    clk2.apply_media_pll(media_pos_sec=3.52, poll_now_us=7_720_000, total_av_offset_us=0)
+    assert clk2.pll_lock_snaps == 2
+    # Introduce 40 ms drift -> should slew smoothly by <= max_pll_slew_us without corrupting frame_step_us
+    delta = clk2.apply_media_pll(media_pos_sec=3.98, poll_now_us=8_220_000, total_av_offset_us=0)
+    assert abs(delta) <= clk2.max_pll_slew_us
+    assert clk2.frame_step_us == orig_step_us == 50_000
+
+    # Single huge outlier (>350 ms) is ignored until 2 consecutive reads confirm a true jump
+    before_origin = clk2.show_origin_us
+    assert clk2.apply_media_pll(media_pos_sec=6.0, poll_now_us=8_720_000, total_av_offset_us=0) == 0
+    assert clk2.show_origin_us == before_origin
+    snap = clk2.apply_media_pll(media_pos_sec=6.5, poll_now_us=9_220_000, total_av_offset_us=0)
+    assert snap != 0 and clk2.frame_step_us == orig_step_us
+
+
+def test_configuration_store_atomic_recovery_and_coalescing():
+    """Verify ConfigurationStore atomic writes, .bak power-loss recovery, and background coalescing."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "settings.json")
+        stop_ev = threading.Event()
+        holder = [AppConfig()]
+        store = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=stop_ev)
+
+        holder[0] = store.load()
+        assert os.path.isfile(cfg_path) and os.path.isfile(cfg_path + ".bak")
+
+        # Start background writer and issue rapid deferred updates
+        store.start_writer()
+        try:
+            for bri in (100, 120, 140, 185):
+                with store.cfg_lock:
+                    holder[0].global_brightness = bri
+                    rev, payload = store.next_payload_unlocked(holder[0], defer_save=True)
+                store.persist_payload(rev, payload, defer_save=True)
+            store.flush_pending()
+        finally:
+            stop_ev.set()
+            store.stop_writer()
+
+        # Corrupt primary settings.json (simulating power loss) -> store.load() recovers from .bak!
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write("{corrupted-truncated-json")
+        store2 = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=threading.Event())
+        recovered = store2.load()
+        assert recovered.global_brightness == 185
+
+
+def test_channel_mapper_rgb_rgbw_5ch_and_postprocess():
+    """Verify ChannelMapper RGB/RGBW/5-ch packing, FSEQ white extraction, and zone reversal."""
+    rgb = np.array([[255, 255, 255], [200, 100, 50]], dtype=np.uint8)
+
+    s_grb = StripConfig(pin=16, count=2, strip_type="ws281x", color_order="GRB")
+    assert pack_rgb_u8_for_strip(rgb, s_grb) == bytes([255, 255, 255, 100, 200, 50])
+
+    s_rgbw = StripConfig(pin=16, count=2, strip_type="sk6812_rgbw", color_order="GRBW")
+    # Pixel 0 white (255,255,255) -> (0,0,0,255); Pixel 1 (200,100,50) -> w=50, r=150, g=50, b=0 -> GRBW (50,150,0,50)
+    assert pack_rgb_u8_for_strip(rgb, s_rgbw) == bytes([0, 0, 0, 255, 50, 150, 0, 50])
+
+    s_5ch = StripConfig(pin=16, count=2, strip_type="fw1906")
+    packed5 = pack_rgb_u8_for_strip(rgb, s_5ch)
+    assert len(packed5) == 10 and packed5[0:4] == bytes([0, 0, 0, 255]) and packed5[4] == 165
+
+    # FSEQ 3-ch RGB -> 4-ch rgb_auto_white extraction
+    ctrl = ControllerConfig(
+        id="cm1",
+        name="MapperNode",
+        ip="10.0.0.9",
+        enabled=True,
+        fseq_start_channel=1,
+        strips=[
+            StripConfig(
+                pin=16,
+                count=2,
+                strip_type="sk6812_rgbw",
+                fseq_mode="rgb_auto_white",
+                zones=[StripZone(name="Z0", start_led=0, stop_led=2, reversed=True, power=True, brightness=255)],
+            )
+        ],
+    )
+    raw_fseq = bytes([255, 255, 255, 100, 50, 20])
+    extracted = extract_controller_fseq_frame(ctrl, raw_fseq)
+    assert extracted == bytes([0, 0, 0, 255, 80, 30, 0, 20])
+
+    # Zone reversal + 50% scale_map post-processing
+    post = apply_strip_postprocess(ctrl, extracted, scale_map={"zone:cm1:0:0": 128})
+    # Reversed -> pixel 1 comes first (80,30,0,20) scaled by ~128/255, then pixel 0 (0,0,0,255) scaled by ~128/255
+    assert post[0] == (80 * 128) // 255
+    assert post[7] == (255 * 128) // 255
+    assert ChannelMapper.get_strip_bri_lut(255)[123] == 123

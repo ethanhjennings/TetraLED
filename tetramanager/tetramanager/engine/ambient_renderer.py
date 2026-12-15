@@ -1,0 +1,972 @@
+"""Ambient idle rendering, custom shaders, live audio bridge, Studio preview, and calibration."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from ..custom_effects import render_custom_effect
+from ..ddp_streamer import build_brightness_gamma_lut
+from ..effects import (
+    render_chase_strobe_controller,
+    render_fast_chase_controller,
+    render_rainbow_controller,
+    render_solid_controller,
+    render_strip_preview_controller,
+    render_sync_strobe_controller,
+)
+from ..models import (
+    AppConfig,
+    ControllerConfig,
+    CustomEffectDef,
+    EffectOverride,
+    LightGroup,
+)
+from ..time_sync import master_clock_us
+from .channel_mapper import apply_strip_postprocess, get_strip_bri_lut, pack_rgb_u8_for_strip
+from .transition_engine import auto_group_specificity
+
+if TYPE_CHECKING:
+    from .core import ShowEngine
+
+
+class AmbientRendererMixin:
+    """Mixin for `ShowEngine` driving ambient idle effects, Studio preview, and 3D calibration."""
+
+    @staticmethod
+    def _global_effect_from_cfg(cfg: AppConfig) -> EffectOverride:
+        return EffectOverride(
+            mode=cfg.idle_mode,
+            solid_color=cfg.solid_color,
+            test_speed=cfg.test_speed,
+            test_fps=cfg.warm_white.fps,
+            warm_white=cfg.warm_white,
+            shimmer=cfg.shimmer,
+            custom_effect_id=cfg.custom_effect_id,
+            custom_effect_params=dict(cfg.custom_effect_params or {}),
+        )
+
+    @staticmethod
+    def _build_group_effect_map(groups: List[LightGroup]) -> Dict[str, EffectOverride]:
+        gmap: Dict[str, EffectOverride] = {}
+        for g in sorted(groups, key=auto_group_specificity):
+            if g.effect is not None and g.effect.mode and g.effect.mode != "global":
+                for m in g.members:
+                    gmap[m] = g.effect
+        return gmap
+
+    @staticmethod
+    def _resolve_effect(
+        own: Optional[EffectOverride],
+        target_id: str,
+        group_map: Dict[str, EffectOverride],
+        global_eff: EffectOverride,
+    ) -> EffectOverride:
+        if own is not None and own.mode and own.mode != "global":
+            return own
+        g_eff = group_map.get(target_id)
+        if g_eff is not None and g_eff.mode and g_eff.mode != "global":
+            return g_eff
+        return global_eff
+
+    def _effect_required_fps(self: ShowEngine, eff: EffectOverride, base_fps: int) -> int:
+        if eff.mode == "shimmer":
+            return max(140, min(200, base_fps))
+        if eff.mode == "custom_effect":
+            eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+            if eff_def is not None and eff_def.target_fps > 0:
+                return max(10, min(256, int(eff_def.target_fps)))
+            return max(60, min(120, base_fps))
+        if eff.mode in ("fast_chase", "chase_strobe", "sync_strobe"):
+            target = eff.test_fps if eff.test_fps >= 10 else base_fps
+            return max(10, min(200, int(target)))
+        return max(10, min(200, base_fps))
+
+    def _compute_idle_fps(
+        self: ShowEngine,
+        cfg: AppConfig,
+        group_map: Optional[Dict[str, EffectOverride]] = None,
+        global_eff: Optional[EffectOverride] = None,
+    ) -> int:
+        base_fps = max(10, min(200, int(cfg.warm_white.fps)))
+        gmap = group_map if group_map is not None else self._build_group_effect_map(cfg.groups)
+        geff = global_eff if global_eff is not None else self._global_effect_from_cfg(cfg)
+
+        best_fps = 0
+        for ctrl in cfg.controllers:
+            if not ctrl.ip or not ctrl.enabled:
+                continue
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0 or not s.power:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if not z.power:
+                            continue
+                        eff = self._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", gmap, geff)
+                        req = self._effect_required_fps(eff, base_fps)
+                        if req > best_fps:
+                            best_fps = req
+                else:
+                    eff = self._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", gmap, geff)
+                    req = self._effect_required_fps(eff, base_fps)
+                    if req > best_fps:
+                        best_fps = req
+        if best_fps == 0:
+            best_fps = self._effect_required_fps(geff, base_fps)
+        return best_fps
+
+    def _count_custom_effects(self: ShowEngine, cfg: AppConfig, exclude_private: bool = False) -> int:
+        n = 0
+        for ctrl in cfg.controllers:
+            if exclude_private and ctrl.private:
+                continue
+            for s in ctrl.strips:
+                if not s.enabled or s.count <= 0:
+                    continue
+                if exclude_private and s.private:
+                    continue
+                if s.zones:
+                    for z in s.zones:
+                        if exclude_private and z.private:
+                            continue
+                        if z.effect is not None and z.effect.mode and z.effect.mode != "global":
+                            n += 1
+                else:
+                    if s.effect is not None and s.effect.mode and s.effect.mode != "global":
+                        n += 1
+        for plugin in self.plugins.active_plugins:
+            n += plugin.count_custom_effects(exclude_private=exclude_private)
+        for g in cfg.groups:
+            if exclude_private and g.private:
+                continue
+            if g.effect is not None and g.effect.mode and g.effect.mode != "global":
+                n += 1
+        return n
+
+    # ------------------------------------------------------------------
+    # Live Browser Mic / Synthetic BPM Audio Bridge + Studio Preview
+    # ------------------------------------------------------------------
+    def submit_live_audio_frame(self: ShowEngine, payload: Dict[str, Any]) -> None:
+        """Accept 30 Hz spectral frames from browser WebAudio API for Home/Studio shaders."""
+        def _f(k: str, d: float = 0.0) -> float:
+            try:
+                return max(0.0, min(1.0, float(payload.get(k, d))))
+            except Exception:
+                return d
+
+        raw_bands = payload.get("fft_bands") or payload.get("bands")
+        if isinstance(raw_bands, list) and len(raw_bands) >= 8:
+            bands = [max(0.0, min(1.0, float(raw_bands[i]))) for i in range(8)]
+        else:
+            b, m, h = _f("bass"), _f("mid"), _f("high")
+            bands = [
+                b,
+                b * 0.85 + m * 0.15,
+                b * 0.5 + m * 0.5,
+                m,
+                m * 0.8 + h * 0.2,
+                m * 0.5 + h * 0.5,
+                h * 0.85,
+                h,
+            ]
+
+        with self._mic_lock:
+            self._mic_audio = {
+                "bass": _f("bass"),
+                "mid": _f("mid"),
+                "high": _f("high"),
+                "rms": _f("rms"),
+                "onset": _f("onset"),
+                "centroid": _f("centroid", 0.5),
+                "fft_bands": bands,
+            }
+            self._mic_updated_mono = time.monotonic()
+
+    def _get_live_home_audio(self: ShowEngine, t_sec: float, bpm: float = 120.0) -> Dict[str, Any]:
+        """Return live browser mic audio (if active within 1.5s) or smooth synthetic BPM clock."""
+        bpm_c = max(30.0, min(300.0, float(bpm or 120.0)))
+        beat_f = t_sec * (bpm_c / 60.0)
+        beat_phase = beat_f - math.floor(beat_f)
+        bar_phase = (beat_f / 4.0) - math.floor(beat_f / 4.0)
+        beat_pulse = math.exp(-beat_phase * 4.5)
+
+        with self._mic_lock:
+            mic_fresh = (time.monotonic() - self._mic_updated_mono) <= 1.5 and bool(self._mic_audio)
+            mic = dict(self._mic_audio) if mic_fresh else None
+
+        if mic is not None:
+            bass = mic["bass"]
+            mid = mic["mid"]
+            high = mic["high"]
+            rms = mic["rms"]
+            onset = mic["onset"]
+            return {
+                "has_audio": True,
+                "bpm": bpm_c,
+                "beat_phase": beat_phase,
+                "bar_phase": bar_phase,
+                "beat_pulse": max(beat_pulse * 0.4, onset),
+                "bass": bass,
+                "mid": mid,
+                "high": high,
+                "rms": rms,
+                "onset": onset,
+                "centroid": mic["centroid"],
+                "fft_bands": mic["fft_bands"],
+                "stems": {
+                    "kick": bass,
+                    "bass": bass,
+                    "snare": min(1.0, mid * 0.7 + onset * 0.7),
+                    "hihat": high,
+                    "vocals": mid,
+                    "synth": min(1.0, mid * 0.6 + high * 0.5),
+                },
+            }
+
+        # Synthetic musical clock so audio-reactive shaders stay alive on Home without mic hardware
+        syn_bass = 0.15 + 0.55 * beat_pulse
+        syn_mid = 0.20 + 0.35 * (0.5 + 0.5 * math.sin(beat_f * math.pi))
+        syn_high = 0.15 + 0.30 * (0.5 + 0.5 * math.sin(beat_f * math.pi * 2.0 + 0.7))
+        syn_rms = (syn_bass + syn_mid + syn_high) / 3.0
+        return {
+            "has_audio": False,
+            "bpm": bpm_c,
+            "beat_phase": beat_phase,
+            "bar_phase": bar_phase,
+            "beat_pulse": beat_pulse,
+            "bass": syn_bass,
+            "mid": syn_mid,
+            "high": syn_high,
+            "rms": syn_rms,
+            "onset": beat_pulse * 0.6,
+            "centroid": 0.45,
+            "fft_bands": [
+                syn_bass,
+                syn_bass * 0.9,
+                syn_mid,
+                syn_mid,
+                syn_mid * 0.9,
+                syn_high,
+                syn_high,
+                syn_high * 0.8,
+            ],
+            "stems": {
+                "kick": syn_bass,
+                "bass": syn_bass,
+                "snare": syn_mid,
+                "hihat": syn_high,
+                "vocals": syn_mid,
+                "synth": syn_high,
+            },
+        }
+
+    def set_studio_preview_callback(self: ShowEngine, cb: Optional[Callable[[bytes], None]]) -> None:
+        with self._studio_preview_lock:
+            self._studio_preview_cb = cb
+
+    def set_studio_preview(
+        self: ShowEngine,
+        active: bool,
+        effect_def: Optional[CustomEffectDef] = None,
+        target_id: str = "all",
+    ) -> Dict[str, Any]:
+        with self._studio_preview_lock:
+            self._studio_preview_active = bool(active and effect_def is not None)
+            self._studio_preview_effect = effect_def.model_copy(deep=True) if effect_def is not None else None
+            self._studio_preview_target = str(target_id or "all")
+            if self._studio_preview_active and self._studio_preview_start_mono <= 0.0:
+                self._studio_preview_start_mono = time.monotonic()
+            elif not self._studio_preview_active:
+                self._studio_preview_start_mono = 0.0
+        self._idle_wake.set()
+        return {"active": self._studio_preview_active, "target_id": self._studio_preview_target}
+
+    def _render_custom_effect_wire_buffer(
+        self: ShowEngine,
+        ctrl: ControllerConfig,
+        eff: EffectOverride,
+        t_sec: float,
+        fps: int,
+        current_tick: int = 0,
+    ) -> bytes:
+        """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
+        total_ch = ctrl.total_channels()
+        if total_ch <= 0:
+            return b""
+        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+        if eff_def is None:
+            return bytes(total_ch)
+
+        cfg = self.config
+        layout = self.sequencer.get_room_layout(cfg)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        allow_128hz = ctrl.estimated_wire_time_us() < 3400
+        dt_val = 1.0 / max(10, fps)
+        out = bytearray(total_ch)
+        cursor = 0
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            span = s.count * bpp
+            end = min(start + span, total_ch)
+            s_key = f"strip:{ctrl.id}:{si}"
+            u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx = (
+                self.channel_mapper.get_cached_strip_geom(layout, s_key, s.count)
+            )
+            extra_ctx = {
+                "dt": dt_val,
+                "tick": current_tick,
+                "allow_128hz": allow_128hz,
+                "controller_name": ctrl.name,
+                "strip_index": si,
+                "is_hue": is_hue_arr,
+                "led_model_idx": led_model_idx,
+                "models": layout.models_info,
+                "state_store": self._home_shader_states,
+                "_r_sph": r_sph,
+                "_theta_sph": theta_sph,
+                "_phi_sph": phi_sph,
+                "_idx_arr": idx_arr,
+            }
+
+            rgb_f, _ = render_custom_effect(
+                effect_def=eff_def,
+                u_1d=u_1d,
+                xyz=pts,
+                t_ms=t_sec * 1000.0,
+                local_t=t_sec,
+                progress=(t_sec % 10.0) / 10.0,
+                duration_sec=10.0,
+                fps=fps,
+                audio=audio,
+                state_store=self._home_shader_states,
+                state_prefix=f"home:{s_key}",
+                extra_ctx=extra_ctx,
+                param_overrides=eff.custom_effect_params,
+                model_name=s.name or ctrl.name,
+            )
+            rgb_u8 = np.clip(np.round(rgb_f * 255.0), 0, 255).astype(np.uint8)
+            packed = pack_rgb_u8_for_strip(rgb_u8, s)
+            if start < total_ch:
+                copy_len = min(len(packed), end - start)
+                out[start : start + copy_len] = packed[:copy_len]
+            cursor = max(cursor, start + span)
+
+        return bytes(out)
+
+    def _render_custom_effect_rgb_samples(
+        self: ShowEngine,
+        eff: EffectOverride,
+        target_ids: List[str],
+        t_sec: float,
+        fps: int = 50,
+    ) -> np.ndarray:
+        """Render `CustomEffectDef` for a list of 1-pixel targets (Hue bulbs or Kasa devices) -> (M, 3) float32 [0..255]."""
+        m = len(target_ids)
+        if m <= 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+        if eff_def is None:
+            return np.zeros((m, 3), dtype=np.float32)
+        cfg = self.config
+        layout = self.sequencer.get_room_layout(cfg)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        u_1d = np.linspace(0.0, 1.0, m, dtype=np.float32) if m > 1 else np.array([0.5], dtype=np.float32)
+        pts = np.zeros((m, 3), dtype=np.float32)
+        is_hue_arr = np.zeros(m, dtype=np.float32)
+        for i, tid in enumerate(target_ids):
+            if tid.startswith("hue:"):
+                is_hue_arr[i] = 1.0
+            sl = layout.targets.get(tid)
+            if sl is not None and sl.indices.size > 0:
+                pts[i] = layout.xyz[sl.indices[0]]
+            else:
+                ang = (i / max(1, m)) * math.tau
+                pts[i] = (0.7 * math.cos(ang), 0.7, 0.7 * math.sin(ang))
+        rgb_f, _ = render_custom_effect(
+            effect_def=eff_def,
+            u_1d=u_1d,
+            xyz=pts,
+            t_ms=t_sec * 1000.0,
+            local_t=t_sec,
+            progress=(t_sec % 10.0) / 10.0,
+            duration_sec=10.0,
+            fps=fps,
+            audio=audio,
+            state_store=self._home_shader_states,
+            state_prefix=f"home_pts:{eff_def.id}:{m}",
+            extra_ctx={
+                "dt": 1.0 / max(10, fps),
+                "tick": self.scheduler.idle_tick,
+                "allow_128hz": False,
+                "is_hue": is_hue_arr,
+                "models": layout.models_info,
+                "state_store": self._home_shader_states,
+            },
+            param_overrides=eff.custom_effect_params,
+            model_name=eff_def.name,
+        )
+        return np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.float32)
+
+    def _render_effect_wire_buffer(
+        self: ShowEngine,
+        ctrl: ControllerConfig,
+        eff: EffectOverride,
+        t_sec: float,
+        global_brightness: int,
+        gamma: float,
+        wire_lut: Optional[bytes],
+        shimmer_frame: int,
+        current_tick: int,
+        fps: int,
+    ) -> bytes:
+        """Render `ctrl` under a single EffectOverride and return wire-ready (brightness+gamma applied) bytes."""
+        mode = eff.mode
+        if mode == "shimmer":
+            return self.rich_shimmer_effect.render_controller(
+                ctrl,
+                t_sec,
+                eff.shimmer,
+                gamma=1.0,
+                brightness=global_brightness,
+                frame_idx=shimmer_frame,
+            )
+        if mode == "off":
+            return bytes(ctrl.total_channels())
+
+        if mode == "custom_effect":
+            raw = self._render_custom_effect_wire_buffer(ctrl, eff, t_sec, fps, current_tick=current_tick)
+        elif mode == "warm_white_shimmer":
+            raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
+        elif mode == "fast_chase":
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            raw = render_fast_chase_controller(
+                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+            )
+        elif mode == "sync_strobe":
+            raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
+        elif mode == "chase_strobe":
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
+            raw = render_chase_strobe_controller(
+                ctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps
+            )
+        elif mode == "solid":
+            raw = render_solid_controller(ctrl, eff.solid_color)
+        elif mode == "rainbow":
+            raw = render_rainbow_controller(ctrl, t_sec)
+        else:
+            raw = bytes(ctrl.total_channels())
+
+        if wire_lut is not None:
+            return raw.translate(wire_lut)
+        return raw
+
+    def _render_controller_idle_frame(
+        self: ShowEngine,
+        ctrl: ControllerConfig,
+        t_sec: float,
+        global_brightness: int,
+        gamma: float,
+        wire_lut: Optional[bytes],
+        shimmer_frame: int,
+        current_tick: int,
+        fps: int,
+        group_map: Dict[str, EffectOverride],
+        global_eff: EffectOverride,
+        scale_map: Optional[Dict[str, int]] = None,
+        render_eff_map: Optional[Dict[str, EffectOverride]] = None,
+    ) -> bytes:
+        """Render a controller supporting per-strip and per-zone mixed effects cleanly."""
+        total_ch = ctrl.total_channels()
+        if total_ch <= 0:
+            return b""
+
+        # Collect resolved effect per active/fading strip / zone
+        unique_effs: Dict[int, EffectOverride] = {}
+        strip_effs: List[Optional[EffectOverride]] = []
+        zone_effs_by_strip: Dict[int, List[EffectOverride]] = {}
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                strip_effs.append(None)
+                continue
+            if s.zones:
+                strip_effs.append(None)
+                zlist: List[EffectOverride] = []
+                for zi, z in enumerate(s.zones):
+                    tid = f"zone:{ctrl.id}:{si}:{zi}"
+                    eff = (
+                        render_eff_map[tid]
+                        if (render_eff_map is not None and tid in render_eff_map)
+                        else self._resolve_effect(z.effect, tid, group_map, global_eff)
+                    )
+                    zlist.append(eff)
+                    active = (
+                        scale_map.get(tid, 0) > 0
+                        if scale_map is not None
+                        else (z.power and s.power and ctrl.brightness > 0)
+                    )
+                    if active:
+                        unique_effs[id(eff)] = eff
+                zone_effs_by_strip[si] = zlist
+            else:
+                tid = f"strip:{ctrl.id}:{si}"
+                eff = (
+                    render_eff_map[tid]
+                    if (render_eff_map is not None and tid in render_eff_map)
+                    else self._resolve_effect(s.effect, tid, group_map, global_eff)
+                )
+                strip_effs.append(eff)
+                active = (
+                    scale_map.get(tid, 0) > 0
+                    if scale_map is not None
+                    else (s.power and ctrl.brightness > 0)
+                )
+                if active:
+                    unique_effs[id(eff)] = eff
+
+        if not unique_effs:
+            return bytes(total_ch)
+
+        # Fast path: all active strips & zones on this controller share one effect!
+        if len(unique_effs) == 1:
+            sole_eff = next(iter(unique_effs.values()))
+            wire = self._render_effect_wire_buffer(
+                ctrl, sole_eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+            )
+            return apply_strip_postprocess(ctrl, wire, scale_map=scale_map)
+
+        # Mixed-effect path: render each distinct effect once for this controller, then composite per strip/zone
+        rendered_by_id: Dict[int, bytes] = {
+            eid: self._render_effect_wire_buffer(
+                ctrl, eff, t_sec, global_brightness, gamma, wire_lut, shimmer_frame, current_tick, fps
+            )
+            for eid, eff in unique_effs.items()
+        }
+
+        shared = ctrl.shared_pins()
+        out = bytearray(total_ch)
+        cursor = 0
+
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            span = s.count * bpp
+            end = min(start + span, total_ch)
+
+            if start < total_ch:
+                if not s.zones:
+                    tid = f"strip:{ctrl.id}:{si}"
+                    eff_bri = (
+                        scale_map.get(tid, 0)
+                        if scale_map is not None
+                        else ((s.brightness * ctrl.brightness) // 255 if s.power else 0)
+                    )
+                    if eff_bri > 0:
+                        eff = strip_effs[si]
+                        src_full = rendered_by_id.get(id(eff)) if eff is not None else None
+                        if src_full is not None:
+                            seg = bytearray(src_full[start:end])
+                            if s.reversed and s.pin in shared and len(seg) == span:
+                                rev = bytearray(span)
+                                for p in range(s.count):
+                                    so = (s.count - 1 - p) * bpp
+                                    do = p * bpp
+                                    rev[do : do + bpp] = seg[so : so + bpp]
+                                seg = rev
+                            if eff_bri < 255:
+                                seg = bytearray(bytes(seg).translate(get_strip_bri_lut(eff_bri)))
+                            out[start:end] = seg
+                else:
+                    masked = bytearray(end - start)
+                    zlist = zone_effs_by_strip.get(si, [])
+                    rev_shared = s.reversed and s.pin in shared and (end - start == span)
+                    for zi, zone in enumerate(s.zones):
+                        if zi >= len(zlist):
+                            continue
+                        tid = f"zone:{ctrl.id}:{si}:{zi}"
+                        if scale_map is not None:
+                            z_eff_bri = scale_map.get(tid, 0)
+                        else:
+                            z_eff_bri = (
+                                (zone.brightness * s.brightness * ctrl.brightness) // (255 * 255)
+                                if (s.power and zone.power)
+                                else 0
+                            )
+                        if z_eff_bri <= 0:
+                            continue
+                        src_full = rendered_by_id.get(id(zlist[zi]))
+                        if src_full is None:
+                            continue
+                        z_start = max(0, min(s.count, zone.start_led))
+                        z_stop = max(z_start, min(s.count, zone.stop_led))
+                        if z_stop <= z_start:
+                            continue
+                        z_lut = get_strip_bri_lut(z_eff_bri) if z_eff_bri < 255 else None
+                        z_len = z_stop - z_start
+                        for k in range(z_len):
+                            dst_px = z_start + k
+                            src_px = (z_stop - 1 - k) if zone.reversed else dst_px
+                            if rev_shared:
+                                src_px = s.count - 1 - src_px
+                            src_off = start + src_px * bpp
+                            dst_off = dst_px * bpp
+                            if src_off + bpp > end or dst_off + bpp > len(masked):
+                                continue
+                            for ch in range(bpp):
+                                val = src_full[src_off + ch]
+                                if z_lut is not None:
+                                    val = z_lut[val]
+                                if val > masked[dst_off + ch]:
+                                    masked[dst_off + ch] = val
+                    out[start:end] = masked
+
+            cursor = start + span
+
+        return bytes(out)
+
+    def _run_studio_preview_step(self: ShowEngine, eff_def: CustomEffectDef, target_id: str) -> None:
+        """Stream live 60 Hz Effect Studio draft directly to room LEDs + 30 Hz 3D browser preview."""
+        cfg = self.get_config()
+        now_m = time.monotonic()
+        with self._studio_preview_lock:
+            t0 = self._studio_preview_start_mono or now_m
+            self._studio_preview_start_mono = t0
+            cb = self._studio_preview_cb
+            last_ws = self._studio_preview_last_ws_mono
+        t_sec = max(0.0, now_m - t0)
+        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        rgb_u8, fseq_bytes, _ = self.sequencer.render_studio_preview(
+            effect_def=eff_def,
+            target_id=target_id,
+            t_ms=t_sec * 1000.0,
+            fps=60,
+            cfg=cfg,
+            audio=audio,
+        )
+        target_us = master_clock_us() + 45_000
+        self._send_fseq_frame(fseq_bytes, target_us)
+        if cb is not None and (now_m - last_ws) >= 0.032:
+            with self._studio_preview_lock:
+                self._studio_preview_last_ws_mono = now_m
+            try:
+                cb(rgb_u8.tobytes())
+            except Exception:
+                pass
+        self._idle_wake.wait(timeout=1.0 / 60.0)
+        self._idle_wake.clear()
+
+    def _run_calibration_step(
+        self: ShowEngine, calib_fn: Callable[[float, AppConfig], Optional[bytes]]
+    ) -> None:
+        cfg = self.get_config()
+        t_now = time.monotonic()
+        raw_frame = calib_fn(t_now, cfg)
+        if raw_frame is None:
+            with self._state_lock:
+                if self._calib_driver is calib_fn:
+                    self._calib_driver = None
+            self._stop.wait(timeout=0.02)
+            return
+        target_us = master_clock_us() + 45_000
+        self._send_fseq_frame(raw_frame, target_us)
+        self._stop.wait(timeout=0.010)
+
+    def _run_idle_step(self: ShowEngine) -> None:
+        # Yield control immediately when live xLights DDP Bridge is active / holding
+        if self.ddp_bridge.is_active():
+            self._was_bridge_active = True
+            self.scheduler.reset_idle_grid()
+            self._stop.wait(timeout=0.05)
+            return
+
+        if self._was_bridge_active:
+            self._was_bridge_active = False
+            self._idle_fade_start_mono = time.monotonic()
+
+        active_previews = self._get_active_previews()
+
+        with self._cfg_lock:
+            cfg = self.config
+            cache_rev = (self._config_store.rev, self.sequencer.custom_effects._rev)
+            if self._idle_cfg_cache_rev != cache_rev or self._idle_cfg_cache is None:
+                all_controllers = tuple(c for c in cfg.controllers if c.ip)
+                global_eff = self._global_effect_from_cfg(cfg)
+                group_map = self._build_group_effect_map(cfg.groups)
+                group_tr_map = self._build_group_transition_map(cfg.groups)
+                global_on_ms = int(cfg.power_on_ms)
+                global_off_ms = int(cfg.power_off_ms)
+                fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
+                raw_global_brightness = cfg.global_brightness
+                raw_ww_brightness = cfg.warm_white.brightness
+                idle_mode_snap = cfg.idle_mode
+                cfg_lookahead_ms = cfg.lookahead_ms
+                gamma = cfg.gamma
+                self._idle_cfg_cache = (
+                    all_controllers,
+                    global_eff,
+                    group_map,
+                    group_tr_map,
+                    global_on_ms,
+                    global_off_ms,
+                    fps,
+                    raw_global_brightness,
+                    raw_ww_brightness,
+                    idle_mode_snap,
+                    cfg_lookahead_ms,
+                    gamma,
+                )
+                self._idle_cfg_cache_rev = cache_rev
+            else:
+                (
+                    all_controllers,
+                    global_eff,
+                    group_map,
+                    group_tr_map,
+                    global_on_ms,
+                    global_off_ms,
+                    fps,
+                    raw_global_brightness,
+                    raw_ww_brightness,
+                    idle_mode_snap,
+                    cfg_lookahead_ms,
+                    gamma,
+                ) = self._idle_cfg_cache
+
+        now_mono = time.monotonic()
+        dt_sec = (
+            min(0.15, max(0.0, now_mono - self._last_idle_fade_mono))
+            if self._last_idle_fade_mono > 0.0
+            else (1.0 / max(1, fps))
+        )
+        self._last_idle_fade_mono = now_mono
+
+        # Fast-track brightness sliders (much less delay than On/Off incandescent bulb fades)
+        smooth_global_bri = int(round(self._fader.step_slider("global_bri", float(raw_global_brightness), dt_sec)))
+        smooth_ww_bri = int(round(self._fader.step_slider("ww_bri", float(raw_ww_brightness), dt_sec)))
+        if smooth_ww_bri != raw_ww_brightness:
+            global_eff = global_eff.model_copy(
+                update={"warm_white": global_eff.warm_white.model_copy(update={"brightness": smooth_ww_bri})}
+            )
+
+        any_fade_active = (
+            self._fader.has_active_slider_fade("global_bri", float(raw_global_brightness))
+            or self._fader.has_active_slider_fade("ww_bri", float(raw_ww_brightness))
+        )
+
+        # Advance per-light incandescent On/Off & snappy slider fades for all non-previewed controllers
+        ctrl_fade_data: Dict[str, Tuple[Dict[str, int], Dict[str, EffectOverride]]] = {}
+        normal_controllers: List[ControllerConfig] = []
+        for ctrl in all_controllers:
+            if ctrl.id in active_previews:
+                continue
+            s_map, e_map, should_send, c_fading = self._step_controller_fades(
+                ctrl,
+                dt_sec,
+                group_map=group_map,
+                global_eff=global_eff,
+                group_tr_map=group_tr_map,
+                global_on_ms=global_on_ms,
+                global_off_ms=global_off_ms,
+                now_mono=now_mono,
+            )
+            if c_fading:
+                any_fade_active = True
+            if should_send:
+                normal_controllers.append(ctrl)
+                ctrl_fade_data[ctrl.id] = (s_map, e_map)
+
+        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps >= 240
+        interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
+
+        # Keep fades and interactive slider drags locked at >= 60 Hz for silky motion
+        if (interactive or any_fade_active) and fps < 60 and not is_sync_test:
+            fps = 60
+
+        # Shared capacity-aware lookahead from FrameScheduler
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        lookahead_ms = self.scheduler.compute_ambient_lookahead_ms(
+            all_controllers,
+            fps=fps,
+            requested_lookahead_ms=cfg_lookahead_ms,
+            is_sync_test=is_sync_test,
+            show_plugins=self.plugins.show_plugins,
+            telemetry_map=telem_map,
+        )
+
+        global_brightness = smooth_global_bri
+        # Smooth 2-second fade-in when idle resumes after xLights Bridge hold or show end
+        if self._idle_fade_start_mono > 0.0:
+            elapsed = now_mono - self._idle_fade_start_mono
+            if elapsed < 2.0:
+                global_brightness = int(round(global_brightness * max(0.0, elapsed / 2.0)))
+            else:
+                self._idle_fade_start_mono = 0.0
+
+        frame_period_us = 1_000_000 // fps
+        lookahead_us = lookahead_ms * 1000
+        now_us = master_clock_us()
+
+        target_us, target_ms, current_tick = self.scheduler.advance_idle_grid(
+            now_us=now_us,
+            fps=fps,
+            lookahead_us=lookahead_us,
+            interactive=interactive,
+        )
+        t_sec = target_us / 1_000_000.0
+        self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
+        f_idx = self._idle_shimmer_frame
+
+        # Separate previewed controllers (rendered with bright boundary markers, even if node is off)
+        preview_frames: List[Tuple[ControllerConfig, bytes]] = []
+        for ctrl in all_controllers:
+            pv = active_previews.get(ctrl.id)
+            if pv is not None:
+                pv_data = render_strip_preview_controller(
+                    ctrl,
+                    strips_override=pv["strips"],
+                    highlight_strip=pv["highlight_strip"],
+                    highlight_zone=pv["highlight_zone"],
+                    t_sec=t_sec,
+                )
+                if pv_data:
+                    preview_frames.append((ctrl, pv_data))
+
+        wire_lut = (
+            build_brightness_gamma_lut(global_brightness, gamma)
+            if (global_brightness < 255 or gamma > 1.01)
+            else None
+        )
+
+        if normal_controllers:
+            frames: List[Tuple[ControllerConfig, bytes]] = []
+            for ctrl in normal_controllers:
+                # In 256 Hz mode, keep long strips (wire_time >= 3.4 ms) on even ticks (128 Hz) -> 0 RMT drops!
+                if fps == 256 and ctrl.estimated_wire_time_us() >= 3400 and ((current_tick & 1) == 1):
+                    continue
+                s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
+                data = self._render_controller_idle_frame(
+                    ctrl=ctrl,
+                    t_sec=t_sec,
+                    global_brightness=global_brightness,
+                    gamma=gamma,
+                    wire_lut=wire_lut,
+                    shimmer_frame=f_idx,
+                    current_tick=current_tick,
+                    fps=fps,
+                    group_map=group_map,
+                    global_eff=global_eff,
+                    scale_map=s_map,
+                    render_eff_map=e_map,
+                )
+                if data:
+                    frames.append((ctrl, data))
+
+            if frames:
+                if interactive:
+                    # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs)
+                    with self._tx_lock:
+                        self.streamer.send_paced_frames(
+                            frames,
+                            target_ms=target_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=0.0,
+                            immediate=True,
+                        )
+                    # 2. Overwrite any <=2 still-future buffered lookahead slots in-place so zero old
+                    #    frames pop & flicker backwards during the first ~55 ms of a drag.
+                    if self._idle_sent_targets:
+                        live_future = self.scheduler.collect_live_future_targets(
+                            list(self._idle_sent_targets), target_ms
+                        )
+                        self._idle_sent_targets.clear()
+                        for ts in live_future:
+                            self._idle_sent_targets.append(ts)
+                        if live_future:
+                            with self._tx_lock:
+                                for ts in live_future:
+                                    self.streamer.send_paced_frames(
+                                        frames,
+                                        target_ms=ts,
+                                        brightness=255,
+                                        gamma=1.0,
+                                        pace_window_sec=0.0,
+                                        immediate=False,
+                                    )
+                else:
+                    pace_win = self.scheduler.compute_pace_window_sec(frame_period_us / 1_000_000.0)
+                    with self._tx_lock:
+                        self.streamer.send_paced_frames(
+                            frames,
+                            target_ms=target_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=pace_win,
+                        )
+                    self._idle_sent_targets.append(target_ms)
+
+        if preview_frames:
+            with self._tx_lock:
+                self.streamer.send_paced_frames(
+                    preview_frames,
+                    target_ms=target_ms,
+                    brightness=max(200, global_brightness),
+                    gamma=1.0,
+                    pace_window_sec=0.002,
+                )
+
+        # Zero-overhead dispatch to enabled light provider plugins (empty tuple when none enabled)
+        for plugin in self.plugins.active_plugins:
+            plugin.on_idle_tick(
+                cfg=cfg,
+                t_sec=t_sec,
+                target_us=target_us,
+                fps=fps,
+                interactive=interactive,
+                global_eff=global_eff,
+                group_map=group_map,
+                group_tr_map=group_tr_map,
+                global_brightness=global_brightness,
+                raw_global_brightness=raw_global_brightness,
+                gamma=gamma,
+                is_fading=(self._idle_fade_start_mono > 0.0),
+                global_on_ms=global_on_ms,
+                global_off_ms=global_off_ms,
+            )
+
+        if interactive:
+            # Minimum 10 ms pacing (<= 100 Hz UDP ceiling), waking right on any pending sync
+            # holdoff release (<1 ms accuracy) or immediately on the next slider/toggle event.
+            min_gap_s = 0.010
+            frame_gap_s = 1.0 / max(60, fps)
+            next_hold = self._fader.next_hold_release_mono()
+            rem_min = min_gap_s - (time.monotonic() - now_mono)
+            if next_hold > 0.0:
+                rem_hold = next_hold - time.monotonic()
+                if rem_hold <= 0.0:
+                    rem_min = 0.0
+                else:
+                    rem_min = min(rem_min, rem_hold)
+            if rem_min > 0.001:
+                self._stop.wait(timeout=rem_min)
+            if not self._stop.is_set():
+                rem_frame = frame_gap_s - (time.monotonic() - now_mono)
+                if next_hold > 0.0:
+                    rem_frame = min(rem_frame, max(0.0, next_hold - time.monotonic()))
+                if rem_frame > 0.001:
+                    self._idle_wake.wait(timeout=rem_frame)
+                    self._idle_wake.clear()
+        else:
+            # Sleep precisely until the next fixed-grid send time, waking immediately on interactive control!
+            next_send_us = self.scheduler.next_idle_target_us - lookahead_us
+            self.scheduler.wait_until_us(next_send_us, self._stop, wake_event=self._idle_wake)

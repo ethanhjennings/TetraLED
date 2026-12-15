@@ -1,0 +1,294 @@
+"""Wire-format channel mapping, FSEQ extraction, strip/zone post-processing, and geometry caching."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+from ..models import ControllerConfig, StripConfig
+
+_STRIP_LUT_CACHE: Dict[int, bytes] = {}
+
+
+def get_strip_bri_lut(brightness: int) -> bytes:
+    """Return a cached 256-byte linear scaling lookup table for `brightness` (0..255)."""
+    b = max(0, min(255, int(brightness)))
+    lut = _STRIP_LUT_CACHE.get(b)
+    if lut is None:
+        lut = bytes((v * b) // 255 for v in range(256))
+        _STRIP_LUT_CACHE[b] = lut
+    return lut
+
+
+def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
+    """Pack (count, 3) uint8 RGB into one StripConfig's exact wire channel order (RGB/GRB/RGBW/5ch)."""
+    cnt = strip.count
+    if rgb_u8.shape[0] != cnt:
+        out = np.zeros((cnt, 3), dtype=np.uint8)
+        k = min(cnt, rgb_u8.shape[0])
+        out[:k] = rgb_u8[:k]
+        rgb_u8 = out
+    bpp = strip.ddp_channels_per_led()
+    r = rgb_u8[:, 0]
+    g = rgb_u8[:, 1]
+    b = rgb_u8[:, 2]
+    if bpp >= 5:
+        # Native RGBCCT (FW1906 / 5-channel)
+        w = np.minimum(np.minimum(r, g), b)
+        arr = np.empty((cnt, 5), dtype=np.uint8)
+        arr[:, 0] = r - w
+        arr[:, 1] = g - w
+        arr[:, 2] = b - w
+        arr[:, 3] = w
+        arr[:, 4] = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
+        return arr.tobytes()
+    order = (strip.color_order or "GRB").upper()
+    cmap = {"R": r, "G": g, "B": b}
+    if bpp == 4:
+        w = np.minimum(np.minimum(r, g), b)
+        cmap = {"R": r - w, "G": g - w, "B": b - w, "W": w}
+        if len(order) < 4:
+            order = (order + "W")[:4]
+        arr = np.stack([cmap.get(ch, r) for ch in order[:4]], axis=-1).astype(np.uint8)
+        return arr.tobytes()
+    if len(order) < 3:
+        order = "GRB"
+    arr = np.stack([cmap.get(ch, r) for ch in order[:3]], axis=-1).astype(np.uint8)
+    return arr.tobytes()
+
+
+def apply_strip_postprocess(
+    ctrl: ControllerConfig,
+    frame_data: bytes,
+    scale_map: Optional[Dict[str, int]] = None,
+) -> bytes:
+    """Apply per-GPIO-output power/brightness, shared-GPIO reversal, and per-output
+    logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
+    fade scales (0..255) per strip/zone instead of raw binary power/brightness."""
+    if not frame_data:
+        return frame_data
+
+    shared = ctrl.shared_pins()
+    if scale_map is not None:
+        needs_work = any(v < 255 for v in scale_map.values()) or any(
+            s.enabled and s.count > 0 and (bool(s.zones) or (s.reversed and s.pin in shared))
+            for s in ctrl.strips
+        )
+    else:
+        needs_work = ctrl.brightness < 255 or any(
+            s.enabled
+            and s.count > 0
+            and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
+            for s in ctrl.strips
+        )
+    if not needs_work:
+        return frame_data
+
+    out = bytearray(frame_data)
+    total_len = len(out)
+    cursor = 0
+
+    for si, s in enumerate(ctrl.strips):
+        if not s.enabled or s.count <= 0:
+            continue
+        bpp = s.ddp_channels_per_led()
+        start = s.start_channel if s.start_channel >= 0 else cursor
+        span = s.count * bpp
+        end = min(start + span, total_len)
+
+        if start < total_len:
+            if scale_map is None and (not s.power or s.brightness <= 0 or ctrl.brightness <= 0):
+                out[start:end] = bytes(end - start)
+            else:
+                # 1. Apply software reversal if multiple outputs share one GPIO pin
+                if s.reversed and s.pin in shared and end - start == span:
+                    seg = out[start:end]
+                    rev = bytearray(span)
+                    for p in range(s.count):
+                        src_o = (s.count - 1 - p) * bpp
+                        dst_o = p * bpp
+                        rev[dst_o : dst_o + bpp] = seg[src_o : src_o + bpp]
+                    out[start:end] = rev
+
+                # 2. Apply logical strips (zones) on this GPIO output if any are defined
+                if s.zones:
+                    masked = bytearray(end - start)  # Uncovered pixels stay strictly black (0)
+                    for zi, zone in enumerate(s.zones):
+                        if scale_map is not None:
+                            z_scale = scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0)
+                        else:
+                            z_scale = zone.brightness if zone.power else 0
+                        if z_scale <= 0:
+                            continue
+                        z_start = max(0, min(s.count, zone.start_led))
+                        z_stop = max(z_start, min(s.count, zone.stop_led))
+                        if z_stop <= z_start:
+                            continue
+                        z_lut = get_strip_bri_lut(z_scale) if z_scale < 255 else None
+                        z_len = z_stop - z_start
+                        for k in range(z_len):
+                            dst_px = z_start + k
+                            src_px = (z_stop - 1 - k) if zone.reversed else dst_px
+                            src_off = start + src_px * bpp
+                            dst_off = dst_px * bpp
+                            if src_off + bpp > end or dst_off + bpp > len(masked):
+                                continue
+                            for ch in range(bpp):
+                                val = out[src_off + ch]
+                                if z_lut is not None:
+                                    val = z_lut[val]
+                                if val > masked[dst_off + ch]:
+                                    masked[dst_off + ch] = val
+                    out[start:end] = masked
+                    if scale_map is None:
+                        eff_bri = (s.brightness * ctrl.brightness) // 255
+                        if eff_bri < 255:
+                            lut = get_strip_bri_lut(eff_bri)
+                            out[start:end] = bytes(out[start:end]).translate(lut)
+                else:
+                    # 3. Apply output-level and node-level brightness / incandescent fade scaling
+                    if scale_map is not None:
+                        eff_bri = scale_map.get(f"strip:{ctrl.id}:{si}", 0)
+                    else:
+                        eff_bri = (s.brightness * ctrl.brightness) // 255
+                    if eff_bri <= 0:
+                        out[start:end] = bytes(end - start)
+                    elif eff_bri < 255:
+                        lut = get_strip_bri_lut(eff_bri)
+                        out[start:end] = bytes(out[start:end]).translate(lut)
+
+        cursor = start + span
+
+    return bytes(out)
+
+
+def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:
+    """Map xLights .fseq channels into this TetraNode's DDP buffer.
+
+    Fast-paths direct byte slicing when all strips are 3-ch or native mode,
+    and converts 3-ch xLights RGB into 4-ch RGBW or 5-ch RGBCCT (FW1906/WS2805)
+    with optional accurate white extraction when configured.
+    """
+    total_ddp = ctrl.total_channels()
+    if total_ddp <= 0:
+        return b""
+
+    ch_start = max(0, ctrl.fseq_start_channel - 1)
+    needs_convert = any(
+        s.enabled and s.count > 0 and s.ddp_channels_per_led() > 3 and s.fseq_mode != "native"
+        for s in ctrl.strips
+    )
+    if not needs_convert:
+        chunk = raw_frame[ch_start : ch_start + total_ddp]
+        if len(chunk) < total_ddp:
+            chunk = chunk + bytes(total_ddp - len(chunk))
+        return chunk
+
+    out = bytearray(total_ddp)
+    src_cursor = ch_start
+    dst_cursor = 0
+    raw_len = len(raw_frame)
+
+    for s in ctrl.strips:
+        if not s.enabled or s.count <= 0:
+            continue
+        ddp_bpp = s.ddp_channels_per_led()
+        fseq_bpp = s.fseq_channels_per_led()
+        dst_base = s.start_channel if s.start_channel >= 0 else dst_cursor
+
+        if ddp_bpp == fseq_bpp:
+            span = s.count * ddp_bpp
+            chunk = raw_frame[src_cursor : src_cursor + span]
+            out[dst_base : dst_base + len(chunk)] = chunk
+        else:
+            # 3-ch xLights RGB -> 4-ch RGBW or 5-ch RGBCCT (FW1906 / WS2805)
+            auto_w = s.fseq_mode == "rgb_auto_white"
+            for p in range(s.count):
+                so = src_cursor + p * 3
+                do = dst_base + p * ddp_bpp
+                if so + 2 >= raw_len or do + ddp_bpp > total_ddp:
+                    break
+                r = raw_frame[so]
+                g = raw_frame[so + 1]
+                b = raw_frame[so + 2]
+                if auto_w:
+                    w = r if r < g else g
+                    if b < w:
+                        w = b
+                    out[do] = r - w
+                    out[do + 1] = g - w
+                    out[do + 2] = b - w
+                    out[do + 3] = w
+                    if ddp_bpp >= 5:
+                        out[do + 4] = int(w * 0.65)
+                else:
+                    out[do] = r
+                    out[do + 1] = g
+                    out[do + 2] = b
+
+        src_cursor += s.count * fseq_bpp
+        dst_cursor = dst_base + s.count * ddp_bpp
+
+    return bytes(out)
+
+
+class ChannelMapper:
+    """Stateful geometry cache + fast channel mapping helpers for TetraManager."""
+
+    def __init__(self) -> None:
+        self._strip_geom_cache: Dict[Tuple[int, str, int], Tuple[Any, ...]] = {}
+
+    @staticmethod
+    def get_strip_bri_lut(brightness: int) -> bytes:
+        return get_strip_bri_lut(brightness)
+
+    @staticmethod
+    def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
+        return pack_rgb_u8_for_strip(rgb_u8, strip)
+
+    @staticmethod
+    def apply_strip_postprocess(
+        ctrl: ControllerConfig,
+        frame_data: bytes,
+        scale_map: Optional[Dict[str, int]] = None,
+    ) -> bytes:
+        return apply_strip_postprocess(ctrl, frame_data, scale_map=scale_map)
+
+    @staticmethod
+    def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> bytes:
+        return extract_controller_fseq_frame(ctrl, raw_frame)
+
+    def get_cached_strip_geom(self, layout: Any, s_key: str, count: int) -> Tuple[Any, ...]:
+        cache_key = (id(layout), s_key, count)
+        hit = self._strip_geom_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        if len(self._strip_geom_cache) > 128:
+            self._strip_geom_cache.clear()
+        sl = layout.targets.get(s_key)
+        if sl is not None and sl.indices.size == count:
+            u_1d = sl.u_1d
+            pts = layout.xyz[sl.indices]
+            sl_indices = sl.indices
+        else:
+            u_1d = np.linspace(0.0, 1.0, count, dtype=np.float32) if count > 1 else np.array([0.5], dtype=np.float32)
+            pts = np.stack(
+                [u_1d * 2.0 - 1.0, np.zeros(count, dtype=np.float32), np.zeros(count, dtype=np.float32)],
+                axis=-1,
+            )
+            sl_indices = None
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+        r_sph = np.sqrt(x * x + y * y + z * z).astype(np.float32)
+        theta_sph = np.arctan2(z, x).astype(np.float32)
+        phi_sph = np.arctan2(y, np.sqrt(x * x + z * z) + 1e-6).astype(np.float32)
+        idx_arr = np.arange(count, dtype=np.float32)
+        is_hue_arr = (
+            layout.is_hue[sl_indices] if sl_indices is not None else np.zeros(count, dtype=np.float32)
+        )
+        led_model_idx = (
+            layout.led_model_idx[sl_indices] if sl_indices is not None else np.zeros(count, dtype=np.float32)
+        )
+        entry = (u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx)
+        self._strip_geom_cache[cache_key] = entry
+        return entry
