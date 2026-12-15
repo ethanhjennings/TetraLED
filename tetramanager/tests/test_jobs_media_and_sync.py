@@ -680,6 +680,234 @@ def test_hue_slider_delta_payloads_and_zero_abort_starvation():
     assert streamer._last_native_sync_mono > 123.0
 
 
+def test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation():
+    """Verify Pass 1D delta-only ON-subset multicasts across mixed ON/OFF rooms, CT-only
+    multicasts preserving differing brightnesses, power-safety guards, and zero multi-op starvation."""
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer, plan_hue_grouped_sync
+
+    class _RespOK:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [], "errors": []}
+
+    # Exact 16-bulb house topology: Living Room (9 ON incl. 2 offline + 3 OFF) + Bedroom (4 OFF)
+    lr_live_on = {"lounge1", "lounge2", "lounge3", "lounge4", "tesseract", "counter", "edison"}
+    lr_unreach_on = {"desk1", "desk2"}
+    lr_on = lr_live_on | lr_unreach_on
+    lr_off = {"fan1", "fan2", "mud"}
+    bed_all = {"dresser_l", "dresser_r", "night_l", "night_r"}
+    all_16 = lr_on | lr_off | bed_all
+    groups = [
+        ("g_home", frozenset(all_16), "Home"),
+        ("g_lr", frozenset(lr_on | lr_off), "Room:Living Room"),
+        ("g_bed", frozenset(bed_all), "Room:Bedroom"),
+        ("g_lounge", frozenset({"lounge1", "lounge2", "lounge3", "lounge4"}), "Zone:Lounge"),
+    ]
+
+    t_prev = {"on": True, "brightness": 70.0, "mirek": 370}
+    t_new_bri = {"on": True, "brightness": 50.0, "mirek": 370}
+    t_off = {"on": False}
+    prev_map = {lid: dict(t_prev) for lid in lr_live_on}
+    all_targets = {lid: (dict(t_new_bri) if lid in lr_on else dict(t_off)) for lid in all_16}
+
+    # 1. Mixed ON/OFF Global Brightness drag -> 1 SINGLE Home delta-only multicast (NO `on`, 0 indiv PUTs!)
+    sent: list[tuple[str, dict]] = []
+
+    class _RecClient:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            sent.append((short, dict(json or {})))
+            return _RespOK()
+
+    streamer = HueEntertainmentStreamer(get_hue_config=lambda: HueConfig())
+    streamer._bridge_unreachable = frozenset(lr_unreach_on)
+    confirm_raw: list = []
+    succ, err = streamer._execute_grouped_clip_v2_batch(
+        client=_RecClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=all_targets,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        caps_map={},
+        bridge_groups=groups,
+        prev_targets_by_lid=prev_map,
+        group_confirm_out=confirm_raw,
+    )
+    assert err == ""
+    assert succ == lr_on
+    assert sent == [("grouped_light/g_home", {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 55}})]
+    assert "on" not in sent[0][1]
+    assert confirm_raw == []  # Delta-only groupcast never schedules a power-ON confirm!
+
+    # 2. Mixed brightnesses + OFF bulbs dragging Color Temp -> 1 SINGLE CT-only Home multicast (NO `on`, NO `dimming`!)
+    prev_varied = {
+        "lounge1": {"on": True, "brightness": 60.0, "mirek": 370},
+        "lounge2": {"on": True, "brightness": 60.0, "mirek": 370},
+        "lounge3": {"on": True, "brightness": 60.0, "mirek": 370},
+        "lounge4": {"on": True, "brightness": 60.0, "mirek": 370},
+        "tesseract": {"on": True, "brightness": 95.0, "mirek": 370},
+        "counter": {"on": True, "brightness": 75.0, "mirek": 370},
+        "edison": {"on": True, "brightness": 40.0, "mirek": 370},
+    }
+    targets_ct = {
+        lid: (
+            {**prev_varied.get(lid, {"on": True, "brightness": 70.0}), "mirek": 250}
+            if lid in lr_on
+            else dict(t_off)
+        )
+        for lid in all_16
+    }
+    sent.clear()
+    succ2, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_RecClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=targets_ct,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        caps_map={},
+        bridge_groups=groups,
+        prev_targets_by_lid=prev_varied,
+    )
+    assert succ2 == lr_on
+    assert sent == [("grouped_light/g_home", {"color_temperature": {"mirek": 250}, "dynamics": {"duration": 55}})]
+
+    # 3. Room isolation: untouched ON Bedroom bulb MUST prevent Home multicast and select Room:Living Room!
+    prev_iso = dict(prev_map)
+    prev_iso["dresser_l"] = {"on": True, "brightness": 100.0, "mirek": 370}
+    targets_iso = dict(all_targets)
+    targets_iso["dresser_l"] = {"on": True, "brightness": 100.0, "mirek": 370}
+    sent.clear()
+    succ3, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_RecClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=targets_iso,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        caps_map={},
+        bridge_groups=groups,
+        prev_targets_by_lid=prev_iso,
+    )
+    assert succ3 == lr_on
+    assert sent == [("grouped_light/g_lr", {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 55}})]
+
+    # 4. Power-transition safety: if ANY OFF bulb is turning ON or ANY ON bulb is turning OFF, Pass 1D MUST refuse!
+    # 4a. `edison` turning ON from OFF (absent from prev_map) -> g_home & g_lr refused; only Zone:Lounge matches!
+    prev_edison_was_off = {k: v for k, v in prev_map.items() if k != "edison"}
+    g_ops_on, indiv_on = plan_hue_grouped_sync(
+        all_targets=all_targets,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        bridge_groups=groups,
+        unreachable_lids=frozenset(lr_unreach_on),
+        prev_targets_by_lid=prev_edison_was_off,
+    )
+    assert [op[0] for op in g_ops_on] == ["g_lounge"]
+    assert "edison" in indiv_on
+    # 4b. `edison` turning OFF in the same batch -> off_members intersects changed_lids -> g_home & g_lr refused!
+    targets_turn_off = dict(all_targets)
+    targets_turn_off["edison"] = dict(t_off)
+    g_ops_off, indiv_off = plan_hue_grouped_sync(
+        all_targets=targets_turn_off,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        bridge_groups=groups,
+        unreachable_lids=frozenset(lr_unreach_on),
+        prev_targets_by_lid=prev_map,
+    )
+    assert [op[0] for op in g_ops_off] == ["g_lounge"]
+    assert "edison" in indiv_off
+
+    # 5. Pass 1D-C outlier trim preserves `effective_prev` so brightness-unchanged outlier is restored accurately!
+    targets_1dc = {
+        lid: ({"on": True, "brightness": 45.0, "mirek": 300} if lid in lr_on else dict(t_off))
+        for lid in all_16
+    }
+    targets_1dc["edison"] = {"on": True, "brightness": 70.0, "mirek": 300}  # only CT changed vs prev 70%/370m!
+    sent.clear()
+    group_applied: dict[str, dict] = {}
+    succ5, _ = streamer._execute_grouped_clip_v2_batch(
+        client=_RecClient(),
+        base="https://127.0.0.1",
+        headers={},
+        all_targets=targets_1dc,
+        changed_lids=set(lr_on),
+        durations_by_lid={lid: 55 for lid in lr_on},
+        caps_map={},
+        bridge_groups=groups,
+        prev_targets_by_lid=prev_map,
+        group_applied_out=group_applied,
+    )
+    assert succ5 == lr_on
+    assert sent == [
+        ("grouped_light/g_home", {"dimming": {"brightness": 45.0}, "color_temperature": {"mirek": 300}, "dynamics": {"duration": 55}}),
+        ("light/edison", {"dimming": {"brightness": 70.0}, "dynamics": {"duration": 55}}),
+    ]
+    assert set(group_applied.keys()) == {"edison"}  # NEVER touches OFF members!
+
+    # 6. Multi-op slider drag completes all ops without starving bulbs #2/#3, while Master OFF still hard-aborts!
+    cfg = HueConfig(enabled=True, bridge_ip="127.0.0.1", username="u", area_id="a" * 36)
+    s2 = HueEntertainmentStreamer(get_hue_config=lambda: cfg)
+    s2._channel_lights_key = ("127.0.0.1", "a" * 36)
+    s2._channel_lights = {
+        0: [("l1", 153, 500, True, True, True)],
+        1: [("l2", 153, 500, True, True, True)],
+        2: [("l3", 153, 500, True, True, True)],
+    }
+    s2._bridge_topo_key = ("127.0.0.1", "u")
+    s2._bridge_caps = {lid: (153, 500, True, True, True) for lid in ("l1", "l2", "l3")}
+    s2._bridge_groups = []  # force 3 individual ops
+    s2._desired_mode = "native_idle"
+    s2._last_applied_native = {i: {"on": True, "brightness": 80.0, "mirek": 370} for i in range(3)}
+
+    t_snap = {i: {"on": True, "brightness": 60.0, "mirek": 370} for i in range(3)}
+    s2._native_targets = dict(t_snap)
+    multi_puts: list[str] = []
+    step_bri = [58.0]
+
+    class _DraggingCli:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            multi_puts.append(short)
+            # Simulate continuous 16ms browser slider ticks arriving during every PUT!
+            step_bri[0] -= 2.0
+            s2._native_targets = {i: {"on": True, "brightness": step_bri[0], "mirek": 370} for i in range(3)}
+            return _RespOK()
+
+    s2._http = _DraggingCli()  # type: ignore[assignment]
+    ok_drag = s2._sync_unified_native(
+        cfg, ent_targets=t_snap, extra_channels=[], extra_targets={}, duration_ms=55, allow_first_op=True
+    )
+    assert ok_drag is True
+    assert multi_puts == ["light/l1", "light/l2", "light/l3"]  # ZERO bulb starvation!
+
+    # Now verify that a power toggle (Master OFF) arriving mid-batch STILL hard-aborts ops #2/#3 immediately!
+    multi_puts.clear()
+    s2._last_applied_native = {i: {"on": True, "brightness": 60.0, "mirek": 370} for i in range(3)}
+    t_snap2 = {i: {"on": True, "brightness": 40.0, "mirek": 370} for i in range(3)}
+    s2._native_targets = dict(t_snap2)
+
+    class _PowerOffMidBatchCli:
+        def put(self, url, headers=None, json=None):
+            short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+            multi_puts.append(short)
+            s2._native_targets = {i: {"on": False} for i in range(3)}
+            return _RespOK()
+
+    s2._http = _PowerOffMidBatchCli()  # type: ignore[assignment]
+    ok_pwr = s2._sync_unified_native(
+        cfg, ent_targets=t_snap2, extra_channels=[], extra_targets={}, duration_ms=55, allow_first_op=True
+    )
+    assert ok_pwr is True
+    assert multi_puts == ["light/l1"]  # Immediately hard-aborted before l2/l3 so Master OFF wins!
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -690,7 +918,8 @@ def run_all() -> None:
     test_hue_snappy_off_home_multicast_and_supersede_abort()
     test_hue_off_retries_confirm_reassert_and_state_verify()
     test_hue_slider_delta_payloads_and_zero_abort_starvation()
-    print("tests/test_jobs_media_and_sync.py OK (9 tests)")
+    test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation()
+    print("tests/test_jobs_media_and_sync.py OK (10 tests)")
 
 
 if __name__ == "__main__":

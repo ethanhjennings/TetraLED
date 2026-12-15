@@ -772,12 +772,16 @@ def build_clip_v2_light_payload(
     supports_dimming: bool = True,
     send_off_dynamics: bool = False,
     prev_target: Optional[Dict[str, Any]] = None,
+    omit_on: bool = False,
+    include_dimming: Optional[bool] = None,
+    include_color: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build a capability-safe Hue CLIP v2 PUT /resource/light/{id} JSON payload.
 
-    When `prev_target` is provided and already ON, emits a delta-only payload omitting
-    unchanged Zigbee clusters (e.g. `dimming` only during brightness drags, or `color`/`ct`
-    only during color drags) — cutting Hue Bridge Zigbee air traffic up to 3x!
+    When `prev_target` is provided and already ON (or `omit_on=True`), emits a delta-only
+    payload omitting `"on"` and unchanged Zigbee clusters (e.g. `dimming` only during
+    brightness drags, or `color`/`ct` only during color drags) — cutting Hue Bridge Zigbee
+    air traffic up to 3x and allowing safe `grouped_light` multicasts over mixed ON/OFF rooms!
     """
     if not target.get("on", False):
         # Plain `on: false` uses Hue's native smooth ~400 ms fade-out while 100% preserving
@@ -787,15 +791,33 @@ def build_clip_v2_light_payload(
             return {"on": {"on": False}, "dynamics": {"duration": max(0, int(duration_ms))}}
         return {"on": {"on": False}}
 
-    is_delta = bool(prev_target is not None and prev_target.get("on", False))
-    bri_changed = (not is_delta) or (target.get("brightness") != prev_target.get("brightness"))  # type: ignore[union-attr]
-    col_changed = (not is_delta) or (not _same_chromaticity(target, prev_target))  # type: ignore[arg-type]
+    has_prev_on = bool(prev_target is not None and prev_target.get("on", False))
+    is_delta = bool(omit_on or has_prev_on)
+    if include_dimming is None and include_color is None:
+        bri_changed = (not has_prev_on) or (target.get("brightness") != prev_target.get("brightness"))  # type: ignore[union-attr]
+        col_changed = (not has_prev_on) or (not _same_chromaticity(target, prev_target))  # type: ignore[arg-type]
+        want_bri = bri_changed or (not col_changed)
+        want_col = col_changed
+    else:
+        want_bri = (
+            bool(include_dimming)
+            if include_dimming is not None
+            else ((not has_prev_on) or (target.get("brightness") != prev_target.get("brightness")))  # type: ignore[union-attr]
+        )
+        want_col = (
+            bool(include_color)
+            if include_color is not None
+            else ((not has_prev_on) or (not _same_chromaticity(target, prev_target)))  # type: ignore[arg-type]
+        )
+        if not want_bri and not want_col:
+            want_bri = supports_dimming
+            want_col = not want_bri
 
     payload: Dict[str, Any] = {} if is_delta else {"on": {"on": True}}
-    if supports_dimming and (bri_changed or not col_changed):
+    if supports_dimming and want_bri:
         payload["dimming"] = {"brightness": max(1.0, min(100.0, float(target.get("brightness", 100.0))))}
 
-    if col_changed:
+    if want_col:
         if "mirek" in target and target["mirek"] is not None:
             if supports_ct:
                 m = max(min_m, min(max_m, int(target["mirek"])))
@@ -812,7 +834,12 @@ def build_clip_v2_light_payload(
     if ("dimming" in payload) or ("color_temperature" in payload) or ("color" in payload):
         payload["dynamics"] = {"duration": max(0, int(duration_ms))}
     elif not payload:
-        payload["on"] = {"on": True}
+        if omit_on and supports_dimming:
+            # Never emit `on: true` when `omit_on=True` (would wake OFF bulbs in mixed groups!)
+            payload["dimming"] = {"brightness": max(1.0, min(100.0, float(target.get("brightness", 100.0))))}
+            payload["dynamics"] = {"duration": max(0, int(duration_ms))}
+        elif not omit_on:
+            payload["on"] = {"on": True}
     return payload
 
 
@@ -840,6 +867,9 @@ def build_clip_v2_grouped_light_payload(
     send_on_dynamics: bool = False,
     send_off_dynamics: bool = False,
     prev_target: Optional[Dict[str, Any]] = None,
+    omit_on: bool = False,
+    include_dimming: Optional[bool] = None,
+    include_color: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build a Hue CLIP v2 PUT /resource/grouped_light/{id} multicast JSON payload."""
     if power_only_on:
@@ -857,6 +887,9 @@ def build_clip_v2_grouped_light_payload(
         supports_dimming=supports_dimming,
         send_off_dynamics=send_off_dynamics,
         prev_target=prev_target,
+        omit_on=omit_on,
+        include_dimming=include_dimming,
+        include_color=include_color,
     )
 
 
@@ -868,6 +901,7 @@ def plan_hue_grouped_sync(
     last_lit_by_lid: Optional[Dict[str, Dict[str, Any]]] = None,
     unreachable_lids: Optional[frozenset[str]] = None,
     off_dynamics_lids: Optional[set[str]] = None,
+    prev_targets_by_lid: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[
     List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]],
     List[str],
@@ -886,14 +920,21 @@ def plan_hue_grouped_sync(
     - Never merges bulbs with incompatible custom fade durations (>120 ms apart) or mixed
       native-vs-custom OFF dynamics into one groupcast, preserving per-group/light ramps.
     - Largest-first unified selection checks each group in order:
-      1) Exact full-target match (all members identical, e.g. all OFF or all ON same bri+color).
-      2) Preserved-appearance power-ON (all members ON and matching `last_lit_by_lid` -> ONE
-         `{"on": {"on": true}}` multicast across the whole home/room, checked BEFORE chopping
-         into smaller sub-groups!).
-      3) Same-color majority-target ON (cold/post-DTLS/brightness-edit fallback when 100% of
-         group members are ON, >=75% share one modal target, and only <=3 connected outliers
-         differ slightly in brightness with the same chromaticity -> fires ONE simultaneous
-         multicast for the whole group, leaving only the minority outliers for individual trims).
+      1A) Exact full-target match (all members identical, e.g. all OFF or all ON same bri+color).
+      1D) Delta-only ON-subset multicast across mixed ON/OFF groups when `prev_targets_by_lid`
+          confirms ZERO power transitions in the group (all connected ON bulbs already ON, all
+          OFF bulbs staying OFF): omits `"on"` so OFF bulbs remain strictly OFF while all ON
+          bulbs track brightness/CT/color drags in ONE single Zigbee multicast!
+      1B) Preserved-appearance power-ON (all members ON and matching `last_lit_by_lid` -> ONE
+          `{"on": {"on": true}}` multicast across the whole home/room, checked BEFORE chopping
+          into smaller sub-groups!).
+      1B-CT) Color/CT-only delta multicast when all members are already ON with unchanged
+          brightnesses -> omits `"on"` and `"dimming"` so differing per-bulb brightnesses are
+          100% preserved with zero flash!
+      1C) Same-color majority-target ON (cold/post-DTLS/brightness-edit fallback when 100% of
+          group members are ON, >=60% share one modal target, and only <=4 connected outliers
+          differ slightly in brightness with the same chromaticity -> fires ONE simultaneous
+          multicast for the whole group, leaving only the minority outliers for individual trims).
 
     Returns:
         (group_ops, individual_lids) where each `group_op` is:
@@ -922,7 +963,7 @@ def plan_hue_grouped_sync(
                 return False
         return True
 
-    # Unified largest-first disjoint selection: exact match -> preserved-ON -> same-color majority-ON
+    # Unified largest-first disjoint selection: exact -> delta ON-subset -> preserved-ON -> CT-only -> majority-ON
     for gid, members, label in sorted_groups:
         if len(members) < 2 or len(remaining) < 2:
             continue
@@ -946,8 +987,95 @@ def plan_hue_grouped_sync(
             touched_lids |= members
             continue
 
-        # Remaining strategies strictly require 100% of group members to be ON (never flash OFF bulbs!)
-        if not all(bool(all_targets[m].get("on", False)) for m in members):
+        # 1D. Delta-only ON-subset multicast across mixed ON/OFF groups (e.g. Living Room with 9 ON
+        # and 3 OFF, or Whole Home with Bedroom OFF). Hue CLIP v2 `grouped_light` PUTs without an
+        # `"on"` key strictly update ONLY currently-ON bulbs without waking any OFF bulbs!
+        on_members = frozenset(m for m in members if bool(all_targets[m].get("on", False)))
+        off_members = members - on_members
+        if off_members:
+            if not prev_targets_by_lid or len(on_members) < 2:
+                continue
+            on_hit = on_members & remaining
+            conn_on = on_members - unreach
+            if (
+                len(on_hit) < 2
+                or len(conn_on & remaining) < 2
+                or not off_members.isdisjoint(changed_lids)
+                or any(bool(prev_targets_by_lid.get(m, {}).get("on", False)) for m in off_members)
+                or not all(
+                    m in prev_targets_by_lid and bool(prev_targets_by_lid[m].get("on", False))
+                    for m in conn_on
+                )
+                or not _durs_compatible(frozenset(on_hit), 60)
+            ):
+                continue
+
+            on_it = iter(on_members)
+            first_on = all_targets[next(on_it)]
+            # 1D-A: All ON members share the exact same target (e.g. Global/Room brightness or color drag)
+            if all(all_targets[m] == first_on for m in on_it):
+                dur = max((durations_by_lid.get(m, 60) for m in on_hit), default=60)
+                group_ops.append((gid, frozenset(on_hit), first_on, dur, False, label))
+                remaining -= on_hit
+                touched_lids |= members
+                continue
+
+            # 1D-B: Color/CT-only drag across ON bulbs with differing per-bulb brightnesses
+            if (
+                all(
+                    all_targets[m].get("brightness") == prev_targets_by_lid[m].get("brightness")
+                    for m in conn_on
+                )
+                and all(_same_chromaticity(all_targets[m], first_on) for m in on_members)
+                and any(not _same_chromaticity(all_targets[m], prev_targets_by_lid[m]) for m in conn_on)
+            ):
+                dur = max((durations_by_lid.get(m, 60) for m in on_hit), default=60)
+                group_ops.append((gid, frozenset(on_hit), first_on, dur, False, label))
+                remaining -= on_hit
+                touched_lids |= members
+                continue
+
+            # 1D-C: Same-color majority ON-subset drag (e.g. 6 ON bulbs at 45% + 1 ON outlier at 60%)
+            eval_on = conn_on if conn_on else on_members
+            on_counts: Dict[Tuple[Any, ...], List[str]] = {}
+            on_target_by_key: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+            for m in eval_on:
+                tm = all_targets[m]
+                tkey = (tm.get("brightness"), tm.get("mirek"), tm.get("xy"))
+                on_counts.setdefault(tkey, []).append(m)
+                on_target_by_key[tkey] = tm
+            best_on_key = max(
+                on_counts.keys(),
+                key=lambda k: (len(on_counts[k]), sum(1 for m in on_counts[k] if m in remaining)),
+            )
+            mode_conn_on = frozenset(on_counts[best_on_key])
+            mode_on_target = on_target_by_key[best_on_key]
+            mode_on_members = frozenset(
+                m for m in on_members
+                if (all_targets[m].get("brightness"), all_targets[m].get("mirek"), all_targets[m].get("xy"))
+                == best_on_key
+            )
+            outliers_on = on_members - mode_on_members
+            mode_on_hit = mode_on_members & remaining
+            if (
+                len(mode_conn_on) * 5 >= len(eval_on) * 3
+                and len(mode_on_hit & conn_on) >= 2
+                and outliers_on.issubset(remaining)
+                and _durs_compatible(frozenset(mode_on_hit), 60)
+            ):
+                conn_outliers_on = outliers_on - unreach
+                mode_on_bri = float(mode_on_target.get("brightness", 100.0))
+                if len(conn_outliers_on) <= 4 and all(
+                    _same_chromaticity(all_targets[m], mode_on_target)
+                    and abs(float(all_targets[m].get("brightness", 100.0)) - mode_on_bri) <= 45.0
+                    for m in conn_outliers_on
+                ):
+                    dur = max((durations_by_lid.get(m, 60) for m in mode_on_hit), default=60)
+                    covered_set = frozenset(mode_on_hit | (outliers_on & unreach & remaining))
+                    group_ops.append((gid, covered_set, mode_on_target, dur, False, label))
+                    remaining -= covered_set
+                    touched_lids |= members
+                    continue
             continue
 
         # 1B. Preserved-appearance simultaneous power-ON (all connected members already hold their target in hardware;
@@ -961,6 +1089,27 @@ def plan_hue_grouped_sync(
                 continue
             dur = max((durations_by_lid.get(m, 340) for m in hit), default=340)
             group_ops.append((gid, frozenset(hit), None, dur, True, label))
+            remaining -= hit
+            touched_lids |= members
+            continue
+
+        # 1B-CT. Color/CT-only delta multicast when all connected members are already ON with
+        # unchanged brightnesses (preserves per-bulb brightness levels with zero flash!)
+        if (
+            prev_targets_by_lid
+            and conn_members
+            and all(
+                m in prev_targets_by_lid
+                and bool(prev_targets_by_lid[m].get("on", False))
+                and all_targets[m].get("brightness") == prev_targets_by_lid[m].get("brightness")
+                for m in conn_members
+            )
+            and all(_same_chromaticity(all_targets[m], first_target) for m in members)
+            and any(not _same_chromaticity(all_targets[m], prev_targets_by_lid[m]) for m in conn_members)
+            and _durs_compatible(frozenset(hit), 60)
+        ):
+            dur = max((durations_by_lid.get(m, 60) for m in hit), default=60)
+            group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
             remaining -= hit
             touched_lids |= members
             continue
@@ -1789,6 +1938,7 @@ class HueEntertainmentStreamer:
         prev_targets_by_lid: Optional[Dict[str, Dict[str, Any]]] = None,
         hard_abort_check=None,
         allow_first_op: bool = False,
+        complete_committed_batch: bool = False,
     ) -> Tuple[set[str], str]:
         """Dispatch changed Hue lights via `grouped_light` Zigbee multicasts + retry & unicast fallback."""
         if not changed_lids:
@@ -1796,6 +1946,7 @@ class HueEntertainmentStreamer:
 
         off_dyn = off_dynamics_lids or set()
         prev_map = prev_targets_by_lid or {}
+        effective_prev: Dict[str, Dict[str, Any]] = dict(prev_map)
         now_m = time.monotonic()
         with self._lock:
             last_lit_snapshot = dict(self._last_lit_by_lid)
@@ -1811,6 +1962,7 @@ class HueEntertainmentStreamer:
             last_lit_by_lid=last_lit_snapshot,
             unreachable_lids=unreachable_lids,
             off_dynamics_lids=off_dyn,
+            prev_targets_by_lid=prev_map or None,
         )
 
         group_members_by_gid = {gid: members for gid, members, _ in bridge_groups}
@@ -1825,8 +1977,11 @@ class HueEntertainmentStreamer:
         def _should_abort(attempt: int) -> bool:
             if hard_abort_check and hard_abort_check():
                 return True
-            if allow_first_op and native_calls == 0 and attempt == 0:
-                return False
+            if attempt == 0:
+                if complete_committed_batch and (allow_first_op or native_calls > 0):
+                    return False
+                if allow_first_op and native_calls == 0:
+                    return False
             return bool(abort_check and abort_check())
 
         def _do_group_put(
@@ -1839,26 +1994,58 @@ class HueEntertainmentStreamer:
             any_ct = any(caps_map.get(m, (153, 500, True, True, True))[3] for m in members)
             any_dim = any(caps_map.get(m, (153, 500, True, True, True))[4] for m in members)
             use_off_dyn = bool(target is not None and (not target.get("on", False)) and (covered_lids & off_dyn))
-            # Use delta-only payload (e.g. dimming-only or ct-only -> 1 Zigbee groupcast instead of 3!)
-            # whenever all connected group members are already confirmed ON with identical prior state.
-            group_prev: Optional[Dict[str, Any]] = None
-            if (not power_only_on) and target is not None and target.get("on", False) and prev_map:
-                conn_m = members - unreachable_lids
-                if conn_m and all(m in prev_map and prev_map[m].get("on", False) for m in conn_m):
-                    first_p = prev_map[next(iter(conn_m))]
-                    if all(prev_map[m] == first_p for m in conn_m):
-                        group_prev = first_p
-            payload = build_clip_v2_grouped_light_payload(
-                target,
-                duration_ms=dur_ms,
-                supports_color=any_col,
-                supports_ct=any_ct,
-                supports_dimming=any_dim,
-                power_only_on=power_only_on,
-                send_on_dynamics=power_only_on,
-                send_off_dynamics=use_off_dyn,
-                prev_target=group_prev,
+
+            # Delta-only ON-subset groupcast: omit `"on"` (and unchanged clusters!) whenever zero
+            # power transitions exist in this group and all connected ON bulbs are confirmed ON.
+            # Safe even across mixed ON/OFF rooms/homes (OFF bulbs stay strictly OFF!).
+            on_m = frozenset(m for m in members if bool(all_targets.get(m, {}).get("on", False)))
+            off_m = members - on_m
+            conn_on = on_m - unreachable_lids
+            is_delta_on_only = bool(
+                (not power_only_on)
+                and target is not None
+                and target.get("on", False)
+                and conn_on
+                and prev_map
+                and off_m.isdisjoint(changed_lids)
+                and not any(bool(prev_map.get(m, {}).get("on", False)) for m in off_m)
+                and all(m in prev_map and bool(prev_map[m].get("on", False)) for m in conn_on)
             )
+            if is_delta_on_only:
+                any_bri_changed = any(
+                    all_targets[m].get("brightness") != prev_map[m].get("brightness")
+                    for m in conn_on
+                )
+                any_col_changed = any(
+                    not _same_chromaticity(all_targets[m], prev_map[m])
+                    for m in conn_on
+                )
+                if not any_bri_changed and not any_col_changed:
+                    any_bri_changed = True
+                payload = build_clip_v2_grouped_light_payload(
+                    target,
+                    duration_ms=dur_ms,
+                    supports_color=any_col,
+                    supports_ct=any_ct,
+                    supports_dimming=any_dim,
+                    power_only_on=False,
+                    send_on_dynamics=False,
+                    send_off_dynamics=False,
+                    omit_on=True,
+                    include_dimming=any_bri_changed,
+                    include_color=any_col_changed,
+                )
+            else:
+                payload = build_clip_v2_grouped_light_payload(
+                    target,
+                    duration_ms=dur_ms,
+                    supports_color=any_col,
+                    supports_ct=any_ct,
+                    supports_dimming=any_dim,
+                    power_only_on=power_only_on,
+                    send_on_dynamics=power_only_on,
+                    send_off_dynamics=use_off_dyn,
+                )
             last_err = ""
             for attempt in range(3):
                 if _should_abort(attempt):
@@ -1880,13 +2067,32 @@ class HueEntertainmentStreamer:
                                 return (False, covered_lids, "")
                             continue
                         return (False, covered_lids, last_err)
-                    if group_applied_out is not None and target is not None:
-                        for m in members:
-                            if m not in covered_lids:
-                                group_applied_out[m] = target
+                    if target is not None:
+                        affected = on_m if is_delta_on_only else members
+                        for m in affected:
+                            if m in covered_lids:
+                                continue
+                            if is_delta_on_only:
+                                applied_t = dict(effective_prev.get(m) or {"on": True})
+                                applied_t["on"] = True
+                                if "dimming" in payload and "brightness" in target:
+                                    applied_t["brightness"] = target["brightness"]
+                                if "color_temperature" in payload and "mirek" in target:
+                                    applied_t["mirek"] = target["mirek"]
+                                    applied_t.pop("xy", None)
+                                elif "color" in payload and "xy" in target:
+                                    applied_t["xy"] = target["xy"]
+                                    applied_t.pop("mirek", None)
+                                effective_prev[m] = applied_t
+                                if group_applied_out is not None:
+                                    group_applied_out[m] = applied_t
+                            else:
+                                effective_prev[m] = target
+                                if group_applied_out is not None:
+                                    group_applied_out[m] = target
                     if use_off_dyn:
                         cleared_lit_lids.update(covered_lids)
-                    if group_confirm_out is not None:
+                    if group_confirm_out is not None and not is_delta_on_only:
                         # Build a safe, idempotent confirmation payload (no-op on bulbs already in target state)
                         if power_only_on:
                             confirm_payload: Dict[str, Any] = {"on": {"on": True}}
@@ -2003,7 +2209,7 @@ class HueEntertainmentStreamer:
                     supports_ct=has_ct,
                     supports_dimming=has_dim,
                     send_off_dynamics=use_off_dyn,
-                    prev_target=prev_map.get(lid),
+                    prev_target=effective_prev.get(lid),
                 )
                 last_err = ""
                 for attempt in range(3):
@@ -2339,11 +2545,44 @@ class HueEntertainmentStreamer:
                 force_all=force_all,
             )
 
+            for ch_id, lid in extra_ch_lid.items():
+                if lid not in changed_lids:
+                    continue
+                prev_ext = self._last_applied_extra.get(ch_id)
+                if prev_ext is None or bool(prev_ext.get("on", False)) != bool(extra_targets[ch_id].get("on", False)):
+                    power_changed_in_batch = True
+
             def _abort_to_ent() -> bool:
                 if self._stop.is_set():
                     return True
                 with self._lock:
                     return self._desired_mode == "entertainment"
+
+            def _abort_hard() -> bool:
+                if self._stop.is_set():
+                    return True
+                with self._lock:
+                    if (
+                        self._desired_mode == "entertainment"
+                        or self._force_resync_all
+                        or bool(self._force_resync_chs)
+                    ):
+                        return True
+                    if self._native_targets != ent_targets:
+                        cur_ent = self._native_targets
+                        if cur_ent.keys() != ent_targets.keys():
+                            return True
+                        for k, v in ent_targets.items():
+                            if bool(cur_ent[k].get("on", False)) != bool(v.get("on", False)):
+                                return True
+                    if self._extra_targets != extra_targets:
+                        cur_ext = self._extra_targets
+                        if cur_ext.keys() != extra_targets.keys():
+                            return True
+                        for k, v in extra_targets.items():
+                            if bool(cur_ext[k].get("on", False)) != bool(v.get("on", False)):
+                                return True
+                    return False
 
             def _abort_batch() -> bool:
                 if self._stop.is_set():
@@ -2382,6 +2621,8 @@ class HueEntertainmentStreamer:
             group_applied: Dict[str, Dict[str, Any]] = {}
             group_confirm_raw: List[Tuple[str, Dict[str, Any], frozenset[str], str, int]] = []
             sent_before = self.native_updates_sent
+            retries_before = self.retries_sent
+            sync_start_mono = time.monotonic()
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -2398,8 +2639,9 @@ class HueEntertainmentStreamer:
                 group_confirm_out=group_confirm_raw,
                 reconnect_fn=_reconnect_http,
                 prev_targets_by_lid=prev_targets_by_lid,
-                hard_abort_check=_abort_to_ent,
+                hard_abort_check=_abort_hard,
                 allow_first_op=allow_first_op,
+                complete_committed_batch=(not power_changed_in_batch),
             )
             sent_now = self.native_updates_sent - sent_before
 
@@ -2428,15 +2670,16 @@ class HueEntertainmentStreamer:
             self.mode = "native_idle"
             self.last_error = any_err
             # Only advance slider cooldown timestamps when at least one HTTP PUT actually went out!
-            # Otherwise a superseding slider tick arriving during setup would burn a full cooldown
-            # slot without transmitting anything (starvation freezes during continuous drags).
+            # Stamp start-to-start (`sync_start_mono`) when healthy so 27 ms Bridge RTT doesn't stretch
+            # slider cadence; fall back to `now_m` if retries fired so we naturally ease off on 429s.
             if sent_now > 0 or not changed_lids:
-                self._last_native_sync_mono = now_m
+                pace_stamp = now_m if self.retries_sent > retries_before else sync_start_mono
+                self._last_native_sync_mono = pace_stamp
                 self._last_http_keepalive_mono = now_m
                 if extra_channels:
                     self.extra_connected = True
                     self.extra_last_error = any_err
-                    self._last_extra_sync_mono = now_m
+                    self._last_extra_sync_mono = pace_stamp
             elif extra_channels:
                 self.extra_connected = True
                 self.extra_last_error = any_err
@@ -2820,6 +3063,8 @@ class HueEntertainmentStreamer:
                     prev_extra_by_lid[lid] = prev_t
 
             sent_before = self.native_updates_sent
+            retries_before = self.retries_sent
+            sync_start_mono = time.monotonic()
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -2843,7 +3088,9 @@ class HueEntertainmentStreamer:
             self.extra_connected = True
             self.extra_last_error = any_err
             if (self.native_updates_sent - sent_before) > 0 or not changed_lids:
-                self._last_extra_sync_mono = time.monotonic()
+                self._last_extra_sync_mono = (
+                    time.monotonic() if self.retries_sent > retries_before else sync_start_mono
+                )
             return True
         except Exception as exc:
             self.extra_last_error = f"Extra Hue CLIP v2 sync failed: {exc}"
@@ -2952,8 +3199,8 @@ class HueEntertainmentStreamer:
             anim_ids = {k for k in changed_ids if k in anim_chs} - power_ids
 
             to_send: set[int] = set(power_ids)
-            slider_cooldown = 0.085 if len(static_ids) <= 1 else 0.20
-            send_dur = 60 if len(static_ids) <= 1 else 100
+            slider_cooldown = 0.060 if len(static_ids) <= 1 else 0.105
+            send_dur = 40 if len(static_ids) <= 1 else 55
             with self._lock:
                 recent_submit_age = now_mono - self._last_target_submit_mono
             defer_unreach = bool(
@@ -2980,7 +3227,7 @@ class HueEntertainmentStreamer:
                         self._last_extra_anim_mono = now_mono
 
             if not to_send:
-                wait_s = max(0.01, slider_cooldown - (now_mono - self._last_extra_sync_mono)) if static_ids else 0.18
+                wait_s = max(0.005, slider_cooldown - (now_mono - self._last_extra_sync_mono)) if static_ids else 0.18
                 self._extra_wake.wait(timeout=wait_s)
                 continue
 
@@ -3244,7 +3491,7 @@ class HueEntertainmentStreamer:
                 extra_changed: set[int] = set()
                 extra_static_ids: set[int] = set()
                 defer_unreach: bool = False
-                slider_cooldown: float = 0.085
+                slider_cooldown: float = 0.060
                 if native_targets:
                     extra_chs = [c for c in cfg.channels if (not c.in_entertainment) and c.light_id]
                     now_mono = time.monotonic()
@@ -3277,10 +3524,11 @@ class HueEntertainmentStreamer:
                     any_power_changed = ent_power_changed or bool(extra_power_ids) or force_all or bool(force_chs)
 
                     total_static_changed = len(ent_changed) + len(extra_static_ids)
-                    # Hue Bridge BSB002 handles ~10/s single-light unicasts and ~4-5/s single-cluster
-                    # grouped_light multicasts without building a trailing Zigbee FIFO backlog.
-                    slider_cooldown = 0.085 if total_static_changed <= 1 else 0.20
-                    slider_dur = 60 if total_static_changed <= 1 else 100
+                    # Measured on Hue Bridge BSB002: single-cluster light PUTs sustain ~16 Hz (60 ms)
+                    # and single-cluster delta grouped_light multicasts sustain ~9.5 Hz (105 ms) with
+                    # zero HTTP 429s and ~27 ms warm-socket RTT.
+                    slider_cooldown = 0.060 if total_static_changed <= 1 else 0.105
+                    slider_dur = 40 if total_static_changed <= 1 else 55
                     with self._lock:
                         recent_submit_age = now_mono - self._last_target_submit_mono
                     # During active slider drags (targets updated within 0.35s), skip unreachable/207
@@ -3487,7 +3735,7 @@ class HueEntertainmentStreamer:
 
                 # Wake right on slider cooldown, pending groupcast confirmation, or state verify deadline!
                 if extra_static_ids:
-                    wait_s = max(0.01, slider_cooldown - (time.monotonic() - self._last_native_sync_mono))
+                    wait_s = max(0.005, slider_cooldown - (time.monotonic() - self._last_native_sync_mono))
                 elif extra_changed and defer_unreach:
                     wait_s = 0.20
                 else:

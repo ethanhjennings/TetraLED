@@ -939,7 +939,7 @@
         if (ch) ch.brightness = brightness;
       }
       const inDtls = hueState?.status?.mode === "entertainment";
-      const intervalMs = window.TetraWS && window.TetraWS.connected ? (inDtls ? 18 : 45) : 70;
+      const intervalMs = window.TetraWS && window.TetraWS.connected ? (inDtls ? 18 : 25) : 55;
       host.liveDispatch(
         lblId,
         brightness,
