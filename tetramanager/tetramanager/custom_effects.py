@@ -137,8 +137,27 @@ def render_custom_effect(
             continue
         any_enabled = True
         lid = layer.id or f"L{li}"
-        u_seg, seg_mask = apply_segment_modifiers(u_1d, layer.segment)
-        u, v, x, y, z = project_coords(u_seg, xyz, layer.buffer_style)
+        seg = layer.segment
+        is_default_seg = (
+            seg.start_pct <= 1e-4
+            and seg.end_pct >= 1.0 - 1e-4
+            and not seg.mirror
+            and not seg.reverse
+            and seg.grouping <= 1
+            and seg.spacing <= 0
+            and abs(float(seg.offset)) <= 1e-4
+        )
+        if is_default_seg:
+            u_seg = u_1d
+            seg_mask = None
+        else:
+            u_seg, seg_mask = apply_segment_modifiers(u_1d, seg)
+        if layer.buffer_style == "default_1d":
+            u = u_seg
+            v = xyz[:, 1]
+            x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+        else:
+            u, v, x, y, z = project_coords(u_seg, xyz, layer.buffer_style)
         pal_arr = active_palette_array(layer.palette)
 
         layer_t = local_t * max(0.05, float(layer.speed))
@@ -216,15 +235,32 @@ def render_custom_effect(
             except Exception:
                 pass
 
-        rgb = _apply_palette_grading(rgb, layer.palette, t_sec, audio)
+        pal = layer.palette
+        if (
+            abs(pal.brightness - 1.0) > 1e-3
+            or abs(pal.contrast) > 1e-3
+            or abs(pal.hue_shift) > 1e-3
+            or abs(pal.saturation - 1.0) > 1e-3
+            or pal.sparkle > 1e-4
+            or pal.music_sparkle
+        ):
+            rgb = _apply_palette_grading(rgb, pal, t_sec, audio)
         if layer.blur > 0.01:
             rgb = _apply_spatial_blur(rgb, layer.blur)
 
-        layer_alpha = (seg_mask * max(0.0, min(1.0, float(layer.opacity))))[:, None]
-        if li == 0 and layer.blend_mode in ("normal", "override"):
-            canvas = rgb * layer_alpha
+        op = max(0.0, min(1.0, float(layer.opacity)))
+        if seg_mask is None and op >= 0.999 and li == 0 and layer.blend_mode in ("normal", "override"):
+            canvas = rgb
         else:
-            canvas = blend_layers(canvas, rgb, layer_alpha, layer.blend_mode)
+            layer_alpha = (
+                np.full((n, 1), op, dtype=np.float32)
+                if seg_mask is None
+                else (seg_mask * op)[:, None]
+            )
+            if li == 0 and layer.blend_mode in ("normal", "override"):
+                canvas = rgb * layer_alpha
+            else:
+                canvas = blend_layers(canvas, rgb, layer_alpha, layer.blend_mode)
 
     if not any_enabled:
         return np.zeros((n, 3), dtype=np.float32), np.zeros((n, 1), dtype=np.float32)
@@ -407,6 +443,7 @@ class CustomEffectStore:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self._lock = threading.RLock()
         self._effects: Dict[str, CustomEffectDef] = {}
+        self._rev: int = 0
         self._load()
 
     def _load(self) -> None:
@@ -461,6 +498,12 @@ class CustomEffectStore:
             eff = self._effects.get(effect_id)
             return eff.model_copy(deep=True) if eff is not None else None
 
+    def get_effect_readonly(self, effect_id: str) -> Optional[CustomEffectDef]:
+        """Zero-copy fast lookup for real-time 140-256 Hz rendering (caller MUST NOT mutate)."""
+        if not effect_id:
+            return None
+        return self._effects.get(effect_id)
+
     def upsert_effect(self, eff: CustomEffectDef) -> CustomEffectDef:
         now = time.time()
         with self._lock:
@@ -476,6 +519,7 @@ class CustomEffectStore:
                 eff.layers = [EffectLayerDef(id=f"lay_{uuid.uuid4().hex[:6]}_0", name="Layer 1")]
             saved = eff.model_copy(deep=True)
             self._effects[saved.id] = saved
+            self._rev += 1
             self._save_locked()
             return saved.model_copy(deep=True)
 
@@ -483,6 +527,7 @@ class CustomEffectStore:
         with self._lock:
             if effect_id in self._effects:
                 del self._effects[effect_id]
+                self._rev += 1
                 self._save_locked()
                 return True
             return False

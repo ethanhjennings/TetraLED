@@ -227,10 +227,12 @@
 
     const nameEl = document.getElementById("studioEffName");
     const colEl = document.getElementById("studioEffColor");
+    const fpsEl = document.getElementById("studioEffFps");
     const privEl = document.getElementById("studioEffPrivate");
     const promptEl = document.getElementById("studioAiPrompt");
     if (nameEl) nameEl.value = activeEffect.name || "";
     if (colEl) colEl.value = activeEffect.accent_color || "#38e4ff";
+    if (fpsEl) fpsEl.value = String(activeEffect.target_fps || 0);
     if (privEl) privEl.checked = !!activeEffect.private;
     if (promptEl && activeEffect.ai_prompt) promptEl.value = activeEffect.ai_prompt;
 
@@ -659,6 +661,7 @@
       sliders: [],
       slider_values: {},
       ai_prompt: "",
+      target_fps: 0,
       private: false,
     });
   }
@@ -667,6 +670,7 @@
     if (!activeEffect) return null;
     activeEffect.name = (document.getElementById("studioEffName")?.value || "").trim() || "Untitled Effect";
     activeEffect.accent_color = document.getElementById("studioEffColor")?.value || "#38e4ff";
+    activeEffect.target_fps = parseInt(document.getElementById("studioEffFps")?.value || "0", 10) || 0;
     activeEffect.private = !!document.getElementById("studioEffPrivate")?.checked;
     try {
       const res = await window.api("/api/effects/custom", {

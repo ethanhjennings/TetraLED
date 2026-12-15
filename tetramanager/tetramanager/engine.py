@@ -178,9 +178,10 @@ class ShowEngine:
         self._disk_thread: Optional[threading.Thread] = None
         self._cfg_rev: int = 0
         self._disk_rev_written: int = 0
-        # Hot-path cache for _run_idle_step() (invalidated automatically when _cfg_rev advances)
-        self._idle_cfg_cache_rev: int = -1
+        # Hot-path cache for _run_idle_step() (invalidated automatically when _cfg_rev or custom effects advance)
+        self._idle_cfg_cache_rev: Tuple[int, int] = (-1, -1)
         self._idle_cfg_cache: Optional[Tuple[Any, ...]] = None
+        self._strip_geom_cache: Dict[Tuple[int, str, int], Tuple[Any, ...]] = {}
         self.security = SecurityManager(base_dir=base_dir)
         self.plugins = PluginHost(self)
         self.plugins.discover_builtin_plugins()
@@ -234,7 +235,8 @@ class ShowEngine:
         self._pending_seek: Optional[float] = None
         self._idle_next_target_us: int = 0
         self._idle_last_fps: int = 0
-        self._idle_tick: int = 0
+        self._idle_tick_256: int = 0
+        self._idle_256_origin_us: int = 0
         self._idle_shimmer_frame: int = 0
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
@@ -2256,27 +2258,28 @@ class ShowEngine:
         )
         return (max(0, min(10000, int(on_ms))), max(0, min(10000, int(off_ms))))
 
-    @classmethod
-    def _effect_required_fps(cls, eff: EffectOverride, base_fps: int) -> int:
+    def _effect_required_fps(self, eff: EffectOverride, base_fps: int) -> int:
         if eff.mode == "shimmer":
             return max(140, min(200, base_fps))
         if eff.mode == "custom_effect":
+            eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+            if eff_def is not None and eff_def.target_fps > 0:
+                return max(10, min(256, int(eff_def.target_fps)))
             return max(60, min(120, base_fps))
         if eff.mode in ("fast_chase", "chase_strobe", "sync_strobe"):
             target = eff.test_fps if eff.test_fps >= 10 else base_fps
             return max(10, min(200, int(target)))
         return max(10, min(200, base_fps))
 
-    @classmethod
     def _compute_idle_fps(
-        cls,
+        self,
         cfg: AppConfig,
         group_map: Optional[Dict[str, EffectOverride]] = None,
         global_eff: Optional[EffectOverride] = None,
     ) -> int:
         base_fps = max(10, min(200, int(cfg.warm_white.fps)))
-        gmap = group_map if group_map is not None else cls._build_group_effect_map(cfg.groups)
-        geff = global_eff if global_eff is not None else cls._global_effect_from_cfg(cfg)
+        gmap = group_map if group_map is not None else self._build_group_effect_map(cfg.groups)
+        geff = global_eff if global_eff is not None else self._global_effect_from_cfg(cfg)
 
         best_fps = 0
         for ctrl in cfg.controllers:
@@ -2289,17 +2292,17 @@ class ShowEngine:
                     for zi, z in enumerate(s.zones):
                         if not z.power:
                             continue
-                        eff = cls._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", gmap, geff)
-                        req = cls._effect_required_fps(eff, base_fps)
+                        eff = self._resolve_effect(z.effect, f"zone:{ctrl.id}:{si}:{zi}", gmap, geff)
+                        req = self._effect_required_fps(eff, base_fps)
                         if req > best_fps:
                             best_fps = req
                 else:
-                    eff = cls._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", gmap, geff)
-                    req = cls._effect_required_fps(eff, base_fps)
+                    eff = self._resolve_effect(s.effect, f"strip:{ctrl.id}:{si}", gmap, geff)
+                    req = self._effect_required_fps(eff, base_fps)
                     if req > best_fps:
                         best_fps = req
         if best_fps == 0:
-            best_fps = cls._effect_required_fps(geff, base_fps)
+            best_fps = self._effect_required_fps(geff, base_fps)
         return best_fps
 
     def _count_custom_effects(self, cfg: AppConfig, exclude_private: bool = False) -> int:
@@ -2487,24 +2490,58 @@ class ShowEngine:
         arr = np.stack([cmap.get(ch, r) for ch in order[:3]], axis=-1).astype(np.uint8)
         return arr.tobytes()
 
+    def _get_cached_strip_geom(self, layout: Any, s_key: str, count: int) -> Tuple[Any, ...]:
+        cache_key = (id(layout), s_key, count)
+        hit = self._strip_geom_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        if len(self._strip_geom_cache) > 128:
+            self._strip_geom_cache.clear()
+        sl = layout.targets.get(s_key)
+        if sl is not None and sl.indices.size == count:
+            u_1d = sl.u_1d
+            pts = layout.xyz[sl.indices]
+            sl_indices = sl.indices
+        else:
+            u_1d = np.linspace(0.0, 1.0, count, dtype=np.float32) if count > 1 else np.array([0.5], dtype=np.float32)
+            pts = np.stack([u_1d * 2.0 - 1.0, np.zeros(count, dtype=np.float32), np.zeros(count, dtype=np.float32)], axis=-1)
+            sl_indices = None
+        x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+        r_sph = np.sqrt(x * x + y * y + z * z).astype(np.float32)
+        theta_sph = np.arctan2(z, x).astype(np.float32)
+        phi_sph = np.arctan2(y, np.sqrt(x * x + z * z) + 1e-6).astype(np.float32)
+        idx_arr = np.arange(count, dtype=np.float32)
+        is_hue_arr = (
+            layout.is_hue[sl_indices] if sl_indices is not None else np.zeros(count, dtype=np.float32)
+        )
+        led_model_idx = (
+            layout.led_model_idx[sl_indices] if sl_indices is not None else np.zeros(count, dtype=np.float32)
+        )
+        entry = (u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx)
+        self._strip_geom_cache[cache_key] = entry
+        return entry
+
     def _render_custom_effect_wire_buffer(
         self,
         ctrl: ControllerConfig,
         eff: EffectOverride,
         t_sec: float,
         fps: int,
+        current_tick: int = 0,
     ) -> bytes:
         """Render a `CustomEffectDef` onto `ctrl` using its exact 3D RoomLayout positions."""
         total_ch = ctrl.total_channels()
         if total_ch <= 0:
             return b""
-        eff_def = self.sequencer.custom_effects.get_effect(eff.custom_effect_id)
+        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
         if eff_def is None:
             return bytes(total_ch)
 
         cfg = self.config
         layout = self.sequencer.get_room_layout(cfg)
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
+        allow_128hz = ctrl.estimated_wire_time_us() < 3400
+        dt_val = 1.0 / max(10, fps)
         out = bytearray(total_ch)
         cursor = 0
 
@@ -2516,15 +2553,24 @@ class ShowEngine:
             span = s.count * bpp
             end = min(start + span, total_ch)
             s_key = f"strip:{ctrl.id}:{si}"
-            sl = layout.targets.get(s_key)
-            if sl is not None and sl.indices.size == s.count:
-                u_1d = sl.u_1d
-                pts = layout.xyz[sl.indices]
-                extra_ctx = self.sequencer._build_slice_extra_ctx(layout, sl.indices, fps, self._home_shader_states)
-            else:
-                u_1d = np.linspace(0.0, 1.0, s.count, dtype=np.float32) if s.count > 1 else np.array([0.5], dtype=np.float32)
-                pts = np.stack([u_1d * 2.0 - 1.0, np.zeros(s.count, dtype=np.float32), np.zeros(s.count, dtype=np.float32)], axis=-1)
-                extra_ctx = {"dt": 1.0 / max(10, fps), "models": layout.models_info, "state_store": self._home_shader_states}
+            u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx = (
+                self._get_cached_strip_geom(layout, s_key, s.count)
+            )
+            extra_ctx = {
+                "dt": dt_val,
+                "tick": current_tick,
+                "allow_128hz": allow_128hz,
+                "controller_name": ctrl.name,
+                "strip_index": si,
+                "is_hue": is_hue_arr,
+                "led_model_idx": led_model_idx,
+                "models": layout.models_info,
+                "state_store": self._home_shader_states,
+                "_r_sph": r_sph,
+                "_theta_sph": theta_sph,
+                "_phi_sph": phi_sph,
+                "_idx_arr": idx_arr,
+            }
 
             rgb_f, _ = render_custom_effect(
                 effect_def=eff_def,
@@ -2562,7 +2608,7 @@ class ShowEngine:
         m = len(target_ids)
         if m <= 0:
             return np.zeros((0, 3), dtype=np.float32)
-        eff_def = self.sequencer.custom_effects.get_effect(eff.custom_effect_id)
+        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
         if eff_def is None:
             return np.zeros((m, 3), dtype=np.float32)
         cfg = self.config
@@ -2570,7 +2616,10 @@ class ShowEngine:
         audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
         u_1d = np.linspace(0.0, 1.0, m, dtype=np.float32) if m > 1 else np.array([0.5], dtype=np.float32)
         pts = np.zeros((m, 3), dtype=np.float32)
+        is_hue_arr = np.zeros(m, dtype=np.float32)
         for i, tid in enumerate(target_ids):
+            if tid.startswith("hue:"):
+                is_hue_arr[i] = 1.0
             sl = layout.targets.get(tid)
             if sl is not None and sl.indices.size > 0:
                 pts[i] = layout.xyz[sl.indices[0]]
@@ -2589,7 +2638,14 @@ class ShowEngine:
             audio=audio,
             state_store=self._home_shader_states,
             state_prefix=f"home_pts:{eff_def.id}:{m}",
-            extra_ctx={"dt": 1.0 / max(10, fps), "models": layout.models_info, "state_store": self._home_shader_states},
+            extra_ctx={
+                "dt": 1.0 / max(10, fps),
+                "tick": self._idle_tick_256,
+                "allow_128hz": False,
+                "is_hue": is_hue_arr,
+                "models": layout.models_info,
+                "state_store": self._home_shader_states,
+            },
             param_overrides=eff.custom_effect_params,
             model_name=eff_def.name,
         )
@@ -2622,7 +2678,7 @@ class ShowEngine:
             return bytes(ctrl.total_channels())
 
         if mode == "custom_effect":
-            raw = self._render_custom_effect_wire_buffer(ctrl, eff, t_sec, fps)
+            raw = self._render_custom_effect_wire_buffer(ctrl, eff, t_sec, fps, current_tick=current_tick)
         elif mode == "warm_white_shimmer":
             raw = self.shimmer_effect.render_controller(ctrl, t_sec, eff.warm_white, gamma)
         elif mode == "fast_chase":
@@ -3260,7 +3316,8 @@ class ShowEngine:
 
         with self._cfg_lock:
             cfg = self.config
-            if self._idle_cfg_cache_rev != self._cfg_rev or self._idle_cfg_cache is None:
+            cache_rev = (self._cfg_rev, self.sequencer.custom_effects._rev)
+            if self._idle_cfg_cache_rev != cache_rev or self._idle_cfg_cache is None:
                 all_controllers = tuple(c for c in cfg.controllers if c.ip)
                 global_eff = self._global_effect_from_cfg(cfg)
                 group_map = self._build_group_effect_map(cfg.groups)
@@ -3287,7 +3344,7 @@ class ShowEngine:
                     cfg_lookahead_ms,
                     gamma,
                 )
-                self._idle_cfg_cache_rev = self._cfg_rev
+                self._idle_cfg_cache_rev = cache_rev
             else:
                 (
                     all_controllers,
@@ -3346,7 +3403,7 @@ class ShowEngine:
                 normal_controllers.append(ctrl)
                 ctrl_fade_data[ctrl.id] = (s_map, e_map)
 
-        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe")
+        is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps > 100
         interactive = (now_mono < self._interactive_until_mono) and (not is_sync_test) and (not active_previews)
 
         # Keep fades and interactive slider drags locked at >= 60 Hz for silky motion
@@ -3386,6 +3443,8 @@ class ShowEngine:
             # ESP32 latches immediate frames in ~2-4 ms; force resnap once drag finishes.
             self._idle_next_target_us = 0
             target_us = now_us
+            current_tick = self._idle_tick_256
+            self._idle_tick_256 += 1
         else:
             # Maintain an exact fixed-cadence target timestamp grid (zero drift/jitter, exact rational grid)
             resnap_threshold_us = max(80_000, frame_period_us * 2)
@@ -3394,15 +3453,29 @@ class ShowEngine:
                 or self._idle_last_fps != fps
                 or abs((self._idle_next_target_us - now_us) - lookahead_us) > resnap_threshold_us
             ):
-                # Epoch-aligned rational grid rounded to nearest us so t_sec * fps stays within +-0.0001 of an integer
-                base_us = now_us + lookahead_us
-                self._idle_tick = (base_us * fps + 500_000) // 1_000_000
-                self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
+                if fps in (128, 256):
+                    self._idle_256_origin_us = now_us + lookahead_us
+                    self._idle_tick_256 = 0
+                    self._idle_next_target_us = self._idle_256_origin_us
+                else:
+                    # Epoch-aligned rational grid rounded to nearest us so t_sec * fps stays within +-0.0001 of an integer
+                    base_us = now_us + lookahead_us
+                    self._idle_256_origin_us = 0
+                    self._idle_tick_256 = (base_us * fps + 500_000) // 1_000_000
+                    self._idle_next_target_us = (self._idle_tick_256 * 1_000_000 + (fps // 2)) // fps
                 self._idle_last_fps = fps
 
             target_us = self._idle_next_target_us
-            self._idle_tick += 1
-            self._idle_next_target_us = (self._idle_tick * 1_000_000 + (fps // 2)) // fps
+            current_tick = self._idle_tick_256
+            if fps == 256:
+                self._idle_tick_256 += 1
+                self._idle_next_target_us = self._idle_256_origin_us + (self._idle_tick_256 * 1_000_000) // 256
+            elif fps == 128:
+                self._idle_tick_256 += 2
+                self._idle_next_target_us = self._idle_256_origin_us + (self._idle_tick_256 * 1_000_000) // 256
+            else:
+                self._idle_tick_256 += 1
+                self._idle_next_target_us = (self._idle_tick_256 * 1_000_000 + (fps // 2)) // fps
 
         target_ms = (target_us // 1000) & 0xFFFFFFFF
         t_sec = target_us / 1_000_000.0
@@ -3433,6 +3506,9 @@ class ShowEngine:
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             for ctrl in normal_controllers:
+                # In 256 Hz mode, keep long strips (wire_time >= 3.4 ms) on even ticks (128 Hz) -> 0 RMT drops!
+                if fps == 256 and ctrl.estimated_wire_time_us() >= 3400 and ((current_tick & 1) == 1):
+                    continue
                 s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl,
@@ -3441,7 +3517,7 @@ class ShowEngine:
                     gamma=gamma,
                     wire_lut=wire_lut,
                     shimmer_frame=f_idx,
-                    current_tick=0,
+                    current_tick=current_tick,
                     fps=fps,
                     group_map=group_map,
                     global_eff=global_eff,

@@ -1268,9 +1268,17 @@ def eval_ai_shader(
         stems = audio_state.get("stems") or {}
         return float(stems.get(str(name).lower(), default))
 
-    r_sph = np.sqrt(x * x + y * y + z * z).astype(np.float32)
-    theta_sph = np.arctan2(z, x).astype(np.float32)
-    phi_sph = np.arctan2(y, np.sqrt(x * x + z * z) + 1e-6).astype(np.float32)
+    ex = extra_ctx or {}
+    r_sph = ex.get("_r_sph")
+    theta_sph = ex.get("_theta_sph")
+    phi_sph = ex.get("_phi_sph")
+    idx_arr = ex.get("_idx_arr")
+    if r_sph is None or getattr(r_sph, "shape", None) != (n,):
+        r_sph = np.sqrt(x * x + y * y + z * z).astype(np.float32)
+        theta_sph = np.arctan2(z, x).astype(np.float32)
+        phi_sph = np.arctan2(y, np.sqrt(x * x + z * z) + 1e-6).astype(np.float32)
+    if idx_arr is None or getattr(idx_arr, "shape", None) != (n,):
+        idx_arr = np.arange(n, dtype=np.float32)
 
     vs = video_state or {}
     if not vs:
@@ -1292,7 +1300,6 @@ def eval_ai_shader(
             "video_edge_rgb": _no_vid_edge,
         }
 
-    ex = extra_ctx or {}
     dt_val = float(ex.get("dt", 1.0 / max(10, fps)))
     fft_bands = np.asarray(audio_state.get("fft_bands") or [0.0] * 8, dtype=np.float32)
     if fft_bands.size != 8:
@@ -1314,7 +1321,7 @@ def eval_ai_shader(
         "r": r_sph,
         "theta": theta_sph,
         "phi": phi_sph,
-        "idx": np.arange(n, dtype=np.float32),
+        "idx": idx_arr,
         "count": n,
         "is_hue": ex.get("is_hue") if ex.get("is_hue") is not None else np.zeros(n, dtype=np.float32),
         "led_model_idx": ex.get("led_model_idx") if ex.get("led_model_idx") is not None else np.zeros(n, dtype=np.float32),
@@ -1325,6 +1332,10 @@ def eval_ai_shader(
         "progress": float(progress),
         "duration": float(duration_sec),
         "frame": int(frame_idx),
+        "tick": int(ex.get("tick", frame_idx)),
+        "allow_128hz": bool(ex.get("allow_128hz", True)),
+        "controller_name": str(ex.get("controller_name", "")),
+        "strip_index": int(ex.get("strip_index", 0)),
         "fps": int(fps),
         "bpm": bpm_val,
         "beat": beat_p,

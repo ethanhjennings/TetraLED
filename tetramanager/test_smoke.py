@@ -3582,6 +3582,33 @@ def test_security_hardening_and_realtime_hotpath_perf() -> None:
         achieved_hz = n_frames / max(1e-6, wall_s)
         assert achieved_hz >= 140.0, f"Sustained idle FPS below 140Hz target: {achieved_hz:.1f} Hz"
         assert cpu_per_frame_ms < 3.5, f"Idle CPU/frame too high for 160Hz: {cpu_per_frame_ms:.2f} ms"
+
+        # Verify high-FPS (256 Hz) custom shader support, estimated_wire_time_us(), tick & is_hue ctx
+        from tetramanager.models import CustomEffectDef, EffectLayerDef
+        fast_fx = CustomEffectDef(
+            id="perf_256_shader",
+            name="Perf 256Hz Test",
+            target_fps=256,
+            layers=[
+                EffectLayerDef(
+                    id="l0",
+                    source_kind="shader",
+                    shader_code=(
+                        "def shade(ctx):\n"
+                        "    on = 1.0 if ((int(ctx['tick']) & 1) == 0) else 0.0\n"
+                        "    is_h = ctx['is_hue']\n"
+                        "    return (ctx['u'] * on, is_h * 0.5 + 0.25, on)\n"
+                    ),
+                )
+            ],
+        )
+        eng.sequencer.custom_effects.upsert_effect(fast_fx)
+        eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "perf_256_shader"})
+        assert eng._compute_idle_fps(eng.get_config()) == 256
+        hue_rgb = eng._render_custom_effect_rgb_samples(
+            eng._global_effect_from_cfg(eng.get_config()), ["hue:0", "hue:1"], 1.0, fps=50
+        )
+        assert hue_rgb.shape == (2, 3) and float(hue_rgb[0, 1]) > 150.0  # is_hue == 1.0 -> g ~ 0.75 * 255
         print(
             f"test_security_hardening_and_realtime_hotpath_perf OK "
             f"(LUTx1000={lut_ms:.2f}ms, HueFSEQx500={fseq_ms:.1f}ms, "

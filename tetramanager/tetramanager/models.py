@@ -248,6 +248,27 @@ class ControllerConfig(BaseModel):
                 counts[s.pin] = counts.get(s.pin, 0) + 1
         return {pin for pin, c in counts.items() if c > 1}
 
+    def estimated_wire_time_us(self) -> int:
+        """Estimate worst-case parallel RMT wire transmission + reset time in microseconds."""
+        us_per_led = {
+            "ws281x": 30,
+            "ws2812_wwa": 30,
+            "sk6812_rgbw": 40,
+            "tm1814": 40,
+            "ws2805": 50,
+            "fw1906": 60,
+            "ws2811_400k": 60,
+        }
+        pin_us: dict[int, int] = {}
+        for s in self.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            per_px = us_per_led.get(s.strip_type, 30)
+            pin_us[s.pin] = pin_us.get(s.pin, 0) + s.count * per_px
+        if not pin_us:
+            return 0
+        return max(pin_us.values()) + 300
+
     def hardware_strips(self) -> List[dict]:
         """Build the physical RMT strip list for TetraNode /api/config.
 
@@ -599,6 +620,7 @@ class CustomEffectDef(BaseModel):
     ai_prompt: str = Field(default="")
     ai_provider: str = Field(default="")
     ai_summary: str = Field(default="")
+    target_fps: int = Field(default=0, ge=0, le=256)  # 0 = auto (60-120 Hz); 10..256 = explicit high-FPS target
     private: bool = False
     created_at: float = 0.0
     updated_at: float = 0.0

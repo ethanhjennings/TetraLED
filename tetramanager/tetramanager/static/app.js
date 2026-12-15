@@ -908,7 +908,8 @@ function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) 
         if (sp.type === "toggle") {
           return `<label class="checkbox-row"><input type="checkbox" data-csid="${esc(sp.id)}" ${cur ? "checked" : ""} /><span>${esc(sp.label)}</span></label>`;
         }
-        return `<label><span>${esc(sp.label)} <strong data-csval="${esc(sp.id)}">${Number(cur).toFixed(2)}${esc(sp.unit || "")}</strong></span><input type="range" data-csid="${esc(sp.id)}" min="${sp.min}" max="${sp.max}" step="${sp.step || 0.05}" value="${cur}" /></label>`;
+        const dec = Number(sp.step || 0.05) >= 1 ? 0 : 2;
+        return `<label><span>${esc(sp.label)} <strong data-csval="${esc(sp.id)}">${Number(cur).toFixed(dec)}${esc(sp.unit || "")}</strong></span><input type="range" data-csid="${esc(sp.id)}" min="${sp.min}" max="${sp.max}" step="${sp.step || 0.05}" value="${cur}" /></label>`;
       })
       .join("");
     containerEl.querySelectorAll("[data-csid]").forEach((inp) => {
@@ -921,7 +922,8 @@ function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) 
         else {
           val = parseFloat(inp.value);
           const lbl = containerEl.querySelector(`[data-csval="${sid}"]`);
-          if (lbl) lbl.textContent = val.toFixed(2) + (sp?.unit || "");
+          const dec = Number(sp?.step || 0.05) >= 1 ? 0 : 2;
+          if (lbl) lbl.textContent = val.toFixed(dec) + (sp?.unit || "");
         }
         onChangeFn(sid, val, isLive);
       };
@@ -938,7 +940,8 @@ function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) 
       else {
         inp.value = cur;
         const lbl = containerEl.querySelector(`[data-csval="${sp.id}"]`);
-        if (lbl) lbl.textContent = Number(cur).toFixed(2) + (sp.unit || "");
+        const dec = Number(sp.step || 0.05) >= 1 ? 0 : 2;
+        if (lbl) lbl.textContent = Number(cur).toFixed(dec) + (sp.unit || "");
       }
     });
   }
