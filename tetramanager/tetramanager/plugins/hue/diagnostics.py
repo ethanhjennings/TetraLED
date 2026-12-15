@@ -351,8 +351,9 @@ async def query_hue_bridge_rf_info(
         node_ref = sp.get("node") or {}
         node_rid = str(node_ref.get("rid") or "")
         if node_rid:
-            stream_proxy_node = dev_names.get(node_rid, node_rid[:8])
-            stream_proxy_is_bridge = bool(bridge_dev_id and node_rid == bridge_dev_id) or (
+            proxy_owner_rid = ent_to_owner.get(node_rid, node_rid)
+            stream_proxy_node = dev_names.get(proxy_owner_rid) or dev_names.get(node_rid) or node_rid[:8]
+            stream_proxy_is_bridge = bool(bridge_dev_id and proxy_owner_rid == bridge_dev_id) or (
                 "bridge" in stream_proxy_node.lower()
             )
         seen_owners: set[str] = set()
