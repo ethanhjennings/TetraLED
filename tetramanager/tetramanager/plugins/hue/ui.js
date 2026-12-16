@@ -532,7 +532,7 @@
       }
     }
 
-    const channels = [...entChannels, ...extraChannels];
+    const channels = sortHueChannels([...entChannels, ...extraChannels]);
 
     try {
       await host.api("/api/hue/config", {
@@ -675,6 +675,23 @@
     }
   }
 
+  function sortHueChannels(list) {
+    return [...(list || [])].sort((a, b) => {
+      const aEnt = a.in_entertainment !== false;
+      const bEnt = b.in_entertainment !== false;
+      if (aEnt !== bEnt) return aEnt ? -1 : 1;
+      if (aEnt) return (Number(a.channel_id) || 0) - (Number(b.channel_id) || 0);
+      const roomCmp = String(a.room_name || "").toLowerCase().localeCompare(String(b.room_name || "").toLowerCase());
+      if (roomCmp !== 0) return roomCmp;
+      const nameCmp = String(a.name || "").toLowerCase().localeCompare(String(b.name || "").toLowerCase());
+      if (nameCmp !== 0) return nameCmp;
+      return (Number(a.channel_id) || 0) - (Number(b.channel_id) || 0);
+    });
+  }
+
+  let _hueLoadSeq = 0;
+  let _lastHueNodesHtml = "";
+
   /* Render individual Hue bulbs as first-class Node cards inside Settings -> Node Settings */
   function renderNodesList(mountEl) {
     if (mountEl) {
@@ -691,7 +708,7 @@
     const esc = host.esc;
     const c = hueState?.config || {};
     const st = hueState?.status || {};
-    const chs = c.channels || [];
+    const chs = sortHueChannels(c.channels || []);
     const entOnline = !!st.connected;
     const extraOnline = !!(st.extra_connected || st.connected);
     const startBase = c.fseq_start_channel || 2601;
@@ -757,7 +774,7 @@
           .join("")
       : `<div class="card"><div class="muted">No Philips Hue bulbs synced yet. Open <strong>Settings &rarr; Philips Hue</strong> to pair your bridge and sync lights.</div></div>`;
 
-    nodesGroupRoot.innerHTML = `
+    const nextHtml = `
       <div class="section-head" style="margin-bottom:10px;">
         <div>
           <h3 style="margin:0; font-size:0.98rem;">Philips Hue Nodes <span class="badge" style="margin-left:6px;">${chs.length}</span></h3>
@@ -770,6 +787,10 @@
       </div>
       <div class="nodes-tree">${cardsHtml}</div>
     `;
+    if (nextHtml !== _lastHueNodesHtml) {
+      _lastHueNodesHtml = nextHtml;
+      nodesGroupRoot.innerHTML = nextHtml;
+    }
   }
 
   window._hueNodeSync = () => syncAllHueLights(false);
@@ -832,8 +853,11 @@
   };
 
   async function loadState() {
+    const seq = ++_hueLoadSeq;
     try {
-      hueState = await host.api("/api/hue/status");
+      const next = await host.api("/api/hue/status");
+      if (seq !== _hueLoadSeq) return;
+      hueState = next;
       renderCard();
       renderNodesList();
     } catch (_) {}
@@ -1002,6 +1026,7 @@
       if (fadeSlotRoot && fadeSlotRoot.parentNode) fadeSlotRoot.parentNode.removeChild(fadeSlotRoot);
       settingsCardRoot = null;
       nodesGroupRoot = null;
+      _lastHueNodesHtml = "";
       fadeSlotRoot = null;
       wiredCard = false;
       wiredFade = false;

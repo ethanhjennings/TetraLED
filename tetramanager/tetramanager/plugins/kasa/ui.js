@@ -355,6 +355,9 @@
     listEl.innerHTML = parts.join("");
   }
 
+  let _kasaLoadSeq = 0;
+  let _lastKasaNodesHtml = "";
+
   /* Render individual active Kasa devices as Node cards inside Settings -> Node Settings */
   function renderNodesList(mountEl) {
     if (mountEl) {
@@ -372,7 +375,12 @@
     const c = kasaState?.config || {};
     const st = kasaState?.status || {};
     const devSt = st.devices || {};
-    const activeDevs = (c.devices || []).filter((d) => !d.unsupported_reason);
+    const activeDevs = (c.devices || [])
+      .filter((d) => !d.unsupported_reason)
+      .sort((a, b) => {
+        const cmp = String(a.name || "").toLowerCase().localeCompare(String(b.name || "").toLowerCase());
+        return cmp !== 0 ? cmp : String(a.id || "").localeCompare(String(b.id || ""));
+      });
 
     const cardsHtml = activeDevs.length
       ? activeDevs
@@ -430,7 +438,7 @@
           .join("")
       : `<div class="card"><div class="muted">No active TP-Link Kasa devices yet. Open <strong>Settings &rarr; TP-Link Kasa</strong> to discover LAN devices.</div></div>`;
 
-    nodesGroupRoot.innerHTML = `
+    const nextHtml = `
       <div class="section-head" style="margin-bottom:10px;">
         <div>
           <h3 style="margin:0; font-size:0.98rem;">TP-Link Kasa Nodes <span class="badge" style="margin-left:6px;">${activeDevs.length}</span></h3>
@@ -443,6 +451,10 @@
       </div>
       <div class="nodes-tree">${cardsHtml}</div>
     `;
+    if (nextHtml !== _lastKasaNodesHtml) {
+      _lastKasaNodesHtml = nextHtml;
+      nodesGroupRoot.innerHTML = nextHtml;
+    }
   }
 
   window._kasaNodeDiscover = () => discoverKasa();
@@ -538,8 +550,11 @@
   };
 
   async function loadState() {
+    const seq = ++_kasaLoadSeq;
     try {
-      kasaState = await host.api("/api/kasa/status");
+      const next = await host.api("/api/kasa/status");
+      if (seq !== _kasaLoadSeq) return;
+      kasaState = next;
       renderCard();
       renderNodesList();
     } catch (_) {}
@@ -692,6 +707,7 @@
       if (nodesGroupRoot && nodesGroupRoot.parentNode) nodesGroupRoot.parentNode.removeChild(nodesGroupRoot);
       settingsCardRoot = null;
       nodesGroupRoot = null;
+      _lastKasaNodesHtml = "";
       wired = false;
       kasaState = null;
     },

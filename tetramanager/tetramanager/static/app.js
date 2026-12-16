@@ -589,13 +589,13 @@ document.querySelectorAll(".tab").forEach((btn) => {
 // ---------------- Dynamic Light-Provider Plugin Host (TetraPlugins) ----------------
 (function initPluginHostRegistry() {
   const registered = new Map();
-  const loadedScripts = new Set();
+  const loadedScripts = new Map(); // pluginId -> Promise<void>
   let manifestsCache = [];
 
   function loadScriptOnce(pluginId, url) {
-    if (registered.has(pluginId) || loadedScripts.has(pluginId)) return Promise.resolve();
-    loadedScripts.add(pluginId);
-    return new Promise((resolve) => {
+    if (registered.has(pluginId)) return Promise.resolve();
+    if (loadedScripts.has(pluginId)) return loadedScripts.get(pluginId);
+    const p = new Promise((resolve) => {
       const s = document.createElement("script");
       s.src = `${url}${url.includes("?") ? "&" : "?"}v=${Date.now()}`;
       s.async = false;
@@ -606,6 +606,8 @@ document.querySelectorAll(".tab").forEach((btn) => {
       };
       document.head.appendChild(s);
     });
+    loadedScripts.set(pluginId, p);
+    return p;
   }
 
   function refreshHomeViews() {
@@ -668,6 +670,23 @@ document.querySelectorAll(".tab").forEach((btn) => {
         mod.renderFadeSettings(fadeSlot);
       }
     }
+
+    const reorderPluginChildren = (container, attrName) => {
+      if (!container) return;
+      let cursor = 0;
+      for (const m of enabledManifests) {
+        const el = container.querySelector(`:scope > [${attrName}="${m.id}"]`);
+        if (!el) continue;
+        const atCursor = container.children[cursor];
+        if (atCursor !== el) {
+          container.insertBefore(el, atCursor || null);
+        }
+        cursor++;
+      }
+    };
+    reorderPluginChildren(panesEl, "data-plugin-pane-id");
+    reorderPluginChildren(nodesWrap, "data-plugin-nodes");
+    reorderPluginChildren(fadeSlot, "data-plugin-fade");
 
     if (activeSettingsPane.startsWith("plugin:") && !enabledIds.has(activeSettingsPane.slice(7))) {
       window.openSettingsSubtab("plugins");
@@ -2104,8 +2123,11 @@ if (npTvAvEl) {
 }
 
 // ---------------- HOME TAB: Clean Strip Tiles ----------------
+let _loadControllersSeq = 0;
 async function loadControllers() {
+  const seq = ++_loadControllersSeq;
   const data = await api("/api/controllers");
+  if (seq !== _loadControllersSeq) return;
   controllersCache = data.controllers || [];
   renderHomeGroups();
   renderHomeStrips();
@@ -4929,6 +4951,7 @@ function renderNodesTree() {
   if (!wrap || authRole === "guest") return;
 
   if (!controllersCache.length) {
+    wrap._cardHtmlById = new Map();
     wrap.innerHTML = `<div class="card muted">No TetraNodes found yet. Power on a TetraNode on the same Wi-Fi, or click <strong>+ Add Node</strong>.</div>`;
     return;
   }
@@ -4955,7 +4978,7 @@ function renderNodesTree() {
     }
   }
 
-  wrap.innerHTML = controllersCache
+  const nextCards = controllersCache
     .map((item) => {
       const c = item.config;
       const t = item.telemetry;
@@ -5123,8 +5146,10 @@ function renderNodesTree() {
         ? `ON (max ${t.max_interp_fps} Hz)`
         : "ON";
 
-      return `
-        <div class="node-card ${!c.enabled ? "node-off" : ""}">
+      return {
+        id: String(c.id || ""),
+        html: `
+        <div class="node-card ${!c.enabled ? "node-off" : ""}" data-ctrl-id="${esc(c.id)}">
           <div class="node-head">
             <div>
               <div class="node-title-row">
@@ -5176,9 +5201,31 @@ function renderNodesTree() {
           <div class="gpio-tree-list">
             ${gpiosHtml || '<div class="muted">No GPIO outputs configured</div>'}
           </div>
-        </div>`;
-    })
-    .join("");
+        </div>`,
+      };
+    });
+
+  // Preserve DOM nodes & scroll anchoring when the controller order hasn't changed
+  const existing = Array.from(wrap.children).filter((el) => el.dataset && el.dataset.ctrlId !== undefined);
+  const sameOrder =
+    existing.length === nextCards.length &&
+    nextCards.every((card, idx) => existing[idx].dataset.ctrlId === card.id);
+  if (sameOrder) {
+    if (!wrap._cardHtmlById) wrap._cardHtmlById = new Map();
+    nextCards.forEach((card, idx) => {
+      if (wrap._cardHtmlById.get(card.id) === card.html) return;
+      const tpl = document.createElement("template");
+      tpl.innerHTML = card.html.trim();
+      const fresh = tpl.content.firstElementChild;
+      if (fresh) {
+        existing[idx].replaceWith(fresh);
+        wrap._cardHtmlById.set(card.id, card.html);
+      }
+    });
+  } else {
+    wrap._cardHtmlById = new Map(nextCards.map((c) => [c.id, c.html]));
+    wrap.innerHTML = nextCards.map((c) => c.html).join("");
+  }
 }
 
 window.toggleControllerPower = async function (id, name, enabled) {
