@@ -2958,13 +2958,28 @@ function _applyCardVarsToEl(el, vars, isOn, isAnimated) {
   _applyCardBg(el, vars.glow);
 }
 
+function _isInCollapsedGroupBranch(el) {
+  return !!(el && el.closest && el.closest(".group-tree-branch.is-collapsed > .group-children-wrap"));
+}
+
+function _prefersReducedMotion() {
+  return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+}
+
 function _recomputeLitAnimatedFlag() {
   const activeGrid = _isStripsViewActive()
     ? document.getElementById("homeStripsGrid")
     : document.getElementById("homeGroupsGrid");
-  _hasAnyLitAnimatedCard = !!(
-    activeGrid && activeGrid.querySelector('.hue-card.is-on[data-live-animated="1"]')
-  );
+  let found = false;
+  if (activeGrid) {
+    for (const el of activeGrid.querySelectorAll('.hue-card.is-on[data-live-animated="1"]')) {
+      if (!_isInCollapsedGroupBranch(el)) {
+        found = true;
+        break;
+      }
+    }
+  }
+  _hasAnyLitAnimatedCard = found;
   syncTileColorsSubscription();
 }
 
@@ -3019,7 +3034,7 @@ function _flushLiveTileColors() {
     : Array.from(activeGrid.querySelectorAll(".hue-card.is-on"));
 
   for (const tile of candidates) {
-    if (!tile.classList.contains("is-on")) continue;
+    if (!tile.classList.contains("is-on") || _isInCollapsedGroupBranch(tile)) continue;
     const forceShow = isShowStream && (tile.classList.contains("is-in-show") || isExternalStream);
     if (!forceShow && tile.dataset.liveAnimated !== "1") continue;
     const lid = tile.dataset.lightId;
@@ -3371,9 +3386,13 @@ function setGroupArrangeMode(on, { rerender = true } = {}) {
     _syncGroupArrangeChrome(groups.length);
     return;
   }
+  const beforeRects = rerender ? _captureVisibleGroupRects() : null;
   groupArrangeMode = next;
   _syncGroupArrangeChrome(groups.length);
-  if (rerender) renderHomeGroups();
+  if (rerender) {
+    renderHomeGroups();
+    _playGroupFlip(beforeRects);
+  }
 }
 
 function renderHomeGroups() {
@@ -3446,7 +3465,7 @@ function renderHomeGroups() {
     const showFallback = inShow && !showMembers.some(_lightSupportsLiveTileColor);
     const showSig = inShow ? (activeShowPaused ? 2 : 1) + (showFallback ? "f" : "") : "0";
     const arrSig = arranging ? `|1|${sp.idx}/${sp.len}|${canIndent ? 1 : 0}${canOutdent ? 1 : 0}|${members.length}` : "|0";
-    const sig = `${g.name}|${iconId}|${desc}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${expanded ? 1 : 0}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${showSig}${arrSig}`;
+    const sig = `${g.name}|${iconId}|${desc}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${showSig}${arrSig}`;
     itemById.set(g.id, {
       g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showFallback,
       parentPrivate, allMembersPrivate, depth, children, hasExpandable, expanded, sig,
@@ -3468,8 +3487,8 @@ function renderHomeGroups() {
     const it = itemById.get(g.id);
     if (!it) return;
     visibleItems.push(it);
-    treeTokens.push(`${g.id}@${it.depth}:${it.expanded ? `${it.children.length}+${it.directLights.length}` : "c"}`);
-    if (it.expanded) {
+    treeTokens.push(`${g.id}@${it.depth}:${it.hasExpandable ? `${it.children.length}+${it.directLights.length}` : "l"}`);
+    if (it.hasExpandable) {
       for (const c of it.children) collectVisible(c);
       for (const l of it.directLights) {
         visibleSubLights.push({ l, sig: _lightTileSig(l) });
@@ -3491,6 +3510,22 @@ function renderHomeGroups() {
   ) {
     visibleItems.forEach((it, idx) => {
       const tile = existingGroups[idx];
+      if (it.hasExpandable) {
+        const branch = tile.closest(`.group-tree-branch[data-branch-id="${CSS.escape(it.g.id)}"]`);
+        if (branch) {
+          branch.classList.toggle("is-expanded", it.expanded);
+          branch.classList.toggle("is-collapsed", !it.expanded);
+        }
+        tile.classList.toggle("is-branch-head", it.expanded);
+        const cBtn = tile.querySelector(":scope > .hue-row > .group-collapse-btn");
+        if (cBtn && cBtn.classList.contains("is-expanded") !== it.expanded) {
+          cBtn.classList.toggle("is-expanded", it.expanded);
+          cBtn.setAttribute("aria-expanded", it.expanded ? "true" : "false");
+          const expHint = `${it.expanded ? "Collapse" : "Expand"} (${it.children.length ? `${it.children.length} sub-group${it.children.length === 1 ? "" : "s"}` : ""}${it.children.length && it.directLights.length ? ", " : ""}${it.directLights.length ? `${it.directLights.length} light${it.directLights.length === 1 ? "" : "s"}` : ""})`;
+          cBtn.title = expHint;
+          cBtn.setAttribute("aria-label", expHint);
+        }
+      }
       const cb = tile.querySelector('.power-switch input[type="checkbox"]');
       if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
       tile.classList.toggle("is-on", it.anyOn);
@@ -3586,15 +3621,19 @@ function renderHomeGroups() {
   const renderNode = (g) => {
     const it = itemById.get(g.id);
     if (!it) return "";
-    if (it.expanded) {
+    if (it.hasExpandable) {
       const subGroupHtml = it.children.map(renderNode).join("");
       const subLightHtml = it.directLights.map((l) => renderHueLightRow(l, { inGroup: true })).join("");
       return `
-        <div class="group-tree-branch ${it.depth >= 5 ? "is-deep" : ""}" data-branch-id="${esc(g.id)}" data-depth="${it.depth}">
-          ${renderTile(it, true)}
-          <div class="group-children-list">
-            ${subGroupHtml}
-            ${subLightHtml}
+        <div class="group-tree-branch ${it.expanded ? "is-expanded" : "is-collapsed"} ${it.depth >= 5 ? "is-deep" : ""}" data-branch-id="${esc(g.id)}" data-depth="${it.depth}">
+          ${renderTile(it, it.expanded)}
+          <div class="group-children-wrap">
+            <div class="group-children-inner">
+              <div class="group-children-list">
+                ${subGroupHtml}
+                ${subLightHtml}
+              </div>
+            </div>
           </div>
         </div>`;
     }
@@ -3608,6 +3647,58 @@ function renderHomeGroups() {
   grid.innerHTML = roots.map(renderNode).join("") + rootDropHtml;
   _observeHueCards(grid);
   _recomputeLitAnimatedFlag();
+}
+
+function _captureVisibleGroupRects() {
+  if (_prefersReducedMotion()) return null;
+  const grid = document.getElementById("homeGroupsGrid");
+  if (!grid) return null;
+  const map = new Map();
+  for (const el of grid.querySelectorAll('.group-tile[data-group-id]')) {
+    if (_isInCollapsedGroupBranch(el)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      map.set(el.dataset.groupId, { left: r.left, top: r.top });
+    }
+  }
+  return map;
+}
+
+function _playGroupFlip(beforeRects) {
+  if (!beforeRects || !beforeRects.size || _prefersReducedMotion()) return;
+  const grid = document.getElementById("homeGroupsGrid");
+  if (!grid) return;
+  const moved = [];
+  for (const el of grid.querySelectorAll('.group-tile[data-group-id]')) {
+    if (_isInCollapsedGroupBranch(el)) continue;
+    const prev = beforeRects.get(el.dataset.groupId);
+    if (!prev) continue;
+    const cur = el.getBoundingClientRect();
+    const dx = prev.left - cur.left;
+    const dy = prev.top - cur.top;
+    if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      moved.push(el);
+    }
+  }
+  if (!moved.length) return;
+  void grid.offsetHeight;
+  requestAnimationFrame(() => {
+    for (const el of moved) {
+      el.style.transition = "transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform = "";
+      const clear = () => {
+        el.style.transition = "";
+        el.removeEventListener("transitionend", onEnd);
+      };
+      const onEnd = (ev) => {
+        if (ev.target === el && ev.propertyName === "transform") clear();
+      };
+      el.addEventListener("transitionend", onEnd);
+      setTimeout(clear, 300);
+    }
+  });
 }
 
 function _expandGroupAncestorsInUi(parentId, byId) {
@@ -3669,6 +3760,7 @@ async function commitGroupMove(groupId, targetParentId, targetIndex) {
         expand_ancestors: expandAncestors,
       }),
     });
+    const beforeRects = _captureVisibleGroupRects();
     if (appConfig && Array.isArray(res.groups)) {
       appConfig.groups = res.groups;
     }
@@ -3677,6 +3769,7 @@ async function commitGroupMove(groupId, targetParentId, targetIndex) {
       _expandGroupAncestorsInUi(nextParentId, updatedMeta.byId);
     }
     renderHomeGroups();
+    _playGroupFlip(beforeRects);
     if (nextParentId !== oldParentId) {
       toast(
         parent
@@ -3779,7 +3872,7 @@ function _updateGroupDragTarget(clientY) {
   const grid = document.getElementById("homeGroupsGrid");
   if (!grid) return;
   const tiles = Array.from(grid.querySelectorAll('.group-tile[data-group-id]')).filter(
-    (el) => !d.blockedIds.has(el.dataset.groupId)
+    (el) => !d.blockedIds.has(el.dataset.groupId) && !_isInCollapsedGroupBranch(el)
   );
   if (!tiles.length) return;
 
