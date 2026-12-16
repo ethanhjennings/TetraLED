@@ -152,12 +152,19 @@ let _tapBpmTimes = [];
 const EFFECT_MODE_LABELS = {
   global: "Global",
   warm_white_shimmer: "White",
+  solid: "Solid",
+  gradient: "Gradient",
+  palette: "Palette",
+  breathe: "Breathe",
   shimmer: "Shimmer",
+  twinkle: "Twinkle",
+  meteor: "Meteor",
+  fire: "Fire",
+  marquee: "Marquee",
+  rainbow: "Rainbow",
   chase_strobe: "Chase + Strobe",
   fast_chase: "Fast Chase",
   sync_strobe: "Sync Strobe",
-  solid: "Solid",
-  rainbow: "Rainbow",
   custom_effect: "Studio FX",
   off: "Off",
 };
@@ -963,6 +970,14 @@ function syncControlsFromConfig() {
     document.getElementById("solidColorPicker"),
     "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")
   );
+  if (homeSolidPicker) {
+    homeSolidPicker.setRgb([r, g, b]);
+    homeSolidPicker.refreshSaved();
+  }
+  if (homeColorFxEditor) {
+    homeColorFxEditor.setState(appConfig.idle_mode, appConfig.color_fx);
+    homeColorFxEditor.refreshSaved();
+  }
 
   updateIdleModeUi(appConfig.idle_mode);
 }
@@ -1018,8 +1033,12 @@ function updateIdleModeUi(mode) {
     "hidden",
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
+  const isColorFx = !!(window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(mode));
   document.getElementById("solidControls").classList.toggle("hidden", mode !== "solid");
+  document.getElementById("colorFxControls")?.classList.toggle("hidden", !isColorFx);
   document.getElementById("customEffectControls")?.classList.toggle("hidden", mode !== "custom_effect");
+  if (mode === "solid") ensureHomeSolidPicker();
+  if (isColorFx) ensureHomeColorFxEditor(mode);
   if (mode === "custom_effect") syncHomeCustomEffectUi();
 }
 
@@ -1063,6 +1082,9 @@ function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) 
       };
       inp.addEventListener("input", () => fire(true));
       inp.addEventListener("change", () => fire(false));
+      if (inp.type === "color" && window.TetraColor) {
+        window.TetraColor.enhanceColorInput(inp);
+      }
     });
   } else {
     sliders.forEach((sp) => {
@@ -1378,6 +1400,87 @@ const _pushSolidColor = (e, isLive) => {
 };
 document.getElementById("solidColorPicker").addEventListener("input", (e) => _pushSolidColor(e, true));
 document.getElementById("solidColorPicker").addEventListener("change", (e) => _pushSolidColor(e, false));
+
+// ---- Advanced Color Picker & Gradient/Palette Studio Integration ----
+let homeSolidPicker = null;
+let homeColorFxEditor = null;
+let effSolidPicker = null;
+let effColorFxEditor = null;
+
+if (window.TetraColor) {
+  window.TetraColor.setPersistenceCallbacks({
+    getServerColors: () => (appConfig && Array.isArray(appConfig.custom_colors) ? appConfig.custom_colors : []),
+    getServerPalettes: () => (appConfig && Array.isArray(appConfig.custom_palettes) ? appConfig.custom_palettes : []),
+    canSyncServer: () => authRole !== "guest",
+    onSaveColors: (cols) => {
+      if (appConfig) appConfig.custom_colors = cols;
+      scheduleSettingsPatch({ custom_colors: cols }, false);
+    },
+    onSavePalettes: (pals) => {
+      if (appConfig) appConfig.custom_palettes = pals;
+      scheduleSettingsPatch({ custom_palettes: pals }, false);
+    },
+  });
+  ["smColorPicker", "effSmColorPicker", "sceneColorPicker", "studioEffColor"].forEach((id) => {
+    window.TetraColor.enhanceColorInput(document.getElementById(id));
+  });
+}
+
+function ensureHomeSolidPicker() {
+  if (!window.TetraColor) return;
+  const mount = document.getElementById("homeSolidColorPickerMount");
+  if (!mount) return;
+  const rgb = (appConfig && appConfig.solid_color) || [255, 190, 100];
+  if (!homeSolidPicker) {
+    homeSolidPicker = window.TetraColor.mountColorPicker(mount, {
+      rgb,
+      compact: false,
+      showHarmonies: true,
+      showPalettes: true,
+      onChange(nextRgb, isFinal) {
+        const inp = document.getElementById("solidColorPicker");
+        if (inp) inp.value = window.TetraColor.rgbToHex(nextRgb);
+        if (appConfig) appConfig.solid_color = [...nextRgb];
+        scheduleSettingsPatch({ solid_color: nextRgb }, !isFinal);
+      },
+      onUseAsGradient(stops, paletteId) {
+        const nextCfx = {
+          ...window.TetraColor.normalizeColorFx(appConfig?.color_fx),
+          palette_id: paletteId || "custom",
+          stops,
+        };
+        if (appConfig) {
+          appConfig.idle_mode = "gradient";
+          appConfig.color_fx = nextCfx;
+        }
+        updateIdleModeUi("gradient");
+        scheduleSettingsPatch({ idle_mode: "gradient", color_fx: nextCfx }, false);
+      },
+    });
+  } else {
+    homeSolidPicker.setRgb(rgb);
+    homeSolidPicker.refreshSaved();
+  }
+}
+
+function ensureHomeColorFxEditor(mode) {
+  if (!window.TetraColor) return;
+  const mount = document.getElementById("homeColorFxMount");
+  if (!mount) return;
+  if (!homeColorFxEditor) {
+    homeColorFxEditor = window.TetraColor.mountGradientEditor(mount, {
+      mode,
+      config: appConfig?.color_fx,
+      onChange(nextCfg, isFinal) {
+        if (appConfig) appConfig.color_fx = nextCfg;
+        scheduleSettingsPatch({ color_fx: nextCfg }, !isFinal);
+      },
+    });
+  } else {
+    homeColorFxEditor.setState(mode, appConfig?.color_fx);
+    homeColorFxEditor.refreshSaved();
+  }
+}
 
 document.querySelectorAll("#idleModePills .pill").forEach((pill) => {
   pill.addEventListener("click", () => {
@@ -1907,6 +2010,10 @@ function describeEffect(eff) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
     return `${base} · ${pal}`;
   }
+  if (window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(eff.mode) && eff.color_fx) {
+    const pname = window.TetraColor.getPaletteName(eff.color_fx.palette_id);
+    return `${base} · ${pname}`;
+  }
   return base;
 }
 
@@ -1919,6 +2026,19 @@ function effectDotStyle(eff) {
   switch (eff.mode) {
     case "solid":
       return `background:${rgbToHex(eff.solid_color)};`;
+    case "gradient":
+    case "palette":
+    case "breathe":
+    case "twinkle":
+    case "meteor":
+    case "fire":
+    case "marquee": {
+      if (window.TetraColor) {
+        const stops = window.TetraColor.resolveStopsForConfig(eff.color_fx);
+        return `background:${window.TetraColor.stopsToCssGradient(stops, eff.color_fx?.blend || "smooth")};`;
+      }
+      return "background:linear-gradient(135deg,#ff3b1f,#ffd166);";
+    }
     case "rainbow":
       return "background:conic-gradient(#ff2e4c,#ffaa00,#3ddc84,#38e4ff,#9b6bff,#ff2e4c);";
     case "shimmer": {
@@ -3178,6 +3298,7 @@ function buildDefaultEffectFromGlobal(mode = "global") {
       wave_flow: Number(g.shimmer?.wave_flow ?? 0.3),
       strobe_burst: Number(g.shimmer?.strobe_burst ?? 0.0),
     },
+    color_fx: window.TetraColor ? window.TetraColor.normalizeColorFx(g.color_fx) : { ...(g.color_fx || {}) },
     custom_effect_id: g.custom_effect_id || (customEffectsCache[0]?.id || ""),
     custom_effect_params: { ...(g.custom_effect_params || {}) },
   };
@@ -3197,6 +3318,9 @@ function mergeEffectDraft(existing) {
       ...(existing.shimmer || {}),
       base_color: [...(existing.shimmer?.base_color || base.shimmer.base_color)],
     },
+    color_fx: window.TetraColor
+      ? window.TetraColor.normalizeColorFx(existing.color_fx || base.color_fx)
+      : { ...(base.color_fx || {}), ...(existing.color_fx || {}) },
     custom_effect_id: existing.custom_effect_id || base.custom_effect_id,
     custom_effect_params: { ...(existing.custom_effect_params || {}) },
   };
@@ -3218,8 +3342,63 @@ function syncEffectModalUi() {
     "hidden",
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
+  const isEffColorFx = !!(window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(mode));
   document.getElementById("effSolidControls").classList.toggle("hidden", mode !== "solid");
+  document.getElementById("effColorFxControls")?.classList.toggle("hidden", !isEffColorFx);
   document.getElementById("effCustomControls")?.classList.toggle("hidden", mode !== "custom_effect");
+  if (mode === "solid" && window.TetraColor) {
+    const mount = document.getElementById("effSolidColorPickerMount");
+    if (mount) {
+      if (!effSolidPicker) {
+        effSolidPicker = window.TetraColor.mountColorPicker(mount, {
+          rgb: d.solid_color,
+          compact: false,
+          showHarmonies: true,
+          showPalettes: true,
+          onChange(nextRgb, isFinal) {
+            if (!effModalDraft) return;
+            effModalDraft.solid_color = [...nextRgb];
+            const inp = document.getElementById("effSolidColorPicker");
+            if (inp) inp.value = window.TetraColor.rgbToHex(nextRgb);
+            pushEffectModalLive(isFinal);
+          },
+          onUseAsGradient(stops, paletteId) {
+            if (!effModalDraft) return;
+            effModalDraft.mode = "gradient";
+            effModalDraft.color_fx = {
+              ...window.TetraColor.normalizeColorFx(effModalDraft.color_fx),
+              palette_id: paletteId || "custom",
+              stops,
+            };
+            syncEffectModalUi();
+            pushEffectModalLive(true);
+          },
+        });
+      } else {
+        effSolidPicker.setRgb(d.solid_color);
+        effSolidPicker.refreshSaved();
+      }
+    }
+  }
+  if (isEffColorFx && window.TetraColor) {
+    const mount = document.getElementById("effColorFxMount");
+    if (mount) {
+      if (!effColorFxEditor) {
+        effColorFxEditor = window.TetraColor.mountGradientEditor(mount, {
+          mode,
+          config: d.color_fx,
+          onChange(nextCfg, isFinal) {
+            if (!effModalDraft) return;
+            effModalDraft.color_fx = nextCfg;
+            pushEffectModalLive(isFinal);
+          },
+        });
+      } else {
+        effColorFxEditor.setState(mode, d.color_fx);
+        effColorFxEditor.refreshSaved();
+      }
+    }
+  }
   if (mode === "custom_effect") {
     const cSel = document.getElementById("effCustomEffectSelect");
     if (cSel) {

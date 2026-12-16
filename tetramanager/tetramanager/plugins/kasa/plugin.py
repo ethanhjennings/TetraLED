@@ -16,6 +16,7 @@ from fastapi import APIRouter
 from ...ddp_streamer import build_brightness_gamma_lut
 from ...effects import (
     render_chase_strobe_controller,
+    render_color_fx_controller,
     render_fast_chase_controller,
     render_rainbow_controller,
     render_solid_controller,
@@ -23,6 +24,7 @@ from ...effects import (
 )
 from ...effects import resolve_warm_white_kelvin
 from ...models import (
+    COLOR_FX_MODES,
     AppConfig,
     ControllerConfig,
     EffectOverride,
@@ -825,6 +827,8 @@ class KasaPlugin(LightProviderPlugin):
 
                 if eff.mode == "rainbow":
                     raw = render_rainbow_controller(vctrl, t_sec)
+                elif eff.mode in COLOR_FX_MODES:
+                    raw = render_color_fx_controller(vctrl, eff.mode, t_sec, eff.color_fx)
                 elif eff.mode == "fast_chase":
                     chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
                     raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)

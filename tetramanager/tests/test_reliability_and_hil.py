@@ -2225,6 +2225,128 @@ def test_nested_subgroups_subset_depth_specificity_and_privacy() -> None:
             assert "g_under_auto" in by_id and by_id["g_under_auto"].parent_id == ""
 
 
+def test_color_fx_builtin_modes_palettes_spaces_and_scenes() -> None:
+    """Verify built-in ColorFx modes, OKLab/HSV/RGB interpolation, mirror/hard blend, deep-merge & scenes."""
+    import tempfile
+    import time
+    from fastapi.testclient import TestClient
+
+    from tetramanager.effects import (
+        BUILTIN_PALETTES,
+        render_color_fx_controller,
+        render_color_fx_samples,
+        resolve_color_fx_stops,
+    )
+    from tetramanager.models import COLOR_FX_MODES, ColorFxConfig, ControllerConfig, GradientStop, StripConfig
+    from tetramanager.server import create_app
+
+    assert len(COLOR_FX_MODES) == 7
+    assert len(BUILTIN_PALETTES) >= 20
+
+    # 1. Stop validation: hex strings, sorting, 16-stop cap, and builtin palette lookup when empty
+    cfx_sorted = ColorFxConfig(
+        palette_id="custom",
+        stops=[
+            {"pos": 0.9, "color": "#00f"},
+            {"pos": 0.1, "color": "#f00"},
+            {"pos": 0.5, "color": [0, 255, 0]},
+        ],
+    )
+    assert [round(s.pos, 2) for s in cfx_sorted.stops] == [0.1, 0.5, 0.9]
+    assert cfx_sorted.stops[0].color == [255, 0, 0] and cfx_sorted.stops[2].color == [0, 0, 255]
+    cfx_cap = ColorFxConfig(stops=[{"pos": i / 20.0, "color": [i * 10, 0, 0]} for i in range(20)])
+    assert len(cfx_cap.stops) == 16
+    for pid in BUILTIN_PALETTES:
+        resolved = resolve_color_fx_stops(ColorFxConfig(palette_id=pid))
+        assert len(resolved) >= 2
+
+    # 2. Static gradient endpoints, mirror symmetry, hard bands
+    g_static = ColorFxConfig(
+        palette_id="custom",
+        stops=[GradientStop(pos=0.0, color=[255, 0, 0]), GradientStop(pos=1.0, color=[0, 0, 255])],
+        speed=0.0,
+        scale=1.0,
+        offset=0.0,
+        blend="linear",
+    )
+    samps = render_color_fx_samples(11, "gradient", 0.0, g_static)
+    assert samps[0][0] > 0.99 and samps[0][2] < 0.01
+    assert samps[10][2] > 0.99 and samps[10][0] < 0.01
+    g_mirror = g_static.model_copy(update={"mirror": True})
+    sm = render_color_fx_samples(11, "gradient", 0.0, g_mirror)
+    assert abs(sm[0][0] - sm[10][0]) < 1e-4 and abs(sm[2][2] - sm[8][2]) < 1e-4
+    assert sm[5][2] > 0.99  # center reaches stop 1.0 when mirrored
+    g_hard = g_static.model_copy(update={"blend": "hard"})
+    sh = render_color_fx_samples(10, "gradient", 0.0, g_hard)
+    assert all((c[0] > 0.99 and c[2] < 0.01) or (c[2] > 0.99 and c[0] < 0.01) for c in sh)
+
+    # 3. Color spaces: RGB midpoint of cyan->red is gray, while OKLab & HSV stay chromatic
+    cr_stops = [GradientStop(pos=0.0, color=[0, 255, 255]), GradientStop(pos=1.0, color=[255, 0, 0])]
+    mid_rgb = render_color_fx_samples(3, "gradient", 0.0, ColorFxConfig(stops=cr_stops, speed=0.0, blend="linear", color_space="rgb"))[1]
+    mid_ok = render_color_fx_samples(3, "gradient", 0.0, ColorFxConfig(stops=cr_stops, speed=0.0, blend="linear", color_space="oklab"))[1]
+    mid_hsv = render_color_fx_samples(3, "gradient", 0.0, ColorFxConfig(stops=cr_stops, speed=0.0, blend="linear", color_space="hsv"))[1]
+    assert max(mid_rgb) - min(mid_rgb) < 0.02
+    assert max(mid_ok) - min(mid_ok) > 0.15
+    assert max(mid_hsv) - min(mid_hsv) > 0.50
+
+    # 4. All 7 modes render valid non-zero output on RGB & RGBCCT (with WW=CW=0) and meet real-time speed
+    ctrl = ControllerConfig(
+        id="cfxctrl00001",
+        name="CfxTest",
+        ip="192.168.0.215",
+        strips=[
+            StripConfig(pin=16, count=60, strip_type="ws281x", start_channel=0),
+            StripConfig(pin=12, count=20, strip_type="fw1906", start_channel=180),
+        ],
+    )
+    cfx_anim = ColorFxConfig(palette_id="aurora", speed=1.2, scale=1.5, intensity=0.8)
+    for mode in COLOR_FX_MODES:
+        frame = render_color_fx_controller(ctrl, mode, 1.37, cfx_anim, brightness=255)
+        assert len(frame) == 60 * 3 + 20 * 5
+        assert any(frame), f"mode {mode} returned all zeros"
+        # Check RGBCCT WW/CW channels remain 0
+        base5 = 60 * 3
+        assert all(frame[base5 + i * 5 + 3] == 0 and frame[base5 + i * 5 + 4] == 0 for i in range(20))
+
+    big_ctrl = ControllerConfig(id="cfxbig000001", name="Big", ip="192.168.0.216", strips=[StripConfig(pin=16, count=300)])
+    t_start = time.perf_counter()
+    for i in range(50):
+        render_color_fx_controller(big_ctrl, "palette", i * 0.02, cfx_anim)
+    ms_per_frame = (time.perf_counter() - t_start) * 1000.0 / 50.0
+    assert ms_per_frame < 5.0, f"palette too slow: {ms_per_frame:.2f} ms/frame"
+
+    # 5. Settings deep-merge for color_fx, custom_colors/palettes caps, and scene capture/restore
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            r1 = client.patch(
+                "/api/settings",
+                json={
+                    "idle_mode": "gradient",
+                    "color_fx": {"palette_id": "cyberpunk", "stops": [{"pos": 0.0, "color": [255, 0, 128]}, {"pos": 1.0, "color": [0, 245, 255]}], "speed": 1.5},
+                    "custom_colors": [f"#{i:02x}0000" for i in range(40)],
+                },
+            )
+            assert r1.status_code == 200
+            d1 = r1.json()
+            assert d1["idle_mode"] == "gradient" and d1["color_fx"]["palette_id"] == "cyberpunk"
+            assert len(d1["custom_colors"]) == 32
+            # Partial update preserves stops & palette_id
+            r2 = client.patch("/api/settings", json={"color_fx": {"speed": 0.0, "mirror": True}})
+            assert r2.status_code == 200
+            d2 = r2.json()
+            assert d2["color_fx"]["palette_id"] == "cyberpunk" and len(d2["color_fx"]["stops"]) == 2
+            assert d2["color_fx"]["speed"] == 0.0 and d2["color_fx"]["mirror"] is True
+
+            # Capture scene, mutate color_fx, activate scene -> restores exact color_fx
+            eng = app.state.engine
+            sc = eng.capture_scene("Cyber Scene", accent_color="#ff0080")
+            assert sc.idle_mode == "gradient" and sc.color_fx.palette_id == "cyberpunk" and sc.color_fx.mirror is True
+            eng.update_settings({"idle_mode": "fire", "color_fx": {"palette_id": "fire", "speed": 2.5, "mirror": False}})
+            restored = eng.activate_scene(sc.id)
+            assert restored.idle_mode == "gradient" and restored.color_fx.palette_id == "cyberpunk" and restored.color_fx.mirror is True
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2244,7 +2366,8 @@ def run_all() -> None:
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
     test_nested_subgroups_subset_depth_specificity_and_privacy()
-    print("tests/test_reliability_and_hil.py OK (18 tests)")
+    test_color_fx_builtin_modes_palettes_spaces_and_scenes()
+    print("tests/test_reliability_and_hil.py OK (19 tests)")
 
 
 if __name__ == "__main__":

@@ -865,7 +865,7 @@ class ShowEngine(
                     "plugin_configs",
                     "master_power_memory",
                 ):
-                    if key in ("warm_white", "shimmer") and isinstance(val, dict):
+                    if key in ("warm_white", "shimmer", "color_fx") and isinstance(val, dict):
                         merged[key].update(val)
                     else:
                         merged[key] = val
@@ -889,6 +889,10 @@ class ShowEngine(
                 self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
             if "bridge_idle_timeout_sec" in updates:
                 self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
+            if "custom_colors" in updates and isinstance(self.config.custom_colors, list):
+                self.config.custom_colors = [str(c).strip() for c in self.config.custom_colors if c][:32]
+            if "custom_palettes" in updates and isinstance(self.config.custom_palettes, list):
+                self.config.custom_palettes = [p for p in self.config.custom_palettes if isinstance(p, dict)][:32]
             if "black_floor" in updates:
                 self.streamer.min_lit = float(self.config.black_floor)
             if "idle_mode" in updates:
@@ -921,6 +925,7 @@ class ShowEngine(
                 "solid_color",
                 "warm_white",
                 "shimmer",
+                "color_fx",
                 "test_speed",
             )
         ):
@@ -2376,6 +2381,7 @@ class ShowEngine(
                 test_speed=float(cfg.test_speed),
                 warm_white=cfg.warm_white.model_copy(deep=True),
                 shimmer=cfg.shimmer.model_copy(deep=True),
+                color_fx=cfg.color_fx.model_copy(deep=True),
                 custom_effect_id=str(cfg.custom_effect_id or ""),
                 custom_effect_params=dict(cfg.custom_effect_params or {}),
                 lights=lights,
@@ -2464,6 +2470,7 @@ class ShowEngine(
             cfg.test_speed = float(sc.test_speed)
             cfg.warm_white = sc.warm_white.model_copy(deep=True)
             cfg.shimmer = sc.shimmer.model_copy(deep=True)
+            cfg.color_fx = sc.color_fx.model_copy(deep=True)
             cfg.custom_effect_id = str(sc.custom_effect_id or "")
             cfg.custom_effect_params = dict(sc.custom_effect_params or {})
             if sc.global_brightness is not None:

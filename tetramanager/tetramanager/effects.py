@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import colorsys
 import math
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 
 from .dither import (
@@ -18,7 +19,7 @@ from .dither import (
     quantize_pixel_u8,
     round_pwm_u8,
 )
-from .models import ControllerConfig, ShimmerConfig, WarmWhiteConfig
+from .models import COLOR_FX_MODES, ColorFxConfig, ControllerConfig, ShimmerConfig, WarmWhiteConfig
 
 KELVIN_MIN: int = 1500
 KELVIN_MAX: int = 10000
@@ -1569,4 +1570,457 @@ def render_strip_preview_controller(
 
         cursor = start + n * bpp
 
+    return bytes(buf)
+
+
+# ---------------------------------------------------------------------------
+# Built-in Palettes, Gradients & Color FX (Gradient / Palette / Breathe /
+# Twinkle / Meteor / Fire / Marquee) — native float-precision, 200+ Hz ready
+# ---------------------------------------------------------------------------
+
+BUILTIN_PALETTES: Dict[str, Tuple[str, List[Tuple[float, Tuple[int, int, int]]]]] = {
+    "sunset": ("Sunset Glow", [(0.0, (255, 59, 31)), (0.5, (255, 140, 43)), (1.0, (255, 209, 102))]),
+    "aurora": ("Northern Aurora", [(0.0, (0, 245, 160)), (0.35, (0, 217, 245)), (0.72, (123, 44, 191)), (1.0, (36, 0, 70))]),
+    "ocean": ("Deep Ocean", [(0.0, (3, 4, 94)), (0.35, (0, 119, 182)), (0.7, (0, 180, 216)), (1.0, (144, 224, 239))]),
+    "cyberpunk": ("Cyberpunk", [(0.0, (255, 0, 127)), (0.5, (123, 44, 191)), (1.0, (0, 245, 255))]),
+    "synthwave": ("Synthwave", [(0.0, (255, 42, 109)), (0.38, (209, 247, 255)), (0.7, (5, 217, 232)), (1.0, (255, 158, 0))]),
+    "fire": ("Ember & Fire", [(0.0, (26, 0, 0)), (0.28, (157, 2, 8)), (0.6, (244, 140, 6)), (0.85, (255, 234, 0)), (1.0, (255, 248, 214))]),
+    "lava": ("Molten Lava", [(0.0, (16, 0, 0)), (0.38, (208, 0, 0)), (0.72, (255, 84, 0)), (1.0, (255, 189, 0))]),
+    "forest": ("Enchanted Forest", [(0.0, (8, 28, 21)), (0.35, (45, 106, 79)), (0.7, (82, 183, 136)), (1.0, (183, 228, 199))]),
+    "tropical": ("Tropical Lagoon", [(0.0, (6, 214, 160)), (0.33, (17, 138, 178)), (0.66, (255, 209, 102)), (1.0, (239, 71, 111))]),
+    "berry": ("Velvet Berry", [(0.0, (60, 9, 108)), (0.35, (157, 78, 221)), (0.7, (255, 77, 109)), (1.0, (255, 179, 193))]),
+    "peach": ("Warm Peach", [(0.0, (255, 93, 143)), (0.35, (255, 151, 183)), (0.7, (255, 202, 212)), (1.0, (255, 229, 180))]),
+    "cotton_candy": ("Cotton Candy", [(0.0, (255, 153, 200)), (0.33, (252, 246, 189)), (0.66, (169, 222, 249)), (1.0, (228, 193, 249))]),
+    "arctic": ("Arctic Ice", [(0.0, (2, 62, 138)), (0.4, (72, 202, 228)), (0.78, (202, 240, 248)), (1.0, (255, 255, 255))]),
+    "pastel_rainbow": ("Pastel Prism", [(0.0, (255, 173, 173)), (0.17, (255, 214, 165)), (0.33, (253, 255, 182)), (0.5, (202, 255, 191)), (0.67, (155, 246, 255)), (0.83, (189, 178, 255)), (1.0, (255, 198, 255))]),
+    "rainbow": ("Vivid Spectrum", [(0.0, (255, 0, 0)), (0.17, (255, 153, 0)), (0.33, (255, 238, 0)), (0.5, (0, 230, 118)), (0.67, (0, 176, 255)), (0.83, (124, 77, 255)), (1.0, (255, 0, 0))]),
+    "gold": ("Champagne Gold", [(0.0, (74, 44, 0)), (0.35, (184, 115, 0)), (0.7, (245, 185, 91)), (1.0, (255, 240, 194))]),
+    "candlelight": ("Cozy Hearth", [(0.0, (51, 16, 0)), (0.35, (166, 54, 0)), (0.7, (255, 123, 28)), (1.0, (255, 208, 138))]),
+    "christmas": ("Holiday Classic", [(0.0, (217, 4, 41)), (0.35, (0, 148, 50)), (0.7, (255, 209, 102)), (1.0, (217, 4, 41))]),
+    "halloween": ("Haunted Glow", [(0.0, (60, 9, 108)), (0.35, (255, 109, 0)), (0.7, (56, 176, 0)), (1.0, (123, 44, 191))]),
+    "patriot": ("Starlight", [(0.0, (217, 4, 41)), (0.5, (255, 255, 255)), (1.0, (0, 53, 102))]),
+    "monochrome": ("Silver Mist", [(0.0, (27, 38, 59)), (0.38, (119, 141, 169)), (0.72, (224, 225, 221)), (1.0, (255, 255, 255))]),
+    "vapor": ("Vapor Haze", [(0.0, (255, 113, 206)), (0.25, (1, 205, 254)), (0.5, (5, 255, 161)), (0.75, (185, 103, 255)), (1.0, (255, 251, 150))]),
+}
+
+
+def _srgb_to_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _lin_to_srgb(c: float) -> float:
+    if c <= 0.0:
+        return 0.0
+    if c >= 1.0:
+        return 1.0
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def _cbrt(x: float) -> float:
+    return math.copysign(abs(x) ** (1.0 / 3.0), x)
+
+
+def _srgb_to_oklab(r: float, g: float, b: float) -> Tuple[float, float, float]:
+    rl, gl, bl = _srgb_to_lin(r), _srgb_to_lin(g), _srgb_to_lin(b)
+    l_ = _cbrt(0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl)
+    m_ = _cbrt(0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl)
+    s_ = _cbrt(0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl)
+    return (
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+
+
+def _oklab_to_srgb(L: float, a: float, b: float) -> Tuple[float, float, float]:
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    l3, m3, s3 = l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_
+    rl = +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    gl = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    return (_lin_to_srgb(rl), _lin_to_srgb(gl), _lin_to_srgb(bl))
+
+
+def _lerp_color(
+    c0: Tuple[float, float, float],
+    c1: Tuple[float, float, float],
+    f: float,
+    space: str,
+) -> Tuple[float, float, float]:
+    if f <= 0.0:
+        return c0
+    if f >= 1.0:
+        return c1
+    if space == "oklab":
+        L0, a0, b0 = _srgb_to_oklab(*c0)
+        L1, a1, b1 = _srgb_to_oklab(*c1)
+        return _oklab_to_srgb(L0 + (L1 - L0) * f, a0 + (a1 - a0) * f, b0 + (b1 - b0) * f)
+    if space == "hsv":
+        h0, s0, v0 = colorsys.rgb_to_hsv(*c0)
+        h1, s1, v1 = colorsys.rgb_to_hsv(*c1)
+        if s0 < 1e-4:
+            h = h1
+        elif s1 < 1e-4:
+            h = h0
+        else:
+            dh = (h1 - h0 + 0.5) % 1.0 - 0.5
+            h = (h0 + dh * f) % 1.0
+        s = s0 + (s1 - s0) * f
+        v = v0 + (v1 - v0) * f
+        return colorsys.hsv_to_rgb(h, s, v)
+    return (c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f)
+
+
+def resolve_color_fx_stops(cfg: ColorFxConfig) -> Tuple[Tuple[float, Tuple[int, int, int]], ...]:
+    if cfg.stops:
+        items = []
+        for s in cfg.stops:
+            c = s.color or [255, 190, 100]
+            r = max(0, min(255, int(c[0]) if len(c) > 0 else 0))
+            g = max(0, min(255, int(c[1]) if len(c) > 1 else 0))
+            b = max(0, min(255, int(c[2]) if len(c) > 2 else 0))
+            items.append((round(max(0.0, min(1.0, float(s.pos))), 4), (r, g, b)))
+        items.sort(key=lambda x: x[0])
+        return tuple(items)
+    _, preset = BUILTIN_PALETTES.get(cfg.palette_id, BUILTIN_PALETTES["sunset"])
+    return tuple(preset)
+
+
+@lru_cache(maxsize=256)
+def _build_palette_lut_256(
+    stops: Tuple[Tuple[float, Tuple[int, int, int]], ...],
+    blend: str,
+    color_space: str,
+) -> Tuple[Tuple[float, float, float], ...]:
+    if not stops:
+        return ((1.0, 0.745, 0.392),) * 256
+    if len(stops) == 1:
+        r, g, b = stops[0][1]
+        return ((r / 255.0, g / 255.0, b / 255.0),) * 256
+    norm = [(p, (c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)) for p, c in stops]
+    out: List[Tuple[float, float, float]] = []
+    n = len(norm)
+    for i in range(256):
+        u = i / 255.0
+        if u <= norm[0][0]:
+            out.append(norm[0][1])
+            continue
+        if u >= norm[-1][0]:
+            out.append(norm[-1][1])
+            continue
+        seg = 0
+        while seg + 1 < n and norm[seg + 1][0] < u:
+            seg += 1
+        p0, c0 = norm[seg]
+        p1, c1 = norm[seg + 1]
+        span = p1 - p0
+        f = 0.0 if span <= 1e-6 else (u - p0) / span
+        if blend == "hard":
+            f = 0.0 if f < 0.5 else 1.0
+        elif blend == "smooth":
+            f = 0.5 - 0.5 * math.cos(f * math.pi)
+        out.append(_lerp_color(c0, c1, f, color_space))
+    return tuple(out)
+
+
+@lru_cache(maxsize=64)
+def _color_fx_pixel_hashes(count: int) -> Tuple[Tuple[float, float, float], ...]:
+    rows: List[Tuple[float, float, float]] = []
+    for i in range(count):
+        x = ((i + 1) * 0x45D9F3B) & 0xFFFFFFFF
+        x = (((x >> 16) ^ x) * 0x45D9F3B) & 0xFFFFFFFF
+        h1 = ((x >> 16) ^ x) / 4294967295.0
+        y = ((i + 101) * 0x27D4EB2D) & 0xFFFFFFFF
+        y = (((y >> 15) ^ y) * 0x165667B1) & 0xFFFFFFFF
+        h2 = ((y >> 16) ^ y) / 4294967295.0
+        z = ((i + 997) * 0x9E3779B1) & 0xFFFFFFFF
+        h3 = (((z >> 16) ^ z) & 0xFFFFFFFF) / 4294967295.0
+        rows.append((h1, h2, h3))
+    return tuple(rows)
+
+
+def _sample_lut_clamped(lut: Tuple[Tuple[float, float, float], ...], u: float) -> Tuple[float, float, float]:
+    if u <= 0.0:
+        return lut[0]
+    if u >= 1.0:
+        return lut[255]
+    x = u * 255.0
+    i0 = int(x)
+    f = x - i0
+    if i0 >= 255 or f <= 0.0:
+        return lut[i0]
+    c0 = lut[i0]
+    c1 = lut[i0 + 1]
+    return (c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f)
+
+
+def _fold_or_wrap(u: float, fold: bool) -> float:
+    w = u % 1.0
+    return (1.0 - abs(2.0 * w - 1.0)) if fold else w
+
+
+def render_color_fx_samples(
+    count: int,
+    mode: str,
+    t_sec: float,
+    cfg: ColorFxConfig,
+) -> List[Tuple[float, float, float]]:
+    """Return `count` normalized linear-ready sRGB `(r, g, b)` floats in `[0.0, 1.0]`."""
+    if count <= 0:
+        return []
+    stops = resolve_color_fx_stops(cfg)
+    blend = cfg.blend if cfg.blend in ("smooth", "linear", "hard") else "smooth"
+    cspace = cfg.color_space if cfg.color_space in ("rgb", "hsv", "oklab") else "rgb"
+    lut = _build_palette_lut_256(stops, blend, cspace)
+    c_first = stops[0][1]
+    c_last = stops[-1][1]
+    ends_match = (abs(c_first[0] - c_last[0]) + abs(c_first[1] - c_last[1]) + abs(c_first[2] - c_last[2])) <= 12
+    seamless_fold = (blend != "hard") and (not ends_match) and (len(stops) > 1)
+
+    speed = max(0.0, float(cfg.speed))
+    scale = max(0.1, float(cfg.scale))
+    intensity = max(0.05, min(1.0, float(cfg.intensity)))
+    offset = float(cfg.offset) % 1.0
+    mirror = bool(cfg.mirror)
+    dir_sign = -1.0 if cfg.reverse else 1.0
+    denom = float(count - 1) if count > 1 else 1.0
+    tau = math.tau
+
+    out: List[Tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * count
+
+    if mode == "gradient":
+        is_static_span = (speed <= 1e-6 and scale <= 1.0 and offset <= 1e-6)
+        phase = t_sec * speed * 0.22 * dir_sign - offset
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            if is_static_span:
+                u = max(0.0, min(1.0, ub * scale))
+            else:
+                u = _fold_or_wrap(ub * scale - phase, seamless_fold)
+            out[p] = _sample_lut_clamped(lut, u)
+        return out
+
+    if mode == "palette":
+        ph = t_sec * speed * 0.55 * dir_sign
+        depth = 0.55 * intensity
+        base_lum = 1.0 - depth
+        k1 = scale * tau
+        k2 = scale * 1.73 * tau
+        k3 = scale * 0.61 * tau
+        kl = scale * 1.15 * tau
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            u_raw = 0.5 + 0.24 * math.sin(ub * k1 + ph) + 0.16 * math.sin(ub * k2 - ph * 1.31 + 1.1) + 0.10 * math.cos(ub * k3 + ph * 0.77) + offset
+            u = _fold_or_wrap(u_raw, seamless_fold)
+            lum = base_lum + depth * (0.5 + 0.5 * math.sin(ub * kl - ph * 0.9))
+            r, g, b = _sample_lut_clamped(lut, u)
+            out[p] = (r * lum, g * lum, b * lum)
+        return out
+
+    if mode == "breathe":
+        spread = max(0.0, (scale - 0.1) * 0.35)
+        floor_v = max(0.0, 1.0 - intensity)
+        span_v = 1.0 - floor_v
+        t_cy = t_sec * speed * 0.28 + offset
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            cy = t_cy - ub * spread * dir_sign
+            w = 0.5 - 0.5 * math.cos(cy * tau)
+            w = w * w * (3.0 - 2.0 * w)
+            lum = floor_v + span_v * w
+            u = _fold_or_wrap(cy * 0.25, seamless_fold)
+            r, g, b = _sample_lut_clamped(lut, u)
+            out[p] = (r * lum, g * lum, b * lum)
+        return out
+
+    if mode == "twinkle":
+        hashes = _color_fx_pixel_hashes(count)
+        exp_pow = 4.6 - 3.1 * intensity
+        h_spread = 0.35 + 0.65 / max(0.5, scale)
+        t_base = t_sec * speed * 2.4
+        t_drift = t_sec * speed * 0.05 * dir_sign + offset
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            h1, h2, h3 = hashes[p]
+            s = 0.5 + 0.5 * math.sin(t_base * (0.45 + 0.9 * h2) + h1 * tau)
+            lum = s ** exp_pow
+            u = _fold_or_wrap(h3 * h_spread + ub * 0.25 * scale + t_drift, seamless_fold)
+            r, g, b = _sample_lut_clamped(lut, u)
+            out[p] = (r * lum, g * lum, b * lum)
+        return out
+
+    if mode == "meteor":
+        num = max(1, min(12, int(round(scale * 1.5))))
+        tail_len = max(0.05, 0.08 + 0.62 * intensity)
+        inv_tail = 1.0 / tail_len
+        head_base = (t_sec * speed * 0.36 + offset) % 1.0
+        hashes = _color_fx_pixel_hashes(count)
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            best_lum = 0.0
+            best_u = 0.0
+            for m in range(num):
+                hp = (head_base + m / num) % 1.0
+                d = ((hp - ub) if dir_sign > 0 else (ub - hp)) % 1.0
+                if d < tail_len:
+                    tn = d * inv_tail
+                    lum = math.exp(-tn * 4.2)
+                    if tn > 0.25:
+                        h1, _, _ = hashes[p]
+                        flick = 0.72 + 0.28 * math.sin(t_sec * 18.0 + h1 * tau)
+                        lum *= flick
+                    if lum > best_lum:
+                        best_lum = lum
+                        best_u = tn
+            if best_lum > 1e-4:
+                r, g, b = _sample_lut_clamped(lut, best_u)
+                out[p] = (r * best_lum, g * best_lum, b * best_lum)
+        return out
+
+    if mode == "fire":
+        ph = t_sec * speed * 2.1 * dir_sign
+        k_pos = 1.2 + scale * 1.4
+        sub = (1.0 - intensity) * 0.45
+        gain = 0.85 + 0.55 * intensity
+        for p in range(count):
+            ub = (p / denom) if count > 1 else 0.5
+            if mirror:
+                ub = 1.0 - abs(2.0 * ub - 1.0)
+            pos = ub * k_pos + offset * 4.0
+            n1 = 0.5 + 0.5 * math.sin(pos * 5.2 - ph * 1.9 + math.sin(pos * 2.1 + ph * 0.8))
+            n2 = 0.5 + 0.5 * math.sin(pos * 11.7 - ph * 3.4 + 2.3)
+            n3 = 0.5 + 0.5 * math.sin(pos * 23.1 - ph * 5.7 + 0.7)
+            heat = max(0.0, min(1.0, (0.52 * n1 + 0.31 * n2 + 0.17 * n3 - sub) * gain))
+            lum = heat ** 0.75
+            r, g, b = _sample_lut_clamped(lut, heat)
+            out[p] = (r * lum, g * lum, b * lum)
+        return out
+
+    # "marquee" (spaced-dot palette chase)
+    period = max(2.0, 14.0 / max(0.25, scale))
+    duty = 0.16 + 0.64 * intensity
+    edge = min(0.18, duty * 0.35, (1.0 - duty) * 0.35)
+    shift = t_sec * speed * 6.0 - offset * period
+    n_cols = float(max(2, len(stops)))
+    for p in range(count):
+        px = p
+        if mirror and count > 1:
+            half = (count - 1) * 0.5
+            px = int(round(half - abs(p - half)))
+        pos = (px * dir_sign - shift) / period
+        frac = pos % 1.0
+        if blend == "hard" or edge <= 1e-4:
+            lum = 1.0 if frac < duty else 0.0
+        else:
+            if frac < edge:
+                e = frac / edge
+                lum = e * e * (3.0 - 2.0 * e)
+            elif frac < duty - edge:
+                lum = 1.0
+            elif frac < duty:
+                e = (duty - frac) / edge
+                lum = e * e * (3.0 - 2.0 * e)
+            else:
+                lum = 0.0
+        if lum > 1e-4:
+            slot = math.floor(pos)
+            u = _fold_or_wrap(slot / n_cols, seamless_fold)
+            r, g, b = _sample_lut_clamped(lut, u)
+            out[p] = (r * lum, g * lum, b * lum)
+    return out
+
+
+def render_color_fx_controller(
+    controller: ControllerConfig,
+    mode: str,
+    t_sec: float,
+    cfg: ColorFxConfig,
+    brightness: int = 255,
+    gamma: float = 1.0,
+    frame_idx: Optional[int] = None,
+    eff_fps: float = 200.0,
+    strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
+    min_lit: float = MIN_LIT_PWM,
+) -> bytes:
+    """Render any built-in `COLOR_FX_MODES` effect with float gamma, white balance & optional dithering."""
+    total_ch = controller.total_channels()
+    if total_ch <= 0:
+        return b""
+    if mode not in COLOR_FX_MODES:
+        return bytes(total_ch)
+
+    buf = bytearray(total_ch)
+    bri = max(0.0, min(255.0, float(brightness)))
+    gam = float(gamma)
+    dither_on = bool(frame_idx is not None and float(eff_fps) >= DITHER_MIN_FPS)
+    thresh = get_dither_threshold(int(frame_idx), eff_fps) if dither_on else 0.5
+    cursor = 0
+    for si, strip in enumerate(controller.strips):
+        if not strip.enabled or strip.count <= 0:
+            continue
+        bpp = strip.ddp_channels_per_led()
+        start = strip.start_channel if strip.start_channel >= 0 else cursor
+        uni_s, px_s = (
+            strip_scales[si]
+            if (strip_scales is not None and si < len(strip_scales))
+            else (1.0, None)
+        )
+        uni_bri = bri * (1.0 if uni_s is None else uni_s)
+        if px_s is None and uni_bri <= 0.0:
+            cursor = start + strip.count * bpp
+            continue
+        has_wb = not strip.is_white_balance_identity()
+        wb_r, wb_g, wb_b, _, _ = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
+        samples = render_color_fx_samples(strip.count, mode, t_sec, cfg)
+        for p, (rf, gf, bf) in enumerate(samples):
+            off = start + p * bpp
+            if off + bpp > total_ch:
+                break
+            p_bri = (bri * px_s[p]) if px_s is not None else uni_bri
+            if p_bri <= 0.0:
+                continue
+            if gam > 1.01:
+                rf = rf ** gam if rf > 0.0 else 0.0
+                gf = gf ** gam if gf > 0.0 else 0.0
+                bf = bf ** gam if bf > 0.0 else 0.0
+            fr = rf * p_bri * wb_r
+            fg = gf * p_bri * wb_g
+            fb = bf * p_bri * wb_b
+            qr = 0 if fr <= 0.0 else (255 if fr >= 255.0 else min(255, int(fr + thresh)))
+            qg = 0 if fg <= 0.0 else (255 if fg >= 255.0 else min(255, int(fg + thresh)))
+            qb = 0 if fb <= 0.0 else (255 if fb >= 255.0 else min(255, int(fb + thresh)))
+            if not dither_on:
+                if min_lit > 0.5:
+                    if max(fr, fg, fb) < min_lit:
+                        qr = qg = qb = 0
+                elif min_lit < 0.5 and (qr | qg | qb) == 0:
+                    mx = max(fr, fg, fb)
+                    if mx > 1e-6 and (min_lit <= 0.0 or mx >= min_lit):
+                        hm = mx * 0.5
+                        if fr >= hm and fr > 1e-6:
+                            qr = 1
+                        if fg >= hm and fg > 1e-6:
+                            qg = 1
+                        if fb >= hm and fb > 1e-6:
+                            qb = 1
+            buf[off] = qr
+            buf[off + 1] = qg
+            buf[off + 2] = qb
+            if bpp >= 4:
+                buf[off + 3] = 0
+            if bpp >= 5:
+                buf[off + 4] = 0
+        cursor = start + strip.count * bpp
     return bytes(buf)

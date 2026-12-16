@@ -124,12 +124,19 @@
         <div class="mode-bar-top">
           <div class="mode-pills" id="idleModePills">
             <button class="pill active" data-mode="warm_white_shimmer">White</button>
+            <button class="pill" data-mode="solid">Solid</button>
+            <button class="pill" data-mode="gradient">Gradient</button>
+            <button class="pill" data-mode="palette">Palette</button>
+            <button class="pill" data-mode="breathe">Breathe</button>
             <button class="pill" data-mode="shimmer">Shimmer</button>
+            <button class="pill" data-mode="twinkle">Twinkle</button>
+            <button class="pill" data-mode="meteor">Meteor</button>
+            <button class="pill" data-mode="fire">Fire</button>
+            <button class="pill" data-mode="marquee">Marquee</button>
+            <button class="pill" data-mode="rainbow">Rainbow</button>
             <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
             <button class="pill" data-mode="fast_chase">Fast Chase</button>
             <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
-            <button class="pill" data-mode="solid">Solid</button>
-            <button class="pill" data-mode="rainbow">Rainbow</button>
             <button class="pill" data-mode="custom_effect">Studio FX</button>
           </div>
           <div id="customOverridesBar" class="overrides-bar hidden">
@@ -219,11 +226,13 @@
           </div>
         </div>
 
-        <div id="solidControls" class="inline-sliders hidden">
-          <label class="color-inline">
-            <span>Color</span>
-            <input id="solidColorPicker" type="color" value="#ffbe64" />
-          </label>
+        <div id="solidControls" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+          <input id="solidColorPicker" type="color" value="#ffbe64" class="hidden" />
+          <div id="homeSolidColorPickerMount"></div>
+        </div>
+
+        <div id="colorFxControls" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+          <div id="homeColorFxMount"></div>
         </div>
 
         <div id="customEffectControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
@@ -1864,7 +1873,7 @@
 
   <!-- ==================== MODAL: PER-LIGHT / GROUP EFFECT EDITOR ==================== -->
   <div id="effectModal" class="modal hidden">
-    <div class="modal-card modal-md">
+    <div class="modal-card modal-md" style="max-width:680px;">
       <div class="card-head">
         <div>
           <h2 id="effModalTitle">Light Effect</h2>
@@ -1876,12 +1885,19 @@
       <div class="mode-pills" id="effModePills">
         <button type="button" class="pill active" data-mode="global" id="effInheritPill">Follow Global</button>
         <button type="button" class="pill" data-mode="warm_white_shimmer">White</button>
+        <button type="button" class="pill" data-mode="solid">Solid</button>
+        <button type="button" class="pill" data-mode="gradient">Gradient</button>
+        <button type="button" class="pill" data-mode="palette">Palette</button>
+        <button type="button" class="pill" data-mode="breathe">Breathe</button>
         <button type="button" class="pill" data-mode="shimmer">Shimmer</button>
+        <button type="button" class="pill" data-mode="twinkle">Twinkle</button>
+        <button type="button" class="pill" data-mode="meteor">Meteor</button>
+        <button type="button" class="pill" data-mode="fire">Fire</button>
+        <button type="button" class="pill" data-mode="marquee">Marquee</button>
+        <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
         <button type="button" class="pill" data-mode="chase_strobe">Chase + Strobe</button>
         <button type="button" class="pill" data-mode="fast_chase">Fast Chase</button>
         <button type="button" class="pill" data-mode="sync_strobe">Sync Strobe</button>
-        <button type="button" class="pill" data-mode="solid">Solid</button>
-        <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
         <button type="button" class="pill" data-mode="custom_effect">Studio FX</button>
       </div>
 
@@ -1980,11 +1996,13 @@
         </label>
       </div>
 
-      <div id="effSolidControls" class="inline-sliders hidden">
-        <label class="color-inline">
-          <span>Color</span>
-          <input id="effSolidColorPicker" type="color" value="#ffbe64" />
-        </label>
+      <div id="effSolidControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+        <input id="effSolidColorPicker" type="color" value="#ffbe64" class="hidden" />
+        <div id="effSolidColorPickerMount"></div>
+      </div>
+
+      <div id="effColorFxControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+        <div id="effColorFxMount"></div>
       </div>
 
       <div id="effCustomControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
@@ -2368,6 +2386,7 @@
   <div id="toast" class="toast hidden"></div>
   <script src="/static/ws_client.js"></script>
   <script src="/static/viewport3d.js"></script>
+  <script src="/static/color_picker.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/effect_studio_ui.js"></script>
   <script src="/static/sequencer_ui.js"></script>

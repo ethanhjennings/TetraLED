@@ -69,6 +69,78 @@ class ShimmerConfig(BaseModel):
     strobe_burst: float = Field(default=0.0, ge=0.0, le=1.0)      # Extreme chaos: random surge pops & hyper-flicker clusters
 
 
+COLOR_FX_MODES = (
+    "gradient",
+    "palette",
+    "breathe",
+    "twinkle",
+    "meteor",
+    "fire",
+    "marquee",
+)
+
+
+class GradientStop(BaseModel):
+    """Single color stop inside a gradient/palette (pos 0.0..1.0, RGB 0..255)."""
+    pos: float = Field(default=0.0, ge=0.0, le=1.0)
+    color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_stop(cls, data):
+        if isinstance(data, dict):
+            d = dict(data)
+            try:
+                p = float(d.get("pos", 0.0))
+            except Exception:
+                p = 0.0
+            d["pos"] = max(0.0, min(1.0, p))
+            raw_c = d.get("color")
+            if isinstance(raw_c, str) and raw_c.strip().startswith("#"):
+                h = raw_c.strip().lstrip("#")
+                if len(h) == 3:
+                    h = "".join(ch * 2 for ch in h)
+                if len(h) == 6:
+                    try:
+                        raw_c = [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)]
+                    except Exception:
+                        raw_c = [255, 190, 100]
+            if not isinstance(raw_c, (list, tuple)):
+                raw_c = [255, 190, 100]
+            rgb = []
+            for i in range(3):
+                try:
+                    rgb.append(max(0, min(255, int(round(float(raw_c[i]))))))
+                except Exception:
+                    rgb.append(0)
+            d["color"] = rgb
+            return d
+        return data
+
+
+class ColorFxConfig(BaseModel):
+    """Shared configuration for built-in Gradient, Palette, Breathe, Twinkle, Meteor, Fire & Marquee modes."""
+    palette_id: str = Field(default="sunset")
+    # Empty list means resolve automatically from `BUILTIN_PALETTES[palette_id]`.
+    stops: List[GradientStop] = Field(default_factory=list)
+    speed: float = Field(default=0.8, ge=0.0, le=8.0)       # 0.0 = static / frozen
+    scale: float = Field(default=1.0, ge=0.1, le=8.0)       # Repeats / zoom / count
+    intensity: float = Field(default=0.75, ge=0.05, le=1.0) # Depth / tail / density / contrast
+    reverse: bool = False
+    mirror: bool = False
+    blend: Literal["smooth", "linear", "hard"] = "smooth"
+    offset: float = Field(default=0.0, ge=0.0, le=1.0)      # Phase / alignment shift
+    color_space: Literal["rgb", "hsv", "oklab"] = "rgb"
+
+    @model_validator(mode="after")
+    def _sort_and_cap_stops(self):
+        if len(self.stops) > 16:
+            self.stops = self.stops[:16]
+        if len(self.stops) > 1:
+            self.stops = sorted(self.stops, key=lambda s: float(s.pos))
+        return self
+
+
 class EffectOverride(BaseModel):
     """Per-light or per-group idle effect configuration.
 
@@ -80,6 +152,7 @@ class EffectOverride(BaseModel):
     test_fps: int = Field(default=0, ge=0, le=200)  # 0 = inherit global Framerate slider; 10..200 = exact Hz override
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
 
@@ -143,6 +216,7 @@ class SceneItem(BaseModel):
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
@@ -541,12 +615,15 @@ class AppConfig(BaseModel):
     show_static_lights_exclude_private: bool = False
     show_static_lights_apply_sequencer: bool = True
     show_static_lights_apply_bridge: bool = True
-    idle_mode: str = "warm_white_shimmer"  # "warm_white_shimmer" | "shimmer" | "fast_chase" | "sync_strobe" | "chase_strobe" | "solid" | "rainbow" | "custom_effect" | "off"
+    idle_mode: str = "warm_white_shimmer"
     home_bpm: float = Field(default=120.0, ge=30.0, le=300.0)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
+    custom_colors: List[str] = Field(default_factory=list)
+    custom_palettes: List[Dict[str, Any]] = Field(default_factory=list)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     controllers: List[ControllerConfig] = Field(default_factory=list)

@@ -12,6 +12,7 @@ from ..custom_effects import render_custom_effect
 from ..ddp_streamer import build_brightness_gamma_lut
 from ..effects import (
     render_chase_strobe_controller,
+    render_color_fx_controller,
     render_fast_chase_controller,
     render_rainbow_controller,
     render_solid_controller,
@@ -19,6 +20,7 @@ from ..effects import (
     render_sync_strobe_controller,
 )
 from ..models import (
+    COLOR_FX_MODES,
     AppConfig,
     ControllerConfig,
     CustomEffectDef,
@@ -67,6 +69,7 @@ class AmbientRendererMixin:
             test_fps=cfg.warm_white.fps,
             warm_white=cfg.warm_white,
             shimmer=cfg.shimmer,
+            color_fx=cfg.color_fx,
             custom_effect_id=cfg.custom_effect_id,
             custom_effect_params=dict(cfg.custom_effect_params or {}),
         )
@@ -580,6 +583,19 @@ class AmbientRendererMixin:
                 strip_scales=strip_scales,
                 min_lit=min_lit,
             )
+        if mode in COLOR_FX_MODES:
+            return render_color_fx_controller(
+                ctrl,
+                mode,
+                t_sec,
+                eff.color_fx,
+                brightness=global_brightness,
+                gamma=gamma,
+                frame_idx=shimmer_frame,
+                eff_fps=dither_fps,
+                strip_scales=strip_scales,
+                min_lit=min_lit,
+            )
         if mode == "rainbow":
             return render_rainbow_controller(
                 ctrl,
@@ -694,6 +710,7 @@ class AmbientRendererMixin:
                 "warm_white_shimmer",
                 "rainbow",
                 "solid",
+                *COLOR_FX_MODES,
             ):
                 # Check for overlapping zones (rare); when non-overlapping, apply strip/zone
                 # brightness in float BEFORE single-stage quantization to avoid double-quantization!
@@ -741,6 +758,7 @@ class AmbientRendererMixin:
                 "rainbow",
                 "fast_chase",
                 "chase_strobe",
+                *COLOR_FX_MODES,
             )
             wb_applied_in_float = sole_eff.mode in _FLOAT_WB_MODES
             return apply_strip_postprocess(
@@ -761,6 +779,7 @@ class AmbientRendererMixin:
             "rainbow",
             "fast_chase",
             "chase_strobe",
+            *COLOR_FX_MODES,
         )
         rendered_by_id: Dict[int, bytes] = {
             eid: self._render_effect_wire_buffer(

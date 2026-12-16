@@ -506,6 +506,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "test_speed",
         "warm_white",
         "shimmer",
+        "color_fx",
         "custom_effect_id",
         "custom_effect_params",
         "home_bpm",

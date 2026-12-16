@@ -21,12 +21,14 @@ from ...ddp_streamer import build_brightness_gamma_lut
 from ...effects import (
     kelvin_to_rgb_linear,
     render_chase_strobe_controller,
+    render_color_fx_samples,
     render_fast_chase_controller,
     render_solid_controller,
     render_sync_strobe_controller,
     resolve_warm_white_kelvin,
 )
 from ...models import (
+    COLOR_FX_MODES,
     AppConfig,
     ControllerConfig,
     EffectOverride,
@@ -924,6 +926,25 @@ class HuePlugin(LightProviderPlugin):
                     )
                     for i, (ch, s) in enumerate(zip(channels, bulb_scales))
                 ]
+                continue
+
+            if eff.mode in COLOR_FX_MODES:
+                bri_g = float(global_brightness)
+                gam = float(gamma)
+                samples = render_color_fx_samples(n, eff.mode, t_sec, eff.color_fx)
+                rows_cfx: List[Tuple[int, float, float, float, float, float]] = []
+                for idx, (ch, s) in enumerate(zip(channels, bulb_scales)):
+                    if s <= 0.001 or bri_g <= 0.0:
+                        rows_cfx.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        continue
+                    rf, gf, bf = samples[idx]
+                    if gam > 1.01:
+                        rf = rf ** gam if rf > 0.0 else 0.0
+                        gf = gf ** gam if gf > 0.0 else 0.0
+                        bf = bf ** gam if bf > 0.0 else 0.0
+                    sc = bri_g * s
+                    rows_cfx.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
+                rendered_tables[eid] = rows_cfx
                 continue
 
             if eff.mode == "rainbow":
