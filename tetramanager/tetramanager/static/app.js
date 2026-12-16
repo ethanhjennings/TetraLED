@@ -3044,7 +3044,11 @@ function renderHueLightRow(l, opts = {}) {
       ? `<span class="badge hue-pill-mini" style="opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
       : "";
   const showBadge = inShow ? _renderShowMiniPill() : "";
-  const offlineDot = !l.online ? `<span class="hue-offline-dot" title="Offline / unreachable"></span>` : "";
+  const isOffline = !l.online;
+  const offlineDot = isOffline ? `<span class="hue-offline-dot" title="Disconnected / unreachable"></span>` : "";
+  const offlineBadge = isOffline
+    ? `<span class="badge hue-pill-mini hue-offline-pill" title="Disconnected / unreachable — click to edit effect &amp; settings">Disconnected</span>`
+    : "";
   const subHint = !inGroup && l.parentHint ? `<span class="hue-sub-hint">${esc(l.parentHint)}</span>` : "";
   const fillStyle = `--bri-pct:${_briPctStr(shownBri)}`;
 
@@ -3058,7 +3062,7 @@ function renderHueLightRow(l, opts = {}) {
         <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
       </div>`;
     } else {
-      briHtml = `<div class="hue-bri-spacer">${l.online ? "Switch" : "Offline"}</div>`;
+      briHtml = `<div class="hue-bri-spacer">Switch</div>`;
     }
     toggleHtml = `<label class="power-switch">
       <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
@@ -3081,14 +3085,14 @@ function renderHueLightRow(l, opts = {}) {
   const showCls = inShow ? (activeShowPaused ? "is-in-show is-show-paused" : "is-in-show") : "";
   const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
   return `
-    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${showCls} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
+    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${showCls} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
       <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
       <div class="hue-row">
         <span class="hue-icon-badge" aria-hidden="true">${iconSvg}${offlineDot}</span>
         <div class="hue-title-wrap">
           <div class="hue-name-row">
             <span class="hue-name">${esc(l.name)}</span>
-            ${showBadge}${pbBadge}${privBadge}
+            ${showBadge}${offlineBadge}${pbBadge}${privBadge}
           </div>
           ${subHint}
         </div>
@@ -3107,6 +3111,7 @@ function _patchLightRowInPlace(tile, l) {
   if (cb && cb.checked !== isOn) cb.checked = isOn;
   tile.classList.toggle("is-on", isOn);
   tile.classList.toggle("is-off", !isOn);
+  tile.classList.toggle("is-offline", !l.online);
   const shownBri = isOn ? (l.brightness ?? 255) : 0;
   _setTileSliderVisual(tile, shownBri);
   const eff = _resolveEffectiveEffectForLight(l);
