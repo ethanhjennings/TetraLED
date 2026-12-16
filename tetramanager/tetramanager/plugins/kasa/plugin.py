@@ -236,6 +236,8 @@ class KasaPlugin(LightProviderPlugin):
                     dev.transition = prev.transition.model_copy(deep=True)
                 if dev.show_behavior == "global" and prev is not None and prev.show_behavior != "global":
                     dev.show_behavior = prev.show_behavior
+                if dev.animate_behavior == "global" and prev is not None and prev.animate_behavior != "global":
+                    dev.animate_behavior = prev.animate_behavior
                 if self.engine._playback_static_active and prev is not None:
                     dev.power = prev.power
                     dev.brightness = prev.brightness
@@ -262,6 +264,7 @@ class KasaPlugin(LightProviderPlugin):
         clear_transition: bool = False,
         private: Optional[bool] = None,
         show_behavior: Optional[str] = None,
+        animate_behavior: Optional[str] = None,
         defer_save: bool = False,
     ) -> KasaConfig:
         needs_persist = False
@@ -288,6 +291,9 @@ class KasaPlugin(LightProviderPlugin):
                     with self.engine._state_lock:
                         self.engine._playback_static_overrides.pop(f"kasa:{device_id}", None)
                         self.engine._playback_static_rev += 1
+            if animate_behavior is not None and animate_behavior in ("global", "static", "animate"):
+                dev.animate_behavior = animate_behavior  # type: ignore[assignment]
+                needs_persist = True
 
             managed_static = self.engine.is_static_light_managed_by_playback(
                 private=bool(dev.private),
@@ -672,6 +678,49 @@ class KasaPlugin(LightProviderPlugin):
             )
         return out
 
+    @staticmethod
+    def _can_animate_device(kasa_cfg: KasaConfig, dev: KasaDeviceConfig) -> bool:
+        """Return whether a Kasa device may animate during animated idle modes/scenes.
+
+        Plain relay plugs (`supports_dimming=False`) never animate to avoid relay chatter.
+        Dimmers and bulbs stay static by default (`allow_animations=False`) even inside
+        animated scenes unless opted in globally or via `animate_behavior="animate"`.
+        """
+        if not dev.supports_dimming:
+            return False
+        beh = str(getattr(dev, "animate_behavior", "global") or "global")
+        if beh == "animate":
+            return True
+        if beh == "static":
+            return False
+        return bool(kasa_cfg.allow_animations)
+
+    @classmethod
+    def _compute_steady_target(
+        cls,
+        dev: KasaDeviceConfig,
+        eff: EffectOverride,
+        native_gb: int,
+    ) -> Dict[str, Any]:
+        """Compute the steady (non-animated) LAN target for a Kasa device."""
+        if (
+            (not dev.supports_dimming)
+            or eff.mode in ("off", "solid", "warm_white_shimmer")
+            or (not dev.power)
+            or native_gb <= 0
+        ):
+            return cls._compute_static_target(dev, eff, native_gb)
+        eff_bri_f = (native_gb / 255.0) * (dev.brightness / 255.0)
+        if eff_bri_f <= 0.005:
+            return {"on": False}
+        t_item: Dict[str, Any] = {
+            "on": True,
+            "brightness": max(1, min(100, int(round(eff_bri_f * 100.0)))),
+        }
+        if dev.supports_ct:
+            t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+        return t_item
+
     def sync_static_snapshot(self) -> None:
         eng = self.engine
         with eng._cfg_lock:
@@ -709,20 +758,7 @@ class KasaPlugin(LightProviderPlugin):
                 else dev
             )
             eff = eng._resolve_effect(eff_override, tid, group_map, global_eff)
-            if (not eff_dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer") or not eff_dev.power or native_gb <= 0:
-                targets[dev.id] = self._compute_static_target(eff_dev, eff, native_gb)
-            else:
-                eff_bri_f = (native_gb / 255.0) * (eff_dev.brightness / 255.0)
-                if eff_bri_f <= 0.005:
-                    targets[dev.id] = {"on": False}
-                else:
-                    t_item: Dict[str, Any] = {
-                        "on": True,
-                        "brightness": max(1, min(100, int(round(eff_bri_f * 100.0)))),
-                    }
-                    if eff_dev.supports_ct:
-                        t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, eff_dev.min_kelvin, eff_dev.max_kelvin)
-                    targets[dev.id] = t_item
+            targets[dev.id] = self._compute_steady_target(eff_dev, eff, native_gb)
         force_all, force_ids, poll_before_apply = self._consume_pending_resync()
         self.manager.submit_targets(
             targets,
@@ -767,8 +803,12 @@ class KasaPlugin(LightProviderPlugin):
         for idx, dev in enumerate(active_devs):
             eff = eng._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
             is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
-            if (not is_on) or (not dev.supports_dimming) or eff.mode in ("off", "solid", "warm_white_shimmer"):
-                targets[dev.id] = self._compute_static_target(dev, eff, native_gb)
+            if (
+                (not is_on)
+                or (not self._can_animate_device(kasa_cfg, dev))
+                or eff.mode in ("off", "solid", "warm_white_shimmer")
+            ):
+                targets[dev.id] = self._compute_steady_target(dev, eff, native_gb)
             else:
                 animated_items.append((idx, dev, eff))
 
@@ -915,8 +955,9 @@ class KasaPlugin(LightProviderPlugin):
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
+                or req.animate_behavior is not None
             ):
-                raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show settings")
+                raise PermissionError("Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show/animation settings")
             k_cur = self.get_config_snapshot()
             d_cur = next((d for d in k_cur.devices if d.id == did), None)
             if d_cur is not None and d_cur.private:
@@ -932,6 +973,7 @@ class KasaPlugin(LightProviderPlugin):
             clear_transition=req.clear_transition,
             private=req.private,
             show_behavior=req.show_behavior,
+            animate_behavior=req.animate_behavior,
             defer_save=req.live,
         )
         saved = self.update_device(**kw) if req.live else await asyncio.to_thread(self.update_device, **kw)

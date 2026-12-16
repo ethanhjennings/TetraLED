@@ -1627,15 +1627,21 @@ def test_kasa_devices_privacy_and_show_exclusion():
         assert not any(tid.startswith("kasa:") for tid in track_tids)
         assert "group:g_kasa_only" not in track_tids
 
-        # B. Idle animated mode MUST NEVER animate plain relay plugs (prevents mechanical relay chatter!)
+        # B. Idle animated mode MUST stay static by default for ALL Kasa devices (even dimmers
+        #    and even inside animated scenes), and plain relay plugs NEVER animate even if opted in!
         kasa_plug.update_device("84d81be8bf34", power=True)
+        assert kasa_plug.get_config_snapshot().allow_animations is False
+        dimmer_before = next(d for d in kasa_plug.get_config_snapshot().devices if d.id == "8c86dd1dff27")
+        assert dimmer_before.animate_behavior == "global"
+        kasa_plug.update_device("8c86dd1dff27", power=True, brightness=200)
         kasa_plug.on_idle_tick(
             cfg=cfg_now,
             t_sec=1.0,
             target_us=200_000,
             fps=40,
             interactive=False,
-            global_eff=EffectOverride(mode="shimmer"),
+            # Include dark solid_color to ensure steady fallback ignores stale solid_color
+            global_eff=EffectOverride(mode="shimmer", solid_color=[0, 0, 0]),
             group_map={},
             group_tr_map={},
             global_brightness=220,
@@ -1648,7 +1654,86 @@ def test_kasa_devices_privacy_and_show_exclusion():
         assert "84d81be8bf34" not in kasa_plug.manager._animated_ids
         assert kasa_plug.manager._targets["84d81be8bf34"]["on"] is True
         assert build_kasa_light_action(kasa_plug.manager._targets["84d81be8bf34"], sign) == {"kind": "on"}
-        assert "8c86dd1dff27" in kasa_plug.manager._animated_ids  # Dimmer smoothly participates
+        assert "8c86dd1dff27" not in kasa_plug.manager._animated_ids
+        expected_steady_bri = int(round((220 / 255.0) * (200 / 255.0) * 100.0))
+        assert kasa_plug.manager._targets["8c86dd1dff27"]["on"] is True
+        assert kasa_plug.manager._targets["8c86dd1dff27"]["brightness"] == expected_steady_bri
+
+        # Even inside an animated scene (global rainbow + explicit per-device shimmer), stays static by default
+        eng.update_settings({"idle_mode": "rainbow", "global_brightness": 220})
+        kasa_plug.update_device("8c86dd1dff27", effect=EffectOverride(mode="shimmer"))
+        anim_scene = eng.capture_scene("Animated Party", include_global_brightness=True)
+        eng.activate_scene(anim_scene.id)
+        cfg_anim = eng.get_config()
+        kasa_plug.on_idle_tick(
+            cfg=cfg_anim,
+            t_sec=2.5,
+            target_us=400_000,
+            fps=40,
+            interactive=False,
+            global_eff=eng._global_effect_from_cfg(cfg_anim),
+            group_map={},
+            group_tr_map={},
+            global_brightness=220,
+            raw_global_brightness=220,
+            gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
+        )
+        assert "8c86dd1dff27" not in kasa_plug.manager._animated_ids
+        assert kasa_plug.manager._targets["8c86dd1dff27"]["brightness"] == expected_steady_bri
+
+        # Opting in per-device enables animation on the dimmer; relay plugs still NEVER animate
+        kasa_plug.update_device("8c86dd1dff27", animate_behavior="animate")
+        kasa_plug.update_device("84d81be8bf34", animate_behavior="animate")
+        kasa_plug.on_idle_tick(
+            cfg=cfg_anim,
+            t_sec=3.0,
+            target_us=600_000,
+            fps=40,
+            interactive=False,
+            global_eff=EffectOverride(mode="shimmer"),
+            group_map={},
+            group_tr_map={},
+            global_brightness=220,
+            raw_global_brightness=220,
+            gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
+        )
+        assert "8c86dd1dff27" in kasa_plug.manager._animated_ids
+        assert "84d81be8bf34" not in kasa_plug.manager._animated_ids
+
+        # Global opt-in + per-device static override keeps that dimmer static
+        kasa_plug.update_config({"allow_animations": True})
+        kasa_plug.update_device("8c86dd1dff27", animate_behavior="static")
+        kasa_plug.on_idle_tick(
+            cfg=cfg_anim,
+            t_sec=3.5,
+            target_us=800_000,
+            fps=40,
+            interactive=False,
+            global_eff=EffectOverride(mode="shimmer"),
+            group_map={},
+            group_tr_map={},
+            global_brightness=220,
+            raw_global_brightness=220,
+            gamma=2.2,
+            is_fading=False,
+            global_on_ms=420,
+            global_off_ms=550,
+        )
+        assert "8c86dd1dff27" not in kasa_plug.manager._animated_ids
+        assert "84d81be8bf34" not in kasa_plug.manager._animated_ids
+
+        # merge_kasa_devices preserves animate_behavior; reset back to defaults
+        m3 = merge_kasa_devices(kasa_plug.get_config_snapshot().devices, [{"id": "8c86dd1dff27", "name": "KP405", "ip": "192.168.1.91"}])
+        assert next(d for d in m3 if d.id == "8c86dd1dff27").animate_behavior == "static"
+        kasa_plug.update_device("8c86dd1dff27", animate_behavior="global", clear_effect=True)
+        kasa_plug.update_device("84d81be8bf34", animate_behavior="global")
+        kasa_plug.update_config({"allow_animations": False})
 
         # C. Admin API: 0600 credentials never leaked, Scene capture includes Kasa
         admin = TestClient(app)
@@ -1671,6 +1756,7 @@ def test_kasa_devices_privacy_and_show_exclusion():
         assert all(d["ip"] == "" for d in gk["config"]["devices"])
         assert gk["credentials"]["username"] == ""
         assert guest.patch("/api/kasa/devices/84d81be8bf34", json={"power": False}).status_code == 200
+        assert guest.patch("/api/kasa/devices/84d81be8bf34", json={"animate_behavior": "animate"}).status_code == 403
         assert guest.patch("/api/kasa/devices/8c86dd1dff27", json={"power": False}).status_code == 403
         assert guest.post("/api/kasa/discover").status_code == 403
         assert guest.post("/api/kasa/config", json={"enabled": False}).status_code == 403

@@ -22,6 +22,7 @@ class KasaConfigUpdate(BaseModel):
     poll_enabled: Optional[bool] = None
     poll_interval_sec: Optional[float] = None
     show_manual_switch_policy: Optional[Literal["override", "enforce"]] = None
+    allow_animations: Optional[bool] = None
     username: Optional[str] = None
     password: Optional[str] = None
     clear_credentials: bool = False
@@ -42,6 +43,7 @@ class KasaDevicePatch(BaseModel):
     clear_transition: bool = False
     private: Optional[bool] = None
     show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
+    animate_behavior: Optional[Literal["global", "static", "animate"]] = None
     live: bool = False
 
 
@@ -130,6 +132,8 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             updates["poll_interval_sec"] = max(1.0, min(60.0, float(req.poll_interval_sec)))
         if req.show_manual_switch_policy is not None:
             updates["show_manual_switch_policy"] = req.show_manual_switch_policy
+        if req.allow_animations is not None:
+            updates["allow_animations"] = bool(req.allow_animations)
         if req.devices is not None:
             clean_devs = []
             for d in req.devices:
@@ -158,10 +162,11 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
+                or req.animate_behavior is not None
             ):
                 raise HTTPException(
                     status_code=403,
-                    detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show settings",
+                    detail="Guest Mode cannot rename Kasa devices, change privacy, or edit fade/show/animation settings",
                 )
             k_cur = plugin.get_config_snapshot()
             d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
@@ -179,6 +184,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 show_behavior=req.show_behavior,
+                animate_behavior=req.animate_behavior,
                 defer_save=req.live,
             )
             saved = (

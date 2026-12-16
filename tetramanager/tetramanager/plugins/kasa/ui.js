@@ -25,7 +25,7 @@
               <span class="badge" style="font-size:0.65rem; opacity:0.8;">Plugin</span>
             </div>
             <div id="kasaStatusSub" class="muted" style="margin-top:2px;">
-              Controls Kasa dimmers, smart plugs, switches &amp; bulbs over LAN (Home, Groups &amp; Scenes only — excluded from shows &amp; Sequencer since Kasa Wi-Fi polling is ~2–5 Hz vs Hue's 50 Hz stream).
+              Controls Kasa dimmers, smart plugs, switches &amp; bulbs over LAN (static by default in animated scenes, and excluded from shows &amp; Sequencer since Kasa Wi-Fi polling is ~2–5 Hz vs Hue's 50 Hz stream).
             </div>
           </div>
           <label class="power-switch" title="Enable TP-Link Kasa LAN control">
@@ -63,9 +63,13 @@
 
         <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
           <div style="margin-bottom:8px;">
-            <strong style="font-size:0.86rem;">Physical Switch Sync &amp; Show Recovery</strong>
-            <span class="muted" style="font-size:0.75rem; margin-left:6px;">Detects wall paddle / Kasa app toggles &amp; forces resync on show/master actions</span>
+            <strong style="font-size:0.86rem;">Behavior, Physical Switch Sync &amp; Show Recovery</strong>
+            <span class="muted" style="font-size:0.75rem; margin-left:6px;">Animation default, wall paddle / Kasa app sync &amp; show/master resync</span>
           </div>
+          <label class="checkbox-row" style="margin-bottom:10px;" title="Off by default: Kasa dimmers and bulbs stay at a steady brightness/white during animated modes and scenes (power, brightness, solid colors, and warm white still apply). Plain relay plugs never animate.">
+            <input id="kasaAllowAnimationsToggle" type="checkbox" />
+            <span>Allow Kasa dimmers &amp; bulbs to animate in animated modes &amp; scenes <small class="muted">(off by default; relay plugs never animate)</small></span>
+          </label>
           <div class="form-grid-3">
             <label class="checkbox-row" style="align-self:center;" title="Periodically poll Kasa devices over LAN so manual wall-switch and Kasa app toggles update the UI and pre-show restore state">
               <input id="kasaPollEnabledToggle" type="checkbox" checked />
@@ -179,12 +183,23 @@
           body: JSON.stringify(patch),
         });
         renderCard();
+        renderNodesList();
         if (toastMsg) host.toast(toastMsg);
       } catch (e) {
         host.toast("Kasa sync settings failed: " + e.message);
         renderCard();
       }
     }
+
+    settingsCardRoot.querySelector("#kasaAllowAnimationsToggle")?.addEventListener("change", async (ev) => {
+      const allow = !!ev.target.checked;
+      await saveSyncSettings(
+        { allow_animations: allow },
+        allow
+          ? "Kasa dimmers & bulbs can now animate in animated modes/scenes"
+          : "Kasa lights set to stay static during animated modes & scenes"
+      );
+    });
 
     settingsCardRoot.querySelector("#kasaPollEnabledToggle")?.addEventListener("change", async (ev) => {
       const enabled = !!ev.target.checked;
@@ -257,6 +272,7 @@
     const badge = settingsCardRoot.querySelector("#kasaStatusBadge");
     const sub = settingsCardRoot.querySelector("#kasaStatusSub");
     const toggle = settingsCardRoot.querySelector("#kasaEnabledToggle");
+    const allowAnimToggle = settingsCardRoot.querySelector("#kasaAllowAnimationsToggle");
     const pollToggle = settingsCardRoot.querySelector("#kasaPollEnabledToggle");
     const pollIntervalEl = settingsCardRoot.querySelector("#kasaPollIntervalInput");
     const manualPolEl = settingsCardRoot.querySelector("#kasaShowManualPolicySelect");
@@ -266,6 +282,7 @@
     if (!dot || !badge || !listEl) return;
 
     if (toggle) toggle.checked = c.enabled !== false;
+    if (allowAnimToggle) allowAnimToggle.checked = !!c.allow_animations;
     if (pollToggle) pollToggle.checked = c.poll_enabled !== false;
     if (pollIntervalEl) {
       if (!pollIntervalEl.matches(":focus")) pollIntervalEl.value = String(c.poll_interval_sec ?? 4);
@@ -366,6 +383,14 @@
             const privBadge = d.private ? `<span class="badge badge-private">Private</span>` : "";
             const lid = `kasa:${d.id}`;
             const curBeh = d.show_behavior || "global";
+            const curAnim = d.animate_behavior || "global";
+            const animSelectHtml = d.supports_dimming
+              ? `<select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="Whether this Kasa dimmer/bulb animates during animated effects and scenes" data-kid="${esc(d.id)}" onchange="window._kasaNodeSetAnimateBehavior(this.dataset.kid, this.value)">
+                      <option value="global" ${curAnim === "global" ? "selected" : ""}>Anim: Default (${c.allow_animations ? "On" : "Off"})</option>
+                      <option value="static" ${curAnim === "static" ? "selected" : ""}>Anim: Static</option>
+                      <option value="animate" ${curAnim === "animate" ? "selected" : ""}>Anim: Allow</option>
+                    </select>`
+              : "";
             return `
               <div class="card node-card ${d.private ? "is-private-node" : ""}" style="padding:14px 16px;">
                 <div class="node-head">
@@ -380,6 +405,7 @@
                     <div class="muted" style="font-size:0.78rem; margin-top:3px;">${esc(d.model || cap)} &middot; ${cap} &middot; ${proto}${d.ip ? " &middot; " + esc(d.ip) : ""}${d.supports_dimming ? " &middot; Brightness " + host.pct(d.brightness ?? 255) : ""}</div>
                   </div>
                   <div class="btn-row" style="align-items:center;">
+                    ${animSelectHtml}
                     <select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="How this static Kasa light behaves during show playback" data-kid="${esc(d.id)}" onchange="window._kasaNodeSetShowBehavior(this.dataset.kid, this.value)">
                       <option value="global" ${curBeh === "global" ? "selected" : ""}>Show: Global</option>
                       <option value="turn_off" ${curBeh === "turn_off" ? "selected" : ""}>Show: Turn Off</option>
@@ -445,6 +471,26 @@
       host.toast(priv ? "Kasa device marked Private" : "Kasa device visible to Guests");
     } catch (e) {
       host.toast("Update privacy failed: " + e.message);
+    }
+  };
+  window._kasaNodeSetAnimateBehavior = async (deviceId, behavior) => {
+    try {
+      await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ animate_behavior: behavior }),
+      });
+      await loadState();
+      host.refreshHomeViews();
+      host.toast(
+        behavior === "animate"
+          ? "Kasa device allowed to animate"
+          : behavior === "static"
+            ? "Kasa device locked to static"
+            : "Kasa device animation set to plugin default"
+      );
+    } catch (e) {
+      host.toast("Update animation setting failed: " + e.message);
     }
   };
   window._kasaNodeSetShowBehavior = async (deviceId, behavior) => {
@@ -552,6 +598,7 @@
           supportsDimming: !!kd.supports_dimming,
           playbackStatus: kd.playback_status || "",
           showBehavior: kd.show_behavior || "global",
+          animateBehavior: kd.animate_behavior || "global",
         });
       }
       return out;

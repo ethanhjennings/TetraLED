@@ -27,6 +27,7 @@ class KasaDeviceConfig(BaseModel):
     transition: Optional[TransitionConfig] = None
     private: bool = False
     show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
+    animate_behavior: Literal["global", "static", "animate"] = "global"
     supports_dimming: bool = False
     supports_color: bool = False
     supports_ct: bool = False
@@ -41,4 +42,5 @@ class KasaConfig(BaseModel):
     poll_enabled: bool = True
     poll_interval_sec: float = Field(default=4.0, ge=1.0, le=60.0)
     show_manual_switch_policy: Literal["override", "enforce"] = "override"
+    allow_animations: bool = False
     devices: List[KasaDeviceConfig] = Field(default_factory=list)
