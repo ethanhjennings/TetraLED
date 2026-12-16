@@ -518,7 +518,21 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   border-color: rgba(148, 163, 184, 0.38);
 }
 .strip-tile.hue-card.is-offline > .hue-card-bg {
-  opacity: 0;
+  opacity: 0 !important;
+}
+.strip-tile.hue-card.is-fading {
+  transition: border-color var(--fade-dur-ms, 300ms) linear, background-color var(--fade-dur-ms, 300ms) linear;
+}
+.strip-tile.hue-card.is-fading > .hue-card-bg {
+  transition: none;
+  will-change: opacity;
+}
+.strip-tile.hue-card.is-fading .hue-icon-badge,
+.strip-tile.hue-card.is-fading .hue-name,
+.strip-tile.hue-card.is-fading .hue-desc-line,
+.strip-tile.hue-card.is-fading .strip-tile-bri strong {
+  transition-duration: var(--fade-dur-ms, 300ms);
+  transition-timing-function: linear;
 }
 .strip-tile.hue-card.is-offline .hue-icon-badge {
   border-color: rgba(148, 163, 184, 0.22);
@@ -744,7 +758,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   );
   cursor: pointer;
 }
-.strip-tile.hue-card.is-off .strip-tile-bri input[type="range"] {
+.strip-tile.hue-card.is-off:not(.is-fading) .strip-tile-bri input[type="range"] {
   background: linear-gradient(
     90deg,
     rgba(148, 163, 184, 0.5) var(--bri-pct, 0%),

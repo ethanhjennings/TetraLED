@@ -361,18 +361,21 @@ document.addEventListener("pointerdown", (e) => {
   if (_isSliderEl(e.target)) {
     _activeSliders.add(e.target);
     _sliderTouchTs.set(e.target, performance.now());
+    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
   }
 }, true);
 document.addEventListener("touchstart", (e) => {
   if (_isSliderEl(e.target)) {
     _activeSliders.add(e.target);
     _sliderTouchTs.set(e.target, performance.now());
+    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
   }
 }, { capture: true, passive: true });
 document.addEventListener("mousedown", (e) => {
   if (_isSliderEl(e.target)) {
     _activeSliders.add(e.target);
     _sliderTouchTs.set(e.target, performance.now());
+    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
   }
 }, true);
 document.addEventListener("input", (e) => {
@@ -914,7 +917,11 @@ function syncGlobalBriSliderDisplay() {
   if (!appConfig) return;
   const lights = getAllHomeLights();
   const masterOn = !lights.length || !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
-  const shown = masterOn ? (appConfig.global_brightness ?? 255) : 0;
+  const saved = appConfig.global_brightness ?? 255;
+  const fade = lights.length > 0
+    ? _trackPowerFade("global", masterOn, saved, _resolveGlobalFadeMs(masterOn))
+    : null;
+  const shown = fade ? fade.shownBri : (masterOn ? saved : 0);
   setSliderIfIdle(
     document.getElementById("globalBriSlider"),
     shown,
@@ -1332,6 +1339,7 @@ let _masterBriTurningOn = false;
   if (!el) return;
   const apply = (isLive) => {
     const val = Math.max(0, Math.min(255, Math.round(+el.value || 0)));
+    _snapPowerFade("global", val > 0);
     const vEl = document.getElementById("globalBriPct");
     if (vEl) vEl.textContent = pct(val);
     const lights = getAllHomeLights();
@@ -1707,9 +1715,285 @@ function _syncGroupBriVisuals(groupId, shownBri) {
   });
 }
 
+// ---------------- Realtime Toggle Fade Estimator (Sliders + Card Glow) ----------------
+const _powerFadeTracks = new Map(); // key -> { fromFrac, toFrac, targetOn, savedBri, startTs, durMs }
+const _lastPowerState = new Map();  // key -> boolean (seeded on first sight so initial load never fades)
+let _powerFadeRaf = 0;
+
+function _resolveGlobalFadeMs(turningOn) {
+  const raw = turningOn ? (appConfig?.power_on_ms ?? 650) : (appConfig?.power_off_ms ?? 800);
+  return Math.max(0, Number(raw) || 0);
+}
+
+function _resolveLightFadeMs(l, turningOn) {
+  if (l && l.pluginId === "kasa" && l.supportsDimming === false) return 0;
+  const field = turningOn ? "on_ms" : "off_ms";
+  if (l?.transition && l.transition[field] != null) return Math.max(0, Number(l.transition[field]) || 0);
+  const grp = l ? findGroupTransitionForLight(l.id) : null;
+  if (grp?.transition && grp.transition[field] != null) return Math.max(0, Number(grp.transition[field]) || 0);
+  return _resolveGlobalFadeMs(turningOn);
+}
+
+function _resolveGroupFadeMs(g, turningOn, byId = null) {
+  const field = turningOn ? "on_ms" : "off_ms";
+  if (g?.transition && g.transition[field] != null) return Math.max(0, Number(g.transition[field]) || 0);
+  const map = byId || buildGroupTreeMeta((appConfig && appConfig.groups) || []).byId;
+  const inh = g ? findInheritedGroupTransition(g, map) : null;
+  if (inh?.transition && inh.transition[field] != null) return Math.max(0, Number(inh.transition[field]) || 0);
+  return _resolveGlobalFadeMs(turningOn);
+}
+
+function _evalPowerFadeFrac(tr, now) {
+  if (!tr || tr.durMs <= 0) return tr ? tr.toFrac : 0;
+  const t = Math.max(0, Math.min(1, (now - tr.startTs) / tr.durMs));
+  return tr.fromFrac + (tr.toFrac - tr.fromFrac) * t;
+}
+
+function _clearTileFadeStyles(tile) {
+  if (!tile) return;
+  tile.classList.remove("is-fading");
+  tile.style.removeProperty("--fade-dur-ms");
+  if (tile.style.opacity !== "") tile.style.opacity = "";
+  tile._fadeStartTs = 0;
+  const bgEl = tile._bgEl && tile._bgEl.isConnected ? tile._bgEl : tile.querySelector(":scope > .hue-card-bg");
+  if (bgEl && bgEl.style.opacity !== "") bgEl.style.opacity = "";
+}
+
+function _cancelPowerFade(key, { clearDom = true } = {}) {
+  const had = _powerFadeTracks.delete(key);
+  if (!clearDom || key === "global") return had;
+  if (key.startsWith("group:")) {
+    const gid = key.slice(6);
+    const tile = document.querySelector(`.group-tile[data-group-id="${_cssEsc(gid)}"]`);
+    if (tile) _clearTileFadeStyles(tile);
+  } else {
+    document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(key)}"]`).forEach(_clearTileFadeStyles);
+  }
+  return had;
+}
+
+function _snapPowerFade(key, isOn) {
+  _lastPowerState.set(key, !!isOn);
+  _cancelPowerFade(key);
+}
+
+function _cancelFadeForSliderEl(el) {
+  if (!el || !_powerFadeTracks.size) return;
+  if (el.id === "globalBriSlider") {
+    _cancelPowerFade("global", { clearDom: false });
+    return;
+  }
+  const card = el.closest && el.closest(".hue-card");
+  if (!card) return;
+  if (card.dataset.lightId) _cancelPowerFade(card.dataset.lightId);
+  else if (card.dataset.groupId) _cancelPowerFade(`group:${card.dataset.groupId}`);
+}
+
+function _getActivePowerFade(key, now = performance.now()) {
+  const tr = _powerFadeTracks.get(key);
+  if (!tr) return null;
+  const remMs = tr.startTs + tr.durMs - now;
+  if (remMs <= 0) {
+    _powerFadeTracks.delete(key);
+    return null;
+  }
+  const frac = _evalPowerFadeFrac(tr, now);
+  return {
+    frac,
+    shownBri: Math.round(tr.savedBri * frac),
+    remMs,
+    durMs: tr.durMs,
+    startTs: tr.startTs,
+    targetOn: tr.targetOn,
+    savedBri: tr.savedBri,
+  };
+}
+
+function _trackPowerFade(key, nextOn, savedBri, baseDurMs, { now = performance.now(), instant = false } = {}) {
+  const on = !!nextOn;
+  const sb = Math.max(0, Math.min(255, Number(savedBri ?? 255) || 0));
+  const existing = _powerFadeTracks.get(key);
+  if (instant || (typeof _prefersReducedMotion === "function" && _prefersReducedMotion())) {
+    _lastPowerState.set(key, on);
+    if (existing) _powerFadeTracks.delete(key);
+    return null;
+  }
+  if (!_lastPowerState.has(key)) {
+    _lastPowerState.set(key, on);
+    return null;
+  }
+  if (existing) {
+    const curFrac = _evalPowerFadeFrac(existing, now);
+    if (existing.targetOn === on) {
+      existing.savedBri = sb;
+      const remMs = existing.startTs + existing.durMs - now;
+      if (remMs <= 0) {
+        _powerFadeTracks.delete(key);
+        _lastPowerState.set(key, on);
+        return null;
+      }
+      return { frac: curFrac, shownBri: Math.round(sb * curFrac), remMs, durMs: existing.durMs, startTs: existing.startTs, targetOn: on, savedBri: sb };
+    }
+    const toFrac = on ? 1 : 0;
+    const durMs = Math.max(0, Math.round((Number(baseDurMs) || 0) * Math.abs(toFrac - curFrac)));
+    _lastPowerState.set(key, on);
+    if (durMs <= 16 || sb <= 0) {
+      _powerFadeTracks.delete(key);
+      return null;
+    }
+    const tr = { fromFrac: curFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs };
+    _powerFadeTracks.set(key, tr);
+    _ensurePowerFadeLoop();
+    return { frac: curFrac, shownBri: Math.round(sb * curFrac), remMs: durMs, durMs, startTs: now, targetOn: on, savedBri: sb };
+  }
+  const prevOn = _lastPowerState.get(key);
+  _lastPowerState.set(key, on);
+  if (prevOn === on) return null;
+  const durMs = Math.max(0, Math.round(Number(baseDurMs) || 0));
+  if (durMs <= 16 || sb <= 0) return null;
+  const fromFrac = prevOn ? 1 : 0;
+  const toFrac = on ? 1 : 0;
+  const tr = { fromFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs };
+  _powerFadeTracks.set(key, tr);
+  _ensurePowerFadeLoop();
+  return { frac: fromFrac, shownBri: Math.round(sb * fromFrac), remMs: durMs, durMs, startTs: now, targetOn: on, savedBri: sb };
+}
+
+function _paintTileFadeState(tile, fade, on, savedBri, explicitLbl = null) {
+  if (!tile) return;
+  if (fade) {
+    if (tile._fadeStartTs !== fade.startTs || !tile.classList.contains("is-fading")) {
+      tile._fadeStartTs = fade.startTs;
+      tile.style.setProperty("--fade-dur-ms", `${Math.max(16, Math.round(fade.remMs))}ms`);
+      tile.classList.add("is-fading");
+    }
+    if (!tile.classList.contains("is-offline")) {
+      tile.style.opacity = (0.72 + 0.28 * fade.frac).toFixed(3);
+      let bgEl = tile._bgEl;
+      if (!bgEl || !bgEl.isConnected) {
+        bgEl = tile.querySelector(":scope > .hue-card-bg");
+        tile._bgEl = bgEl;
+      }
+      if (bgEl) bgEl.style.opacity = fade.frac.toFixed(3);
+    }
+    _setTileSliderVisual(tile, fade.shownBri, explicitLbl);
+  } else {
+    if (tile.classList.contains("is-fading") || tile.style.opacity !== "") {
+      _clearTileFadeStyles(tile);
+    }
+    _setTileSliderVisual(tile, on ? savedBri : 0, explicitLbl);
+  }
+}
+
+function _ensurePowerFadeLoop() {
+  if (!_powerFadeRaf && _powerFadeTracks.size > 0) {
+    _powerFadeRaf = requestAnimationFrame(_stepPowerFades);
+  }
+}
+
+function _stepPowerFades(now) {
+  _powerFadeRaf = 0;
+  if (!_powerFadeTracks.size) return;
+  const canPaintHome = _activeMainTab === "home" && document.visibilityState === "visible";
+  const lightTiles = new Map();
+  const groupTiles = new Map();
+  if (canPaintHome) {
+    const activeGrid = _isStripsViewActive()
+      ? document.getElementById("homeStripsGrid")
+      : document.getElementById("homeGroupsGrid");
+    if (activeGrid) {
+      for (const el of activeGrid.querySelectorAll(".hue-card")) {
+        if (typeof _isInCollapsedGroupBranch === "function" && _isInCollapsedGroupBranch(el)) continue;
+        const gid = el.dataset.groupId;
+        if (gid && _powerFadeTracks.has(`group:${gid}`)) {
+          groupTiles.set(gid, el);
+          continue;
+        }
+        const lid = el.dataset.lightId;
+        if (lid && _powerFadeTracks.has(lid)) {
+          let arr = lightTiles.get(lid);
+          if (!arr) {
+            arr = [];
+            lightTiles.set(lid, arr);
+          }
+          arr.push(el);
+        }
+      }
+    }
+  }
+
+  const finishedKeys = [];
+  for (const [key, tr] of _powerFadeTracks.entries()) {
+    const remMs = tr.startTs + tr.durMs - now;
+    const done = remMs <= 0;
+    const frac = done ? tr.toFrac : _evalPowerFadeFrac(tr, now);
+    const shownBri = done ? (tr.targetOn ? tr.savedBri : 0) : Math.round(tr.savedBri * frac);
+    if (key === "global") {
+      setSliderIfIdle(
+        document.getElementById("globalBriSlider"),
+        shownBri,
+        document.getElementById("globalBriPct"),
+        pct(shownBri)
+      );
+      if (done) finishedKeys.push(key);
+      continue;
+    }
+    if (key.startsWith("group:")) {
+      const gid = key.slice(6);
+      const tile = groupTiles.get(gid);
+      if (done) {
+        finishedKeys.push(key);
+        if (tile) {
+          _clearTileFadeStyles(tile);
+          _setTileSliderVisual(tile, shownBri, document.getElementById(`gbri-${gid}`));
+        } else {
+          const hiddenTile = document.querySelector(`.group-tile[data-group-id="${_cssEsc(gid)}"]`);
+          if (hiddenTile) _clearTileFadeStyles(hiddenTile);
+        }
+      } else if (tile) {
+        _paintTileFadeState(
+          tile,
+          { frac, shownBri, remMs, durMs: tr.durMs, startTs: tr.startTs, targetOn: tr.targetOn, savedBri: tr.savedBri },
+          tr.targetOn,
+          tr.savedBri,
+          document.getElementById(`gbri-${gid}`)
+        );
+      }
+      continue;
+    }
+    const tiles = lightTiles.get(key);
+    if (done) {
+      finishedKeys.push(key);
+      if (tiles && tiles.length) {
+        for (const t of tiles) {
+          _clearTileFadeStyles(t);
+          _setTileSliderVisual(t, shownBri);
+        }
+      } else {
+        document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(key)}"]`).forEach(_clearTileFadeStyles);
+      }
+    } else if (tiles && tiles.length) {
+      const fade = { frac, shownBri, remMs, durMs: tr.durMs, startTs: tr.startTs, targetOn: tr.targetOn, savedBri: tr.savedBri };
+      for (const t of tiles) {
+        _paintTileFadeState(t, fade, tr.targetOn, tr.savedBri);
+      }
+    }
+  }
+  for (const k of finishedKeys) _powerFadeTracks.delete(k);
+  if (_powerFadeTracks.size > 0) _ensurePowerFadeLoop();
+}
+
 function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
   const desired = !!targetPower;
-  const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
+  const now = performance.now();
+  const allLights = getAllHomeLights();
+  const lightById = new Map(allLights.map((l) => [l.id, l]));
+  const fadeByLight = new Map();
+  for (const l of allLights) {
+    const on = powerMap ? !!powerMap[l.id] : desired;
+    const saved = l.brightness ?? 255;
+    fadeByLight.set(l.id, _trackPowerFade(l.id, on, saved, _resolveLightFadeMs(l, on), { now }));
+  }
   document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
     const lid = tile.dataset.lightId || "";
     const on = powerMap ? !!powerMap[lid] : desired;
@@ -1717,11 +2001,23 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
     if (cb && cb.checked !== on) cb.checked = on;
     tile.classList.toggle("is-on", on);
     tile.classList.toggle("is-off", !on);
-    _setTileSliderVisual(tile, on ? (lightBriById.get(lid) ?? 255) : 0);
+    const saved = lightById.get(lid)?.brightness ?? 255;
+    _paintTileFadeState(tile, fadeByLight.get(lid) || null, on, saved);
   });
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId: groupsById } = buildGroupTreeMeta(groups);
+  const fadeByGroup = new Map();
+  for (const g of groups) {
+    let on = desired;
+    if (powerMap) {
+      const members = g.members || [];
+      on = members.length ? members.some((m) => !!powerMap[m]) : !!powerMap[`group:${g.id}`];
+    }
+    const saved = g.brightness ?? 255;
+    fadeByGroup.set(g.id, _trackPowerFade(`group:${g.id}`, on, saved, _resolveGroupFadeMs(g, on, groupsById), { now }));
+  }
   const groupsGrid = document.getElementById("homeGroupsGrid");
   if (groupsGrid) {
-    const groupsById = new Map(((appConfig && appConfig.groups) || []).map((g) => [g.id, g]));
     groupsGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
       const gid = tile.dataset.groupId || "";
       const g = groupsById.get(gid);
@@ -1734,11 +2030,13 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
       if (cb && cb.checked !== on) cb.checked = on;
       tile.classList.toggle("is-on", on);
       tile.classList.toggle("is-off", !on);
-      _setTileSliderVisual(tile, on ? (g?.brightness ?? 255) : 0, document.getElementById(`gbri-${gid}`));
+      _paintTileFadeState(tile, fadeByGroup.get(gid) || null, on, g?.brightness ?? 255, document.getElementById(`gbri-${gid}`));
     });
   }
   if (typeof refreshStaticHueCardColors === "function") refreshStaticHueCardColors();
-  const gbShown = desired ? (appConfig?.global_brightness ?? 255) : 0;
+  const gbSaved = appConfig?.global_brightness ?? 255;
+  const gbFade = _trackPowerFade("global", desired, gbSaved, _resolveGlobalFadeMs(desired), { now });
+  const gbShown = gbFade ? gbFade.shownBri : (desired ? gbSaved : 0);
   setSliderIfIdle(
     document.getElementById("globalBriSlider"),
     gbShown,
@@ -2944,7 +3242,6 @@ function _applyCardVarsToEl(el, vars, isOn, isAnimated) {
       el.style.removeProperty("--card-accent");
       el.style.removeProperty("--card-accent-rgb");
     }
-    _applyCardBg(el, "");
     return;
   }
   const sKey = `${vars.border}|${vars.accentRgb}`;
@@ -2996,22 +3293,26 @@ function refreshStaticHueCardColors() {
     const g = byId.get(tile.dataset.groupId || "");
     if (!g) return;
     const isOn = tile.classList.contains("is-on");
+    const fade = _getActivePowerFade(`group:${g.id}`);
     const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-    const bri = rng && isOn ? +rng.value : (g.brightness ?? 255);
+    const bri = fade ? fade.savedBri : (rng && isOn ? +rng.value : (g.brightness ?? 255));
     const eff = _resolveEffectiveEffectForGroup(g, byId);
     const liveStops = _pickGroupLiveStops(g, lightMap);
-    const st = _computeCardColorState(eff, isOn, bri, liveStops, tile.classList.contains("is-in-show"));
+    const st = _computeCardColorState(eff, isOn || !!fade, bri, liveStops, tile.classList.contains("is-in-show"));
     _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
+    if (fade && !isOn && st.vars) _applyCardBg(tile, st.vars.glow);
   });
   activeGrid.querySelectorAll('.hue-card.hue-light-row[data-light-id]').forEach((tile) => {
     const l = lightMap.get(tile.dataset.lightId || "");
     if (!l) return;
     const isOn = tile.classList.contains("is-on");
+    const fade = _getActivePowerFade(l.id);
     const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-    const bri = rng && isOn ? +rng.value : (l.brightness ?? 255);
+    const bri = fade ? fade.savedBri : (rng && isOn ? +rng.value : (l.brightness ?? 255));
     const eff = _resolveEffectiveEffectForLight(l);
-    const st = _computeCardColorState(eff, isOn, bri, liveTileColors[l.id] || null, tile.classList.contains("is-in-show"));
+    const st = _computeCardColorState(eff, isOn || !!fade, bri, liveTileColors[l.id] || null, tile.classList.contains("is-in-show"));
     _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
+    if (fade && !isOn && st.vars) _applyCardBg(tile, st.vars.glow);
   });
   _recomputeLitAnimatedFlag();
 }
@@ -3034,7 +3335,7 @@ function _flushLiveTileColors() {
     : Array.from(activeGrid.querySelectorAll(".hue-card.is-on"));
 
   for (const tile of candidates) {
-    if (!tile.classList.contains("is-on") || _isInCollapsedGroupBranch(tile)) continue;
+    if ((!tile.classList.contains("is-on") && !tile.classList.contains("is-fading")) || _isInCollapsedGroupBranch(tile)) continue;
     const forceShow = isShowStream && (tile.classList.contains("is-in-show") || isExternalStream);
     if (!forceShow && tile.dataset.liveAnimated !== "1") continue;
     const lid = tile.dataset.lightId;
@@ -3109,11 +3410,18 @@ function renderHueLightRow(l, opts = {}) {
   const inShow = _isLightInActiveShow(l);
   const showFallback = inShow && !_lightSupportsLiveTileColor(l);
   const bri = l.brightness ?? 255;
-  const shownBri = isOn ? bri : 0;
+  const fade = _getActivePowerFade(l.id);
+  const shownBri = fade ? fade.shownBri : (isOn ? bri : 0);
   const eff = _resolveEffectiveEffectForLight(l);
-  const cState = _computeCardColorState(eff, isOn, bri, liveTileColors[l.id] || null, inShow);
-  const styleAttr = cState.vars ? ` style="${esc(_cardAccentVarsToInlineStyle(cState.vars))}"` : "";
-  const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}"` : "";
+  const cState = _computeCardColorState(eff, isOn || !!fade, bri, liveTileColors[l.id] || null, inShow);
+  const isOffline = !l.online;
+  const fadeCardCss = fade
+    ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${isOffline ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
+    : "";
+  const baseVarsCss = isOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
+  const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
+  const bgOpacityCss = fade && !isOffline ? `;opacity:${fade.frac.toFixed(3)}` : "";
+  const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
 
   const privBadge = l.isPrivate
     ? `<span class="badge badge-private hue-pill-mini admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
@@ -3127,7 +3435,6 @@ function renderHueLightRow(l, opts = {}) {
       ? `<span class="badge hue-pill-mini" style="opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
       : "";
   const showBadge = inShow ? _renderShowMiniPill() : "";
-  const isOffline = !l.online;
   const offlineDot = isOffline ? `<span class="hue-offline-dot" title="Disconnected / unreachable"></span>` : "";
   const offlineBadge = isOffline
     ? `<span class="badge hue-pill-mini hue-offline-pill" title="Disconnected / unreachable — click to edit effect &amp; settings">Disconnected</span>`
@@ -3168,7 +3475,7 @@ function renderHueLightRow(l, opts = {}) {
   const showCls = inShow ? (activeShowPaused ? "is-in-show is-show-paused" : "is-in-show") : "";
   const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
   return `
-    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${showCls} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
+    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${fade ? "is-fading" : ""} ${showCls} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
       <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
       <div class="hue-row">
         <span class="hue-icon-badge" aria-hidden="true">${iconSvg}${offlineDot}</span>
@@ -3195,11 +3502,13 @@ function _patchLightRowInPlace(tile, l) {
   tile.classList.toggle("is-on", isOn);
   tile.classList.toggle("is-off", !isOn);
   tile.classList.toggle("is-offline", !l.online);
-  const shownBri = isOn ? (l.brightness ?? 255) : 0;
-  _setTileSliderVisual(tile, shownBri);
+  const savedBri = l.brightness ?? 255;
+  const fade = _trackPowerFade(l.id, isOn, savedBri, _resolveLightFadeMs(l, isOn));
+  _paintTileFadeState(tile, fade, isOn, savedBri);
   const eff = _resolveEffectiveEffectForLight(l);
-  const cState = _computeCardColorState(eff, isOn, l.brightness ?? 255, liveTileColors[l.id] || null, _isLightInActiveShow(l));
+  const cState = _computeCardColorState(eff, isOn || !!fade, savedBri, liveTileColors[l.id] || null, _isLightInActiveShow(l));
   _applyCardVarsToEl(tile, cState.vars, isOn, cState.isAnimated);
+  if (fade && !isOn && cState.vars) _applyCardBg(tile, cState.vars.glow);
 }
 
 function buildGroupTreeMeta(groups) {
@@ -3530,14 +3839,23 @@ function renderHomeGroups() {
       if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
       tile.classList.toggle("is-on", it.anyOn);
       tile.classList.toggle("is-off", !it.anyOn);
-      const shownBri = it.anyOn ? it.bri : 0;
-      _setTileSliderVisual(tile, shownBri, document.getElementById(`gbri-${it.g.id}`));
-      const cState = _computeCardColorState(it.eff, it.anyOn, it.bri, _pickGroupLiveStops(it.g, lightMap), it.inShow);
+      const fade = _trackPowerFade(`group:${it.g.id}`, it.anyOn, it.bri, _resolveGroupFadeMs(it.g, it.anyOn, byId));
+      _paintTileFadeState(tile, fade, it.anyOn, it.bri, document.getElementById(`gbri-${it.g.id}`));
+      const cState = _computeCardColorState(it.eff, it.anyOn || !!fade, it.bri, _pickGroupLiveStops(it.g, lightMap), it.inShow);
       _applyCardVarsToEl(tile, cState.vars, it.anyOn, cState.isAnimated);
+      if (fade && !it.anyOn && cState.vars) _applyCardBg(tile, cState.vars.glow);
     });
     visibleSubLights.forEach((sl, idx) => _patchLightRowInPlace(existingLights[idx], sl.l));
     _recomputeLitAnimatedFlag();
     return;
+  }
+
+  const nowRebuild = performance.now();
+  for (const it of visibleItems) {
+    _trackPowerFade(`group:${it.g.id}`, it.anyOn, it.bri, _resolveGroupFadeMs(it.g, it.anyOn, byId), { now: nowRebuild });
+  }
+  for (const sl of visibleSubLights) {
+    _trackPowerFade(sl.l.id, !!sl.l.power, sl.l.brightness ?? 255, _resolveLightFadeMs(sl.l, !!sl.l.power), { now: nowRebuild });
   }
 
   const ti = window.TetraIcons;
@@ -3549,10 +3867,16 @@ function renderHomeGroups() {
       parentPrivate, allMembersPrivate, depth, children, hasExpandable, expanded, sig,
       sibIdx, sibLen, canIndent, canOutdent,
     } = it;
-    const shownBri = anyOn ? bri : 0;
-    const cState = _computeCardColorState(eff, anyOn, bri, _pickGroupLiveStops(g, lightMap), inShow);
-    const styleAttr = cState.vars ? ` style="${esc(_cardAccentVarsToInlineStyle(cState.vars))}"` : "";
-    const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}"` : "";
+    const fade = _getActivePowerFade(`group:${g.id}`);
+    const shownBri = fade ? fade.shownBri : (anyOn ? bri : 0);
+    const cState = _computeCardColorState(eff, anyOn || !!fade, bri, _pickGroupLiveStops(g, lightMap), inShow);
+    const fadeCardCss = fade
+      ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`
+      : "";
+    const baseVarsCss = anyOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
+    const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
+    const bgOpacityCss = fade ? `;opacity:${fade.frac.toFixed(3)}` : "";
+    const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
     const iconSvg = ti
       ? ti.renderIconSvg(iconId, { name: g.name, kind: "group", autoType: g.auto_type })
       : "";
@@ -3564,6 +3888,7 @@ function renderHomeGroups() {
     const isPrivateGroup = !!(g.private || parentPrivate || allMembersPrivate);
     const extraCls = [
       anyOn ? "is-on" : "is-off",
+      fade ? "is-fading" : "",
       inShow ? "is-in-show" : "",
       inShow && activeShowPaused ? "is-show-paused" : "",
       isPrivateGroup ? "is-private-tile" : "",
@@ -4590,32 +4915,48 @@ window.homeToggleGroup = async function (groupId, power) {
       }
     }
     _setPendingPower(guardedIds, desired, 2800);
+    const now = performance.now();
+    const allLightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+    const memberFades = new Map();
+    for (const mid of memberSet) {
+      const l = allLightMap.get(mid);
+      const saved = lightBriById.get(mid) ?? 255;
+      memberFades.set(mid, _trackPowerFade(mid, desired, saved, _resolveLightFadeMs(l, desired), { now }));
+    }
     document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
-      if (memberSet.has(tile.dataset.lightId)) {
+      const lid = tile.dataset.lightId;
+      if (memberSet.has(lid)) {
         const cb = tile.querySelector('.power-switch input[type="checkbox"]');
         if (cb && cb.checked !== desired) cb.checked = desired;
         tile.classList.toggle("is-on", desired);
         tile.classList.toggle("is-off", !desired);
-        _setTileSliderVisual(tile, desired ? (lightBriById.get(tile.dataset.lightId) ?? 255) : 0);
+        _paintTileFadeState(tile, memberFades.get(lid) || null, desired, lightBriById.get(lid) ?? 255);
       }
     });
     const gGrid = document.getElementById("homeGroupsGrid");
+    const groupFades = new Map();
     for (const aid of affectedIds) {
       const ag = byId.get(aid);
-      if (ag) ag.power = desired;
+      if (ag) {
+        ag.power = desired;
+        groupFades.set(aid, _trackPowerFade(`group:${aid}`, desired, ag.brightness ?? 255, _resolveGroupFadeMs(ag, desired, byId), { now }));
+      }
     }
     if (gGrid) {
       gGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
-        if (affectedIds.has(tile.dataset.groupId)) {
+        const aid = tile.dataset.groupId;
+        if (affectedIds.has(aid)) {
           const cb = tile.querySelector('.power-switch input[type="checkbox"]');
           if (cb && cb.checked !== desired) cb.checked = desired;
           tile.classList.toggle("is-on", desired);
           tile.classList.toggle("is-off", !desired);
-          const ag = byId.get(tile.dataset.groupId);
-          _setTileSliderVisual(
+          const ag = byId.get(aid);
+          _paintTileFadeState(
             tile,
-            desired ? (ag?.brightness ?? 255) : 0,
-            document.getElementById(`gbri-${tile.dataset.groupId}`)
+            groupFades.get(aid) || null,
+            desired,
+            ag?.brightness ?? 255,
+            document.getElementById(`gbri-${aid}`)
           );
         }
       });
@@ -4651,14 +4992,24 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
   const grp = byId.get(groupId);
   if (!grp) return;
   grp.brightness = brightness;
-  if (turnOn) grp.power = true;
+  if (turnOn) {
+    grp.power = true;
+    _snapPowerFade(`group:${groupId}`, true);
+  } else {
+    _cancelPowerFade(`group:${groupId}`);
+  }
   const descIds = getGroupDescendantIds(groupId, childrenByParent);
   const descSet = new Set(descIds);
   for (const did of descIds) {
     const dg = byId.get(did);
     if (dg) {
       dg.brightness = brightness;
-      if (turnOn) dg.power = true;
+      if (turnOn) {
+        dg.power = true;
+        _snapPowerFade(`group:${did}`, true);
+      } else {
+        _cancelPowerFade(`group:${did}`);
+      }
     }
   }
   const gGrid = document.getElementById("homeGroupsGrid");
@@ -4685,6 +5036,10 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
     });
   }
   const memberSet = new Set(grp.members || []);
+  for (const mid of memberSet) {
+    if (turnOn) _snapPowerFade(mid, true);
+    else _cancelPowerFade(mid);
+  }
   for (const mid of memberSet) {
     if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
       const parts = mid.split(":");
@@ -6267,6 +6622,10 @@ function renderHomeStrips() {
     return;
   }
 
+  const nowStripRebuild = performance.now();
+  for (const { l } of prepared) {
+    _trackPowerFade(l.id, !!l.power, l.brightness ?? 255, _resolveLightFadeMs(l, !!l.power), { now: nowStripRebuild });
+  }
   const tiles = prepared.map(({ l, sig }) => renderHueLightRow(l, { inGroup: false, sig }));
   const emptyMsg = allLights.length
     ? `<div class="muted">No lights match this filter.</div>`
@@ -6277,19 +6636,23 @@ function renderHomeStrips() {
   syncMasterPowerToggle();
 }
 
-function _markLightTilePowerUi(lightId, power) {
+function _markLightTilePowerUi(lightId, power, { instant = false } = {}) {
   const on = !!power;
   const light = getAllHomeLights().find((l) => l.id === lightId) || null;
-  const savedBri = on ? (light?.brightness ?? 255) : 0;
+  const savedBri = light?.brightness ?? 255;
+  const fade = _trackPowerFade(lightId, on, savedBri, _resolveLightFadeMs(light, on), { instant });
   const eff = light ? _resolveEffectiveEffectForLight(light) : null;
-  const cState = eff ? _computeCardColorState(eff, on, light?.brightness ?? 255, liveTileColors[lightId] || null) : null;
+  const cState = eff ? _computeCardColorState(eff, on || !!fade, savedBri, liveTileColors[lightId] || null) : null;
   document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
     const cb = tile.querySelector('.power-switch input[type="checkbox"]');
     if (cb && cb.checked !== on) cb.checked = on;
     tile.classList.toggle("is-on", on);
     tile.classList.toggle("is-off", !on);
-    _setTileSliderVisual(tile, savedBri);
-    if (cState) _applyCardVarsToEl(tile, cState.vars, on, cState.isAnimated);
+    _paintTileFadeState(tile, fade, on, savedBri);
+    if (cState) {
+      _applyCardVarsToEl(tile, cState.vars, on, cState.isAnimated);
+      if (fade && !on && cState.vars) _applyCardBg(tile, cState.vars.glow);
+    }
   });
 }
 
@@ -6309,6 +6672,8 @@ window.homeTogglePluginLight = async function (pluginId, lightId, power) {
 };
 
 window.homeBriPluginLight = function (pluginId, lightId, brightness, isFinal = false) {
+  if (brightness > 0) _snapPowerFade(lightId, true);
+  else _cancelPowerFade(lightId);
   const mod = window.TetraPlugins?.get(pluginId);
   const light = getAllHomeLights().find((l) => l.id === lightId);
   if (mod && light && typeof mod.setLightBrightness === "function") {
@@ -6438,6 +6803,8 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal =
     return;
   }
   const turnOn = brightness > 0 && wasOff;
+  if (turnOn) _snapPowerFade(lightId, true);
+  else _cancelPowerFade(lightId);
   _syncLightBriVisuals(lightId, brightness);
   if (st) {
     if (turnOn && c) {
@@ -6454,7 +6821,7 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal =
     }
   }
   if (turnOn) {
-    _markLightTilePowerUi(lightId, true);
+    _markLightTilePowerUi(lightId, true, { instant: true });
     renderHomeGroups();
     syncMasterPowerToggle(true);
   } else {
