@@ -4973,7 +4973,7 @@ window.toggleLightPrivate = async function (lightId) {
   const nextVal = !light.ownPrivate;
   const parentPrivate = !!light.parentPrivate;
   if (parentPrivate && nextVal) {
-    toast("Already hidden from Guests because parent node/GPIO is Private (edit in Settings → Node Settings)");
+    toast("Already hidden from Guests because parent node/GPIO is Private (edit in Settings → Node)");
     return;
   }
   try {
@@ -5008,7 +5008,7 @@ function renderLightEffectRow(light) {
   const isPriv = !!light.isPrivate;
   const isInherited = !!light.parentPrivate && !light.ownPrivate;
   const privTitle = isInherited
-    ? "Private (inherited from parent node/GPIO — edit in Settings → Node Settings)"
+    ? "Private (inherited from parent node/GPIO — edit in Settings → Node)"
     : isPriv
     ? "Private — hidden from Guest Mode (click to make visible)"
     : "Visible to Guests (click to mark Private)";
@@ -5122,7 +5122,7 @@ function renderHomeStrips() {
   const tiles = prepared.map(({ l, sig }) => renderHueLightRow(l, { inGroup: false, sig }));
   const emptyMsg = allLights.length
     ? `<div class="muted">No lights match this filter.</div>`
-    : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Settings &rarr; Node Settings</strong>.</div>`;
+    : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Settings &rarr; Node</strong>.</div>`;
   grid.innerHTML = tiles.length ? tiles.join("") : emptyMsg;
   _observeHueCards(grid);
   _recomputeLitAnimatedFlag();
@@ -6623,7 +6623,7 @@ function renderSettingsRelayPanel() {
             </div>`;
         })
         .join("")
-    : `<div class="muted" style="font-size:0.82rem; margin-bottom:10px;">No nodes currently have a power relay enabled. Enable one below (or under <strong>Node Settings &rarr; Configure</strong>).</div>`;
+    : `<div class="muted" style="font-size:0.82rem; margin-bottom:10px;">No nodes currently have a power relay enabled. Enable one below (or under <strong>Node &rarr; Configure</strong>).</div>`;
 
   const addHtml = others.length
     ? `<div class="btn-row" style="gap:8px; margin-top:4px; flex-wrap:wrap;">

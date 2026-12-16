@@ -96,8 +96,8 @@
             </div>
           </div>
           <div style="margin-top:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <span class="muted" style="font-size:0.78rem;">Individual Hue bulbs are managed as Nodes under <strong>Settings &rarr; Node Settings</strong>.</span>
-            <button type="button" class="btn btn-sm btn-subtle" onclick="window.openSettingsSubtab && window.openSettingsSubtab('nodes')">Open Node Settings &rarr;</button>
+            <span class="muted" style="font-size:0.78rem;">Individual Hue bulbs are managed as Nodes under <strong>Settings &rarr; Node</strong>.</span>
+            <button type="button" class="btn btn-sm btn-subtle" onclick="window.openSettingsSubtab && window.openSettingsSubtab('nodes')">Open Node &rarr;</button>
           </div>
           <div id="hueChannelsList" class="strip-leaf-list" style="margin-top:10px;"></div>
 
