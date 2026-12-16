@@ -256,28 +256,42 @@
         </div>
       </div>
 
-      <!-- Light Groups (Created & Edited via Popup Group Editor) -->
+      <!-- Light Groups (First-class Hue-style Home View) -->
       <div id="homeGroupsSection">
-        <div class="section-head" style="margin-top:4px;">
+        <div class="section-head" style="margin-top:4px; gap:8px; flex-wrap:wrap;">
           <h2>Groups</h2>
-          <div class="btn-row">
-            <button id="btnToggleAllGroupsInfo" type="button" class="btn btn-sm btn-subtle hidden" title="Show or hide extra info on all group tiles">Hide Info</button>
-            <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Collapse All</button>
+          <div class="btn-row" style="flex-wrap:wrap;">
+            <button id="btnToggleHomeLightsView" type="button" class="btn btn-sm" title="View all individual lights">All Lights</button>
+            <button id="btnAllStripsOn" type="button" class="btn btn-sm">All On</button>
+            <button id="btnAllStripsOff" type="button" class="btn btn-sm">All Off</button>
+            <button id="btnToggleAllGroupsInfo" type="button" class="btn btn-sm btn-subtle hidden" title="Show or hide extra info on all group tiles">Show Info</button>
+            <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Expand All</button>
             <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
           </div>
         </div>
-        <div id="homeGroupsGrid" class="strips-home-grid" style="margin-bottom:20px;"></div>
+        <div id="homeGroupsGrid" class="hue-groups-grid"></div>
       </div>
 
-      <!-- Clean Lights Grid (Every Strip, Zone, and Hue Bulb with Per-Light Effect) -->
-      <div class="section-head">
-        <h2>Lights</h2>
-        <div class="btn-row">
-          <button id="btnAllStripsOn" class="btn btn-sm">All On</button>
-          <button id="btnAllStripsOff" class="btn btn-sm">All Off</button>
+      <!-- Individual Lights View (Hidden behind "All Lights" button by default) -->
+      <div id="homeStripsSection" class="hidden">
+        <div class="section-head" style="margin-top:4px; gap:8px; flex-wrap:wrap;">
+          <div class="btn-row" style="align-items:center; gap:10px; flex-wrap:wrap;">
+            <button id="btnBackToGroups" type="button" class="btn btn-sm">&larr; Groups</button>
+            <h2 style="margin:0;">All Lights</h2>
+            <div id="homeLightsFilterPills" class="hue-filter-pills" role="group" aria-label="Filter lights by type">
+              <button type="button" class="pill active" data-filter="all">All</button>
+              <button type="button" class="pill" data-filter="led">LED</button>
+              <button type="button" class="pill" data-filter="hue">Hue</button>
+              <button type="button" class="pill" data-filter="kasa">Kasa</button>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" onclick="setMasterPower(true, { restoreLast: false })">All On</button>
+            <button type="button" class="btn btn-sm" onclick="setMasterPower(false, { restoreLast: false })">All Off</button>
+          </div>
         </div>
+        <div id="homeStripsGrid" class="hue-lights-grid"></div>
       </div>
-      <div id="homeStripsGrid" class="strips-home-grid"></div>
 
       <!-- Quick Shows (only shown if shows exist) -->
       <div id="homeShowsSection" class="hidden" style="margin-top:22px;">
@@ -1397,7 +1411,12 @@
             </label>
           </div>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" id="btnSeqDeleteProj" class="btn btn-danger hidden" style="margin-right:auto;">Delete Project</button>
           <button type="button" class="btn" onclick="closeModal('seqProjectModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Project</button>
@@ -1454,7 +1473,12 @@
             <span>Alternate reverse spatial direction (ping-pong mirror)</span>
           </label>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('seqDuplicateModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Create Copies</button>
         </div>
@@ -1495,7 +1519,12 @@
             <input id="bakeShowName" placeholder="My Show" />
           </label>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('seqBakeModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Bake &amp; Export</button>
         </div>
@@ -1605,7 +1634,12 @@
           <div id="stripsEditor" class="strips-editor"></div>
         </div>
 
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save &amp; Push to TetraNode</button>
         </div>
@@ -1672,7 +1706,12 @@
           <span>Push updated config to ESP32 immediately (when IP is set)</span>
         </label>
 
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerTransferModal')">Cancel</button>
           <button type="submit" id="ctrlTransferSubmitBtn" class="btn btn-primary">Apply</button>
         </div>
@@ -1725,7 +1764,12 @@
             <span>Private (hide from Guest Mode)</span>
           </label>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('showModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Show</button>
         </div>
@@ -1761,7 +1805,12 @@
             </label>
           </div>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('fileEditModal')">Close</button>
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
@@ -1807,7 +1856,12 @@
           </div>
           <div id="sceneHint" class="muted">Captures global mode plus every light's &amp; group's power, brightness, and custom effect.</div>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" id="btnDeleteScene" class="btn btn-danger hidden" style="margin-right:auto;">Delete</button>
           <button type="button" class="btn" onclick="closeModal('sceneModal')">Cancel</button>
           <button type="submit" id="btnSubmitScene" class="btn btn-primary">Save Scene</button>
@@ -1825,6 +1879,7 @@
       </div>
       <form id="groupForm">
         <input type="hidden" id="groupId" />
+        <input type="hidden" id="groupIcon" />
         <div id="groupAutoHint" class="sec-hw-note hidden" style="margin-bottom:12px; font-size:0.8rem;">
           <strong>Automatic Light-Type Group:</strong> Matching lights stay synced automatically. You can rename it, toggle Private, or delete it (regenerate anytime in <strong>Settings</strong>). Changing its selected lights converts it into a custom group.
         </div>
@@ -1837,6 +1892,10 @@
             <span>Description <small class="muted">(optional · shown on group tile)</small></span>
             <input id="groupDescription" type="text" maxlength="280" placeholder="e.g. Main floor ambient lights excluding ceiling fan" />
           </label>
+          <div class="icon-picker-wrap">
+            <span class="icon-picker-label">Icon <small class="muted">(optional · Auto picks from name)</small></span>
+            <div id="groupIconPicker" class="icon-picker-grid"></div>
+          </div>
           <label>
             <span>Parent Group <small class="muted">(optional · up to 10 levels)</small></span>
             <select id="groupParentId">
@@ -2053,6 +2112,11 @@
         </div>
       </div>
 
+      <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
       <div class="modal-footer">
         <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Follow Global</button>
         <button type="button" class="btn btn-primary" onclick="closeModal('effectModal')">Done</button>
@@ -2089,7 +2153,12 @@
             <input id="nodeSecOldPass" type="password" placeholder="Enter old password or reset via USB 'security reset'" />
           </label>
         </div>
-        <div class="modal-footer">
+        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
+      <div class="modal-footer">
           <button type="button" id="btnNodeSecReset" class="btn btn-danger" style="margin-right:auto;">Unpair &amp; Reset to Open</button>
           <button type="button" class="btn" onclick="closeModal('nodeSecModal')">Cancel</button>
           <button type="submit" id="btnNodeSecApply" class="btn btn-primary">Pair &amp; Apply Security</button>
@@ -2367,6 +2436,11 @@
         <pre id="usbLogOut" class="usb-log hidden" style="margin-top:10px;"></pre>
       </div>
 
+      <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
+        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
+        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
+      </div>
+
       <div class="modal-footer">
         <button type="button" class="btn" onclick="closeModal('usbSetupModal')">Close</button>
       </div>
@@ -2563,6 +2637,7 @@
   <script src="/static/ws_client.js"></script>
   <script src="/static/viewport3d.js"></script>
   <script src="/static/color_picker.js"></script>
+  <script src="/static/hue_icons.js"></script>
   <script src="/static/esp_flasher.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/effect_studio_ui.js"></script>

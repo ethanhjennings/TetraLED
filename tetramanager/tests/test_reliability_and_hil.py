@@ -2631,6 +2631,159 @@ def test_hue_unreachable_bulb_does_not_veto_slider_multicast():
     assert g_ops2[0][0] == "lounge" and "l4" in indiv2
 
 
+def test_group_and_light_icons_and_tile_colors_stream():
+    """Verify group/light icon sanitization, API auth/validation, guest redaction,
+    _sample_tile_colors (auto-packed strips, zones, RGB/RGBCCT, gamma lift, dedup),
+    and WebSocketHub tile_colors guest privacy filtering."""
+    import asyncio
+    from tetramanager.models import LightGroup, StripZone
+    from tetramanager.ws_hub import WebSocketHub, WsClient
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            ctrl = ControllerConfig(
+                id="aabbccddeeff",
+                name="WallNode",
+                ip="192.168.0.91",
+                strips=[
+                    StripConfig(
+                        id="s0",
+                        name="Public Wall",
+                        pin=16,
+                        count=6,
+                        strip_type="ws281x",
+                        start_channel=0,
+                        zones=[
+                            StripZone(name="Left", start_led=0, stop_led=3),
+                            StripZone(name="Right", start_led=3, stop_led=6),
+                        ],
+                    ),
+                    StripConfig(
+                        id="s1",
+                        name="Secret RGBCCT",
+                        pin=17,
+                        count=2,
+                        strip_type="ws2805",
+                        start_channel=18,  # offset 6*3 = 18
+                        private=True,
+                    ),
+                ],
+            )
+            eng.upsert_controller(ctrl, allow_security_change=True)
+
+            # 1. Group icon sanitization & persistence
+            r_grp = client.post(
+                "/api/groups",
+                json={
+                    "id": "g_living",
+                    "name": "Living Room",
+                    "icon": "  SOFA-!<script> ",
+                    "members": ["zone:aabbccddeeff:0:0"],
+                },
+            )
+            assert r_grp.status_code == 200, r_grp.text
+            assert r_grp.json()["group"]["icon"] == "sofascript"
+            r_grp2 = client.post(
+                "/api/groups",
+                json={
+                    "id": "g_living",
+                    "name": "Living Room",
+                    "icon": "sofa",
+                    "members": ["zone:aabbccddeeff:0:0"],
+                },
+            )
+            assert r_grp2.status_code == 200
+            assert r_grp2.json()["group"]["icon"] == "sofa"
+
+            # 2. Light icon validation, persistence, clear, and update_settings exclusion
+            assert client.post("/api/lights/icon", json={"light_id": "bad:id", "icon": "bulb"}).status_code == 400
+            assert client.post("/api/lights/icon", json={"light_id": "strip:" + "x" * 130, "icon": "bulb"}).status_code == 400
+            r_ok1 = client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "floor_lamp"})
+            assert r_ok1.status_code == 200 and r_ok1.json()["light_icons"]["zone:aabbccddeeff:0:0"] == "floor_lamp"
+            r_ok2 = client.post("/api/lights/icon", json={"light_id": "strip:aabbccddeeff:1", "icon": "Lava!"})
+            assert r_ok2.status_code == 200 and r_ok2.json()["light_icons"]["strip:aabbccddeeff:1"] == "lava"
+            r_patch = client.patch("/api/settings", json={"light_icons": {"zone:aabbccddeeff:0:0": "hacked"}})
+            assert r_patch.status_code == 200
+            assert eng.config.light_icons["zone:aabbccddeeff:0:0"] == "floor_lamp"
+            r_clr = client.post("/api/lights/icon", json={"light_id": "hue:1", "icon": "bulb"})
+            assert r_clr.status_code == 200 and "hue:1" in r_clr.json()["light_icons"]
+            r_clr2 = client.post("/api/lights/icon", json={"light_id": "hue:1", "icon": ""})
+            assert r_clr2.status_code == 200 and "hue:1" not in r_clr2.json()["light_icons"]
+
+            # 3. _sample_tile_colors + _maybe_emit_tile_colors (auto-packed, RGB+RGBCCT, gamma lift, dedup, privacy)
+            # 6 RGB LEDs (18 bytes) + 2 RGBCCT LEDs (10 bytes) = 28 bytes
+            # Left zone (0..2): dim red (64,0,0) -> gamma 2.0 inverse lifts 64/255 (~0.251) -> ~128 (0x80)
+            # Right zone (3..5): pure green (0,255,0)
+            # Strip 1 (offset 18, RGBCCT): pure warm white (0,0,0,255,0)
+            buf = bytearray(28)
+            for i in range(3):
+                buf[i * 3 : i * 3 + 3] = bytes([64, 0, 0])
+            for i in range(3, 6):
+                buf[i * 3 : i * 3 + 3] = bytes([0, 255, 0])
+            for i in range(2):
+                buf[18 + i * 5 : 18 + i * 5 + 5] = bytes([0, 0, 0, 255, 0])
+            sampled = eng._sample_tile_colors([(ctrl, bytes(buf))], gamma=2.0)
+            assert sampled["zone:aabbccddeeff:0:0"] == ["#800000", "#800000", "#800000"], sampled
+            assert sampled["zone:aabbccddeeff:0:1"] == ["#00ff00", "#00ff00", "#00ff00"], sampled
+            assert "strip:aabbccddeeff:1" in sampled and sampled["strip:aabbccddeeff:1"][0] != "#000000"
+
+            emitted = []
+            subs = [False]
+            eng.set_tile_colors_callback(lambda a, g: emitted.append((a, g)), lambda: subs[0])
+            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 10.0)
+            assert len(emitted) == 0  # zero work / no emit without subscribers
+            subs[0] = True
+            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 10.0)
+            assert len(emitted) == 1
+            adm_ev, gst_ev = emitted[0]
+            assert "strip:aabbccddeeff:1" in adm_ev["colors"]
+            assert "strip:aabbccddeeff:1" not in gst_ev["colors"]
+            assert "zone:aabbccddeeff:0:0" in gst_ev["colors"]
+            # Dedup identical snapshot
+            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 11.0)
+            assert len(emitted) == 1
+            # Reset snapshot forces re-emit on next tick
+            eng.reset_tile_colors_snapshot()
+            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 12.0)
+            assert len(emitted) == 2
+
+            # 4. WebSocketHub tile_colors guest separation
+            class _FakeWs:
+                def __init__(self):
+                    self.sent = []
+
+                async def send_text(self, txt):
+                    import json as _json
+                    self.sent.append(_json.loads(txt))
+
+            hub = WebSocketHub()
+            ws_a, ws_g, ws_u = _FakeWs(), _FakeWs(), _FakeWs()
+            hub._clients.add(WsClient(ws=ws_a, role="admin", subscribed_tile_colors=True))  # type: ignore[arg-type]
+            hub._clients.add(WsClient(ws=ws_g, role="guest", subscribed_tile_colors=True))  # type: ignore[arg-type]
+            hub._clients.add(WsClient(ws=ws_u, role="admin", subscribed_tile_colors=False))  # type: ignore[arg-type]
+            assert hub.has_tile_color_subscribers() is True
+            asyncio.run(hub.broadcast_tile_colors(adm_ev, gst_ev))
+            assert len(ws_a.sent) == 1 and "strip:aabbccddeeff:1" in ws_a.sent[0]["data"]["colors"]
+            assert len(ws_g.sent) == 1 and "strip:aabbccddeeff:1" not in ws_g.sent[0]["data"]["colors"]
+            assert len(ws_u.sent) == 0
+
+            # 5. Auth gates & guest config redaction
+            eng.security.set_ui_password("supersecret", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 401
+            assert client.post("/api/auth/guest").status_code == 200
+            assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 403
+            g_cfg = client.get("/api/config").json()
+            assert g_cfg["light_icons"].get("zone:aabbccddeeff:0:0") == "floor_lamp"
+            assert "strip:aabbccddeeff:1" not in g_cfg["light_icons"]
+            assert client.post("/api/auth/login", json={"password": "supersecret"}).status_code == 200
+            assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 200
+            assert LightGroup(name="x", icon="sofa").icon == "sofa"
+            eng.streamer.close()
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2654,7 +2807,8 @@ def run_all() -> None:
     test_esp32_browser_flasher_firmware_api()
     test_group_description_and_atomic_parallel_toggle_sync()
     test_hue_unreachable_bulb_does_not_veto_slider_multicast()
-    print("tests/test_reliability_and_hil.py OK (22 tests)")
+    test_group_and_light_icons_and_tile_colors_stream()
+    print("tests/test_reliability_and_hil.py OK (23 tests)")
 
 
 if __name__ == "__main__":

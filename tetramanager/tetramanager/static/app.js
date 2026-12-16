@@ -461,12 +461,26 @@ function _mergeSettingsPatch(base, add) {
 
 function _applySettingsOptimistic(patch) {
   if (!appConfig || !patch) return;
+  let colorTouched = false;
   for (const [k, v] of Object.entries(patch)) {
     if ((k === "warm_white" || k === "shimmer") && v && typeof v === "object") {
       appConfig[k] = { ...(appConfig[k] || {}), ...v };
+      colorTouched = true;
     } else if (k !== "live") {
       appConfig[k] = v;
+      if (
+        k === "solid_color" ||
+        k === "idle_mode" ||
+        k === "color_fx" ||
+        k === "custom_effect_id" ||
+        k === "global_brightness"
+      ) {
+        colorTouched = true;
+      }
     }
+  }
+  if (colorTouched && typeof refreshStaticHueCardColors === "function") {
+    refreshStaticHueCardColors();
   }
 }
 
@@ -500,10 +514,13 @@ function scheduleSettingsPatch(patch, isLive = false) {
 
 // ---------------- Navigation Tabs & Settings Sidebar Sub-Tabs ----------------
 let activeSettingsPane = "global";
+let _activeMainTab = "home";
 
 window.openSettingsSubtab = function (paneKey) {
   const key = paneKey || "global";
   activeSettingsPane = key;
+  _activeMainTab = "settings";
+  if (typeof syncTileColorsSubscription === "function") syncTileColorsSubscription();
   const settingsTabBtn = document.querySelector('.tab[data-tab="settings"]');
   const settingsPanel = document.getElementById("tab-settings");
   if (settingsTabBtn && settingsPanel && !settingsPanel.classList.contains("active")) {
@@ -548,6 +565,7 @@ document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     const tab = btn.dataset.tab;
+    _activeMainTab = tab || "home";
     document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
@@ -562,6 +580,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (tab === "settings") {
       window.openSettingsSubtab(activeSettingsPane || "global");
     }
+    if (typeof syncTileColorsSubscription === "function") syncTileColorsSubscription();
     if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
     if (typeof window.onMapperTabChange === "function") window.onMapperTabChange(tab === "mapper");
   });
@@ -1584,35 +1603,80 @@ function syncMasterPowerToggle(force = false) {
   }
 }
 
+function _cssEsc(val) {
+  const s = String(val ?? "");
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(s)
+    : s.replace(/["\\]/g, "\\$&");
+}
+
+function _briPctStr(val) {
+  const n = Math.max(0, Math.min(255, Number(val) || 0));
+  return `${((n / 255) * 100).toFixed(1)}%`;
+}
+
+function _setRangeFill(rng, val) {
+  if (!rng) return;
+  rng.style.setProperty("--bri-pct", _briPctStr(val));
+}
+
 function _setTileSliderVisual(tile, shownBri, explicitLbl = null) {
   if (!tile) return;
   const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-  if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
-    rng.value = shownBri;
-    const lbl = explicitLbl || tile.querySelector(".strip-tile-bri strong");
-    if (lbl) lbl.textContent = pct(shownBri);
+  if (rng) {
+    if (!isSliderBusy(rng)) {
+      if (+rng.value !== shownBri) rng.value = shownBri;
+      _setRangeFill(rng, shownBri);
+      const lbl = explicitLbl || tile.querySelector(".strip-tile-bri strong");
+      if (lbl) lbl.textContent = pct(shownBri);
+    } else {
+      _setRangeFill(rng, rng.value);
+    }
   }
+}
+
+function _syncLightBriVisuals(lightId, shownBri) {
+  const sel = `.strip-tile[data-light-id="${_cssEsc(lightId)}"]`;
+  document.querySelectorAll(sel).forEach((tile) => {
+    const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+    if (rng) {
+      if (!isSliderBusy(rng) && +rng.value !== shownBri) rng.value = shownBri;
+      _setRangeFill(rng, shownBri);
+    }
+    const lbl = tile.querySelector(".strip-tile-bri strong");
+    if (lbl) lbl.textContent = pct(shownBri);
+  });
+}
+
+function _syncGroupBriVisuals(groupId, shownBri) {
+  const sel = `.group-tile[data-group-id="${_cssEsc(groupId)}"]`;
+  document.querySelectorAll(sel).forEach((tile) => {
+    const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+    if (rng) {
+      if (!isSliderBusy(rng) && +rng.value !== shownBri) rng.value = shownBri;
+      _setRangeFill(rng, shownBri);
+    }
+    const lbl = tile.querySelector(".strip-tile-bri strong") || document.getElementById(`gbri-${groupId}`);
+    if (lbl) lbl.textContent = pct(shownBri);
+  });
 }
 
 function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
   const desired = !!targetPower;
   const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
-  const stripsGrid = document.getElementById("homeStripsGrid");
-  if (stripsGrid) {
-    stripsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
-      const lid = tile.dataset.lightId || "";
-      const on = powerMap ? !!powerMap[lid] : desired;
-      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-      if (cb && cb.checked !== on) cb.checked = on;
-      tile.classList.toggle("is-on", on);
-      tile.classList.toggle("is-off", !on);
-      _setTileSliderVisual(tile, on ? (lightBriById.get(lid) ?? 255) : 0);
-    });
-  }
+  document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
+    const lid = tile.dataset.lightId || "";
+    const on = powerMap ? !!powerMap[lid] : desired;
+    const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+    if (cb && cb.checked !== on) cb.checked = on;
+    tile.classList.toggle("is-on", on);
+    tile.classList.toggle("is-off", !on);
+    _setTileSliderVisual(tile, on ? (lightBriById.get(lid) ?? 255) : 0);
+  });
   const groupsGrid = document.getElementById("homeGroupsGrid");
   if (groupsGrid) {
     const groupsById = new Map(((appConfig && appConfig.groups) || []).map((g) => [g.id, g]));
-    groupsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
+    groupsGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
       const gid = tile.dataset.groupId || "";
       const g = groupsById.get(gid);
       let on = desired;
@@ -1627,6 +1691,7 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
       _setTileSliderVisual(tile, on ? (g?.brightness ?? 255) : 0, document.getElementById(`gbri-${gid}`));
     });
   }
+  if (typeof refreshStaticHueCardColors === "function") refreshStaticHueCardColors();
   const gbShown = desired ? (appConfig?.global_brightness ?? 255) : 0;
   setSliderIfIdle(
     document.getElementById("globalBriSlider"),
@@ -2421,8 +2486,8 @@ window.activateScene = async function (sceneId) {
 
 // ---------------- HOME TAB: LIGHT GROUPS & POPUP GROUP EDITOR ----------------
 const MAX_GROUP_NESTING_DEPTH = 10;
-const COLLAPSED_GROUPS_KEY = "tetra_collapsed_groups";
-const HIDDEN_INFO_GROUPS_KEY = "tetra_hidden_info_groups";
+const EXPANDED_GROUPS_KEY = "tetra_expanded_groups";
+const EXPANDED_INFO_GROUPS_KEY = "tetra_expanded_info_groups";
 
 function loadIdSetFromStorage(key) {
   try {
@@ -2434,19 +2499,326 @@ function loadIdSetFromStorage(key) {
   }
 }
 
-let collapsedGroupIds = loadIdSetFromStorage(COLLAPSED_GROUPS_KEY);
-let hiddenInfoGroupIds = loadIdSetFromStorage(HIDDEN_INFO_GROUPS_KEY);
+let expandedGroupIds = loadIdSetFromStorage(EXPANDED_GROUPS_KEY);
+let expandedInfoGroupIds = loadIdSetFromStorage(EXPANDED_INFO_GROUPS_KEY);
+let homeShowingAllLights = false;
+let homeLightsFilter = "all";
+let liveTileColors = {};
+let _liveTileRaf = 0;
+let _lastLiveShowId = "";
 
-function saveCollapsedGroups() {
+function saveExpandedGroups() {
   try {
-    localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(Array.from(collapsedGroupIds)));
+    localStorage.setItem(EXPANDED_GROUPS_KEY, JSON.stringify(Array.from(expandedGroupIds)));
   } catch (_) {}
 }
 
-function saveHiddenInfoGroups() {
+function saveExpandedInfoGroups() {
   try {
-    localStorage.setItem(HIDDEN_INFO_GROUPS_KEY, JSON.stringify(Array.from(hiddenInfoGroupIds)));
+    localStorage.setItem(EXPANDED_INFO_GROUPS_KEY, JSON.stringify(Array.from(expandedInfoGroupIds)));
   } catch (_) {}
+}
+
+function syncHomeLightsViewVisibility() {
+  const groups = (appConfig && appConfig.groups) || [];
+  const guestEmpty = authRole === "guest" && !groups.length;
+  const showLights = homeShowingAllLights || guestEmpty;
+  document.getElementById("homeGroupsSection")?.classList.toggle("hidden", showLights);
+  document.getElementById("homeStripsSection")?.classList.toggle("hidden", !showLights);
+  document.getElementById("btnBackToGroups")?.classList.toggle("hidden", guestEmpty);
+}
+
+function setHomeLightsView(show) {
+  homeShowingAllLights = !!show;
+  syncHomeLightsViewVisibility();
+  if (homeShowingAllLights) {
+    renderHomeStrips();
+    refreshStaticHueCardColors();
+  } else {
+    renderHomeGroups();
+  }
+}
+
+document.getElementById("btnToggleHomeLightsView")?.addEventListener("click", () => setHomeLightsView(true));
+document.getElementById("btnBackToGroups")?.addEventListener("click", () => setHomeLightsView(false));
+document.querySelectorAll("#homeLightsFilterPills .pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    homeLightsFilter = pill.dataset.filter || "all";
+    document.querySelectorAll("#homeLightsFilterPills .pill").forEach((p) => {
+      p.classList.toggle("active", p === pill);
+    });
+    renderHomeStrips();
+  });
+});
+
+function _getGlobalEffectiveEffect() {
+  const c = appConfig || {};
+  return {
+    mode: c.idle_mode || "warm_white_shimmer",
+    solid_color: c.solid_color,
+    warm_white: c.warm_white,
+    shimmer: c.shimmer,
+    color_fx: c.color_fx,
+    custom_effect_id: c.custom_effect_id,
+  };
+}
+
+function _resolveEffectiveEffectForGroup(g, byId) {
+  if (g && hasCustomEffect(g.effect)) return g.effect;
+  const inh = g ? findInheritedGroupEffect(g, byId) : null;
+  if (inh && hasCustomEffect(inh.effect)) return inh.effect;
+  return _getGlobalEffectiveEffect();
+}
+
+function _resolveEffectiveEffectForLight(l) {
+  if (l && hasCustomEffect(l.effect)) return l.effect;
+  const grpOv = l ? findGroupOverrideForLight(l.id) : null;
+  if (grpOv && hasCustomEffect(grpOv.effect)) return grpOv.effect;
+  return _getGlobalEffectiveEffect();
+}
+
+function _pickGroupLiveStops(g, lightMap) {
+  if (!g || !liveTileColors) return null;
+  const samples = [];
+  for (const mid of g.members || []) {
+    const l = lightMap ? lightMap.get(mid) : null;
+    if (l && !l.power) continue;
+    const arr = liveTileColors[mid];
+    if (Array.isArray(arr) && arr.length) samples.push(arr);
+  }
+  if (!samples.length) return null;
+  if (samples.length === 1) return samples[0];
+  const first = samples[0];
+  const mid = samples[Math.floor(samples.length / 2)];
+  const last = samples[samples.length - 1];
+  return [first[0], mid[Math.floor(mid.length / 2)], last[last.length - 1]];
+}
+
+function _computeCardColorState(eff, isOn, bri, liveStops = null) {
+  const ti = window.TetraIcons;
+  if (!ti) return { isAnimated: false, vars: null };
+  const info = ti.effectToCardStops(eff, customEffectsCache);
+  const isAnimated = !!info.isAnimated;
+  if (!isOn) return { isAnimated, vars: null };
+  const useLive = (isAnimated || !!activeShowId) && Array.isArray(liveStops) && liveStops.length > 0;
+  const stops = useLive ? liveStops : info.stops;
+  const bf = Math.max(0, Math.min(1, (Number(bri ?? 255) || 0) / 255));
+  return { isAnimated, vars: ti.stopsToCardVars(stops, useLive ? Math.max(0.45, bf) : bf) };
+}
+
+function _cardVarsToInlineStyle(vars) {
+  if (!vars) return "";
+  return `--card-glow:${vars.glow};--card-border:${vars.border};--card-accent:${vars.accent};--card-accent-rgb:${vars.accentRgb};`;
+}
+
+function _applyCardVarsToEl(el, vars, isOn, isAnimated) {
+  if (!el) return;
+  el.dataset.liveAnimated = isAnimated ? "1" : "0";
+  if (!isOn || !vars) {
+    el.style.removeProperty("--card-glow");
+    el.style.removeProperty("--card-border");
+    el.style.removeProperty("--card-accent");
+    el.style.removeProperty("--card-accent-rgb");
+    return;
+  }
+  el.style.setProperty("--card-glow", vars.glow);
+  el.style.setProperty("--card-border", vars.border);
+  el.style.setProperty("--card-accent", vars.accent);
+  el.style.setProperty("--card-accent-rgb", vars.accentRgb);
+}
+
+function refreshStaticHueCardColors() {
+  if (!window.TetraIcons) return;
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId } = buildGroupTreeMeta(groups);
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  document.querySelectorAll('.hue-card.group-tile[data-group-id]').forEach((tile) => {
+    const g = byId.get(tile.dataset.groupId || "");
+    if (!g) return;
+    const isOn = tile.classList.contains("is-on");
+    const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+    const bri = rng && isOn ? +rng.value : (g.brightness ?? 255);
+    const eff = _resolveEffectiveEffectForGroup(g, byId);
+    const liveStops = _pickGroupLiveStops(g, lightMap);
+    const st = _computeCardColorState(eff, isOn, bri, liveStops);
+    _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
+  });
+  document.querySelectorAll('.hue-card.hue-light-row[data-light-id]').forEach((tile) => {
+    const l = lightMap.get(tile.dataset.lightId || "");
+    if (!l) return;
+    const isOn = tile.classList.contains("is-on");
+    const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+    const bri = rng && isOn ? +rng.value : (l.brightness ?? 255);
+    const eff = _resolveEffectiveEffectForLight(l);
+    const st = _computeCardColorState(eff, isOn, bri, liveTileColors[l.id] || null);
+    _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
+  });
+}
+
+function _flushLiveTileColors() {
+  _liveTileRaf = 0;
+  if (!window.TetraIcons || _activeMainTab !== "home") return;
+  const ti = window.TetraIcons;
+  const forceAll = !!activeShowId;
+  const groups = (appConfig && appConfig.groups) || [];
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+
+  document.querySelectorAll('.hue-card.hue-light-row.is-on[data-light-id]').forEach((tile) => {
+    if (!forceAll && tile.dataset.liveAnimated !== "1") return;
+    const lid = tile.dataset.lightId || "";
+    const arr = liveTileColors[lid];
+    if (!Array.isArray(arr) || !arr.length) return;
+    const l = lightMap.get(lid);
+    const bf = Math.max(0.45, Math.min(1, ((l?.brightness ?? 255) || 0) / 255));
+    const vars = ti.stopsToCardVars(arr, bf);
+    if (vars) {
+      tile.style.setProperty("--card-glow", vars.glow);
+      tile.style.setProperty("--card-border", vars.border);
+      tile.style.setProperty("--card-accent", vars.accent);
+      tile.style.setProperty("--card-accent-rgb", vars.accentRgb);
+    }
+  });
+
+  document.querySelectorAll('.hue-card.group-tile.is-on[data-group-id]').forEach((tile) => {
+    if (!forceAll && tile.dataset.liveAnimated !== "1") return;
+    const g = byId.get(tile.dataset.groupId || "");
+    if (!g) return;
+    const arr = _pickGroupLiveStops(g, lightMap);
+    if (!arr || !arr.length) return;
+    const bf = Math.max(0.45, Math.min(1, ((g.brightness ?? 255) || 0) / 255));
+    const vars = ti.stopsToCardVars(arr, bf);
+    if (vars) {
+      tile.style.setProperty("--card-glow", vars.glow);
+      tile.style.setProperty("--card-border", vars.border);
+      tile.style.setProperty("--card-accent", vars.accent);
+      tile.style.setProperty("--card-accent-rgb", vars.accentRgb);
+    }
+  });
+}
+
+function _scheduleLiveTileColors() {
+  if (_liveTileRaf) return;
+  _liveTileRaf = requestAnimationFrame(_flushLiveTileColors);
+}
+
+function syncTileColorsSubscription() {
+  const want =
+    !authRequiredLocked &&
+    _activeMainTab === "home" &&
+    document.visibilityState === "visible";
+  window.TetraWS?.setTileColorsSubscribed(want);
+}
+
+function _getDirectGroupLights(g, childrenByParent, lightMap) {
+  const kids = childrenByParent.get(g.id) || [];
+  const childMemberIds = new Set();
+  for (const k of kids) {
+    for (const mid of k.members || []) childMemberIds.add(mid);
+  }
+  const out = [];
+  for (const mid of g.members || []) {
+    if (childMemberIds.has(mid)) continue;
+    const l = lightMap.get(mid);
+    if (l) out.push(l);
+  }
+  return out;
+}
+
+function renderHueLightRow(l, opts = {}) {
+  const inGroup = !!opts.inGroup;
+  const sig = opts.sig != null ? opts.sig : _lightTileSig(l);
+  const ti = window.TetraIcons;
+  const iconId = (appConfig && appConfig.light_icons && appConfig.light_icons[l.id]) || "";
+  const iconKind = l.pluginId || l.kind;
+  const iconSvg = ti
+    ? ti.renderIconSvg(iconId, { name: l.name, kind: iconKind, supportsDimming: l.supportsDimming })
+    : "";
+  const editSvg = ti ? ti.pencilSvg() : "&#9998;";
+  const isOn = !!l.power;
+  const bri = l.brightness ?? 255;
+  const shownBri = isOn ? bri : 0;
+  const eff = _resolveEffectiveEffectForLight(l);
+  const cState = _computeCardColorState(eff, isOn, bri, liveTileColors[l.id] || null);
+  const styleAttr = cState.vars ? ` style="${esc(_cardVarsToInlineStyle(cState.vars))}"` : "";
+
+  const privBadge = l.isPrivate
+    ? `<span class="badge badge-private hue-pill-mini admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
+    : "";
+  const pbBadge =
+    l.playbackStatus === "override"
+      ? `<span class="badge badge-warn hue-pill-mini" title="Temporarily changed during playback — automatically restores when playback stops">Temp</span>`
+      : l.playbackStatus === "turned_off"
+      ? `<span class="badge hue-pill-mini" style="opacity:0.82;" title="Turned off for playback — toggle anytime to turn on temporarily; restores on stop">Show: Off</span>`
+      : l.playbackStatus === "dimmed"
+      ? `<span class="badge hue-pill-mini" style="opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
+      : "";
+  const offlineDot = !l.online ? `<span class="hue-offline-dot" title="Offline / unreachable"></span>` : "";
+  const subHint = !inGroup && l.parentHint ? `<span class="hue-sub-hint">${esc(l.parentHint)}</span>` : "";
+  const fillStyle = `--bri-pct:${_briPctStr(shownBri)}`;
+
+  let briHtml = "";
+  let toggleHtml = "";
+  if (l.pluginId) {
+    if (l.supportsDimming !== false) {
+      const idAttr = inGroup ? "" : ` id="pbri-${esc(l.id)}"`;
+      briHtml = `<div class="strip-tile-bri">
+        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+        <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
+      </div>`;
+    } else {
+      briHtml = `<div class="hue-bri-spacer">${l.online ? "Switch" : "Offline"}</div>`;
+    }
+    toggleHtml = `<label class="power-switch">
+      <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
+      <span class="power-slider"></span>
+    </label>`;
+  } else {
+    const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
+    const idAttr = inGroup ? "" : ` id="${esc(briId)}"`;
+    briHtml = `<div class="strip-tile-bri">
+      <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
+      <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
+    </div>`;
+    toggleHtml = `<label class="power-switch">
+      <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
+      <span class="power-slider"></span>
+    </label>`;
+  }
+
+  const editTitle = authRole === "guest" ? "Edit effect" : "Edit effect & icon";
+  return `
+    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${styleAttr}>
+      <div class="hue-row">
+        <button type="button" class="hue-icon-badge" title="${editTitle}" onclick="openLightEffectEditor('${esc(l.id)}')">${iconSvg}${offlineDot}</button>
+        <div class="hue-title-wrap">
+          <div class="hue-name-row">
+            <span class="hue-name" title="${esc(l.name)}" onclick="openLightEffectEditor('${esc(l.id)}')">${esc(l.name)}</span>
+            ${pbBadge}${privBadge}
+          </div>
+          ${subHint}
+        </div>
+        ${briHtml}
+        <div class="hue-actions">
+          ${toggleHtml}
+          <button type="button" class="hue-edit-btn" title="${editTitle}" aria-label="${editTitle}" onclick="openLightEffectEditor('${esc(l.id)}')">${editSvg}</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function _patchLightRowInPlace(tile, l) {
+  if (!tile || !l) return;
+  const isOn = !!l.power;
+  const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+  if (cb && cb.checked !== isOn) cb.checked = isOn;
+  tile.classList.toggle("is-on", isOn);
+  tile.classList.toggle("is-off", !isOn);
+  const shownBri = isOn ? (l.brightness ?? 255) : 0;
+  _setTileSliderVisual(tile, shownBri);
+  const eff = _resolveEffectiveEffectForLight(l);
+  const cState = _computeCardColorState(eff, isOn, l.brightness ?? 255, liveTileColors[l.id] || null);
+  _applyCardVarsToEl(tile, cState.vars, isOn, cState.isAnimated);
 }
 
 function buildGroupTreeMeta(groups) {
@@ -2564,9 +2936,9 @@ window.toggleGroupCollapse = function (groupId, ev) {
     ev.preventDefault();
     ev.stopPropagation();
   }
-  if (collapsedGroupIds.has(groupId)) collapsedGroupIds.delete(groupId);
-  else collapsedGroupIds.add(groupId);
-  saveCollapsedGroups();
+  if (expandedGroupIds.has(groupId)) expandedGroupIds.delete(groupId);
+  else expandedGroupIds.add(groupId);
+  saveExpandedGroups();
   renderHomeGroups();
 };
 
@@ -2575,73 +2947,75 @@ window.toggleGroupInfo = function (groupId, ev) {
     ev.preventDefault();
     ev.stopPropagation();
   }
-  if (hiddenInfoGroupIds.has(groupId)) hiddenInfoGroupIds.delete(groupId);
-  else hiddenInfoGroupIds.add(groupId);
-  saveHiddenInfoGroups();
+  if (expandedInfoGroupIds.has(groupId)) expandedInfoGroupIds.delete(groupId);
+  else expandedInfoGroupIds.add(groupId);
+  saveExpandedInfoGroups();
   renderHomeGroups();
 };
 
 document.getElementById("btnToggleAllGroupsInfo")?.addEventListener("click", () => {
   const groups = (appConfig && appConfig.groups) || [];
   if (!groups.length) return;
-  const anyShown = groups.some((g) => !hiddenInfoGroupIds.has(g.id));
+  const anyShown = groups.some((g) => expandedInfoGroupIds.has(g.id));
   if (anyShown) {
-    for (const g of groups) hiddenInfoGroupIds.add(g.id);
+    expandedInfoGroupIds.clear();
   } else {
-    hiddenInfoGroupIds.clear();
+    for (const g of groups) expandedInfoGroupIds.add(g.id);
   }
-  saveHiddenInfoGroups();
+  saveExpandedInfoGroups();
   renderHomeGroups();
 });
 
 document.getElementById("btnToggleAllGroupsCollapse")?.addEventListener("click", () => {
   const groups = (appConfig && appConfig.groups) || [];
   const { childrenByParent } = buildGroupTreeMeta(groups);
-  const parents = groups.filter((g) => (childrenByParent.get(g.id) || []).length > 0);
-  if (!parents.length) return;
-  const anyExpanded = parents.some((g) => !collapsedGroupIds.has(g.id));
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  const expandable = groups.filter(
+    (g) => (childrenByParent.get(g.id) || []).length > 0 || _getDirectGroupLights(g, childrenByParent, lightMap).length > 0
+  );
+  if (!expandable.length) return;
+  const anyExpanded = expandable.some((g) => expandedGroupIds.has(g.id));
   if (anyExpanded) {
-    for (const g of parents) collapsedGroupIds.add(g.id);
+    expandedGroupIds.clear();
   } else {
-    collapsedGroupIds.clear();
+    for (const g of expandable) expandedGroupIds.add(g.id);
   }
-  saveCollapsedGroups();
+  saveExpandedGroups();
   renderHomeGroups();
 });
 
 function renderHomeGroups() {
   const grid = document.getElementById("homeGroupsGrid");
-  const secEl = document.getElementById("homeGroupsSection");
   const collapseAllBtn = document.getElementById("btnToggleAllGroupsCollapse");
   const infoAllBtn = document.getElementById("btnToggleAllGroupsInfo");
+  const allLightsBtn = document.getElementById("btnToggleHomeLightsView");
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
-  if (secEl) secEl.classList.toggle("hidden", authRole === "guest" && !groups.length);
+  const allLights = getAllHomeLights();
+  if (allLightsBtn) {
+    allLightsBtn.textContent = allLights.length ? `All Lights · ${allLights.length}` : "All Lights";
+  }
+  syncHomeLightsViewVisibility();
   if (!groups.length) {
     if (collapseAllBtn) collapseAllBtn.classList.add("hidden");
     if (infoAllBtn) infoAllBtn.classList.add("hidden");
     delete grid.dataset.treeSig;
-    grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group strips and Hue bulbs together.</div>`;
+    grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group lights together, or open <strong>All Lights</strong>.</div>`;
     return;
   }
 
   const { byId, childrenByParent, roots, depths } = buildGroupTreeMeta(groups);
+  const lightMap = new Map(allLights.map((l) => [l.id, l]));
+
   if (infoAllBtn) {
     infoAllBtn.classList.remove("hidden");
-    const anyShown = groups.some((g) => !hiddenInfoGroupIds.has(g.id));
+    const anyShown = groups.some((g) => expandedInfoGroupIds.has(g.id));
     infoAllBtn.textContent = anyShown ? "Hide Info" : "Show Info";
   }
-  const parentsWithKids = groups.filter((g) => (childrenByParent.get(g.id) || []).length > 0);
-  if (collapseAllBtn) {
-    collapseAllBtn.classList.toggle("hidden", parentsWithKids.length === 0);
-    if (parentsWithKids.length > 0) {
-      const anyExpanded = parentsWithKids.some((g) => !collapsedGroupIds.has(g.id));
-      collapseAllBtn.textContent = anyExpanded ? "Collapse All" : "Expand All";
-    }
-  }
 
-  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
   const itemById = new Map();
+  let expandableCount = 0;
+  let anyExpanded = false;
   for (const g of groups) {
     const members = (g.members || []).map((id) => lightMap.get(id)).filter(Boolean);
     const anyOn = members.length ? members.some((m) => m.power) : g.power !== false;
@@ -2663,162 +3037,185 @@ function renderHomeGroups() {
     const isAuto = !!g.auto_type;
     const depth = depths.get(g.id) || 0;
     const children = childrenByParent.get(g.id) || [];
-    const collapsed = children.length > 0 && collapsedGroupIds.has(g.id);
+    const directLights = _getDirectGroupLights(g, childrenByParent, lightMap);
+    const hasExpandable = children.length > 0 || directLights.length > 0;
+    const expanded = hasExpandable && expandedGroupIds.has(g.id);
+    if (hasExpandable) {
+      expandableCount++;
+      if (expanded) anyExpanded = true;
+    }
     const canAddSub = depth + 1 < MAX_GROUP_NESTING_DEPTH;
     const desc = (g.description || "").trim();
-    const infoHidden = hiddenInfoGroupIds.has(g.id);
-    const sig = `${g.name}|${desc}|${infoHidden ? 1 : 0}|${g.parent_id || ""}|${depth}|${children.length}|${collapsed ? 1 : 0}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
+    const infoExpanded = expandedInfoGroupIds.has(g.id);
+    const iconId = g.icon || "";
+    const eff = _resolveEffectiveEffectForGroup(g, byId);
+    const sig = `${g.name}|${iconId}|${desc}|${infoExpanded ? 1 : 0}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${expanded ? 1 : 0}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
     itemById.set(g.id, {
-      g, members, anyOn, bri, desc, infoHidden, subTxt, customEff, effLabel, dotSt, fadeLabel,
-      parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
+      g, members, directLights, anyOn, bri, desc, infoExpanded, iconId, eff, subTxt,
+      customEff, effLabel, dotSt, fadeLabel, parentPrivate, allMembersPrivate, isAuto,
+      depth, children, hasExpandable, expanded, canAddSub, sig,
     });
   }
 
+  if (collapseAllBtn) {
+    collapseAllBtn.classList.toggle("hidden", expandableCount === 0);
+    if (expandableCount > 0) {
+      collapseAllBtn.textContent = anyExpanded ? "Collapse All" : "Expand All";
+    }
+  }
+
   const visibleItems = [];
+  const visibleSubLights = [];
   const treeTokens = [];
   const collectVisible = (g) => {
     const it = itemById.get(g.id);
     if (!it) return;
     visibleItems.push(it);
-    treeTokens.push(`${g.id}@${it.depth}:${it.collapsed ? "c" : it.children.length}`);
-    if (it.children.length > 0 && !it.collapsed) {
+    treeTokens.push(`${g.id}@${it.depth}:${it.expanded ? `${it.children.length}+${it.directLights.length}` : "c"}`);
+    if (it.expanded) {
       for (const c of it.children) collectVisible(c);
+      for (const l of it.directLights) {
+        visibleSubLights.push({ l, sig: _lightTileSig(l) });
+      }
     }
   };
   for (const r of roots) collectVisible(r);
   const treeSig = treeTokens.join(",");
 
-  // Fast-path: patch switch + brightness in place across all depths so CSS slide transitions NEVER snap/abort
-  const existing = Array.from(grid.querySelectorAll('.group-tile[data-group-id]'));
+  // Fast-path: patch switches, sliders, and colors in place across all depths so transitions never snap
+  const existingGroups = Array.from(grid.querySelectorAll('.group-tile[data-group-id]'));
+  const existingLights = Array.from(grid.querySelectorAll('.hue-light-row[data-light-id]'));
   if (
     grid.dataset.treeSig === treeSig &&
-    existing.length === visibleItems.length &&
-    visibleItems.every((it, idx) => existing[idx].dataset.groupId === it.g.id && existing[idx].dataset.tileSig === it.sig)
+    existingGroups.length === visibleItems.length &&
+    existingLights.length === visibleSubLights.length &&
+    visibleItems.every((it, idx) => existingGroups[idx].dataset.groupId === it.g.id && existingGroups[idx].dataset.tileSig === it.sig) &&
+    visibleSubLights.every((sl, idx) => existingLights[idx].dataset.lightId === sl.l.id && existingLights[idx].dataset.tileSig === sl.sig)
   ) {
     visibleItems.forEach((it, idx) => {
-      const tile = existing[idx];
+      const tile = existingGroups[idx];
       const cb = tile.querySelector('.power-switch input[type="checkbox"]');
       if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
       tile.classList.toggle("is-on", it.anyOn);
       tile.classList.toggle("is-off", !it.anyOn);
-      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
       const shownBri = it.anyOn ? it.bri : 0;
-      if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
-        rng.value = shownBri;
-        const lbl = document.getElementById(`gbri-${it.g.id}`);
-        if (lbl) lbl.textContent = pct(shownBri);
-      }
+      _setTileSliderVisual(tile, shownBri, document.getElementById(`gbri-${it.g.id}`));
+      const cState = _computeCardColorState(it.eff, it.anyOn, it.bri, _pickGroupLiveStops(it.g, lightMap));
+      _applyCardVarsToEl(tile, cState.vars, it.anyOn, cState.isAnimated);
     });
+    visibleSubLights.forEach((sl, idx) => _patchLightRowInPlace(existingLights[idx], sl.l));
     return;
   }
 
+  const ti = window.TetraIcons;
+  const chevronHtml = ti ? ti.chevronSvg() : "&#9662;";
+  const editHtml = ti ? ti.pencilSvg() : "&#9998;";
+
   const renderTile = (it, isBranchHead) => {
     const {
-      g, members, anyOn, bri, desc, infoHidden, subTxt, customEff, effLabel, dotSt, fadeLabel,
-      parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
+      g, members, directLights, anyOn, bri, desc, infoExpanded, iconId, eff, subTxt,
+      customEff, effLabel, dotSt, fadeLabel, parentPrivate, allMembersPrivate, isAuto,
+      depth, children, hasExpandable, expanded, canAddSub, sig,
     } = it;
-    const privBadge = g.private
-      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
-      : parentPrivate
-      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because a parent group is Private">Private</span>`
-      : allMembersPrivate
-      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
+    const shownBri = anyOn ? bri : 0;
+    const cState = _computeCardColorState(eff, anyOn, bri, _pickGroupLiveStops(g, lightMap));
+    const styleAttr = cState.vars ? ` style="${esc(_cardVarsToInlineStyle(cState.vars))}"` : "";
+    const iconSvg = ti
+      ? ti.renderIconSvg(iconId, { name: g.name, kind: "group", autoType: g.auto_type })
       : "";
-    const autoBadge = isAuto
-      ? `<span class="badge admin-only" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,228,255,0.12); color:var(--cyan); border:1px solid rgba(56,228,255,0.28);" title="Auto-generated by light type (delete anytime; regenerate in Settings)">Auto</span>`
-      : "";
-    const fadeBadge = fadeLabel
-      ? `<span class="badge admin-only" style="font-size:0.68rem; padding:1px 6px;" title="Custom On/Off fade timing">${esc(fadeLabel)}</span>`
-      : "";
-    const collapseBtn = children.length > 0
-      ? `<button type="button" class="group-collapse-btn" title="${collapsed ? "Expand" : "Collapse"} ${children.length} sub-group${children.length === 1 ? "" : "s"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${collapsed ? "&#9656;" : "&#9662;"} ${children.length}</button>`
-      : "";
-    const infoBtn = `<button type="button" class="group-info-btn ${infoHidden ? "" : "is-active"}" title="${infoHidden ? "Show" : "Hide"} group info" aria-label="${infoHidden ? "Show" : "Hide"} group info" aria-expanded="${infoHidden ? "false" : "true"}" onclick="toggleGroupInfo('${esc(g.id)}', event)">&#9432;</button>`;
-    const addSubBtn = canAddSub
-      ? `<button type="button" class="btn btn-sm btn-subtle admin-only" title="Add a sub-group inside ${esc(g.name)}" onclick="openGroupEditor(null, '${esc(g.id)}')">+ Sub</button>`
-      : "";
+    const expHint = `${expanded ? "Collapse" : "Expand"} (${children.length ? `${children.length} sub-group${children.length === 1 ? "" : "s"}` : ""}${children.length && directLights.length ? ", " : ""}${directLights.length ? `${directLights.length} light${directLights.length === 1 ? "" : "s"}` : ""})`;
+    const collapseBtn = hasExpandable
+      ? `<button type="button" class="group-collapse-btn ${expanded ? "is-expanded" : ""}" title="${esc(expHint)}" aria-label="${esc(expHint)}" aria-expanded="${expanded ? "true" : "false"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${chevronHtml}</button>`
+      : `<span class="group-collapse-spacer" aria-hidden="true"></span>`;
+    const nameClick = hasExpandable
+      ? `toggleGroupCollapse('${esc(g.id)}', event)`
+      : `openGroupEffectEditor('${esc(g.id)}')`;
+    const infoBtn = `<button type="button" class="group-info-btn ${infoExpanded ? "is-active" : ""}" title="${infoExpanded ? "Hide" : "Show"} group info" aria-label="${infoExpanded ? "Hide" : "Show"} group info" aria-expanded="${infoExpanded ? "true" : "false"}" onclick="toggleGroupInfo('${esc(g.id)}', event)">&#9432;</button>`;
+    const editBtn = `<button type="button" class="hue-edit-btn admin-only" title="Edit group" aria-label="Edit group" onclick="openGroupEditor('${esc(g.id)}')">${editHtml}</button>`;
+
     const extraCls = [
       anyOn ? "is-on" : "is-off",
       g.private || parentPrivate || allMembersPrivate ? "is-private-tile" : "",
       isBranchHead ? "is-branch-head" : "",
       depth > 0 ? "is-sub-tile" : "",
-      infoHidden ? "is-info-hidden" : "",
     ].filter(Boolean).join(" ");
-    const shownBri = anyOn ? bri : 0;
-    if (infoHidden) {
-      return `
-      <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
-        <div class="group-compact-row">
-          <div class="group-compact-title" title="${esc(g.name)}">
-            <span class="txt">${esc(g.name)}</span>
-            ${collapseBtn}
+
+    let drawerHtml = "";
+    if (infoExpanded) {
+      const privBadge = g.private
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
+        : parentPrivate
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because a parent group is Private">Private</span>`
+        : allMembersPrivate
+        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
+        : "";
+      const autoBadge = isAuto
+        ? `<span class="badge admin-only" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,228,255,0.12); color:var(--cyan); border:1px solid rgba(56,228,255,0.28);" title="Auto-generated by light type (delete anytime; regenerate in Settings)">Auto</span>`
+        : "";
+      const fadeBadge = fadeLabel
+        ? `<span class="badge admin-only" style="font-size:0.66rem; padding:1px 6px;" title="Custom On/Off fade timing">${esc(fadeLabel)}</span>`
+        : "";
+      const addSubBtn = canAddSub
+        ? `<button type="button" class="btn btn-sm btn-subtle admin-only" title="Add a sub-group inside ${esc(g.name)}" onclick="openGroupEditor(null, '${esc(g.id)}')">+ Sub</button>`
+        : "";
+      drawerHtml = `
+        <div class="hue-info-drawer">
+          <div class="hue-info-meta">
+            <span class="group-badge">${members.length} light${members.length === 1 ? "" : "s"}</span>
+            ${autoBadge}${fadeBadge}${privBadge}
+            <span class="hue-info-members" title="${esc(subTxt)}">${esc(subTxt)}</span>
+          </div>
+          <div class="tile-effect-row" style="padding-top:4px; border-top:none;">
+            <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
+              <span class="effect-dot" style="${dotSt}"></span>
+              <span class="eff-label">${esc(effLabel)}</span>
+            </button>
+            ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
+            ${addSubBtn}
+          </div>
+        </div>`;
+    }
+
+    return `
+      <div class="strip-tile hue-card group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${styleAttr}>
+        <div class="hue-row">
+          ${collapseBtn}
+          <button type="button" class="hue-icon-badge" title="Change group effect &amp; color" onclick="openGroupEffectEditor('${esc(g.id)}')">${iconSvg}</button>
+          <div class="hue-title-wrap">
+            <div class="hue-name-row">
+              <span class="hue-name" title="${esc(g.name)}" onclick="${nameClick}">${esc(g.name)}</span>
+            </div>
           </div>
           <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+            <input type="range" min="0" max="255" value="${shownBri}" style="--bri-pct:${_briPctStr(shownBri)}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
             <strong id="gbri-${esc(g.id)}">${pct(shownBri)}</strong>
           </div>
-          <div class="group-compact-actions">
-            ${infoBtn}
+          <div class="hue-actions">
             <label class="power-switch">
               <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
               <span class="power-slider"></span>
             </label>
-          </div>
-        </div>
-        <div class="group-compact-foot ${desc ? "" : "admin-only"}">
-          ${desc ? `<span class="group-compact-desc" title="${esc(desc)}">${esc(desc)}</span>` : ""}
-          <button type="button" class="btn btn-sm btn-subtle group-compact-edit admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
-        </div>
-      </div>`;
-    }
-    return `
-      <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
-        <div class="strip-tile-head">
-          <div style="min-width:0;">
-            <div class="strip-tile-name">
-              <span class="group-badge">${members.length}</span>
-              <span class="txt">${esc(g.name)}</span>
-              ${collapseBtn}
-              ${autoBadge}
-              ${fadeBadge}
-              ${privBadge}
-            </div>
-            ${desc ? `<div class="group-desc">${esc(desc)}</div>` : ""}
-            <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
-          </div>
-          <div class="group-head-actions">
             ${infoBtn}
-            <label class="power-switch">
-              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
-              <span class="power-slider"></span>
-            </label>
+            ${editBtn}
           </div>
         </div>
-        <div class="strip-tile-bri">
-          <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
-          <strong id="gbri-${esc(g.id)}">${pct(shownBri)}</strong>
-        </div>
-        <div class="tile-effect-row">
-          <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
-            <span class="effect-dot" style="${dotSt}"></span>
-            <span class="eff-label">${esc(effLabel)}</span>
-          </button>
-          ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
-          ${addSubBtn}
-          <button type="button" class="btn btn-sm admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
-        </div>
+        ${desc ? `<div class="hue-desc-line" title="${esc(desc)}">${esc(desc)}</div>` : ""}
+        ${drawerHtml}
       </div>`;
   };
 
   const renderNode = (g) => {
     const it = itemById.get(g.id);
     if (!it) return "";
-    if (it.children.length > 0 && !it.collapsed) {
+    if (it.expanded) {
+      const subGroupHtml = it.children.map(renderNode).join("");
+      const subLightHtml = it.directLights.map((l) => renderHueLightRow(l, { inGroup: true })).join("");
       return `
         <div class="group-tree-branch ${it.depth >= 5 ? "is-deep" : ""}" data-branch-id="${esc(g.id)}" data-depth="${it.depth}">
           ${renderTile(it, true)}
-          <div class="group-children-grid">
-            ${it.children.map(renderNode).join("")}
+          <div class="group-children-list">
+            ${subGroupHtml}
+            ${subLightHtml}
           </div>
         </div>`;
     }
@@ -3026,6 +3423,17 @@ window.openGroupEditor = function (groupId, defaultParentId = "") {
   document.getElementById("groupName").value = existing ? existing.name : "";
   const grpDescEl = document.getElementById("groupDescription");
   if (grpDescEl) grpDescEl.value = existing ? (existing.description || "") : "";
+  const grpIconEl = document.getElementById("groupIcon");
+  const curIcon = existing ? (existing.icon || "") : "";
+  if (grpIconEl) grpIconEl.value = curIcon;
+  window.TetraIcons?.renderIconPicker(
+    document.getElementById("groupIconPicker"),
+    curIcon,
+    (chosen) => {
+      if (grpIconEl) grpIconEl.value = chosen;
+    },
+    { name: existing ? existing.name : "", kind: "group", autoType: existing ? existing.auto_type || "" : "" }
+  );
   document.getElementById("groupAutoHint")?.classList.toggle("hidden", !(existing && existing.auto_type));
   const grpPrivEl = document.getElementById("groupPrivate");
   if (grpPrivEl) grpPrivEl.checked = !!(existing && existing.private);
@@ -3058,6 +3466,7 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     id,
     name,
     description: (document.getElementById("groupDescription")?.value || "").trim(),
+    icon: (document.getElementById("groupIcon")?.value || "").trim(),
     parent_id,
     members: Array.from(groupDraftMembers),
     power: existing ? existing.power : true,
@@ -3076,15 +3485,18 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     if (parent_id) {
       const { byId } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
       let cur = parent_id;
-      let changedCol = false;
+      let changedExp = false;
       const seen = new Set();
       while (cur && !seen.has(cur)) {
         seen.add(cur);
-        if (collapsedGroupIds.delete(cur)) changedCol = true;
+        if (!expandedGroupIds.has(cur)) {
+          expandedGroupIds.add(cur);
+          changedExp = true;
+        }
         const anc = byId.get(cur);
         cur = anc ? (anc.parent_id || "").trim() : "";
       }
-      if (changedCol) saveCollapsedGroups();
+      if (changedExp) saveExpandedGroups();
     }
     closeModal("groupModal");
     await loadConfig();
@@ -3113,9 +3525,15 @@ document.getElementById("btnDeleteGroup")?.addEventListener("click", async () =>
   }
   try {
     await api(`/api/groups/${encodeURIComponent(id)}?cascade=${cascade ? "true" : "false"}`, { method: "DELETE" });
-    collapsedGroupIds.delete(id);
-    saveCollapsedGroups();
-    if (hiddenInfoGroupIds.delete(id)) saveHiddenInfoGroups();
+    const removedIds = cascade ? [id, ...getGroupDescendantIds(id, childrenByParent)] : [id];
+    let expChanged = false;
+    let infoChanged = false;
+    for (const rid of removedIds) {
+      if (expandedGroupIds.delete(rid)) expChanged = true;
+      if (expandedInfoGroupIds.delete(rid)) infoChanged = true;
+    }
+    if (expChanged) saveExpandedGroups();
+    if (infoChanged) saveExpandedInfoGroups();
     closeModal("groupModal");
     await loadConfig();
     if (authRole !== "guest") loadAutoGroupsStatus();
@@ -3251,18 +3669,15 @@ window.homeToggleGroup = async function (groupId, power) {
     g.power = desired;
     const memberSet = new Set(g.members || []);
     const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
-    const grid = document.getElementById("homeStripsGrid");
-    if (grid) {
-      Array.from(grid.children).forEach((tile) => {
-        if (tile.dataset && memberSet.has(tile.dataset.lightId)) {
-          const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-          if (cb && cb.checked !== desired) cb.checked = desired;
-          tile.classList.toggle("is-on", desired);
-          tile.classList.toggle("is-off", !desired);
-          _setTileSliderVisual(tile, desired ? (lightBriById.get(tile.dataset.lightId) ?? 255) : 0);
-        }
-      });
-    }
+    document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
+      if (memberSet.has(tile.dataset.lightId)) {
+        const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+        if (cb && cb.checked !== desired) cb.checked = desired;
+        tile.classList.toggle("is-on", desired);
+        tile.classList.toggle("is-off", !desired);
+        _setTileSliderVisual(tile, desired ? (lightBriById.get(tile.dataset.lightId) ?? 255) : 0);
+      }
+    });
     const gGrid = document.getElementById("homeGroupsGrid");
     const groups = (appConfig && appConfig.groups) || [];
     const { byId, childrenByParent } = buildGroupTreeMeta(groups);
@@ -3287,6 +3702,7 @@ window.homeToggleGroup = async function (groupId, power) {
         }
       });
     }
+    refreshStaticHueCardColors();
   }
   if (desired) {
     const masterEl = document.getElementById("masterPowerToggle");
@@ -3339,14 +3755,17 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
         const dg = byId.get(tid);
         const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
         const show = turnOn || !dg || dg.power !== false ? brightness : 0;
-        if (rng && !isSliderBusy(rng)) rng.value = show;
+        if (rng && !isSliderBusy(rng)) {
+          rng.value = show;
+          _setRangeFill(rng, show);
+        }
         const lbl = document.getElementById(`gbri-${tid}`);
         if (lbl) lbl.textContent = pct(show);
       }
     });
   }
-  const grid = document.getElementById("homeStripsGrid");
-  for (const mid of grp.members || []) {
+  const memberSet = new Set(grp.members || []);
+  for (const mid of memberSet) {
     if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
       const parts = mid.split(":");
       const item = controllersCache.find((x) => x.config.id === parts[1]);
@@ -3368,27 +3787,27 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
         }
       }
     }
-    if (grid) {
-      for (const tile of grid.children) {
-        if (tile.dataset && tile.dataset.lightId === mid) {
-          if (turnOn) {
-            const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-            if (cb && !cb.checked) cb.checked = true;
-            tile.classList.add("is-on");
-            tile.classList.remove("is-off");
-          }
-          const isOnNow = turnOn || tile.classList.contains("is-on");
-          const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-          if (rng && !isSliderBusy(rng) && isOnNow) {
-            rng.value = brightness;
-            const lbl = tile.querySelector(".strip-tile-bri strong");
-            if (lbl) lbl.textContent = pct(brightness);
-          }
-          break;
-        }
-      }
-    }
   }
+  if (memberSet.size) {
+    document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
+      if (!memberSet.has(tile.dataset.lightId)) return;
+      if (turnOn) {
+        const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+        if (cb && !cb.checked) cb.checked = true;
+        tile.classList.add("is-on");
+        tile.classList.remove("is-off");
+      }
+      const isOnNow = turnOn || tile.classList.contains("is-on");
+      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      if (rng && !isSliderBusy(rng) && isOnNow) {
+        rng.value = brightness;
+        _setRangeFill(rng, brightness);
+        const lbl = tile.querySelector(".strip-tile-bri strong");
+        if (lbl) lbl.textContent = pct(brightness);
+      }
+    });
+  }
+  refreshStaticHueCardColors();
   if (turnOn) {
     const masterEl = document.getElementById("masterPowerToggle");
     if (masterEl && !masterEl.checked) masterEl.checked = true;
@@ -3407,14 +3826,12 @@ window.homeBriGroup = function (groupId, brightness, isFinal = false) {
   const members = ((grp && grp.members) || []).map((id) => lightMap.get(id)).filter(Boolean);
   const wasOff = members.length ? !members.some((m) => m.power) : grp?.power === false;
   if (brightness === 0 && wasOff) {
-    const lbl0 = document.getElementById(`gbri-${groupId}`);
-    if (lbl0) lbl0.textContent = pct(0);
+    _syncGroupBriVisuals(groupId, 0);
     return;
   }
   const turnOn = brightness > 0 && wasOff && !_grpBriTurnedOn.has(groupId);
   if (turnOn) _grpBriTurnedOn.add(groupId);
-  const lbl = document.getElementById(`gbri-${groupId}`);
-  if (lbl) lbl.textContent = pct(brightness);
+  _syncGroupBriVisuals(groupId, brightness);
   _applyGroupBrightnessOptimistic(groupId, brightness, turnOn);
   liveDispatch(
     `grpBri:${groupId}`,
@@ -3684,12 +4101,43 @@ function syncEffectModalUi() {
   }
 }
 
+function _applyEffectModalOptimistic(target, draft, isClear) {
+  if (!window.TetraIcons || !target) return;
+  const effObj = isClear ? null : draft;
+  if (target.kind === "group") {
+    const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === target.groupId);
+    if (grp) grp.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+  } else if (target.kind === "strip" || target.kind === "zone") {
+    const item = controllersCache.find((x) => x.config.id === target.ctrlId);
+    const st = item?.config?.strips?.[target.stripIdx];
+    if (st) {
+      if (target.kind === "zone" && st.zones?.[target.zoneIdx]) {
+        st.zones[target.zoneIdx].effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+      } else if (target.kind === "strip") {
+        st.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+      }
+    }
+  } else if (target.id && effObj) {
+    document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(target.id)}"]`).forEach((tile) => {
+      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      const bri = rng ? +rng.value : 255;
+      const st = _computeCardColorState(effObj, true, bri, liveTileColors[target.id] || null);
+      _applyCardVarsToEl(tile, st.vars, true, st.isAnimated);
+    });
+    return;
+  }
+  refreshStaticHueCardColors();
+}
+
 function pushEffectModalLive(immediate = false, scope = "effect") {
   if (!effModalTarget || !effModalDraft) return;
   const target = { ...effModalTarget };
   const draft = JSON.parse(JSON.stringify(effModalDraft));
   const trDraft = effModalTransition ? { ...effModalTransition } : null;
   const isClear = !draft.mode || draft.mode === "global";
+  if (scope === "effect" || scope === "both") {
+    _applyEffectModalOptimistic(target, draft, isClear);
+  }
 
   liveDispatch(
     `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId}`,
@@ -3798,6 +4246,43 @@ window.openLightEffectEditor = function (targetId) {
       : `Inherits ${fmtFadeMs(gOn)} on / ${fmtFadeMs(gOff)} off from Global settings.`;
   }
   document.getElementById("effGroupApplyRow").classList.add("hidden");
+  const iconWrap = document.getElementById("effLightIconWrap");
+  const iconPicker = document.getElementById("effLightIconPicker");
+  if (iconWrap && iconPicker && window.TetraIcons && authRole !== "guest") {
+    iconWrap.classList.remove("hidden");
+    const curIcon = (appConfig && appConfig.light_icons && appConfig.light_icons[light.id]) || "";
+    window.TetraIcons.renderIconPicker(
+      iconPicker,
+      curIcon,
+      async (chosen) => {
+        if (!appConfig) return;
+        const prevIcons = { ...(appConfig.light_icons || {}) };
+        if (chosen) prevIcons[light.id] = chosen;
+        else delete prevIcons[light.id];
+        appConfig.light_icons = prevIcons;
+        renderHomeGroups();
+        renderHomeStrips();
+        try {
+          const res = await api("/api/lights/icon", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ light_id: light.id, icon: chosen }),
+          });
+          if (res && res.light_icons && appConfig) {
+            appConfig.light_icons = res.light_icons;
+            renderHomeGroups();
+            renderHomeStrips();
+          }
+        } catch (err) {
+          toast("Save icon failed: " + err.message);
+          loadConfig().catch(() => {});
+        }
+      },
+      { name: light.name, kind: light.pluginId || light.kind, supportsDimming: light.supportsDimming }
+    );
+  } else if (iconWrap) {
+    iconWrap.classList.add("hidden");
+  }
   syncEffectModalUi();
   document.getElementById("effectModal").classList.remove("hidden");
 };
@@ -3823,6 +4308,7 @@ window.openGroupEffectEditor = function (groupId) {
   if (trInhPill) trInhPill.textContent = "Follow Global";
   if (trInhNote) trInhNote.textContent = `Inherits ${fmtFadeMs(gOn)} on / ${fmtFadeMs(gOff)} off from Global settings.`;
   document.getElementById("effGroupApplyRow").classList.remove("hidden");
+  document.getElementById("effLightIconWrap")?.classList.add("hidden");
   syncEffectModalUi();
   document.getElementById("effectModal").classList.remove("hidden");
 };
@@ -4094,37 +4580,38 @@ function _lightTileSig(l) {
     ? `grp:${grpOv.name}:${describeEffect(grpOv.effect)}:${effectDotStyle(grpOv.effect)}`
     : "global";
   const trSig = hasCustomTransition(l.transition) ? fmtFadeShort(l.transition) : "";
-  return `${l.kind}|${l.name}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${effSig}|${trSig}`;
+  const iconId = (appConfig && appConfig.light_icons && appConfig.light_icons[l.id]) || "";
+  return `${l.kind}|${l.name}|${iconId}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${effSig}|${trSig}`;
+}
+
+function _matchesHomeLightsFilter(l, filter) {
+  if (!filter || filter === "all") return true;
+  if (filter === "led") return l.kind === "strip" || l.kind === "zone";
+  if (filter === "hue") return l.pluginId === "hue" || l.kind === "hue";
+  if (filter === "kasa") return l.pluginId === "kasa" || l.kind === "kasa";
+  return true;
 }
 
 function renderHomeStrips() {
   const grid = document.getElementById("homeStripsGrid");
   if (!grid) return;
 
-  const lights = getAllHomeLights();
+  const allLights = getAllHomeLights();
+  const allLightsBtn = document.getElementById("btnToggleHomeLightsView");
+  if (allLightsBtn) {
+    allLightsBtn.textContent = allLights.length ? `All Lights · ${allLights.length}` : "All Lights";
+  }
+  const lights = allLights.filter((l) => _matchesHomeLightsFilter(l, homeLightsFilter));
   const prepared = lights.map((l) => ({ l, sig: _lightTileSig(l) }));
 
-  // Fast-path: patch switches & brightness sliders in place so CSS slide transitions NEVER snap/abort
+  // Fast-path: patch switches, sliders, and colors in place so CSS slide transitions never snap
   const existing = Array.from(grid.children).filter((el) => el.dataset && el.dataset.lightId);
   if (
     existing.length === prepared.length &&
     prepared.length > 0 &&
     prepared.every((p, idx) => existing[idx].dataset.lightId === p.l.id && existing[idx].dataset.tileSig === p.sig)
   ) {
-    prepared.forEach(({ l }, idx) => {
-      const tile = existing[idx];
-      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-      if (cb && cb.checked !== !!l.power) cb.checked = !!l.power;
-      tile.classList.toggle("is-on", !!l.power);
-      tile.classList.toggle("is-off", !l.power);
-      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-      const shownBri = l.power ? (l.brightness ?? 255) : 0;
-      if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
-        rng.value = shownBri;
-        const lbl = tile.querySelector(".strip-tile-bri strong");
-        if (lbl) lbl.textContent = pct(shownBri);
-      }
-    });
+    prepared.forEach(({ l }, idx) => _patchLightRowInPlace(existing[idx], l));
     syncMasterPowerToggle();
     return;
   }
@@ -4139,95 +4626,28 @@ function renderHomeStrips() {
     return;
   }
 
-  const tiles = prepared.map(({ l, sig }) => {
-    const effRow = renderLightEffectRow(l);
-    const privBadge = l.isPrivate
-      ? `<span class="badge badge-private admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
-      : "";
-    const pbBadge =
-      l.playbackStatus === "override"
-        ? `<span class="badge badge-warn" style="font-size:0.64rem; padding:1px 6px;" title="Temporarily changed during playback — automatically restores when playback stops">Temp</span>`
-        : l.playbackStatus === "turned_off"
-        ? `<span class="badge" style="font-size:0.64rem; padding:1px 6px; opacity:0.82;" title="Turned off for playback — toggle anytime to turn on temporarily; restores on stop">Show: Off</span>`
-        : l.playbackStatus === "dimmed"
-        ? `<span class="badge" style="font-size:0.64rem; padding:1px 6px; opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
-        : "";
-    const shownBri = l.power ? (l.brightness ?? 255) : 0;
-    if (l.pluginId) {
-      const briRow =
-        l.supportsDimming !== false
-          ? `<div class="strip-tile-bri">
-              <input type="range" min="0" max="255" value="${shownBri}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
-              <strong id="pbri-${esc(l.id)}">${pct(shownBri)}</strong>
-            </div>`
-          : "";
-      return `
-        <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
-          <div class="strip-tile-head">
-            <div style="min-width:0;">
-              <div class="strip-tile-name">
-                <span class="status-dot ${l.online ? "on" : "off"}"></span>
-                <span class="txt">${esc(l.name)}</span>
-                ${pbBadge}
-                ${privBadge}
-              </div>
-              <div class="strip-tile-parent">${esc(l.parentHint)}</div>
-            </div>
-            <label class="power-switch">
-              <input type="checkbox" ${l.power ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
-              <span class="power-slider"></span>
-            </label>
-          </div>
-          ${briRow}
-          ${effRow}
-        </div>`;
-    }
-    const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
-    return `
-      <div class="strip-tile ${l.power ? "is-on" : "is-off"} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}">
-        <div class="strip-tile-head">
-          <div style="min-width:0;">
-            <div class="strip-tile-name">
-              <span class="status-dot ${l.online ? "on" : "off"}"></span>
-              <span class="txt">${esc(l.name)}</span>
-              ${privBadge}
-            </div>
-            ${l.parentHint ? `<div class="strip-tile-parent">${esc(l.parentHint)}</div>` : ""}
-          </div>
-          <label class="power-switch">
-            <input type="checkbox" ${l.power ? "checked" : ""} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
-            <span class="power-slider"></span>
-          </label>
-        </div>
-        <div class="strip-tile-bri">
-          <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
-          <strong id="${briId}">${pct(shownBri)}</strong>
-        </div>
-        ${effRow}
-      </div>`;
-  });
-
-  grid.innerHTML = tiles.length
-    ? tiles.join("")
+  const tiles = prepared.map(({ l, sig }) => renderHueLightRow(l, { inGroup: false, sig }));
+  const emptyMsg = allLights.length
+    ? `<div class="muted">No lights match this filter.</div>`
     : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Settings &rarr; Node Settings</strong>.</div>`;
+  grid.innerHTML = tiles.length ? tiles.join("") : emptyMsg;
   syncMasterPowerToggle();
 }
 
 function _markLightTilePowerUi(lightId, power) {
-  const grid = document.getElementById("homeStripsGrid");
-  if (!grid) return;
   const on = !!power;
-  for (const tile of grid.children) {
-    if (tile.dataset && tile.dataset.lightId === lightId) {
-      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-      if (cb && cb.checked !== on) cb.checked = on;
-      tile.classList.toggle("is-on", on);
-      tile.classList.toggle("is-off", !on);
-      const savedBri = on ? (getAllHomeLights().find((l) => l.id === lightId)?.brightness ?? 255) : 0;
-      _setTileSliderVisual(tile, savedBri);
-      break;
-    }
-  }
+  const light = getAllHomeLights().find((l) => l.id === lightId) || null;
+  const savedBri = on ? (light?.brightness ?? 255) : 0;
+  const eff = light ? _resolveEffectiveEffectForLight(light) : null;
+  const cState = eff ? _computeCardColorState(eff, on, light?.brightness ?? 255, liveTileColors[lightId] || null) : null;
+  document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
+    const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+    if (cb && cb.checked !== on) cb.checked = on;
+    tile.classList.toggle("is-on", on);
+    tile.classList.toggle("is-off", !on);
+    _setTileSliderVisual(tile, savedBri);
+    if (cState) _applyCardVarsToEl(tile, cState.vars, on, cState.isAnimated);
+  });
 }
 
 window.homeTogglePluginLight = async function (pluginId, lightId, power) {
@@ -4243,6 +4663,14 @@ window.homeBriPluginLight = function (pluginId, lightId, brightness, isFinal = f
   const light = getAllHomeLights().find((l) => l.id === lightId);
   if (mod && light && typeof mod.setLightBrightness === "function") {
     mod.setLightBrightness(light, brightness, !!isFinal);
+  }
+  _syncLightBriVisuals(lightId, brightness);
+  if (light && (light.power || brightness > 0)) {
+    const eff = _resolveEffectiveEffectForLight(light);
+    const cState = _computeCardColorState(eff, true, brightness, liveTileColors[lightId] || null);
+    document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
+      _applyCardVarsToEl(tile, cState.vars, true, cState.isAnimated);
+    });
   }
 };
 
@@ -4352,13 +4780,11 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal =
   const zWasOn = zoneIdx < 0 || !!(zn && zn.power);
   const wasOff = !(cWasOn && sWasOn && zWasOn);
   if (brightness === 0 && wasOff) {
-    const lbl0 = document.getElementById(lblId);
-    if (lbl0) lbl0.textContent = pct(0);
+    _syncLightBriVisuals(lightId, 0);
     return;
   }
   const turnOn = brightness > 0 && wasOff;
-  const lbl = document.getElementById(lblId);
-  if (lbl) lbl.textContent = pct(brightness);
+  _syncLightBriVisuals(lightId, brightness);
   if (st) {
     if (turnOn && c) {
       c.enabled = true;
@@ -4377,6 +4803,15 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal =
     _markLightTilePowerUi(lightId, true);
     renderHomeGroups();
     syncMasterPowerToggle(true);
+  } else {
+    const lightObj = getAllHomeLights().find((l) => l.id === lightId);
+    if (lightObj) {
+      const eff = _resolveEffectiveEffectForLight(lightObj);
+      const cState = _computeCardColorState(eff, true, brightness, liveTileColors[lightId] || null);
+      document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
+        _applyCardVarsToEl(tile, cState.vars, true, cState.isAnimated);
+      });
+    }
   }
   liveDispatch(
     lblId,
@@ -7822,9 +8257,21 @@ function initWebSocketBridge() {
       window.loadCustomEffectsCatalog?.().catch(() => {});
       if (authRole !== "guest") loadAutoGroupsStatus().catch(() => {});
     }
+    if (connected) syncTileColorsSubscription();
   });
   window.TetraWS.on("status", (st) => {
-    if (!authRequiredLocked) applyStatusPayload(st);
+    if (!authRequiredLocked) {
+      applyStatusPayload(st);
+      if (activeShowId !== _lastLiveShowId) {
+        _lastLiveShowId = activeShowId;
+        refreshStaticHueCardColors();
+      }
+    }
+  });
+  window.TetraWS.on("tile_colors", (payload) => {
+    if (authRequiredLocked) return;
+    liveTileColors = (payload && payload.colors) || {};
+    _scheduleLiveTileColors();
   });
   window.TetraWS.on("state_changed", ({ scope } = {}) => {
     if (authRequiredLocked) return;
@@ -7851,8 +8298,10 @@ function initWebSocketBridge() {
   });
   window.TetraWS.on("auth_revoked", () => {
     authRequiredLocked = true;
+    window.TetraWS?.setTileColorsSubscribed(false);
     window.location.replace("/");
   });
+  document.addEventListener("visibilitychange", syncTileColorsSubscription);
 }
 
 // ---------------- Boot ----------------
@@ -7871,6 +8320,7 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
 
 async function bootAuthenticatedData() {
   window.TetraWS?.connect();
+  syncTileColorsSubscription();
   await window.loadCustomEffectsCatalog();
   await loadConfig();
   await loadControllers();

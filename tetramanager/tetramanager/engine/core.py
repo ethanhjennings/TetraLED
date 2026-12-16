@@ -208,6 +208,12 @@ class ShowEngine(
         self._studio_preview_start_mono: float = 0.0
         self._studio_preview_last_ws_mono: float = 0.0
         self._studio_preview_cb: Optional[Callable[[bytes], None]] = None
+        self._tile_colors_cb: Optional[Callable[[Dict[str, Any], Dict[str, Any]], None]] = None
+        self._tile_colors_has_subs: Optional[Callable[[], bool]] = None
+        self._last_tile_colors_mono: float = 0.0
+        self._last_tile_colors_snap: Optional[Dict[str, Any]] = None
+        self._tile_colors_ungamma_key: float = 0.0
+        self._tile_colors_ungamma_lut: Optional[Tuple[int, ...]] = None
         self._home_shader_states: Dict[str, ShaderStateBox] = {}
         self._mic_lock = threading.Lock()
         self._mic_audio: Dict[str, Any] = {}
@@ -864,6 +870,7 @@ class ShowEngine(
                     "plugins_initialized",
                     "plugin_configs",
                     "master_power_memory",
+                    "light_icons",
                 ):
                     if key in ("warm_white", "shimmer", "color_fx") and isinstance(val, dict):
                         merged[key].update(val)
@@ -1805,6 +1812,7 @@ class ShowEngine(
     def upsert_group_detailed(self, group: LightGroup) -> Tuple[LightGroup, List[Dict[str, Any]]]:
         group.name = (group.name or "").strip() or "Group"
         group.description = (group.description or "").strip()[:280]
+        group.icon = re.sub(r"[^a-z0-9_]", "", (group.icon or "").strip().lower())[:32]
         group.parent_id = (group.parent_id or "").strip()
         seen = set()
         deduped: List[str] = []
@@ -1870,6 +1878,24 @@ class ShowEngine(
     def upsert_group(self, group: LightGroup) -> LightGroup:
         saved, _ = self.upsert_group_detailed(group)
         return saved
+
+    def update_light_icon(self, light_id: str, icon: str) -> Dict[str, str]:
+        """Set or clear a custom icon identifier for an individual light (admin-only)."""
+        lid = (light_id or "").strip()
+        if not lid or len(lid) > 128 or not lid.startswith(("strip:", "zone:", "hue:", "kasa:")):
+            raise ValueError("Invalid light_id")
+        clean_icon = re.sub(r"[^a-z0-9_]", "", (icon or "").strip().lower())[:32]
+        with self._cfg_lock:
+            icons = dict(self.config.light_icons or {})
+            if not clean_icon:
+                icons.pop(lid, None)
+            else:
+                if lid not in icons and len(icons) >= 512:
+                    raise ValueError("Maximum custom light icons reached")
+                icons[lid] = clean_icon
+            self.config.light_icons = icons
+            self._save_config_obj(self.config)
+            return dict(icons)
 
     def delete_group(self, group_id: str, cascade: bool = False) -> bool:
         with self._cfg_lock:

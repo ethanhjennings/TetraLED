@@ -157,6 +157,11 @@ class AutoGroupsRegenerateRequest(BaseModel):
     reset_names: bool = False
 
 
+class LightIconRequest(BaseModel):
+    light_id: str
+    icon: str = ""
+
+
 class SceneCaptureRequest(BaseModel):
     id: str = ""
     name: str
@@ -285,6 +290,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         ws_hub.push_event_from_thread("studio_preview_frame", {"rgb_b64": b64}, admin_only=True)
 
     engine.set_studio_preview_callback(_on_studio_preview_rgb)
+    engine.set_tile_colors_callback(ws_hub.push_tile_colors_from_thread, ws_hub.has_tile_color_subscribers)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1314,6 +1320,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             for k, v in (cfg_obj.master_power_memory or {}).items()
             if k not in priv_ids and k not in priv_group_keys
         }
+        out["light_icons"] = {
+            k: v
+            for k, v in (cfg_obj.light_icons or {}).items()
+            if k not in priv_ids
+        }
         return out
 
     def _dump_config_for_role(cfg_obj: AppConfig, is_guest: bool) -> Dict[str, Any]:
@@ -1994,6 +2005,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True, "group": saved.model_dump(), "pruned_descendants": pruned}
+
+    @app.post("/api/lights/icon")
+    async def api_set_light_icon(req: LightIconRequest):
+        try:
+            icons = engine.update_light_icon(req.light_id, req.icon)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+        return {"ok": True, "light_icons": icons}
 
     @app.get("/api/groups/auto/status")
     async def api_auto_groups_status():
@@ -2884,6 +2904,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         client.subscribed_preview = bool(payload.get("enabled", True))
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_preview}})
+                    continue
+                if msg_type == "tile_colors.subscribe":
+                    client.subscribed_tile_colors = bool(payload.get("enabled", True))
+                    if client.subscribed_tile_colors:
+                        engine.reset_tile_colors_snapshot()
+                    if msg_id:
+                        await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_tile_colors}})
                     continue
                 try:
                     res = await _handle_ws_rpc(role, msg_type, payload, sender=client)

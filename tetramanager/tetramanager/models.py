@@ -175,6 +175,7 @@ class LightGroup(BaseModel):
     id: str = Field(default="")
     name: str = Field(default="Group")
     description: str = Field(default="")
+    icon: str = Field(default="")
     # Optional parent LightGroup.id for nested sub-groups ("" = top-level root).
     # Child `members` must always be a subset of parent `members`; max depth is 10 levels.
     parent_id: str = Field(default="")
@@ -633,6 +634,7 @@ class AppConfig(BaseModel):
     dismissed_auto_groups: List[str] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
     master_power_memory: Dict[str, bool] = Field(default_factory=dict)
+    light_icons: Dict[str, str] = Field(default_factory=dict)
     enabled_plugins: List[str] = Field(default_factory=list)
     plugins_initialized: bool = False
     plugin_configs: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
