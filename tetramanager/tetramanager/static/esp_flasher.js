@@ -612,6 +612,33 @@
     };
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  // Work around two esptool-js@0.7.1 bugs:
+  // 1. HardReset.reset() only calls setRTS(false) without pulsing RTS=true first.
+  // 2. Transport.setSignals(dtr, rts) checks `if (dtr) this._DTR_state = dtr`, leaving
+  //    _DTR_state stuck true after ClassicReset so setRTS(false) pulls IO0 LOW instead
+  //    of rebooting into the flashed application.
+  function createCleanHardReset(transport, usingUsbOtg) {
+    return {
+      async reset() {
+        const dev = transport && transport.device;
+        if (!dev || typeof dev.setSignals !== "function") return;
+        try {
+          transport._DTR_state = false;
+          await dev.setSignals({ dataTerminalReady: false, requestToSend: false });
+          await sleep(20);
+          await dev.setSignals({ dataTerminalReady: false, requestToSend: true });
+          await sleep(usingUsbOtg ? 200 : 120);
+          await dev.setSignals({ dataTerminalReady: false, requestToSend: false });
+          if (usingUsbOtg) await sleep(200);
+        } catch (_) {}
+      },
+    };
+  }
+
   async function connectLoader(mod, port, baudrate, beforeReset, terminal) {
     const transport = new mod.Transport(port, false);
     const loader = new mod.ESPLoader({
@@ -620,6 +647,12 @@
       romBaudrate: 115200,
       terminal,
       debugLogging: false,
+      resetConstructors: {
+        classicReset: (t, delay) => new mod.ClassicReset(t, delay),
+        customReset: (t, seq) => new mod.CustomReset(t, seq),
+        hardReset: (t, usingUsbOtg) => createCleanHardReset(t, usingUsbOtg),
+        usbJTAGSerialReset: (t) => new mod.UsbJtagSerialReset(t),
+      },
     });
     setProgress(true, {
       stage: "Connecting to bootloader",

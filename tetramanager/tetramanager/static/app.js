@@ -7282,6 +7282,7 @@ async function openUsbSetupWizard(initialTab = null) {
             isWebUsb: !!opts.isWebUsb,
             bootDelayMs: opts.bootDelayMs ?? 1200,
             probeRetries: 4,
+            resetIfSilent: true,
           });
         } catch (e) {
           toast("Reconnect failed: " + e.message);
@@ -7387,10 +7388,11 @@ async function wsSendLine(line) {
 }
 
 async function wsWaitOutput(ms, marker = null) {
-  const startLen = wsReadBuffer.length;
+  let startLen = wsReadBuffer.length;
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 60));
+    if (wsReadBuffer.length < startLen) startLen = 0;
     const slice = wsReadBuffer.slice(startLen);
     if (marker) {
       const idx = slice.indexOf(marker);
@@ -7437,11 +7439,59 @@ async function wsStartReadLoop() {
   }
 }
 
-async function wsProbeNode() {
-  await wsSendLine("infojson");
+async function wsPulseHardReset() {
+  if (!wsPort || typeof wsPort.setSignals !== "function") return false;
+  try {
+    // Keep DTR=false so IO0 stays HIGH (normal flash boot, not download mode).
+    await wsPort.setSignals({ dataTerminalReady: false, requestToSend: false });
+    await new Promise((r) => setTimeout(r, 20));
+    await wsPort.setSignals({ dataTerminalReady: false, requestToSend: true });
+    await new Promise((r) => setTimeout(r, 120));
+    await wsPort.setSignals({ dataTerminalReady: false, requestToSend: false });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function wsProbeNode({ showEmptyLog = false } = {}) {
+  // Leading newline flushes any partial line or baud-switch noise in g_serialLine.
+  await wsSendLine("\ninfojson");
   const out = await wsWaitOutput(1500, "TETRA_INFO ");
-  const info = parseTetraInfoFromText(out);
-  renderUsbDetectedNode(info, out.trim());
+  const info = parseTetraInfoFromText(out) || parseTetraInfoFromText(wsReadBuffer);
+  const displayLog = (out || "").trim() || (wsReadBuffer || "").trim();
+  if (displayLog || showEmptyLog) {
+    renderUsbDetectedNode(
+      info,
+      displayLog || "(no serial output received — ESP32 may still be in flasher/bootloader mode; click Reset Board or unplug/replug USB)"
+    );
+  } else {
+    renderUsbDetectedNode(info, "");
+  }
+  return info;
+}
+
+async function wsResetAndProbe() {
+  if (!wsPort) return null;
+  const st = document.getElementById("usbWebSerialState");
+  const baseLabel = wsPortIsWebUsb ? "Connected via WebUSB @ 115200 baud" : "Connected @ 115200 baud";
+  if (st) st.textContent = "Resetting ESP32 into firmware…";
+  wsReadBuffer = "";
+  const ok = await wsPulseHardReset();
+  if (!ok) {
+    if (st) st.textContent = baseLabel;
+    toast("Port does not support RTS reset — unplug/replug the USB cable or press EN/RST");
+    return null;
+  }
+  await new Promise((r) => setTimeout(r, 1800));
+  let info = null;
+  for (let i = 0; i < 3; i++) {
+    info = await wsProbeNode({ showEmptyLog: i === 2 });
+    if (info) break;
+    if (i < 2) await new Promise((r) => setTimeout(r, 900));
+  }
+  if (st) st.textContent = info ? baseLabel : `${baseLabel} (no response — try unplug/replug USB)`;
+  toast(info ? `Connected to ${info.name} (${info.id})` : "Still no TetraNode response — press EN/RST or unplug/replug USB");
   return info;
 }
 
@@ -7454,17 +7504,24 @@ async function releaseWebSerialPort() {
   try { if (wsPort) await wsPort.close(); } catch (_) {}
   wsPort = null;
   wsPortIsWebUsb = false;
+  wsReadBuffer = "";
+  usbDetectedInfo = null;
   document.getElementById("btnWebSerialConnect")?.classList.remove("hidden");
   document.getElementById("btnWebSerialDisconnect")?.classList.add("hidden");
   document.getElementById("btnWebSerialProbe")?.classList.add("hidden");
+  document.getElementById("btnWebSerialReset")?.classList.add("hidden");
   const st = document.getElementById("usbWebSerialState");
   if (st) st.textContent = "Not connected";
   return prevPort ? { port: prevPort, isWebUsb: prevIsWebUsb } : null;
 }
 
-async function connectWebSerialWithPort(port, { isWebUsb = false, bootDelayMs = 300, probeRetries = 1 } = {}) {
+async function connectWebSerialWithPort(
+  port,
+  { isWebUsb = false, bootDelayMs = 300, probeRetries = 2, resetIfSilent = false } = {}
+) {
   await releaseWebSerialPort();
   const st = document.getElementById("usbWebSerialState");
+  const baseLabel = isWebUsb ? "Connected via WebUSB @ 115200 baud" : "Connected @ 115200 baud";
   if (bootDelayMs > 500 && st) st.textContent = "Waiting for ESP32 to boot…";
   if (bootDelayMs > 0) await new Promise((r) => setTimeout(r, bootDelayMs));
   wsPort = port;
@@ -7476,18 +7533,39 @@ async function connectWebSerialWithPort(port, { isWebUsb = false, bootDelayMs = 
     } catch (_) {}
     wsReadBuffer = "";
     wsStartReadLoop();
+    await new Promise((r) => setTimeout(r, 250));
     document.getElementById("btnWebSerialConnect")?.classList.add("hidden");
     document.getElementById("btnWebSerialDisconnect")?.classList.remove("hidden");
     document.getElementById("btnWebSerialProbe")?.classList.remove("hidden");
-    if (st) st.textContent = isWebUsb ? "Connected via WebUSB @ 115200 baud" : "Connected @ 115200 baud";
+    document.getElementById("btnWebSerialReset")?.classList.remove("hidden");
+    if (st) st.textContent = baseLabel;
     let info = null;
+    let didReset = false;
     const attempts = Math.max(1, probeRetries);
     for (let i = 0; i < attempts; i++) {
-      info = await wsProbeNode();
+      info = await wsProbeNode({ showEmptyLog: i + 1 === attempts });
       if (info) break;
+      const inDownloadMode = /waiting for download|DOWNLOAD_BOOT/i.test(wsReadBuffer);
+      const shouldReset = !didReset && (inDownloadMode || (resetIfSilent && i === 1 && wsReadBuffer.trim() === ""));
+      if (shouldReset) {
+        didReset = true;
+        if (st) st.textContent = "Resetting ESP32 out of bootloader…";
+        wsReadBuffer = "";
+        if (await wsPulseHardReset()) {
+          await new Promise((r) => setTimeout(r, 1800));
+          if (st) st.textContent = baseLabel;
+          continue;
+        }
+        if (st) st.textContent = baseLabel;
+      }
       if (i + 1 < attempts) await new Promise((r) => setTimeout(r, 900));
     }
-    toast(info ? `Connected to ${info.name} (${info.id})` : "USB Serial connected");
+    if (st && !info) st.textContent = `${baseLabel} (no response — click Reset Board)`;
+    toast(
+      info
+        ? `Connected to ${info.name} (${info.id})`
+        : "Connected, but no TetraNode response — click Reset Board or unplug/replug USB"
+    );
     return info;
   } catch (e) {
     await releaseWebSerialPort();
@@ -7498,7 +7576,7 @@ async function connectWebSerialWithPort(port, { isWebUsb = false, bootDelayMs = 
 document.getElementById("btnWebSerialConnect")?.addEventListener("click", async () => {
   try {
     const port = await navigator.serial.requestPort();
-    await connectWebSerialWithPort(port, { isWebUsb: false, bootDelayMs: 300, probeRetries: 1 });
+    await connectWebSerialWithPort(port, { isWebUsb: false, bootDelayMs: 300, probeRetries: 2, resetIfSilent: false });
   } catch (e) {
     toast("Web Serial connect failed: " + e.message);
   }
@@ -7510,10 +7588,18 @@ document.getElementById("btnWebSerialDisconnect")?.addEventListener("click", asy
 
 document.getElementById("btnWebSerialProbe")?.addEventListener("click", async () => {
   try {
-    const info = await wsProbeNode();
-    toast(info ? `Read ${info.name}` : "No TETRA_INFO response (check firmware version)");
+    const info = await wsProbeNode({ showEmptyLog: true });
+    toast(info ? `Read ${info.name}` : "No TETRA_INFO response — click Reset Board or check serial log below");
   } catch (e) {
     toast(e.message);
+  }
+});
+
+document.getElementById("btnWebSerialReset")?.addEventListener("click", async () => {
+  try {
+    await wsResetAndProbe();
+  } catch (e) {
+    toast("Reset failed: " + e.message);
   }
 });
 
@@ -7575,7 +7661,21 @@ async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}
         toast("Node security reset to OPEN over USB");
         return;
       }
-      let info = usbDetectedInfo || (await wsProbeNode());
+      let info = usbDetectedInfo || (await wsProbeNode({ showEmptyLog: true }));
+      if (apply_fleet_security) {
+        if (!securityState?.fleet_configured) {
+          toast("Set a Fleet Security Password in Settings first");
+          return;
+        }
+        if (!info || !info.id) {
+          const hasAnyText = wsReadBuffer.trim().length > 0 && !/waiting for download|DOWNLOAD_BOOT/i.test(wsReadBuffer);
+          throw new Error(
+            hasAnyText
+              ? "Could not read node MAC (ensure node runs v1.5.0+; see serial log below)"
+              : "Could not read node MAC — ESP32 did not respond (it may still be in flasher/bootloader mode). Click Reset Board or unplug/replug USB, then retry."
+          );
+        }
+      }
       if (node_name) {
         await wsSendLine(`name ${cleanQ(node_name)}`);
         logs.push((await wsWaitOutput(350)).trim());
@@ -7585,13 +7685,6 @@ async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}
         logs.push((await wsWaitOutput(350)).trim());
       }
       if (apply_fleet_security) {
-        if (!securityState?.fleet_configured) {
-          toast("Set a Fleet Security Password in Settings first");
-          return;
-        }
-        if (!info || !info.id) {
-          throw new Error("Could not read node MAC (ensure node runs v1.5.0+)");
-        }
         const derived = await api("/api/security/derive-node-key", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
