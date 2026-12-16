@@ -3463,6 +3463,8 @@ function renderHomeGroups() {
 document.getElementById("btnNewGroup")?.addEventListener("click", () => openGroupEditor(null, ""));
 
 let groupDraftMembers = new Set();
+let groupExpandAncestors = false;
+let _groupPrevParentId = "";
 
 function getSelectedParentGroupObj() {
   const pid = (document.getElementById("groupParentId")?.value || "").trim();
@@ -3475,6 +3477,9 @@ function getAllowedGroupPickerLights() {
   const parent = getSelectedParentGroupObj();
   if (!parent) return all;
   const allowed = new Set(parent.members || []);
+  if (groupExpandAncestors) {
+    for (const m of groupDraftMembers) allowed.add(m);
+  }
   return all.filter((l) => allowed.has(l.id));
 }
 
@@ -3522,7 +3527,7 @@ function renderGroupMembersPicker() {
   const scopeHint = document.getElementById("groupParentScopeHint");
   if (!wrap) return;
   const parent = getSelectedParentGroupObj();
-  if (parent) {
+  if (parent && !groupExpandAncestors) {
     const allowed = new Set(parent.members || []);
     for (const m of Array.from(groupDraftMembers)) {
       if (!allowed.has(m)) groupDraftMembers.delete(m);
@@ -3533,7 +3538,11 @@ function renderGroupMembersPicker() {
     if (parent) {
       const { byId } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
       const path = getGroupBreadcrumb(parent.id, byId);
-      scopeHint.textContent = `Scoped to the ${lights.length} light${lights.length === 1 ? "" : "s"} in "${path}" (sibling sub-groups may overlap).`;
+      const pSet = new Set(parent.members || []);
+      const extraCnt = groupExpandAncestors ? Array.from(groupDraftMembers).filter((m) => !pSet.has(m)).length : 0;
+      scopeHint.textContent = extraCnt > 0
+        ? `Saving will also add ${extraCnt} missing light${extraCnt === 1 ? "" : "s"} to "${path}" (and its parents) so nothing is removed.`
+        : `Scoped to the ${lights.length} light${lights.length === 1 ? "" : "s"} in "${path}" (sibling sub-groups may overlap).`;
       scopeHint.classList.remove("hidden");
     } else {
       scopeHint.classList.add("hidden");
@@ -3586,13 +3595,27 @@ function renderGroupMembersPicker() {
   updateGroupPruneHint();
 }
 
-document.getElementById("groupParentId")?.addEventListener("change", () => {
-  const before = groupDraftMembers.size;
-  renderGroupMembersPicker();
-  const dropped = before - groupDraftMembers.size;
-  if (dropped > 0) {
-    toast(`Unchecked ${dropped} light${dropped === 1 ? "" : "s"} not in the selected parent group`);
+document.getElementById("groupParentId")?.addEventListener("change", (e) => {
+  const sel = e.target;
+  const parent = getSelectedParentGroupObj();
+  groupExpandAncestors = false;
+  if (parent && groupDraftMembers.size > 0) {
+    const allowed = new Set(parent.members || []);
+    const missing = Array.from(groupDraftMembers).filter((m) => !allowed.has(m));
+    if (missing.length > 0) {
+      const ok = confirm(
+        `"${parent.name}" does not include ${missing.length} light${missing.length === 1 ? "" : "s"} currently in this group.\n\nClick OK to keep all lights and automatically add them to "${parent.name}" (and any parent groups above it), or Cancel to keep the previous parent.`
+      );
+      if (ok) {
+        groupExpandAncestors = true;
+      } else {
+        sel.value = _groupPrevParentId || "";
+        return;
+      }
+    }
   }
+  _groupPrevParentId = (sel.value || "").trim();
+  renderGroupMembersPicker();
 });
 
 window.toggleGroupMember = function (id, checked) {
@@ -3645,7 +3668,9 @@ window.openGroupEditor = function (groupId, defaultParentId = "") {
     parentSel.innerHTML = opts.join("");
     const wantParent = existing ? (existing.parent_id || "") : (defaultParentId || "");
     parentSel.value = wantParent && byId.has(wantParent) && !blockedIds.has(wantParent) ? wantParent : "";
+    _groupPrevParentId = (parentSel.value || "").trim();
   }
+  groupExpandAncestors = false;
 
   const chosenParent = getSelectedParentGroupObj();
   document.getElementById("groupModalTitle").textContent = existing
@@ -3696,6 +3721,33 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
   const parent_id = (document.getElementById("groupParentId")?.value || "").trim();
   if (!name) return;
   const existing = id ? ((appConfig && appConfig.groups) || []).find((g) => g.id === id) : null;
+  if (existing) {
+    const groups = (appConfig && appConfig.groups) || [];
+    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+    let affectedGroups = 0;
+    const droppedLights = new Set();
+    for (const did of getGroupDescendantIds(existing.id, childrenByParent)) {
+      const dg = byId.get(did);
+      if (!dg) continue;
+      let touched = false;
+      for (const m of dg.members || []) {
+        if (!groupDraftMembers.has(m)) {
+          droppedLights.add(m);
+          touched = true;
+        }
+      }
+      if (touched) affectedGroups++;
+    }
+    if (affectedGroups > 0 && droppedLights.size > 0) {
+      if (
+        !confirm(
+          `Saving "${name}" will also remove ${droppedLights.size} light${droppedLights.size === 1 ? "" : "s"} from ${affectedGroups} nested sub-group${affectedGroups === 1 ? "" : "s"}. Continue?`
+        )
+      ) {
+        return;
+      }
+    }
+  }
   const payload = {
     id,
     name,
@@ -3711,7 +3763,8 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     auto_type: existing ? existing.auto_type || "" : "",
   };
   try {
-    const res = await api("/api/groups", {
+    const url = groupExpandAncestors && parent_id ? "/api/groups?expand_ancestors=true" : "/api/groups";
+    const res = await api(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

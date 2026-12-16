@@ -2131,6 +2131,17 @@ def test_nested_subgroups_subset_depth_specificity_and_privacy() -> None:
 
             # 2. Reject outside-parent member, missing parent, self-parent, and cycle
             assert client.post("/api/groups", json={"id": "g_bad_sub", "name": "Bad", "parent_id": "g_walls", "members": [m_tree]}).status_code == 400
+            # 2b. Optional expand_ancestors=true keeps child lights and adds them to ancestor chain
+            assert client.post("/api/groups", json={"id": "g_empty_root", "name": "EmptyRoot", "members": []}).status_code == 200
+            assert client.post("/api/groups", json={"id": "g_empty_mid", "name": "EmptyMid", "parent_id": "g_empty_root", "members": []}).status_code == 200
+            r_exp = client.post(
+                "/api/groups?expand_ancestors=true",
+                json={"id": "g_exp_leaf", "name": "Leaf", "parent_id": "g_empty_mid", "members": [m_tree]},
+            )
+            assert r_exp.status_code == 200
+            by_id_exp = {g.id: g for g in eng.get_config().groups}
+            assert m_tree in by_id_exp["g_empty_mid"].members and m_tree in by_id_exp["g_empty_root"].members
+            assert client.delete("/api/groups/g_empty_root?cascade=true").status_code == 200
             assert client.post("/api/groups", json={"id": "g_bad_par", "name": "Bad", "parent_id": "does_not_exist", "members": []}).status_code == 400
             assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "parent_id": "g_lr", "members": [m_ceil]}).status_code == 400
             assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "parent_id": "g_ceil", "members": [m_ceil]}).status_code == 400

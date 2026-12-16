@@ -2036,11 +2036,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"groups": [g.model_dump() for g in cfg.groups]}
 
     @app.post("/api/groups")
-    async def api_save_group(group: LightGroup):
+    async def api_save_group(group: LightGroup, expand_ancestors: bool = False):
         if not group.id:
             group.id = uuid.uuid4().hex[:10]
         try:
-            saved, pruned = engine.upsert_group_detailed(group)
+            saved, pruned = engine.upsert_group_detailed(group, expand_ancestors=expand_ancestors)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})

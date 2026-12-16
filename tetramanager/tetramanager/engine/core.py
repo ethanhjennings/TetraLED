@@ -1810,7 +1810,9 @@ class ShowEngine(
                 cur = (by_id[cur].parent_id or "").strip()
         return hidden
 
-    def upsert_group_detailed(self, group: LightGroup) -> Tuple[LightGroup, List[Dict[str, Any]]]:
+    def upsert_group_detailed(
+        self, group: LightGroup, expand_ancestors: bool = False
+    ) -> Tuple[LightGroup, List[Dict[str, Any]]]:
         group.name = (group.name or "").strip() or "Group"
         group.description = (group.description or "").strip()[:280]
         group.icon = re.sub(r"[^a-z0-9_]", "", (group.icon or "").strip().lower())[:32]
@@ -1847,9 +1849,28 @@ class ShowEngine(
                 parent_set = set(parent.members)
                 outside = [m for m in group.members if m not in parent_set]
                 if outside:
-                    raise ValueError(
-                        f"Sub-group lights must be a subset of '{parent.name}' ({len(outside)} light(s) not in parent)"
-                    )
+                    if expand_ancestors:
+                        anc_cur = group.parent_id
+                        anc_seen = {group.id}
+                        while anc_cur and anc_cur in by_id and anc_cur not in anc_seen:
+                            anc_seen.add(anc_cur)
+                            anc = by_id[anc_cur]
+                            anc_set = set(anc.members)
+                            added_any = False
+                            for m in outside:
+                                if m not in anc_set:
+                                    anc.members.append(m)
+                                    anc_set.add(m)
+                                    added_any = True
+                            if added_any and anc.auto_type:
+                                if anc.auto_type not in self.config.dismissed_auto_groups:
+                                    self.config.dismissed_auto_groups.append(anc.auto_type)
+                                anc.auto_type = ""
+                            anc_cur = (anc.parent_id or "").strip()
+                    else:
+                        raise ValueError(
+                            f"Sub-group lights must be a subset of '{parent.name}' ({len(outside)} light(s) not in parent)"
+                        )
 
             pruned: List[Dict[str, Any]] = []
             if existing is not None and existing_idx is not None:
