@@ -328,12 +328,12 @@ class ShowPlayerMixin:
                     for zi, z in enumerate(s.zones):
                         self._fader.sync_power(
                             f"pwr:zone:{ctrl.id}:{si}:{zi}",
-                            bool(ctrl.enabled and s.power and z.power),
+                            bool(ctrl.enabled and (not s.disabled) and (not z.disabled) and s.power and z.power),
                         )
                 else:
                     self._fader.sync_power(
                         f"pwr:strip:{ctrl.id}:{si}",
-                        bool(ctrl.enabled and s.power),
+                        bool(ctrl.enabled and (not s.disabled) and s.power),
                     )
         return True
 
@@ -366,7 +366,7 @@ class ShowPlayerMixin:
                 if s.zones:
                     for zi, z in enumerate(s.zones):
                         tid = f"zone:{ctrl.id}:{si}:{zi}"
-                        if not (ctrl.enabled and s.power and z.power):
+                        if not (ctrl.enabled and (not s.disabled) and (not z.disabled) and s.power and z.power):
                             entries.append((tid, 0.0, 0.0))
                             continue
                         _, off_ms = self._resolve_transition(
@@ -378,7 +378,7 @@ class ShowPlayerMixin:
                             max_off_ms = off_ms
                 else:
                     tid = f"strip:{ctrl.id}:{si}"
-                    if not (ctrl.enabled and s.power):
+                    if not (ctrl.enabled and (not s.disabled) and s.power):
                         entries.append((tid, 0.0, 0.0))
                         continue
                     _, off_ms = self._resolve_transition(

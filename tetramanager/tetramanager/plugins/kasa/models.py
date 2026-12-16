@@ -27,6 +27,7 @@ class KasaDeviceConfig(VisibilitySyncMixin, BaseModel):
     transition: Optional[TransitionConfig] = None
     private: bool = False
     visibility: VisibilityLevel = "public"
+    disabled: bool = False
     show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
     animate_behavior: Literal["global", "static", "animate"] = "global"
     supports_dimming: bool = False
@@ -40,7 +41,11 @@ class KasaDeviceConfig(VisibilitySyncMixin, BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _sync_visibility(cls, data):
-        return normalize_visibility_fields(data)
+        data = normalize_visibility_fields(data)
+        if isinstance(data, dict) and data.get("disabled") and data.get("power") is not False:
+            data = dict(data)
+            data["power"] = False
+        return data
 
 
 class KasaConfig(BaseModel):

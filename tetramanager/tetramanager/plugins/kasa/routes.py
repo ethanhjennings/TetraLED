@@ -43,6 +43,7 @@ class KasaDevicePatch(BaseModel):
     clear_transition: bool = False
     private: Optional[bool] = None
     visibility: Optional[Literal["public", "private", "invisible"]] = None
+    disabled: Optional[bool] = None
     show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     animate_behavior: Optional[Literal["global", "static", "animate"]] = None
     live: bool = False
@@ -161,6 +162,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -186,6 +188,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 show_behavior=req.show_behavior,
                 animate_behavior=req.animate_behavior,
                 defer_save=req.live,
@@ -202,6 +205,8 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 if (not is_guest) or (d.visibility != "invisible")
             ]
             return {"ok": True, "devices": d_list}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

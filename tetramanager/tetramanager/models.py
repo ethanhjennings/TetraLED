@@ -307,11 +307,16 @@ class StripZone(VisibilitySyncMixin, BaseModel):
     transition: Optional[TransitionConfig] = None
     private: bool = False
     visibility: VisibilityLevel = "public"
+    disabled: bool = False
 
     @model_validator(mode="before")
     @classmethod
     def _sync_visibility(cls, data):
-        return normalize_visibility_fields(data)
+        data = normalize_visibility_fields(data)
+        if isinstance(data, dict) and data.get("disabled") and data.get("power") is not False:
+            data = dict(data)
+            data["power"] = False
+        return data
 
 
 class WhiteBalanceConfig(BaseModel):
@@ -349,6 +354,7 @@ class StripConfig(VisibilitySyncMixin, BaseModel):
     transition: Optional[TransitionConfig] = None
     private: bool = False
     visibility: VisibilityLevel = "public"
+    disabled: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -369,6 +375,11 @@ class StripConfig(VisibilitySyncMixin, BaseModel):
                     data = dict(data)
                     changed = True
                 data["fseq_start_channel"] = None
+            if data.get("disabled") and data.get("power") is not False:
+                if not changed:
+                    data = dict(data)
+                    changed = True
+                data["power"] = False
         return normalize_visibility_fields(data)
 
     @model_validator(mode="after")

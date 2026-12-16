@@ -55,6 +55,7 @@ class HueChannelPatch(BaseModel):
     clear_transition: bool = False
     private: Optional[bool] = None
     visibility: Optional[Literal["public", "private", "invisible"]] = None
+    disabled: Optional[bool] = None
     show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     live: bool = False
 
@@ -186,6 +187,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -210,6 +212,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 show_behavior=req.show_behavior,
                 defer_save=req.live,
             )
@@ -225,6 +228,8 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 if (not is_guest) or (c.visibility != "invisible")
             ]
             return {"ok": True, "channels": ch_list}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

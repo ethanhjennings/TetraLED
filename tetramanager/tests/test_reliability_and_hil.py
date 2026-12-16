@@ -1850,6 +1850,231 @@ def test_three_tier_visibility_public_private_invisible() -> None:
                 kasa_plg._ws_hub = orig_hub
 
 
+def test_light_disabled_locks_off_and_blocks_controls() -> None:
+    """Verify disabled flag forces power off, preserves brightness, blocks all turn-on paths, and unlocks cleanly."""
+    from fastapi.testclient import TestClient
+    from tetramanager.models import StripConfig, StripZone
+    from tetramanager.plugins.hue.models import HueChannelConfig
+    from tetramanager.plugins.kasa.manager import merge_kasa_devices
+    from tetramanager.plugins.kasa.models import KasaDeviceConfig
+    from tetramanager.server import create_app
+
+    # 1. Model validators force power=False when disabled=True
+    assert StripConfig(pin=16, count=4, power=True, disabled=True).power is False
+    assert StripZone(name="Z", start_led=0, stop_led=2, power=True, disabled=True).power is False
+    assert HueChannelConfig(channel_id=1, name="H", power=True, disabled=True).power is False
+    assert KasaDeviceConfig(id="k1", name="K", ip="192.168.0.230", power=True, disabled=True).power is False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.plugins.enable("hue")
+            eng.plugins.enable("kasa")
+            hue_plg = eng.plugins.get_active("hue")
+            kasa_plg = eng.plugins.get_active("kasa")
+            if hue_plg:
+                hue_plg.streamer.stop()
+            if kasa_plg:
+                kasa_plg.manager.stop()
+
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "vc",
+                    "name": "DisNode",
+                    "ip": "192.168.0.215",
+                    "enabled": True,
+                    "strips": [
+                        {"name": "S0", "pin": 16, "count": 4, "power": True, "brightness": 200},
+                        {"name": "S1", "pin": 17, "count": 4, "power": True, "brightness": 150},
+                        {
+                            "name": "S2",
+                            "pin": 18,
+                            "count": 8,
+                            "power": True,
+                            "brightness": 255,
+                            "zones": [
+                                {"name": "Z0", "start_led": 0, "stop_led": 4, "power": True, "brightness": 170},
+                                {"name": "Z1", "start_led": 4, "stop_led": 8, "power": True, "brightness": 130},
+                            ],
+                        },
+                    ],
+                },
+            ).status_code == 200
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "vc_single",
+                    "name": "SingleDis",
+                    "ip": "192.168.0.216",
+                    "enabled": True,
+                    "strips": [{"name": "Only", "pin": 16, "count": 4, "power": True, "brightness": 210}],
+                },
+            ).status_code == 200
+            assert client.post(
+                "/api/hue/config",
+                json={
+                    "enabled": True,
+                    "channels": [
+                        HueChannelConfig(channel_id=10, name="HEnt", power=True, brightness=190, in_entertainment=True).model_dump(),
+                        HueChannelConfig(channel_id=11, name="HExtra", power=True, brightness=160, in_entertainment=False).model_dump(),
+                    ],
+                },
+            ).status_code == 200
+            kasa_plg.update_config(
+                {
+                    "enabled": True,
+                    "devices": [
+                        KasaDeviceConfig(id="k_on", name="KOn", ip="192.168.0.225", power=True).model_dump(),
+                        KasaDeviceConfig(id="k_dis", name="KDis", ip="192.168.0.226", power=True, brightness=180, supports_dimming=True).model_dump(),
+                    ],
+                }
+            )
+            assert client.post(
+                "/api/groups",
+                json={
+                    "id": "g_all",
+                    "name": "All",
+                    "members": ["strip:vc:0", "strip:vc:1", "zone:vc:2:0", "zone:vc:2:1", "hue:10", "hue:11", "kasa:k_on", "kasa:k_dis"],
+                },
+            ).status_code == 200
+            r_sc = client.post("/api/scenes/capture", json={"name": "EverythingOn"})
+            assert r_sc.status_code == 200
+            scene_id = r_sc.json()["scene"]["id"]
+
+            # 2. Disable lights -> immediately power=False, brightness preserved
+            assert client.patch("/api/controllers/vc/strips/1", json={"disabled": True}).status_code == 200
+            assert client.patch("/api/controllers/vc/strips/2/zones/1", json={"disabled": True}).status_code == 200
+            assert client.patch("/api/controllers/vc_single/strips/0", json={"disabled": True}).status_code == 200
+            assert client.patch("/api/hue/channels/10", json={"disabled": True}).status_code == 200
+            assert client.patch("/api/hue/channels/11", json={"disabled": True}).status_code == 200
+            assert client.patch("/api/kasa/devices/k_dis", json={"disabled": True}).status_code == 200
+
+            def _get_vc():
+                return next(c for c in eng.get_config().controllers if c.id == "vc")
+
+            vc = _get_vc()
+            assert vc.strips[1].disabled is True and vc.strips[1].power is False and vc.strips[1].brightness == 150
+            assert vc.strips[2].zones[1].disabled is True and vc.strips[2].zones[1].power is False and vc.strips[2].zones[1].brightness == 130
+            assert next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10).power is False
+            kd = next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis")
+            assert kd.disabled is True and kd.power is False and kd.brightness == 180
+
+            # 3. Direct power=True / brightness -> 400; power=False / rename -> 200
+            assert client.patch("/api/controllers/vc/strips/1", json={"power": True}).status_code == 400
+            assert client.patch("/api/controllers/vc/strips/1", json={"brightness": 220}).status_code == 400
+            assert client.patch("/api/controllers/vc/strips/1", json={"name": "S1Renamed"}).status_code == 200
+            assert client.patch("/api/controllers/vc/strips/2/zones/1", json={"power": True}).status_code == 400
+            assert client.patch("/api/controllers/vc/strips/2/zones/1", json={"brightness": 99}).status_code == 400
+            assert client.post("/api/controllers/vc_single/power", json={"enabled": True}).status_code == 400
+            assert client.patch("/api/controllers/vc_single/brightness", json={"brightness": 100}).status_code == 400
+            assert client.patch("/api/hue/channels/10", json={"power": True}).status_code == 400
+            assert client.patch("/api/hue/channels/10", json={"brightness": 200}).status_code == 400
+            assert client.patch("/api/kasa/devices/k_dis", json={"power": True}).status_code == 400
+            assert client.patch("/api/kasa/devices/k_dis", json={"brightness": 100}).status_code == 400
+            assert client.patch("/api/kasa/devices/k_dis", json={"power": False}).status_code == 200
+
+            # 4. Group toggle & brightness skip disabled lights
+            assert client.patch("/api/groups/g_all/state", json={"power": False}).status_code == 200
+            assert client.patch("/api/groups/g_all/state", json={"power": True, "brightness": 240}).status_code == 200
+            vc = _get_vc()
+            assert vc.strips[0].power is True and vc.strips[0].brightness == 240
+            assert vc.strips[1].power is False and vc.strips[1].brightness == 150
+            assert vc.strips[2].zones[0].power is True
+            assert vc.strips[2].zones[1].power is False and vc.strips[2].zones[1].brightness == 130
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_on").power is True
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is False
+            assert next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10).power is False
+
+            # 5. Master power OFF/ON & restore exclude disabled lights
+            assert client.post("/api/lights/master-power", json={"power": False}).status_code == 200
+            mem = eng.get_config().master_power_memory or {}
+            assert "strip:vc:0" in mem and "strip:vc:1" not in mem
+            assert "zone:vc:2:0" in mem and "zone:vc:2:1" not in mem
+            assert "hue:10" not in mem and "kasa:k_dis" not in mem
+            assert client.post("/api/lights/master-power", json={"power": True, "restore_last": True}).status_code == 200
+            assert _get_vc().strips[0].power is True and _get_vc().strips[1].power is False
+            assert client.post("/api/lights/master-power", json={"power": True, "restore_last": False}).status_code == 200
+            assert _get_vc().strips[1].power is False
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is False
+            assert next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10).power is False
+
+            # 6. Scene activation leaves disabled lights OFF
+            assert client.post(f"/api/scenes/{scene_id}/activate").status_code == 200
+            vc = _get_vc()
+            assert vc.strips[0].power is True and vc.strips[1].power is False
+            assert vc.strips[2].zones[1].power is False
+            assert next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10).power is False
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is False
+
+            # 7. Kasa physical switch ON forces resync OFF & keeps power=False
+            with kasa_plg.manager._lock:
+                kasa_plg.manager._force_resync_all = False
+                kasa_plg.manager._force_resync_ids.clear()
+                kasa_plg.manager._last_applied["k_dis"] = {"on": False}
+            kasa_plg._handle_external_state_changes({"k_dis": {"on": True, "brightness": 100}}, False)
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is False
+            assert "k_dis" in kasa_plg.manager._force_resync_ids
+            assert kasa_plg.manager._targets["k_dis"]["on"] is False
+
+            # 8. Preservation across Hue update_config (omitting disabled) & Kasa merge_kasa_devices
+            hue_raw = [c.model_dump(exclude={"disabled"}) for c in hue_plg.get_config_snapshot().channels]
+            hue_plg.update_config({"channels": hue_raw})
+            h10 = next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10)
+            assert h10.disabled is True and h10.power is False
+            merged = merge_kasa_devices(
+                kasa_plg.get_config_snapshot().devices,
+                [{"id": "k_dis", "name": "KDis", "ip": "192.168.0.226", "power": True}],
+            )
+            m_dis = next(d for d in merged if d.id == "k_dis")
+            assert m_dis.disabled is True and m_dis.power is False
+
+            # 9. Playback overlay returns power=False & empty playback_status for disabled static lights
+            eng._enter_playback_static_mode("show")
+            try:
+                assert kasa_plg._device_dict_with_playback_overlay(
+                    next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis")
+                )["power"] is False
+                assert hue_plg._channel_dict_with_playback_overlay(
+                    next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 11)
+                )["power"] is False
+            finally:
+                eng._exit_playback_static_mode(restore=True)
+
+            # 10. Parent strip disabled locks child zone Z0 off too
+            assert client.patch("/api/controllers/vc/strips/2", json={"disabled": True}).status_code == 200
+            vc = _get_vc()
+            assert vc.strips[2].power is False and vc.strips[2].zones[0].power is False
+            assert client.patch("/api/controllers/vc/strips/2/zones/0", json={"power": True}).status_code == 400
+
+            # 11. Guest cannot change disabled (403) or toggle disabled light on (400)
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            guest = TestClient(app)
+            assert guest.post("/api/auth/guest").status_code == 200
+            assert guest.patch("/api/controllers/vc/strips/0", json={"disabled": True}).status_code == 403
+            assert guest.patch("/api/controllers/vc/strips/2/zones/0", json={"disabled": False}).status_code == 403
+            assert guest.patch("/api/hue/channels/10", json={"disabled": False}).status_code == 403
+            assert guest.patch("/api/kasa/devices/k_on", json={"disabled": True}).status_code == 403
+            assert guest.patch("/api/controllers/vc/strips/1", json={"power": True}).status_code == 400
+            assert guest.patch("/api/hue/channels/10", json={"power": True}).status_code == 400
+            assert guest.patch("/api/kasa/devices/k_dis", json={"power": True}).status_code == 400
+
+            # 12. Admin re-enables -> stays OFF until explicitly turned ON
+            assert client.post("/api/auth/login", json={"password": "adminpass123"}).status_code == 200
+            assert client.patch("/api/controllers/vc/strips/1", json={"disabled": False}).status_code == 200
+            assert _get_vc().strips[1].disabled is False and _get_vc().strips[1].power is False
+            assert client.patch("/api/controllers/vc/strips/1", json={"power": True}).status_code == 200
+            assert _get_vc().strips[1].power is True
+            assert client.patch("/api/hue/channels/10", json={"disabled": False}).status_code == 200
+            assert client.patch("/api/hue/channels/10", json={"power": True}).status_code == 200
+            assert next(c for c in hue_plg.get_config_snapshot().channels if c.channel_id == 10).power is True
+            assert client.patch("/api/kasa/devices/k_dis", json={"disabled": False}).status_code == 200
+            assert client.patch("/api/kasa/devices/k_dis", json={"power": True}).status_code == 200
+            assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is True
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -3150,6 +3375,7 @@ def run_all() -> None:
     test_kasa_maybe_upgrade_iot_dimmer()
     test_group_move_reorder_reparent_and_expand_ancestors()
     test_three_tier_visibility_public_private_invisible()
+    test_light_disabled_locks_off_and_blocks_controls()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()

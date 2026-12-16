@@ -132,6 +132,7 @@ class StripStatePatch(BaseModel):
     clear_transition: bool = False
     private: Optional[bool] = None
     visibility: Optional[VisibilityLevel] = None
+    disabled: Optional[bool] = None
     white_balance: Optional[WhiteBalanceConfig] = None
     strip_id: Optional[str] = None
     live: bool = False
@@ -1738,6 +1739,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/controllers/{controller_id}/brightness")
     async def set_controller_brightness(controller_id: str, req: BrightnessRequest, request: Request):
@@ -1757,6 +1760,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/controllers/{controller_id}/strips/{strip_index}/zones/{zone_index}")
     async def patch_strip_zone_state(
@@ -1768,11 +1773,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
             ):
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, disable lights, or edit calibration/fade settings")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1798,6 +1804,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 defer_save=req.live,
             )
             ctrl = (
@@ -1810,7 +1817,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             return {"ok": True, "controller": out}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except IndexError as exc:
+        except (IndexError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.patch("/api/controllers/{controller_id}/strips/{strip_index}")
@@ -1823,11 +1830,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
             ):
-                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
+                raise HTTPException(status_code=403, detail="Guest Mode cannot rename lights, change privacy, disable lights, or edit calibration/fade settings")
             cfg = engine.get_config()
             c = next((x for x in cfg.controllers if x.id == controller_id), None)
             if c is not None:
@@ -1854,6 +1862,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 white_balance=req.white_balance,
                 strip_id=req.strip_id,
                 guest_mode=is_guest,
@@ -1871,7 +1880,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        except IndexError as exc:
+        except (IndexError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/controllers/{controller_id}/relay")
@@ -2707,11 +2716,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
             ):
-                raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit calibration/fade settings")
+                raise PermissionError("Guest Mode cannot rename lights, change privacy, disable lights, or edit calibration/fade settings")
             _kw = dict(
                 controller_id=cid,
                 strip_index=si,
@@ -2724,6 +2734,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 white_balance=req.white_balance,
                 strip_id=req.strip_id,
                 guest_mode=is_guest,
@@ -2739,8 +2750,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             zi = int(payload.get("zone_index", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index", "zone_index")})
             if is_guest:
-                if req.name is not None or req.private is not None or req.visibility is not None or req.transition is not None or req.clear_transition:
-                    raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit fade timing")
+                if req.name is not None or req.private is not None or req.visibility is not None or req.disabled is not None or req.transition is not None or req.clear_transition:
+                    raise PermissionError("Guest Mode cannot rename lights, change privacy, disable lights, or edit fade timing")
                 cfg = engine.get_config()
                 c = next((x for x in cfg.controllers if x.id == cid), None)
                 if c is not None:
@@ -2763,6 +2774,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 visibility=req.visibility,
+                disabled=req.disabled,
                 defer_save=req.live,
             )
             ctrl = engine.update_zone_state(**_kw) if req.live else await asyncio.to_thread(engine.update_zone_state, **_kw)

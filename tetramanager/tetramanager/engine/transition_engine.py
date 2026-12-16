@@ -633,7 +633,7 @@ class TransitionEngineMixin:
                 for zi, z in enumerate(s.zones):
                     lit, fading = self._step_single_target_fade(
                         tid=f"zone:{ctrl.id}:{si}:{zi}",
-                        raw_power=bool(ctrl.enabled and s.power and z.power),
+                        raw_power=bool(ctrl.enabled and s.power and z.power and (not s.disabled) and (not z.disabled)),
                         target_bri=(z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0),
                         own_effect=z.effect,
                         own_transition=z.transition,
@@ -652,7 +652,7 @@ class TransitionEngineMixin:
             else:
                 lit, fading = self._step_single_target_fade(
                     tid=f"strip:{ctrl.id}:{si}",
-                    raw_power=bool(ctrl.enabled and s.power),
+                    raw_power=bool(ctrl.enabled and s.power and (not s.disabled)),
                     target_bri=(s.brightness * ctrl.brightness) / 255.0,
                     own_effect=s.effect,
                     own_transition=s.transition,

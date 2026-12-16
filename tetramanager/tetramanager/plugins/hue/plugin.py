@@ -177,6 +177,10 @@ class HuePlugin(LightProviderPlugin):
 
     def _channel_dict_with_playback_overlay(self, ch: HueChannelConfig) -> Dict[str, Any]:
         d = ch.model_dump()
+        if ch.disabled:
+            d["power"] = False
+            d["playback_status"] = ""
+            return d
         if not ch.in_entertainment:
             eff_power, eff_bri, eff_eff, pstat = self.engine.resolve_static_light_playback_state(
                 f"hue:{ch.channel_id}",
@@ -231,13 +235,17 @@ class HuePlugin(LightProviderPlugin):
                     continue
                 if k in merged and v is not None:
                     merged[k] = v
+            raw_channels = updates.get("channels") if isinstance(updates.get("channels"), list) else None
             new_hue = HueConfig(**merged)
-            for ch in new_hue.channels:
+            for idx, ch in enumerate(new_hue.channels):
                 prev = prev_by_lid.get(ch.light_id) if ch.light_id else None
                 if prev is None:
                     cand = prev_by_ch.get(ch.channel_id)
                     if cand is not None and cand.in_entertainment == ch.in_entertainment:
                         prev = cand
+                raw_ch = raw_channels[idx] if (raw_channels is not None and idx < len(raw_channels) and isinstance(raw_channels[idx], dict)) else None
+                if prev is not None and (raw_ch is None or "disabled" not in raw_ch):
+                    ch.disabled = bool(prev.disabled)
                 if ch.effect is None and prev is not None and prev.effect is not None:
                     ch.effect = prev.effect.model_copy(deep=True)
                 if ch.transition is None and prev is not None and prev.transition is not None:
@@ -253,6 +261,8 @@ class HuePlugin(LightProviderPlugin):
                     ch.power = prev.power
                     ch.brightness = prev.brightness
                     ch.effect = prev.effect.model_copy(deep=True) if prev.effect is not None else None
+                if ch.disabled:
+                    ch.power = False
             self.config = new_hue
             self._refresh_hot_cache()
             sec_upd: Dict[str, Optional[str]] = {}
@@ -282,6 +292,7 @@ class HuePlugin(LightProviderPlugin):
         clear_transition: bool = False,
         private: Optional[bool] = None,
         visibility: Optional[str] = None,
+        disabled: Optional[bool] = None,
         show_behavior: Optional[str] = None,
         defer_save: bool = False,
     ) -> HueConfig:
@@ -303,6 +314,17 @@ class HuePlugin(LightProviderPlugin):
                 needs_persist = True
             if apply_visibility_update(ch, visibility, private):
                 needs_persist = True
+            if disabled is not None:
+                ch.disabled = bool(disabled)
+                if ch.disabled:
+                    ch.power = False
+                    if self.engine._playback_static_active and not ch.in_entertainment:
+                        with self.engine._state_lock:
+                            self.engine._playback_static_overrides.pop(f"hue:{channel_id}", None)
+                            self.engine._playback_static_rev += 1
+                needs_persist = True
+            if ch.disabled and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
             if show_behavior is not None and show_behavior in ("global", "turn_off", "dim", "keep"):
                 ch.show_behavior = show_behavior  # type: ignore[assignment]
                 needs_persist = True
@@ -347,9 +369,9 @@ class HuePlugin(LightProviderPlugin):
         if not is_temp_override:
             if defer_save or brightness is not None or clear_effect or effect is not None:
                 self.engine._notify_interactive_control()
-            elif power is not None:
+            elif power is not None or disabled is True:
                 self.engine._idle_wake.set()
-        if power is not None or show_behavior is not None:
+        if power is not None or disabled is True or show_behavior is not None:
             self._queue_force_resync({channel_id})
         self.sync_static_snapshot()
         if needs_persist:
@@ -380,7 +402,7 @@ class HuePlugin(LightProviderPlugin):
         return {
             f"hue:{ch.channel_id}": bool(ch.power)
             for ch in self.config.channels
-            if not (guest_mode and ch.private)
+            if (not (guest_mode and ch.private)) and (not ch.disabled)
         }
 
     def get_auto_group_specs(self) -> List[Tuple[str, str, str, List[str]]]:
@@ -416,6 +438,15 @@ class HuePlugin(LightProviderPlugin):
             return False
         ch = next((c for c in self.config.channels if c.channel_id == ch_id), None)
         if ch is None:
+            return False
+        if ch.disabled:
+            ch.power = False
+            if clear_effect:
+                ch.effect = None
+            if clear_transition:
+                ch.transition = None
+            if persist and (clear_effect or clear_transition):
+                self.on_config_persisted()
             return False
         if (not ch.in_entertainment) and self.engine.is_static_light_managed_by_playback(
             private=bool(ch.private), show_behavior=str(ch.show_behavior)
@@ -460,7 +491,9 @@ class HuePlugin(LightProviderPlugin):
     def set_master_power(self, power: bool, guest_mode: bool = False) -> None:
         target_on = bool(power)
         for ch in self.config.channels:
-            if guest_mode and ch.private:
+            if (guest_mode and ch.private) or ch.disabled:
+                if ch.disabled:
+                    ch.power = False
                 continue
             if (
                 target_on
@@ -479,7 +512,9 @@ class HuePlugin(LightProviderPlugin):
     def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
         lit = 0
         for ch in self.config.channels:
-            if guest_mode and ch.private:
+            if (guest_mode and ch.private) or ch.disabled:
+                if ch.disabled:
+                    ch.power = False
                 continue
             want = bool(memory.get(f"hue:{ch.channel_id}", False))
             ch.power = want
@@ -506,7 +541,9 @@ class HuePlugin(LightProviderPlugin):
         guest_mode: bool = False,
     ) -> None:
         for ch in self.config.channels:
-            if guest_mode and ch.private:
+            if (guest_mode and ch.private) or ch.disabled:
+                if ch.disabled:
+                    ch.power = False
                 continue
             ls = lights.get(f"hue:{ch.channel_id}")
             if ls is not None:
@@ -528,7 +565,7 @@ class HuePlugin(LightProviderPlugin):
         native_gb: int,
         lut: bytes,
     ) -> Dict[str, Any]:
-        is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
+        is_on = bool((not ch.disabled) and ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
         if not is_on:
             return {"on": False}
         if eff.mode == "warm_white_shimmer":
@@ -609,6 +646,9 @@ class HuePlugin(LightProviderPlugin):
                 extra_transitions[ch.channel_id] = eng._resolve_transition(
                     ch.transition, tid, group_tr_map, global_on_ms, global_off_ms
                 )
+                if ch.disabled:
+                    extra_targets[ch.channel_id] = {"on": False}
+                    continue
                 eff_power, eff_bri, eff_override, _ = eng.resolve_static_light_playback_state(
                     tid,
                     bool(ch.power),
@@ -674,7 +714,7 @@ class HuePlugin(LightProviderPlugin):
         ch: HueChannelConfig, eff: EffectOverride, global_bri: int, lut: bytes
     ) -> Dict[str, Any]:
         """Always resolve non-Entertainment extra Hue lights to a constant static color/temp (never animated)."""
-        if not ch.power or ch.brightness <= 0 or global_bri <= 0 or eff.mode == "off":
+        if ch.disabled or not ch.power or ch.brightness <= 0 or global_bri <= 0 or eff.mode == "off":
             return {"on": False}
         if eff.mode in ("solid", "warm_white_shimmer"):
             return HuePlugin._compute_static_native_target(ch, eff, global_bri, lut)
@@ -840,7 +880,7 @@ class HuePlugin(LightProviderPlugin):
             targets: Dict[int, Dict[str, Any]] = {}
             for ch, eff in zip(channels, bulb_effs):
                 tid = f"hue:{ch.channel_id}"
-                is_on = bool(ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
+                is_on = bool((not ch.disabled) and ch.power and ch.brightness > 0 and native_gb > 0 and eff.mode != "off")
                 eng._fader.sync_power(f"pwr:{tid}", is_on)
                 eng._fader.sync_slider(f"bri:{tid}", float(ch.brightness))
                 if eff.mode != "off":
@@ -876,7 +916,7 @@ class HuePlugin(LightProviderPlugin):
         unique_effs: Dict[int, EffectOverride] = {}
         for ch, eff in zip(channels, bulb_effs):
             tid = f"hue:{ch.channel_id}"
-            is_on = bool(ch.power and eff.mode != "off")
+            is_on = bool((not ch.disabled) and ch.power and eff.mode != "off")
             if eff.mode != "off":
                 eng._last_active_eff[tid] = eff
             on_ms, off_ms = ent_transitions[ch.channel_id]
@@ -1092,7 +1132,7 @@ class HuePlugin(LightProviderPlugin):
         native_cct = hue_cfg.fseq_mode == "native"
         out: List[Tuple[int, float, float, float, float, float]] = []
         for idx, ch in enumerate(ent_channels):
-            if not ch.power or ch.brightness <= 0:
+            if ch.disabled or not ch.power or ch.brightness <= 0:
                 out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
                 continue
             cb = ch.brightness / 255.0
@@ -1216,6 +1256,7 @@ class HuePlugin(LightProviderPlugin):
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -1236,6 +1277,7 @@ class HuePlugin(LightProviderPlugin):
             clear_transition=req.clear_transition,
             private=req.private,
             visibility=req.visibility,
+            disabled=req.disabled,
             show_behavior=req.show_behavior,
             defer_save=req.live,
         )

@@ -473,6 +473,7 @@
           transition: prev ? prev.transition || null : null,
           private: prev ? !!prev.private : false,
           visibility: prev ? (prev.visibility || (prev.private ? "invisible" : "public")) : "public",
+          disabled: prev ? !!prev.disabled : false,
           in_entertainment: true,
           light_id: ch.light_id || (prev?.light_id || ""),
           room_name: ch.room_name || (prev?.room_name || ""),
@@ -520,6 +521,7 @@
             transition: prev ? prev.transition || null : null,
             private: prev ? !!prev.private : false,
             visibility: prev ? (prev.visibility || (prev.private ? "invisible" : "public")) : "public",
+            disabled: prev ? !!prev.disabled : false,
             show_behavior: prev ? prev.show_behavior || "global" : "global",
             in_entertainment: false,
             light_id: li.light_id,
@@ -739,6 +741,8 @@
               : curVis === "private"
               ? `<span class="badge badge-private">Private</span>`
               : "";
+            const isDis = !!ch.disabled;
+            const disBadge = isDis ? `<span class="badge badge-disabled" title="Disabled — locked off">Disabled</span>` : "";
             const lid = `hue:${ch.channel_id}`;
             const curBeh = ch.show_behavior || "global";
             const showBehSelect = !isEnt
@@ -758,6 +762,7 @@
                       <span>${esc(ch.name)}</span>
                       <span class="badge" style="font-size:0.68rem; background:rgba(56,228,255,0.12); color:var(--cyan);">Philips Hue</span>
                       ${modeBadge}
+                      ${disBadge}
                       ${privBadge}
                     </div>
                     <div class="muted" style="font-size:0.78rem; margin-top:3px;">${metaLine} &middot; Brightness ${host.pct(ch.brightness ?? 255)}</div>
@@ -771,8 +776,8 @@
                     </select>
                     <button type="button" class="btn btn-sm" onclick="window._hueNodeRename(${ch.channel_id}, this.dataset.cur)" data-cur="${esc(ch.name)}">Rename</button>
                     <button type="button" class="btn btn-sm" data-lid="${esc(lid)}" onclick="openLightEffectEditor(this.dataset.lid)">Effect &amp; Fade</button>
-                    <label class="power-switch" title="Power on/off">
-                      <input type="checkbox" ${ch.power !== false ? "checked" : ""} onchange="window._hueNodeToggle(${ch.channel_id}, this.checked)" />
+                    <label class="power-switch" title="${isDis ? "Disabled — re-enable in Effect &amp; Fade → Settings" : "Power on/off"}">
+                      <input type="checkbox" ${!isDis && ch.power !== false ? "checked" : ""} ${isDis ? "disabled" : ""} onchange="window._hueNodeToggle(${ch.channel_id}, this.checked)" />
                       <span class="power-slider"></span>
                     </label>
                   </div>
@@ -899,6 +904,10 @@
       const isGuest = host.getAuthRole && host.getAuthRole() === "guest";
       if (hueState?.config?.channels) {
         for (const ch of hueState.config.channels) {
+          if (ch.disabled) {
+            ch.power = false;
+            continue;
+          }
           if (isGuest && ch.private) continue;
           ch.power = powerMap ? !!powerMap[`hue:${ch.channel_id}`] : !!desired;
         }
@@ -916,6 +925,7 @@
         const isEnt = ch.in_entertainment !== false;
         const ownVisibility = ch.visibility || (ch.private ? "invisible" : "public");
         const ownPrivate = ownVisibility !== "public";
+        const ownDisabled = !!ch.disabled;
         const roomLabel = ch.room_name ? `Hue · ${ch.room_name}` : "Hue · Extra";
         const parentLabel = isEnt ? `Hue · ${areaLabel}` : `${roomLabel} · Non-Show`;
         out.push({
@@ -927,7 +937,7 @@
           parentHint: parentLabel,
           online: isEnt ? entOnline : extraOnline,
           isSingle: false,
-          power: ch.power !== false,
+          power: ownDisabled ? false : ch.power !== false,
           brightness: ch.brightness ?? 255,
           effect: ch.effect || null,
           transition: ch.transition || null,
@@ -937,6 +947,9 @@
           ownVisibility,
           parentVisibility: "public",
           visibility: ownVisibility,
+          ownDisabled,
+          parentDisabled: false,
+          disabled: ownDisabled,
           channelId: ch.channel_id,
           inEntertainment: isEnt,
           supportsDimming: ch.supports_dimming !== false,
@@ -947,6 +960,7 @@
       return out;
     },
     async toggleLight(light, desired) {
+      if (light.disabled) return;
       const channelId = light.channelId;
       if (hueState?.config?.channels) {
         const ch = hueState.config.channels.find((x) => x.channel_id === channelId);
@@ -970,6 +984,7 @@
       }
     },
     setLightBrightness(light, brightness, isFinal) {
+      if (light.disabled) return;
       const channelId = light.channelId;
       const lblId = `pbri-${light.id}`;
       const ch = hueState?.config?.channels?.find((x) => x.channel_id === channelId);

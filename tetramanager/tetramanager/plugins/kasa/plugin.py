@@ -187,6 +187,10 @@ class KasaPlugin(LightProviderPlugin):
         d = dev.model_dump()
         if strip_ip:
             d["ip"] = ""
+        if dev.disabled:
+            d["power"] = False
+            d["playback_status"] = ""
+            return d
         eff_power, eff_bri, eff_eff, pstat = self.engine.resolve_static_light_playback_state(
             f"kasa:{dev.id}",
             bool(dev.power),
@@ -265,6 +269,7 @@ class KasaPlugin(LightProviderPlugin):
         clear_transition: bool = False,
         private: Optional[bool] = None,
         visibility: Optional[str] = None,
+        disabled: Optional[bool] = None,
         show_behavior: Optional[str] = None,
         animate_behavior: Optional[str] = None,
         defer_save: bool = False,
@@ -285,6 +290,17 @@ class KasaPlugin(LightProviderPlugin):
                 needs_persist = True
             if apply_visibility_update(dev, visibility, private):
                 needs_persist = True
+            if disabled is not None:
+                dev.disabled = bool(disabled)
+                if dev.disabled:
+                    dev.power = False
+                    if self.engine._playback_static_active:
+                        with self.engine._state_lock:
+                            self.engine._playback_static_overrides.pop(f"kasa:{device_id}", None)
+                            self.engine._playback_static_rev += 1
+                needs_persist = True
+            if dev.disabled and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
             if show_behavior is not None and show_behavior in ("global", "turn_off", "dim", "keep"):
                 dev.show_behavior = show_behavior  # type: ignore[assignment]
                 needs_persist = True
@@ -325,7 +341,7 @@ class KasaPlugin(LightProviderPlugin):
                 self.on_config_persisted()
                 rev, payload = self.engine._next_config_payload_unlocked(self.engine.config, defer_save=defer_save)
             saved = self.config.model_copy(deep=True)
-        if power is not None:
+        if power is not None or disabled is True:
             self._queue_force_resync({device_id})
         self.sync_static_snapshot()
         if needs_persist:
@@ -389,6 +405,15 @@ class KasaPlugin(LightProviderPlugin):
         kd = next((d for d in self.config.devices if d.id == did), None)
         if kd is None:
             return False
+        if kd.disabled:
+            kd.power = False
+            if clear_effect:
+                kd.effect = None
+            if clear_transition:
+                kd.transition = None
+            if persist and (clear_effect or clear_transition):
+                self.on_config_persisted()
+            return False
         if self.engine.is_static_light_managed_by_playback(
             private=bool(kd.private), show_behavior=str(kd.show_behavior)
         ):
@@ -432,7 +457,7 @@ class KasaPlugin(LightProviderPlugin):
         return {
             f"kasa:{kd.id}": bool(kd.power)
             for kd in self.config.devices
-            if not kd.unsupported_reason and not (guest_mode and kd.private)
+            if not kd.unsupported_reason and not (guest_mode and kd.private) and not kd.disabled
         }
 
     def set_master_power(self, power: bool, guest_mode: bool = False) -> None:
@@ -440,7 +465,9 @@ class KasaPlugin(LightProviderPlugin):
         for kd in self.config.devices:
             if kd.unsupported_reason:
                 continue
-            if guest_mode and kd.private:
+            if (guest_mode and kd.private) or kd.disabled:
+                if kd.disabled:
+                    kd.power = False
                 continue
             if target_on and self.engine.is_static_light_managed_by_playback(
                 private=bool(kd.private), show_behavior=str(kd.show_behavior)
@@ -456,7 +483,9 @@ class KasaPlugin(LightProviderPlugin):
         for kd in self.config.devices:
             if kd.unsupported_reason:
                 continue
-            if guest_mode and kd.private:
+            if (guest_mode and kd.private) or kd.disabled:
+                if kd.disabled:
+                    kd.power = False
                 continue
             want = bool(memory.get(f"kasa:{kd.id}", False))
             kd.power = want
@@ -482,7 +511,9 @@ class KasaPlugin(LightProviderPlugin):
         guest_mode: bool = False,
     ) -> None:
         for kd in self.config.devices:
-            if guest_mode and kd.private:
+            if (guest_mode and kd.private) or kd.disabled:
+                if kd.disabled:
+                    kd.power = False
                 continue
             ls = lights.get(f"kasa:{kd.id}")
             if ls is not None:
@@ -562,6 +593,14 @@ class KasaPlugin(LightProviderPlugin):
                     private=bool(dev.private),
                     show_behavior=str(dev.show_behavior),
                 )
+
+                if dev.disabled:
+                    dev.power = False
+                    self.manager.record_observed_state(did, observed_target)
+                    if obs_on:
+                        enforce_ids.add(did)
+                        logger.info("Kasa disabled device '%s' was turned on physically; enforcing OFF", dev.name)
+                    continue
 
                 if is_pre_playback_snapshot:
                     # Capture pre-show physical baseline BEFORE forced playback turn_off/dim!
@@ -645,7 +684,7 @@ class KasaPlugin(LightProviderPlugin):
         eff: EffectOverride,
         native_gb: int,
     ) -> Dict[str, Any]:
-        is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+        is_on = bool((not dev.disabled) and dev.power and native_gb > 0 and eff.mode != "off")
         if not is_on:
             return {"on": False}
         if not dev.supports_dimming:
@@ -747,6 +786,9 @@ class KasaPlugin(LightProviderPlugin):
             transitions[dev.id] = eng._resolve_transition(
                 dev.transition, tid, group_tr_map, global_on_ms, global_off_ms
             )
+            if dev.disabled:
+                targets[dev.id] = {"on": False}
+                continue
             eff_power, eff_bri, eff_override, _ = eng.resolve_static_light_playback_state(
                 tid,
                 bool(dev.power),
@@ -806,7 +848,7 @@ class KasaPlugin(LightProviderPlugin):
 
         for idx, dev in enumerate(active_devs):
             eff = eng._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
-            is_on = bool(dev.power and native_gb > 0 and eff.mode != "off")
+            is_on = bool((not dev.disabled) and dev.power and native_gb > 0 and eff.mode != "off")
             if (
                 (not is_on)
                 or (not self._can_animate_device(kasa_cfg, dev))
@@ -957,6 +999,7 @@ class KasaPlugin(LightProviderPlugin):
                 req.name is not None
                 or req.private is not None
                 or req.visibility is not None
+                or req.disabled is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -978,6 +1021,7 @@ class KasaPlugin(LightProviderPlugin):
             clear_transition=req.clear_transition,
             private=req.private,
             visibility=req.visibility,
+            disabled=req.disabled,
             show_behavior=req.show_behavior,
             animate_behavior=req.animate_behavior,
             defer_save=req.live,

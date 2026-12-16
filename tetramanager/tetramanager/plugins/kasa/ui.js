@@ -394,6 +394,8 @@
               : curVis === "private"
               ? `<span class="badge badge-private">Private</span>`
               : "";
+            const isDis = !!d.disabled;
+            const disBadge = isDis ? `<span class="badge badge-disabled" title="Disabled — locked off">Disabled</span>` : "";
             const lid = `kasa:${d.id}`;
             const curBeh = d.show_behavior || "global";
             const curAnim = d.animate_behavior || "global";
@@ -413,6 +415,7 @@
                       <span>${esc(d.name)}</span>
                       <span class="badge" style="font-size:0.68rem;">TP-Link Kasa</span>
                       <span class="badge badge-nonshow">Non-Show</span>
+                      ${disBadge}
                       ${privBadge}
                     </div>
                     <div class="muted" style="font-size:0.78rem; margin-top:3px;">${esc(d.model || cap)} &middot; ${cap} &middot; ${proto}${d.ip ? " &middot; " + esc(d.ip) : ""}${d.supports_dimming ? " &middot; Brightness " + host.pct(d.brightness ?? 255) : ""}</div>
@@ -433,8 +436,8 @@
                     <button type="button" class="btn btn-sm" data-kid="${esc(d.id)}" data-cur="${esc(d.name)}" onclick="window._kasaNodeRename(this.dataset.kid, this.dataset.cur)">Rename</button>
                     <button type="button" class="btn btn-sm" data-lid="${esc(lid)}" onclick="openLightEffectEditor(this.dataset.lid)">Effect &amp; Fade</button>
                     <button type="button" class="btn btn-sm btn-danger" data-kid="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kid)">Remove</button>
-                    <label class="power-switch" title="Power on/off">
-                      <input type="checkbox" ${d.power ? "checked" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeToggle(this.dataset.kid, this.checked)" />
+                    <label class="power-switch" title="${isDis ? "Disabled — re-enable in Effect &amp; Fade → Settings" : "Power on/off"}">
+                      <input type="checkbox" ${!isDis && d.power ? "checked" : ""} ${isDis ? "disabled" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeToggle(this.dataset.kid, this.checked)" />
                       <span class="power-slider"></span>
                     </label>
                   </div>
@@ -587,6 +590,10 @@
       const isGuest = host.getAuthRole && host.getAuthRole() === "guest";
       if (kasaState?.config?.devices) {
         for (const kd of kasaState.config.devices) {
+          if (kd.disabled) {
+            kd.power = false;
+            continue;
+          }
           if (isGuest && kd.private) continue;
           kd.power = powerMap ? !!powerMap[`kasa:${kd.id}`] : !!desired;
         }
@@ -600,6 +607,7 @@
         if (kd.unsupported_reason) continue;
         const ownVisibility = kd.visibility || (kd.private ? "invisible" : "public");
         const ownPrivate = ownVisibility !== "public";
+        const ownDisabled = !!kd.disabled;
         const st = devStatusMap[kd.id];
         const online = st ? !!st.online : true;
         const capLbl = kd.supports_color ? "Color Bulb" : kd.supports_dimming ? "Dimmer" : "Plug/Switch";
@@ -613,7 +621,7 @@
           parentHint: parentLabel,
           online,
           isSingle: false,
-          power: !!kd.power,
+          power: ownDisabled ? false : !!kd.power,
           brightness: kd.brightness ?? 255,
           effect: kd.effect || null,
           transition: kd.transition || null,
@@ -623,6 +631,9 @@
           ownVisibility,
           parentVisibility: "public",
           visibility: ownVisibility,
+          ownDisabled,
+          parentDisabled: false,
+          disabled: ownDisabled,
           kasaId: kd.id,
           supportsDimming: !!kd.supports_dimming,
           playbackStatus: kd.playback_status || "",
@@ -633,6 +644,7 @@
       return out;
     },
     async toggleLight(light, desired) {
+      if (light.disabled) return;
       const deviceId = light.kasaId;
       if (kasaState?.config?.devices) {
         const kd = kasaState.config.devices.find((x) => x.id === deviceId);
@@ -656,6 +668,7 @@
       }
     },
     setLightBrightness(light, brightness, isFinal) {
+      if (light.disabled) return;
       const deviceId = light.kasaId;
       const lblId = `pbri-${light.id}`;
       const kd = kasaState?.config?.devices?.find((x) => x.id === deviceId);

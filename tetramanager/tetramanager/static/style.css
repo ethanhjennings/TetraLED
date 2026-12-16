@@ -2433,6 +2433,18 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   gap: 3px;
   flex-shrink: 0;
 }
+.badge-disabled {
+  background: rgba(148, 163, 184, 0.16);
+  color: #94a3b8;
+  border-color: rgba(148, 163, 184, 0.34);
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
 .eff-modal-tabs .pill:disabled {
   opacity: 0.42;
   cursor: not-allowed;
@@ -2588,6 +2600,67 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
 }
 .strip-tile.hue-card.is-guest-locked .power-switch:active input:checked + .power-slider::before {
   transform: translateX(20px);
+}
+.strip-tile.hue-card.is-disabled-light,
+.strip-tile.hue-card.is-on.is-disabled-light,
+.strip-tile.hue-card.is-off.is-disabled-light {
+  opacity: 0.5;
+  border-color: rgba(148, 163, 184, 0.2);
+  background: var(--panel);
+  animation: none;
+  cursor: pointer;
+}
+.strip-tile.hue-card.is-disabled-light.is-guest-locked {
+  cursor: default;
+}
+.strip-tile.hue-card.is-disabled-light:not(.is-guest-locked):hover {
+  opacity: 0.68;
+}
+.strip-tile.hue-card.is-disabled-light > .hue-card-bg {
+  opacity: 0 !important;
+}
+.strip-tile.hue-card.is-disabled-light .hue-icon-badge {
+  border-color: rgba(148, 163, 184, 0.22);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--muted);
+}
+.strip-tile.hue-card.is-disabled-light .hue-icon-badge:hover {
+  transform: none;
+}
+.strip-tile.hue-card.is-disabled-light .hue-name,
+.strip-tile.hue-card.is-disabled-light .hue-desc-line,
+.strip-tile.hue-card.is-disabled-light .hue-sub-hint,
+.strip-tile.hue-card.is-disabled-light .strip-tile-bri strong {
+  color: var(--muted);
+  text-shadow: none;
+}
+.strip-tile.hue-card.is-disabled-light .strip-tile-bri input[type="range"] {
+  background: rgba(148, 163, 184, 0.14);
+  cursor: not-allowed;
+}
+.strip-tile.hue-card.is-disabled-light .strip-tile-bri input[type="range"]::-webkit-slider-thumb {
+  background: #64748b;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+.strip-tile.hue-card.is-disabled-light .strip-tile-bri input[type="range"]::-moz-range-thumb {
+  background: #64748b;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+.strip-tile.hue-card.is-disabled-light .power-switch,
+.power-switch:has(input:disabled) {
+  cursor: not-allowed;
+}
+.strip-tile.hue-card.is-disabled-light .power-switch .power-slider,
+.power-switch input:disabled + .power-slider {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.strip-tile.hue-card.is-disabled-light .power-switch:active .power-slider::before {
+  width: 16px;
 }
 .scene-chip.is-private-scene {
   border-style: dashed;

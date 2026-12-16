@@ -1241,14 +1241,14 @@ class ShowEngine(
                                     if was_disabled and enabled:
                                         z.power = False
                                 else:
-                                    z.power = bool(enabled)
+                                    z.power = False if (s.disabled or z.disabled) else bool(enabled)
                                 if z.power:
                                     strip_any_on = True
                             s.power = strip_any_on
                             if s.power:
                                 any_on = True
                         else:
-                            s.power = bool(enabled)
+                            s.power = False if s.disabled else bool(enabled)
                             if s.power:
                                 any_on = True
                     target.enabled = (target.enabled and any_on) or bool(enabled)
@@ -1257,6 +1257,19 @@ class ShowEngine(
                     self._notify_fade_transition()
                     self._write_config_payload(rev, payload)
                     return saved
+            if enabled:
+                active_strips = [s for s in target.strips if s.enabled and s.count > 0]
+                if active_strips and all(
+                    s.disabled or (s.zones and all(z.disabled for z in s.zones))
+                    for s in active_strips
+                ):
+                    raise ValueError("This light is disabled")
+                for s in active_strips:
+                    if s.disabled:
+                        s.power = False
+                    for z in s.zones:
+                        if z.disabled:
+                            z.power = False
             target.enabled = bool(enabled)
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = target.model_copy(deep=True)
@@ -1281,11 +1294,11 @@ class ShowEngine(
                     raise PermissionError("This light is private")
                 if self.controller_has_any_private(target):
                     for s in target.strips:
-                        if not s.enabled or s.count <= 0 or s.private:
+                        if not s.enabled or s.count <= 0 or s.private or s.disabled:
                             continue
                         if s.zones:
                             for z in s.zones:
-                                if not z.private:
+                                if not z.private and not z.disabled:
                                     z.brightness = bri
                         else:
                             s.brightness = bri
@@ -1294,6 +1307,12 @@ class ShowEngine(
                     self._notify_interactive_control()
                     self._persist_config_payload(rev, payload, defer_save=defer_save)
                     return saved
+            active_strips = [s for s in target.strips if s.enabled and s.count > 0]
+            if active_strips and all(
+                s.disabled or (s.zones and all(z.disabled for z in s.zones))
+                for s in active_strips
+            ):
+                raise ValueError("This light is disabled")
             target.brightness = bri
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
@@ -1315,6 +1334,7 @@ class ShowEngine(
         clear_transition: bool = False,
         private: Optional[bool] = None,
         visibility: Optional[str] = None,
+        disabled: Optional[bool] = None,
         defer_save: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
@@ -1329,8 +1349,15 @@ class ShowEngine(
             zone = strip.zones[zone_index]
             if strip.brightness < 255:
                 strip.brightness = 255
+            if disabled is not None:
+                zone.disabled = bool(disabled)
+                if zone.disabled:
+                    zone.power = False
+            is_locked_off = bool(strip.disabled or zone.disabled)
+            if is_locked_off and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
             if power is not None:
-                zone.power = bool(power)
+                zone.power = False if is_locked_off else bool(power)
             if brightness is not None:
                 zone.brightness = max(0, min(255, int(brightness)))
             if name is not None:
@@ -1344,7 +1371,7 @@ class ShowEngine(
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
             self._notify_interactive_control()
-        elif power is not None:
+        elif power is not None or disabled is True:
             self._notify_fade_transition()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -1362,6 +1389,7 @@ class ShowEngine(
         clear_transition: bool = False,
         private: Optional[bool] = None,
         visibility: Optional[str] = None,
+        disabled: Optional[bool] = None,
         white_balance: Optional[WhiteBalanceConfig] = None,
         strip_id: Optional[str] = None,
         guest_mode: bool = False,
@@ -1383,23 +1411,35 @@ class ShowEngine(
                 if target.private or strip.private or (strip.zones and all(z.private for z in strip.zones)):
                     raise PermissionError("This light is private")
                 if strip.zones and any(z.private for z in strip.zones):
-                    # Mixed private + public zones on this GPIO: never let guest affect private zones
+                    # Mixed private + public zones on this GPIO: never let guest affect private or disabled zones
+                    if strip.disabled and (power is True or brightness is not None):
+                        raise ValueError("This light is disabled")
                     if power is not None:
                         if power:
+                            pub_zones = [z for z in strip.zones if not z.private]
+                            if pub_zones and all(z.disabled for z in pub_zones):
+                                raise ValueError("This light is disabled")
                             if not strip.power:
                                 for z in strip.zones:
-                                    if z.private:
+                                    if z.private or z.disabled:
+                                        z.power = False
+                            else:
+                                for z in strip.zones:
+                                    if z.disabled:
                                         z.power = False
                             strip.power = True
                         else:
                             for z in strip.zones:
-                                if not z.private:
+                                if not z.private or z.disabled:
                                     z.power = False
-                            strip.power = any(z.power for z in strip.zones)
+                            strip.power = any(z.power and not z.disabled for z in strip.zones)
                     if brightness is not None:
+                        pub_zones = [z for z in strip.zones if not z.private]
+                        if pub_zones and all(z.disabled for z in pub_zones):
+                            raise ValueError("This light is disabled")
                         bri = max(0, min(255, int(brightness)))
                         for z in strip.zones:
-                            if not z.private:
+                            if not z.private and not z.disabled:
                                 z.brightness = bri
                     if clear_effect or effect is not None:
                         norm_eff = self._normalize_effect(effect, clear_effect)
@@ -1414,14 +1454,23 @@ class ShowEngine(
                         self._idle_wake.set()
                     self._persist_config_payload(rev, payload, defer_save=defer_save)
                     return saved
+            if disabled is not None and not guest_mode:
+                strip.disabled = bool(disabled)
+                if strip.disabled:
+                    strip.power = False
+                    for z in strip.zones:
+                        z.power = False
+            if strip.disabled and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
             if power is not None:
-                strip.power = bool(power)
+                strip.power = False if strip.disabled else bool(power)
             if brightness is not None:
                 bri = max(0, min(255, int(brightness)))
                 if strip.zones:
                     strip.brightness = 255
                     for z in strip.zones:
-                        z.brightness = bri
+                        if not z.disabled:
+                            z.brightness = bri
                 else:
                     strip.brightness = bri
             if name is not None:
@@ -1437,7 +1486,7 @@ class ShowEngine(
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None or white_balance is not None:
             self._notify_interactive_control()
-        elif power is not None:
+        elif power is not None or disabled is True:
             self._notify_fade_transition()
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -2164,7 +2213,10 @@ class ShowEngine(
         else:
             target_obj = strip
 
-        if power is not None:
+        is_locked_off = bool(strip.disabled or target_obj.disabled)
+        if is_locked_off:
+            target_obj.power = False
+        elif power is not None:
             single_logical = sum(
                 len(s.zones) if s.zones else 1 for s in ctrl.strips if s.enabled and s.count > 0
             ) == 1
@@ -2177,12 +2229,13 @@ class ShowEngine(
                 blackout_targets.append(ctrl.model_copy(deep=True))
             else:
                 target_obj.power = False
-        if brightness is not None:
+        if (not is_locked_off) and brightness is not None:
             bri = max(0, min(255, int(brightness)))
             if not want_zone and strip.zones:
                 strip.brightness = 255
                 for z in strip.zones:
-                    z.brightness = bri
+                    if not z.disabled:
+                        z.brightness = bri
             else:
                 target_obj.brightness = bri
         if clear_member_effect:
@@ -2323,9 +2376,13 @@ class ShowEngine(
                     continue
                 if guest_mode and (ctrl.private or s.private):
                     continue
+                if s.disabled:
+                    continue
                 if s.zones:
                     for zi, z in enumerate(s.zones):
                         if guest_mode and z.private:
+                            continue
+                        if z.disabled:
                             continue
                         lights[f"zone:{ctrl.id}:{si}:{zi}"] = bool(ctrl.enabled and s.power and z.power)
                 else:
@@ -2418,6 +2475,8 @@ class ShowEngine(
                                 if guest_mode and z.private:
                                     if strip_was_off:
                                         z.power = False
+                                elif s.disabled or z.disabled:
+                                    z.power = False
                                 else:
                                     z.power = bool(mem_snapshot.get(f"zone:{ctrl.id}:{si}:{zi}", False))
                                 if z.power:
@@ -2426,7 +2485,7 @@ class ShowEngine(
                             if s.power:
                                 any_on = True
                         else:
-                            s.power = bool(mem_snapshot.get(f"strip:{ctrl.id}:{si}", False))
+                            s.power = False if s.disabled else bool(mem_snapshot.get(f"strip:{ctrl.id}:{si}", False))
                             if s.power:
                                 any_on = True
                     single_logical = (
@@ -2479,6 +2538,8 @@ class ShowEngine(
                                     if z.private:
                                         if strip_was_off and target_on:
                                             z.power = False
+                                    elif s.disabled or z.disabled:
+                                        z.power = False
                                     else:
                                         z.power = target_on
                                     if z.power:
@@ -2487,17 +2548,32 @@ class ShowEngine(
                                 if s.power:
                                     any_on = True
                             else:
-                                s.power = target_on
+                                s.power = False if s.disabled else target_on
                                 if s.power:
                                     any_on = True
                         ctrl.enabled = any_on
                     else:
                         if target_on:
-                            ctrl.enabled = True
+                            any_enabled_on = False
                             for s in active_strips:
-                                s.power = True
-                                for z in s.zones:
-                                    z.power = True
+                                if s.disabled:
+                                    s.power = False
+                                    for z in s.zones:
+                                        z.power = False
+                                    continue
+                                if s.zones:
+                                    s_any = False
+                                    for z in s.zones:
+                                        z.power = not z.disabled
+                                        if z.power:
+                                            s_any = True
+                                    s.power = s_any
+                                    if s_any:
+                                        any_enabled_on = True
+                                else:
+                                    s.power = True
+                                    any_enabled_on = True
+                            ctrl.enabled = any_enabled_on
                         elif single_logical:
                             ctrl.enabled = False
                         else:
@@ -2731,6 +2807,9 @@ class ShowEngine(
                                     strip_has_on = True
                                     any_member_on = True
                                 continue
+                            if s.disabled or z.disabled:
+                                z.power = False
+                                continue
                             ls = sc.lights.get(f"zone:{ctrl.id}:{si}:{zi}")
                             if ls is not None:
                                 any_member_found = True
@@ -2749,6 +2828,8 @@ class ShowEngine(
                             s.power = strip_has_on
                             if s.brightness < 255:
                                 s.brightness = 255
+                    elif s.disabled:
+                        s.power = False
                     else:
                         ls = sc.lights.get(f"strip:{ctrl.id}:{si}")
                         if ls is not None:
