@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 class KasaConfigUpdate(BaseModel):
     enabled: Optional[bool] = None
+    poll_enabled: Optional[bool] = None
+    poll_interval_sec: Optional[float] = None
+    show_manual_switch_policy: Optional[Literal["override", "enforce"]] = None
     username: Optional[str] = None
     password: Optional[str] = None
     clear_credentials: bool = False
@@ -121,6 +124,12 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
         updates: Dict[str, Any] = {}
         if req.enabled is not None:
             updates["enabled"] = bool(req.enabled)
+        if req.poll_enabled is not None:
+            updates["poll_enabled"] = bool(req.poll_enabled)
+        if req.poll_interval_sec is not None:
+            updates["poll_interval_sec"] = max(1.0, min(60.0, float(req.poll_interval_sec)))
+        if req.show_manual_switch_policy is not None:
+            updates["show_manual_switch_policy"] = req.show_manual_switch_policy
         if req.devices is not None:
             clean_devs = []
             for d in req.devices:
@@ -186,6 +195,16 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             return {"ok": True, "devices": d_list}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @router.post("/api/kasa/poll-now")
+    async def api_kasa_poll_now():
+        updated = await asyncio.to_thread(plugin.poll_now_sync, 2.5)
+        if updated:
+            await ws_hub.broadcast_event("state_changed", {"scope": "kasa"})
+        payload = _kasa_payload(is_guest=False)
+        payload["ok"] = True
+        payload["updated_count"] = int(updated)
+        return payload
 
     @router.delete("/api/kasa/devices/{device_id}")
     async def api_delete_kasa_device(device_id: str):

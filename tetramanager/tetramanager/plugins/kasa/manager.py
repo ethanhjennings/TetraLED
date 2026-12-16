@@ -470,6 +470,62 @@ def merge_kasa_devices(
     return merged
 
 
+def extract_kasa_physical_state(target_dev: Any, dev_cfg: KasaDeviceConfig) -> Dict[str, Any]:
+    """Read normalized physical LAN state `{"on": bool, "brightness": Optional[int]}` from a python-kasa handle."""
+    is_on = bool(getattr(target_dev, "is_on", False))
+    bri_pct: Optional[int] = None
+    if dev_cfg.supports_dimming:
+        lm = (
+            target_dev.modules.get(Module.Light)
+            if (Module is not None and getattr(target_dev, "modules", None))
+            else None
+        )
+        raw_bri = getattr(lm, "brightness", None) if lm is not None else getattr(target_dev, "brightness", None)
+        if raw_bri is not None:
+            try:
+                bri_pct = max(0, min(100, int(round(float(raw_bri)))))
+            except Exception:
+                bri_pct = None
+    return {"on": is_on, "brightness": bri_pct}
+
+
+def detect_external_kasa_changes(
+    observed: Dict[str, Dict[str, Any]],
+    last_applied: Dict[str, Dict[str, Any]],
+    dev_by_id: Dict[str, KasaDeviceConfig],
+    *,
+    fallback_to_config: bool = False,
+    brightness_deadband: int = 2,
+) -> Dict[str, Dict[str, Any]]:
+    """Return subset of `observed` whose physical state meaningfully differs from TetraManager's last applied state."""
+    changes: Dict[str, Dict[str, Any]] = {}
+    for did, obs in observed.items():
+        dev_cfg = dev_by_id.get(did)
+        if dev_cfg is None:
+            continue
+        ref = last_applied.get(did)
+        if ref is None:
+            if not fallback_to_config:
+                continue
+            ref = {
+                "on": bool(dev_cfg.power),
+                "brightness": max(1, min(100, int(round(dev_cfg.brightness * 100.0 / 255.0))))
+                if dev_cfg.supports_dimming
+                else 100,
+            }
+        obs_on = bool(obs.get("on", False))
+        ref_on = bool(ref.get("on", False))
+        if obs_on != ref_on:
+            changes[did] = {"on": obs_on, "brightness": obs.get("brightness")}
+            continue
+        if obs_on and dev_cfg.supports_dimming and obs.get("brightness") is not None:
+            obs_bri = max(1, min(100, int(obs["brightness"])))
+            ref_bri = ref.get("brightness")
+            if ref_bri is not None and abs(obs_bri - int(ref_bri)) > int(brightness_deadband):
+                changes[did] = {"on": True, "brightness": obs_bri}
+    return changes
+
+
 # ------------------------------------------------------------------
 # Background Non-Blocking Async Kasa Control Worker
 # ------------------------------------------------------------------
@@ -480,32 +536,47 @@ class KasaManager:
     - Coalesced static brightness/color slider writes (~150 ms).
     - Safe gentle rate-limiting (~0.75 s) for animated ambient effects on dimmers/color bulbs.
     - Never chatters mechanical relay switches/plugs during animated modes.
+    - Optional periodic LAN state polling + force-resync on show/group/master actions so manual
+      wall-switch or Kasa-app toggles stay synced with the UI and playback policies.
     """
 
     def __init__(
         self,
         get_kasa_config: Callable[[], KasaConfig],
         get_credentials: Callable[[], Tuple[str, str]],
+        on_external_state: Optional[Callable[[Dict[str, Dict[str, Any]], bool], None]] = None,
     ) -> None:
         self._get_kasa_config = get_kasa_config
         self._get_credentials = get_credentials
+        self._on_external_state = on_external_state
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._poll_done = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
         self._targets: Dict[str, Dict[str, Any]] = {}
         self._animated_ids: set[str] = set()
         self._transitions: Dict[str, Tuple[int, int]] = {}
         self._last_applied: Dict[str, Dict[str, Any]] = {}
+        self._last_cmd_until: Dict[str, float] = {}
+        self._force_resync_all: bool = False
+        self._force_resync_ids: set[str] = set()
+        self._poll_before_apply: bool = False
+        self._poll_now_requested: bool = False
+        self._last_poll_changes_count: int = 0
         self._last_static_sync_mono: float = 0.0
         self._last_anim_sync_mono: float = 0.0
+        self._last_poll_mono: float = 0.0
         self._boot_mono: float = time.monotonic()
         self._boot_resync_offsets: List[float] = [15.0, 40.0, 80.0]
 
         # Live telemetry per device_id
         self._device_status: Dict[str, Dict[str, Any]] = {}
         self.updates_sent: int = 0
+        self.polls_completed: int = 0
+        self.external_syncs: int = 0
+        self.last_poll_ts: float = 0.0
         self.last_error: str = ""
 
     def start(self) -> None:
@@ -525,17 +596,61 @@ class KasaManager:
     def notify_config_changed(self) -> None:
         self._wake.set()
 
+    def force_resync(
+        self,
+        device_ids: Optional[set[str]] = None,
+        *,
+        poll_before_apply: bool = False,
+    ) -> None:
+        """Bypass `_last_applied` dedup for all or specific Kasa devices on the next sync pass."""
+        with self._lock:
+            if device_ids is None:
+                self._force_resync_all = True
+                self._force_resync_ids.clear()
+            elif not self._force_resync_all:
+                self._force_resync_ids.update(str(d) for d in device_ids)
+            if poll_before_apply:
+                self._poll_before_apply = True
+        self._wake.set()
+
+    def request_poll_now(self, wait_timeout: float = 0.0) -> int:
+        """Trigger an immediate LAN state poll; optionally wait for completion and return changed count."""
+        with self._lock:
+            alive = bool(self._thread and self._thread.is_alive())
+            if not alive:
+                return 0
+            self._poll_done.clear()
+            self._poll_now_requested = True
+            self._last_poll_changes_count = 0
+        self._wake.set()
+        if wait_timeout > 0:
+            self._poll_done.wait(timeout=max(0.1, float(wait_timeout)))
+            with self._lock:
+                return int(self._last_poll_changes_count)
+        return 0
+
+    def record_observed_state(self, device_id: str, observed_target: Dict[str, Any]) -> None:
+        """Record physically observed LAN state into `_last_applied` (quantized)."""
+        q = quantize_kasa_target(observed_target)
+        with self._lock:
+            self._last_applied[str(device_id)] = q
+
     def submit_targets(
         self,
         targets: Dict[str, Dict[str, Any]],
         animated_ids: Optional[set[str]] = None,
         transitions: Optional[Dict[str, Tuple[int, int]]] = None,
+        *,
+        force_all: bool = False,
+        force_ids: Optional[set[str]] = None,
+        poll_before_apply: bool = False,
     ) -> None:
         cfg = self._get_kasa_config()
         if not cfg.enabled or not cfg.devices:
             return
         quantized = {str(did): quantize_kasa_target(t) for did, t in targets.items()}
         anim_set = set(animated_ids) if animated_ids else set()
+        should_wake = False
         with self._lock:
             if transitions is not None:
                 self._transitions = dict(transitions)
@@ -543,7 +658,19 @@ class KasaManager:
             if changed:
                 self._targets = quantized
                 self._animated_ids = anim_set
-        if changed:
+                should_wake = True
+            if force_all:
+                self._force_resync_all = True
+                self._force_resync_ids.clear()
+                should_wake = True
+            elif force_ids:
+                if not self._force_resync_all:
+                    self._force_resync_ids.update(str(d) for d in force_ids)
+                should_wake = True
+            if poll_before_apply:
+                self._poll_before_apply = True
+                should_wake = True
+        if should_wake:
             self._wake.set()
 
     def get_status(self) -> Dict[str, Any]:
@@ -555,10 +682,16 @@ class KasaManager:
         return {
             "available": KASA_AVAILABLE,
             "enabled": bool(cfg.enabled),
+            "poll_enabled": bool(cfg.poll_enabled),
+            "poll_interval_sec": float(cfg.poll_interval_sec),
+            "show_manual_switch_policy": str(cfg.show_manual_switch_policy),
             "device_count": len(cfg.devices),
             "controllable_count": len(controllable),
             "online_count": online_count,
             "updates_sent": self.updates_sent,
+            "polls_completed": self.polls_completed,
+            "external_syncs": self.external_syncs,
+            "last_poll_ts": self.last_poll_ts,
             "last_error": self.last_error,
             "devices": dev_st,
         }
@@ -578,6 +711,7 @@ class KasaManager:
         # Persistent connection pool keyed by (ip, cred_sig) -> kasa.Device
         handles: Dict[Tuple[str, str], Any] = {}
         retry_after: Dict[str, float] = {}
+        poll_retry_after: Dict[str, float] = {}
 
         async def _close_all() -> None:
             for dev in list(handles.values()):
@@ -587,6 +721,95 @@ class KasaManager:
                     pass
             handles.clear()
 
+        async def _poll_lan_devices(
+            active_devs: List[KasaDeviceConfig],
+            anim_ids: set[str],
+            creds: Any,
+            cred_sig: str,
+            now_mono: float,
+            *,
+            fast: bool,
+            ignore_grace: bool = False,
+        ) -> Dict[str, Dict[str, Any]]:
+            # Group eligible devices by physical IP handle so multi-outlet strips poll once per IP
+            by_hkey: Dict[Tuple[str, str], List[KasaDeviceConfig]] = {}
+            for d in active_devs:
+                if d.id in anim_ids:
+                    continue
+                if not ignore_grace and now_mono < self._last_cmd_until.get(d.id, 0.0):
+                    continue
+                if not ignore_grace and now_mono < poll_retry_after.get(d.id, 0.0):
+                    continue
+                by_hkey.setdefault((d.ip, cred_sig), []).append(d)
+
+            if not by_hkey:
+                return {}
+
+            per_ip_timeout = 0.38 if fast else 1.5
+            backoff_s = 5.0 if fast else 15.0
+
+            async def _poll_one_ip(
+                hkey: Tuple[str, str],
+                devs_for_ip: List[KasaDeviceConfig],
+            ) -> Dict[str, Dict[str, Any]]:
+                ip_addr = hkey[0]
+                local_obs: Dict[str, Dict[str, Any]] = {}
+                try:
+                    dev = handles.get(hkey)
+                    if dev is None:
+                        dev = await asyncio.wait_for(
+                            Discover.discover_single(ip_addr, credentials=creds),
+                            timeout=per_ip_timeout,
+                        )
+                        handles[hkey] = dev
+                    await asyncio.wait_for(dev.update(), timeout=per_ip_timeout)
+                    ts_now = time.time()
+                    children = list(getattr(dev, "children", None) or [])
+                    for d_cfg in devs_for_ip:
+                        target_dev = dev
+                        if d_cfg.child_index >= 0 and d_cfg.child_index < len(children):
+                            target_dev = children[d_cfg.child_index]
+                        local_obs[d_cfg.id] = extract_kasa_physical_state(target_dev, d_cfg)
+                        poll_retry_after.pop(d_cfg.id, None)
+                        with self._lock:
+                            self._device_status[d_cfg.id] = {
+                                "online": True,
+                                "last_error": "",
+                                "last_sync": ts_now,
+                            }
+                except Exception as exc:
+                    err_msg = str(exc)[:140] or exc.__class__.__name__
+                    bad = handles.pop(hkey, None)
+                    if bad is not None:
+                        try:
+                            await bad.disconnect()
+                        except Exception:
+                            pass
+                    ts_now = time.time()
+                    next_try = time.monotonic() + backoff_s
+                    for d_cfg in devs_for_ip:
+                        poll_retry_after[d_cfg.id] = next_try
+                        with self._lock:
+                            prev_st = self._device_status.get(d_cfg.id) or {}
+                            self._device_status[d_cfg.id] = {
+                                "online": False if not fast else prev_st.get("online", False),
+                                "last_error": err_msg,
+                                "last_sync": ts_now,
+                            }
+                return local_obs
+
+            results = await asyncio.gather(
+                *(_poll_one_ip(hk, dlist) for hk, dlist in by_hkey.items()),
+                return_exceptions=True,
+            )
+            observed: Dict[str, Dict[str, Any]] = {}
+            for res in results:
+                if isinstance(res, dict):
+                    observed.update(res)
+            self.polls_completed += 1
+            self.last_poll_ts = time.time()
+            return observed
+
         try:
             while not self._stop.is_set():
                 cfg = self._get_kasa_config()
@@ -595,9 +818,16 @@ class KasaManager:
                 if not (KASA_AVAILABLE and cfg.enabled and active_devs):
                     if handles:
                         await _close_all()
-                    self._last_applied.clear()
                     with self._lock:
+                        self._last_applied.clear()
                         self._device_status.clear()
+                        self._force_resync_all = False
+                        self._force_resync_ids.clear()
+                        self._poll_before_apply = False
+                        if self._poll_now_requested:
+                            self._poll_now_requested = False
+                            self._last_poll_changes_count = 0
+                            self._poll_done.set()
                     await asyncio.to_thread(self._wake.wait, 0.5)
                     self._wake.clear()
                     continue
@@ -606,42 +836,168 @@ class KasaManager:
                     targets = dict(self._targets)
                     anim_ids = set(self._animated_ids)
                     tr_map = dict(self._transitions)
+                    poll_before_apply = self._poll_before_apply
+                    self._poll_before_apply = False
+                    poll_now = self._poll_now_requested
+                    self._poll_now_requested = False
 
-                if not targets:
+                if not targets and not poll_now:
                     await asyncio.to_thread(self._wake.wait, 0.5)
                     self._wake.clear()
                     continue
 
                 now_mono = time.monotonic()
+                user, pwd = self._get_credentials()
+                cred_sig = f"{user}:{len(pwd)}"
+                creds = Credentials(user, pwd) if (user and pwd and Credentials is not None) else None
+
+                # Drop stale handles if IP or credentials changed
+                active_keys = {(d.ip, cred_sig) for d in active_devs}
+                for key in list(handles.keys()):
+                    if key not in active_keys:
+                        try:
+                            await handles.pop(key).disconnect()
+                        except Exception:
+                            pass
+
+                dev_by_id = {d.id: d for d in active_devs}
+                poll_interval = max(1.0, min(60.0, float(cfg.poll_interval_sec)))
+
+                # 1. Fast pre-playback snapshot poll (captures physical toggles right before show turn_off/dim)
+                if poll_before_apply and cfg.poll_enabled:
+                    obs = await _poll_lan_devices(
+                        active_devs,
+                        anim_ids,
+                        creds,
+                        cred_sig,
+                        now_mono,
+                        fast=True,
+                        ignore_grace=False,
+                    )
+                    self._last_poll_mono = time.monotonic()
+                    with self._lock:
+                        last_snap = dict(self._last_applied)
+                    changes = detect_external_kasa_changes(
+                        obs,
+                        last_snap,
+                        dev_by_id,
+                        fallback_to_config=True,
+                    )
+                    if changes and self._on_external_state is not None:
+                        try:
+                            self._on_external_state(changes, True)
+                            self.external_syncs += len(changes)
+                        except Exception as exc:
+                            logger.warning("Kasa pre-playback state callback error: %s", exc)
+                    # Refresh targets after pre-playback snapshot may have updated pre-show baseline
+                    with self._lock:
+                        targets = dict(self._targets)
+                        anim_ids = set(self._animated_ids)
+                        tr_map = dict(self._transitions)
+
+                # 2. Periodic or manual LAN poll (keeps UI & state synced with manual wall switches / Kasa app)
+                now_mono = time.monotonic()
+                with self._lock:
+                    has_forced_pending = self._force_resync_all or bool(self._force_resync_ids)
+                    last_snap = dict(self._last_applied)
+
+                periodic_due = (
+                    bool(cfg.poll_enabled)
+                    and (not has_forced_pending)
+                    and (not poll_before_apply)
+                    and ((now_mono - self._last_poll_mono) >= poll_interval)
+                )
+                if poll_now or periodic_due:
+                    obs = await _poll_lan_devices(
+                        active_devs,
+                        anim_ids,
+                        creds,
+                        cred_sig,
+                        now_mono,
+                        fast=False,
+                        ignore_grace=bool(poll_now),
+                    )
+                    self._last_poll_mono = time.monotonic()
+                    with self._lock:
+                        last_snap = dict(self._last_applied)
+                    changes = detect_external_kasa_changes(
+                        obs,
+                        last_snap,
+                        dev_by_id,
+                        fallback_to_config=bool(poll_now),
+                    )
+                    if changes and self._on_external_state is not None:
+                        try:
+                            self._on_external_state(changes, False)
+                            self.external_syncs += len(changes)
+                        except Exception as exc:
+                            logger.warning("Kasa external state callback error: %s", exc)
+                    if poll_now:
+                        with self._lock:
+                            self._last_poll_changes_count = len(changes)
+                            self._poll_done.set()
+                    with self._lock:
+                        targets = dict(self._targets)
+                        anim_ids = set(self._animated_ids)
+                        tr_map = dict(self._transitions)
+                        last_snap = dict(self._last_applied)
+
+                now_mono = time.monotonic()
                 boot_elapsed = now_mono - self._boot_mono
                 boot_resync_due = bool(
-                    self._last_applied
+                    last_snap
                     and self._boot_resync_offsets
                     and boot_elapsed >= self._boot_resync_offsets[0]
                 )
                 if boot_resync_due:
-                    self._last_applied.clear()
+                    with self._lock:
+                        self._last_applied.clear()
+                        last_snap = {}
 
-                dev_by_id = {d.id: d for d in active_devs}
+                with self._lock:
+                    force_all = self._force_resync_all
+                    force_ids = set(self._force_resync_ids)
+                    self._force_resync_all = False
+                    self._force_resync_ids.clear()
+
+                # Explicit actions (show start/stop, Master Power, Group/Scene) bypass failure backoff immediately
+                if force_all:
+                    retry_after.clear()
+                elif force_ids:
+                    for fid in force_ids:
+                        retry_after.pop(fid, None)
+
+                forced_active_ids = (
+                    set(targets.keys()) if force_all else (force_ids & set(targets.keys()))
+                ) & set(dev_by_id.keys())
+
                 changed_ids = {
                     did
                     for did, tgt in targets.items()
                     if did in dev_by_id
-                    and self._last_applied.get(did) != tgt
-                    and now_mono >= retry_after.get(did, 0.0)
+                    and (
+                        (did in forced_active_ids)
+                        or (last_snap.get(did) != tgt and now_mono >= retry_after.get(did, 0.0))
+                    )
                 }
 
                 if not changed_ids:
-                    await asyncio.to_thread(self._wake.wait, 0.4)
+                    if cfg.poll_enabled:
+                        next_poll_in = max(0.05, poll_interval - (time.monotonic() - self._last_poll_mono))
+                        wait_s = min(0.4, next_poll_in)
+                    else:
+                        wait_s = 0.4
+                    await asyncio.to_thread(self._wake.wait, wait_s)
                     self._wake.clear()
                     continue
 
-                # Prioritize immediate power On/Off, coalesced static sliders, and safe gentle animated updates
+                # Prioritize immediate power On/Off & forced resyncs, coalesced static sliders, and gentle animated updates
                 power_ids = {
                     did
                     for did in changed_ids
-                    if (did not in self._last_applied)
-                    or (bool((self._last_applied.get(did) or {}).get("on", False)) != bool(targets[did].get("on", False)))
+                    if (did in forced_active_ids)
+                    or (did not in last_snap)
+                    or (bool((last_snap.get(did) or {}).get("on", False)) != bool(targets[did].get("on", False)))
                 }
                 static_ids = {did for did in changed_ids if did not in anim_ids} - power_ids
                 anim_changed = {did for did in changed_ids if did in anim_ids} - power_ids
@@ -667,19 +1023,6 @@ class KasaManager:
                     self._wake.clear()
                     continue
 
-                user, pwd = self._get_credentials()
-                cred_sig = f"{user}:{len(pwd)}"
-                creds = Credentials(user, pwd) if (user and pwd and Credentials is not None) else None
-
-                # Drop stale handles if IP or credentials changed
-                active_keys = {(d.ip, cred_sig) for d in active_devs}
-                for key in list(handles.keys()):
-                    if key not in active_keys:
-                        try:
-                            await handles.pop(key).disconnect()
-                        except Exception:
-                            pass
-
                 for did in sorted(to_send):
                     if self._stop.is_set():
                         break
@@ -687,7 +1030,7 @@ class KasaManager:
                     if dev_cfg is None:
                         continue
                     tgt = targets[did]
-                    prev = self._last_applied.get(did)
+                    prev = last_snap.get(did)
                     prev_on = bool(prev.get("on", False)) if prev is not None else None
                     new_on = bool(tgt.get("on", False))
 
@@ -715,15 +1058,17 @@ class KasaManager:
                                 target_dev = children[dev_cfg.child_index]
 
                         await self._execute_action(target_dev, action)
-                        self._last_applied[did] = dict(tgt)
-                        self.updates_sent += 1
-                        retry_after.pop(did, None)
                         with self._lock:
+                            self._last_applied[did] = dict(tgt)
                             self._device_status[did] = {
                                 "online": True,
                                 "last_error": "",
                                 "last_sync": time.time(),
                             }
+                        self._last_cmd_until[did] = time.monotonic() + max(2.2, (ch_dur / 1000.0) + 1.8)
+                        self.updates_sent += 1
+                        retry_after.pop(did, None)
+                        poll_retry_after.pop(did, None)
                     except Exception as exc:
                         err_msg = str(exc)[:140]
                         logger.warning("Kasa command failed for '%s' (%s): %s", dev_cfg.name, dev_cfg.ip, err_msg)

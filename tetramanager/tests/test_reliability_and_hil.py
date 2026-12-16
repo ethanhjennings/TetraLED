@@ -1368,6 +1368,172 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
             assert any(c.id == "cb_clip" for c in eng.sequencer.load_project(proj.id).clips)
 
 
+def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
+    """Verify Kasa manual switch sync, pre-show snapshot + force-resync, and configurable show policies."""
+    from tetramanager.plugins.kasa.manager import detect_external_kasa_changes
+    from tetramanager.plugins.kasa.models import KasaDeviceConfig
+
+    # 1. Pure diff detector: power flips, dimmer deadband (>2%), and config fallback
+    devs = {
+        "plug1": KasaDeviceConfig(id="plug1", name="Plug", ip="192.168.0.191", power=False, supports_dimming=False),
+        "dim1": KasaDeviceConfig(id="dim1", name="Dimmer", ip="192.168.0.192", power=True, brightness=128, supports_dimming=True),
+    }
+    last_app = {"plug1": {"on": False}, "dim1": {"on": True, "brightness": 50}}
+    # Within 2% deadband -> no change
+    assert detect_external_kasa_changes(
+        {"plug1": {"on": False, "brightness": None}, "dim1": {"on": True, "brightness": 52}},
+        last_app,
+        devs,
+    ) == {}
+    # Physical plug flipped ON and dimmer raised to 75% -> both detected
+    diff = detect_external_kasa_changes(
+        {"plug1": {"on": True, "brightness": None}, "dim1": {"on": True, "brightness": 75}},
+        last_app,
+        devs,
+    )
+    assert diff == {"plug1": {"on": True, "brightness": None}, "dim1": {"on": True, "brightness": 75}}
+    # Empty last_applied with fallback_to_config=True compares against saved config
+    fb = detect_external_kasa_changes({"plug1": {"on": True, "brightness": None}}, {}, devs, fallback_to_config=True)
+    assert fb == {"plug1": {"on": True, "brightness": None}}
+
+    # 2. Full engine + KasaPlugin integration (idle sync, private RBAC, pre-show snapshot + restore, override vs enforce)
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.config.global_brightness = 255
+            eng.config.warm_white.brightness = 255
+            eng.plugins.enable("kasa")
+            kasa_plg = eng.plugins.get_active("kasa")
+            assert kasa_plg is not None
+            # Stop background worker thread so unit test inspects queued force/poll flags deterministically with zero LAN I/O
+            kasa_plg.manager.stop()
+
+            ws_events: List[tuple] = []
+
+            class _FakeHub:
+                def push_event_from_thread(self, ev, data, guest_data=None, admin_only=False):
+                    ws_events.append((ev, data, admin_only))
+
+            orig_hub = kasa_plg._ws_hub
+            kasa_plg._ws_hub = _FakeHub()
+            try:
+                kasa_plg.update_config(
+                    {
+                        "enabled": True,
+                        "poll_enabled": True,
+                        "poll_interval_sec": 3.5,
+                        "show_manual_switch_policy": "override",
+                        "devices": [
+                            KasaDeviceConfig(
+                                id="k_plug", name="Lamp Sign", ip="192.168.0.192", power=False, supports_dimming=False
+                            ).model_dump(),
+                            KasaDeviceConfig(
+                                id="k_dim", name="Kitchen Switch", ip="192.168.0.44", power=False, brightness=255, supports_dimming=True
+                            ).model_dump(),
+                            KasaDeviceConfig(
+                                id="k_priv", name="Bedroom Plug", ip="192.168.0.45", power=False, private=True, supports_dimming=False
+                            ).model_dump(),
+                        ],
+                    }
+                )
+                kasa_plg.manager.record_observed_state("k_plug", {"on": False})
+                kasa_plg.manager.record_observed_state("k_dim", {"on": False})
+                kasa_plg.manager.record_observed_state("k_priv", {"on": False})
+
+                # 2a. Idle manual switch ON updates config + last_applied + broadcasts WS event
+                ws_events.clear()
+                kasa_plg._handle_external_state_changes({"k_plug": {"on": True, "brightness": None}}, False)
+                cfg_snap = kasa_plg.get_config_snapshot()
+                plug_cfg = next(d for d in cfg_snap.devices if d.id == "k_plug")
+                assert plug_cfg.power is True
+                assert kasa_plg.manager._last_applied["k_plug"]["on"] is True
+                assert ws_events and ws_events[-1] == ("state_changed", {"scope": "kasa"}, False)
+
+                # 2b. Private-only manual switch broadcasts admin_only=True
+                ws_events.clear()
+                kasa_plg._handle_external_state_changes({"k_priv": {"on": True, "brightness": None}}, False)
+                assert ws_events and ws_events[-1] == ("state_changed", {"scope": "kasa"}, True)
+
+                # Reset k_dim to off before show start, then simulate flipping k_dim ON right before Play
+                kasa_plg.update_device("k_dim", power=False)
+                kasa_plg.manager.record_observed_state("k_dim", {"on": False})
+
+                # 2c. Entering show static mode sets force_resync_all + poll_before_apply
+                eng.config.show_static_lights_mode = "turn_off"
+                eng._enter_playback_static_mode("show")
+                assert kasa_plg.manager._force_resync_all is True
+                assert kasa_plg.manager._poll_before_apply is True
+                assert kasa_plg.manager._targets["k_dim"]["on"] is False
+
+                # Pre-show fast poll discovers k_dim was physically ON at 70% right before show!
+                kasa_plg._handle_external_state_changes({"k_dim": {"on": True, "brightness": 70}}, True)
+                dim_cfg = next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dim")
+                assert dim_cfg.power is True and 170 <= dim_cfg.brightness <= 185
+                # Playback overlay STILL keeps it turned_off during the show, and target stays OFF
+                dim_ov = kasa_plg._device_dict_with_playback_overlay(dim_cfg)
+                assert dim_ov["power"] is False and dim_ov["playback_status"] == "turned_off"
+                assert kasa_plg.manager._targets["k_dim"]["on"] is False
+
+                # 2d. Mid-show manual switch with policy="override" records live override & adopts state
+                with kasa_plg.manager._lock:
+                    kasa_plg.manager._force_resync_all = False
+                    kasa_plg.manager._force_resync_ids.clear()
+                    kasa_plg.manager._last_applied["k_plug"] = {"on": False}
+                kasa_plg._handle_external_state_changes({"k_plug": {"on": True, "brightness": None}}, False)
+                plug_ov = kasa_plg._device_dict_with_playback_overlay(
+                    next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_plug")
+                )
+                assert plug_ov["power"] is True and plug_ov["playback_status"] == "override"
+                assert kasa_plg.manager._targets["k_plug"]["on"] is True
+                assert "k_plug" not in kasa_plg.manager._force_resync_ids
+
+                # 2e. Mid-show manual switch with policy="enforce" does NOT override & queues force_resync
+                kasa_plg.update_config({"show_manual_switch_policy": "enforce"})
+                with kasa_plg.manager._lock:
+                    kasa_plg.manager._force_resync_all = False
+                    kasa_plg.manager._force_resync_ids.clear()
+                    kasa_plg.manager._last_applied["k_dim"] = {"on": False}
+                kasa_plg._handle_external_state_changes({"k_dim": {"on": True, "brightness": 80}}, False)
+                dim_ov2 = kasa_plg._device_dict_with_playback_overlay(
+                    next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dim")
+                )
+                assert dim_ov2["power"] is False and dim_ov2["playback_status"] == "turned_off"
+                assert kasa_plg.manager._targets["k_dim"]["on"] is False
+                assert "k_dim" in kasa_plg.manager._force_resync_ids
+
+                # 2f. Exiting playback restores k_dim back ON (captured by pre-show poll!) and forces resync
+                eng._exit_playback_static_mode(restore=True)
+                assert kasa_plg.manager._force_resync_all is True
+                assert kasa_plg.manager._targets["k_dim"]["on"] is True
+                assert 65 <= kasa_plg.manager._targets["k_dim"]["brightness"] <= 75
+
+                # 2g. With poll_enabled=False, show start STILL sets force_resync_all=True (poll_before_apply=False)
+                r_cfg = client.post(
+                    "/api/kasa/config",
+                    json={"poll_enabled": False, "poll_interval_sec": 12.0, "show_manual_switch_policy": "enforce"},
+                )
+                assert r_cfg.status_code == 200
+                body = r_cfg.json()
+                assert body["config"]["poll_enabled"] is False
+                assert body["config"]["poll_interval_sec"] == 12.0
+                assert body["config"]["show_manual_switch_policy"] == "enforce"
+                with kasa_plg.manager._lock:
+                    kasa_plg.manager._force_resync_all = False
+                    kasa_plg.manager._poll_before_apply = False
+                eng._enter_playback_static_mode("show")
+                assert kasa_plg.manager._force_resync_all is True
+                assert kasa_plg.manager._poll_before_apply is False
+                eng._exit_playback_static_mode(restore=True)
+
+                # 2h. POST /api/kasa/poll-now endpoint responds cleanly
+                r_poll = client.post("/api/kasa/poll-now")
+                assert r_poll.status_code == 200
+                assert r_poll.json()["ok"] is True and "updated_count" in r_poll.json()
+            finally:
+                kasa_plg._ws_hub = orig_hub
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -1382,7 +1548,8 @@ def run_all() -> None:
     test_hue_unreachable_bulb_recovery_after_cooldown()
     test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits()
     test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
-    print("tests/test_reliability_and_hil.py OK (13 tests)")
+    test_kasa_manual_switch_polling_force_resync_and_show_policies()
+    print("tests/test_reliability_and_hil.py OK (14 tests)")
 
 
 if __name__ == "__main__":

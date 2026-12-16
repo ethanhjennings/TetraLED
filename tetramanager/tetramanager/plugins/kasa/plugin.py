@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter
 
@@ -55,10 +59,49 @@ class KasaPlugin(LightProviderPlugin):
         self.config: KasaConfig = KasaConfig()
         self._last_idle_us: int = 0
         self._active_devs: Tuple[KasaDeviceConfig, ...] = ()
+        self._ws_hub: Any = None
+        self._resync_lock = threading.Lock()
+        self._pending_force_all: bool = False
+        self._pending_force_ids: set[str] = set()
+        self._pending_poll_before_apply: bool = False
         self.manager = KasaManager(
             get_kasa_config=self.get_config_snapshot,
             get_credentials=self.get_credentials,
+            on_external_state=self._handle_external_state_changes,
         )
+
+    def _queue_force_resync(
+        self,
+        device_ids: Optional[set[str]] = None,
+        *,
+        poll_before_apply: bool = False,
+    ) -> None:
+        with self._resync_lock:
+            if device_ids is None:
+                self._pending_force_all = True
+                self._pending_force_ids.clear()
+            elif not self._pending_force_all:
+                self._pending_force_ids.update(str(d) for d in device_ids)
+            if poll_before_apply:
+                self._pending_poll_before_apply = True
+
+    def _consume_pending_resync(self) -> Tuple[bool, set[str], bool]:
+        with self._resync_lock:
+            fall = self._pending_force_all
+            fids = set(self._pending_force_ids)
+            pba = self._pending_poll_before_apply
+            self._pending_force_all = False
+            self._pending_force_ids.clear()
+            self._pending_poll_before_apply = False
+        return (fall, fids, pba)
+
+    def poll_now_sync(self, wait_timeout: float = 2.5) -> int:
+        return self.manager.request_poll_now(wait_timeout=wait_timeout)
+
+    def _broadcast_kasa_changed(self, *, admin_only: bool = False) -> None:
+        hub = self._ws_hub
+        if hub is not None and hasattr(hub, "push_event_from_thread"):
+            hub.push_event_from_thread("state_changed", {"scope": "kasa"}, admin_only=admin_only)
 
     def _refresh_hot_cache(self) -> None:
         self._active_devs = tuple(
@@ -273,6 +316,8 @@ class KasaPlugin(LightProviderPlugin):
                 self.on_config_persisted()
                 rev, payload = self.engine._next_config_payload_unlocked(self.engine.config, defer_save=defer_save)
             saved = self.config.model_copy(deep=True)
+        if power is not None:
+            self._queue_force_resync({device_id})
         self.sync_static_snapshot()
         if needs_persist:
             self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
@@ -342,6 +387,8 @@ class KasaPlugin(LightProviderPlugin):
                     brightness=brightness if kd.supports_dimming else None,
                     clear_effect=clear_effect,
                 )
+            if power is not None:
+                self._queue_force_resync({did})
             if clear_transition:
                 kd.transition = None
                 if persist:
@@ -349,6 +396,7 @@ class KasaPlugin(LightProviderPlugin):
             return True
         if power is not None:
             kd.power = bool(power)
+            self._queue_force_resync({did})
         if brightness is not None and kd.supports_dimming:
             kd.brightness = max(0, min(255, int(brightness)))
         if clear_effect:
@@ -389,6 +437,7 @@ class KasaPlugin(LightProviderPlugin):
                 continue
             kd.power = target_on
         self.on_config_persisted()
+        self._queue_force_resync()
 
     def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
         lit = 0
@@ -402,6 +451,7 @@ class KasaPlugin(LightProviderPlugin):
             if want:
                 lit += 1
         self.on_config_persisted()
+        self._queue_force_resync()
         return lit
 
     def capture_scene_lights(self) -> Dict[str, SceneLightState]:
@@ -431,6 +481,148 @@ class KasaPlugin(LightProviderPlugin):
             else:
                 kd.effect = None
         self.on_config_persisted()
+        self._queue_force_resync()
+
+    def on_playback_static_state_changed(self, active: bool) -> None:
+        """Force-resync Kasa devices on playback enter/exit; pre-poll on enter when polling is enabled."""
+        if not self.config.enabled or not self.config.devices:
+            return
+        self._queue_force_resync(poll_before_apply=bool(active and self.config.poll_enabled))
+        self.sync_static_snapshot()
+
+    def _handle_external_state_changes(
+        self,
+        changes: Dict[str, Dict[str, Any]],
+        is_pre_playback_snapshot: bool,
+    ) -> None:
+        """Reconcile physically toggled Kasa devices (wall paddle / Kasa app) with TetraManager & UI."""
+        if not changes:
+            return
+        eng = self.engine
+        needs_persist = False
+        needs_snapshot = False
+        any_ui_change = False
+        changed_private_flags: List[bool] = []
+        enforce_ids: set[str] = set()
+        rev = 0
+        payload = None
+
+        with eng._cfg_lock:
+            cfg = eng.config
+            global_eff = eng._global_effect_from_cfg(cfg)
+            group_map = eng._build_group_effect_map(cfg.groups)
+            native_gb = int(cfg.global_brightness)
+            policy = str(self.config.show_manual_switch_policy or "override")
+            dev_by_id = {d.id: d for d in self.config.devices}
+
+            for did, obs in changes.items():
+                dev = dev_by_id.get(did)
+                if dev is None or dev.unsupported_reason:
+                    continue
+                obs_on = bool(obs.get("on", False))
+                obs_bri_pct = obs.get("brightness")
+
+                new_dev_bri: Optional[int] = None
+                if obs_on and dev.supports_dimming and obs_bri_pct is not None:
+                    pct_clamped = max(1, min(100, int(obs_bri_pct)))
+                    eff = eng._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
+                    scale_f = native_gb / 255.0
+                    if eff.mode == "warm_white_shimmer":
+                        scale_f *= eff.warm_white.brightness / 255.0
+                    elif eff.mode == "solid":
+                        sc = eff.solid_color or [255, 190, 100]
+                        _, _, v = rgb_to_kasa_hsv(
+                            sc[0] if len(sc) > 0 else 255,
+                            sc[1] if len(sc) > 1 else 190,
+                            sc[2] if len(sc) > 2 else 100,
+                        )
+                        scale_f *= v / 100.0
+                    if scale_f > 0.05 and eff.mode != "off":
+                        new_dev_bri = max(1, min(255, int(round((pct_clamped / 100.0) / scale_f * 255.0))))
+                    else:
+                        new_dev_bri = max(1, min(255, int(round(pct_clamped * 2.55))))
+
+                observed_target: Dict[str, Any] = {"on": obs_on}
+                if obs_on and dev.supports_dimming and obs_bri_pct is not None:
+                    observed_target["brightness"] = max(1, min(100, int(obs_bri_pct)))
+
+                managed = eng.is_static_light_managed_by_playback(
+                    private=bool(dev.private),
+                    show_behavior=str(dev.show_behavior),
+                )
+
+                if is_pre_playback_snapshot:
+                    # Capture pre-show physical baseline BEFORE forced playback turn_off/dim!
+                    dev.power = obs_on
+                    if new_dev_bri is not None:
+                        dev.brightness = new_dev_bri
+                    self.manager.record_observed_state(did, observed_target)
+                    needs_persist = True
+                    needs_snapshot = True
+                    any_ui_change = True
+                    changed_private_flags.append(bool(dev.private))
+                    logger.info(
+                        "Kasa pre-show poll captured physical state for '%s' (on=%s%s)",
+                        dev.name,
+                        obs_on,
+                        f", bri={obs_bri_pct}%" if (obs_on and obs_bri_pct is not None) else "",
+                    )
+                elif managed:
+                    if policy == "override":
+                        eng.set_playback_static_override(
+                            f"kasa:{dev.id}",
+                            power=obs_on,
+                            brightness=new_dev_bri if (obs_on and dev.supports_dimming) else None,
+                        )
+                        self.manager.record_observed_state(did, observed_target)
+                        needs_snapshot = True
+                        any_ui_change = True
+                        changed_private_flags.append(bool(dev.private))
+                        logger.info(
+                            "Kasa mid-show physical switch override for '%s' (on=%s)",
+                            dev.name,
+                            obs_on,
+                        )
+                    else:
+                        # Enforce playback rule: record physical state and force re-apply turn_off/dim
+                        self.manager.record_observed_state(did, observed_target)
+                        enforce_ids.add(did)
+                        logger.info(
+                            "Kasa mid-show physical switch detected on '%s' (on=%s); enforcing playback rule",
+                            dev.name,
+                            obs_on,
+                        )
+                else:
+                    dev.power = obs_on
+                    if new_dev_bri is not None:
+                        dev.brightness = new_dev_bri
+                    self.manager.record_observed_state(did, observed_target)
+                    needs_persist = True
+                    needs_snapshot = True
+                    any_ui_change = True
+                    changed_private_flags.append(bool(dev.private))
+                    logger.info(
+                        "Kasa physical state synced for '%s' (on=%s%s)",
+                        dev.name,
+                        obs_on,
+                        f", bri={obs_bri_pct}%" if (obs_on and obs_bri_pct is not None) else "",
+                    )
+
+            if needs_persist:
+                self._refresh_hot_cache()
+                self.on_config_persisted()
+                rev, payload = eng._next_config_payload_unlocked(eng.config, defer_save=True)
+
+        if enforce_ids:
+            self._queue_force_resync(enforce_ids)
+            needs_snapshot = True
+        if needs_snapshot:
+            self.sync_static_snapshot()
+        if needs_persist:
+            eng._persist_config_payload(rev, payload, defer_save=True)
+        if any_ui_change:
+            all_private = bool(changed_private_flags) and all(changed_private_flags)
+            self._broadcast_kasa_changed(admin_only=all_private)
 
     # ------------------------------------------------------------------
     # Static Snapshot & Ambient Idle Rendering (Strictly Non-Show)
@@ -529,7 +721,14 @@ class KasaPlugin(LightProviderPlugin):
                     if eff_dev.supports_ct:
                         t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, eff_dev.min_kelvin, eff_dev.max_kelvin)
                     targets[dev.id] = t_item
-        self.manager.submit_targets(targets, transitions=transitions)
+        force_all, force_ids, poll_before_apply = self._consume_pending_resync()
+        self.manager.submit_targets(
+            targets,
+            transitions=transitions,
+            force_all=force_all,
+            force_ids=force_ids or None,
+            poll_before_apply=poll_before_apply,
+        )
 
     def on_idle_tick(
         self,
@@ -684,6 +883,7 @@ class KasaPlugin(LightProviderPlugin):
     def build_router(self, ws_hub: Any) -> Optional[APIRouter]:
         from .routes import create_kasa_router
 
+        self._ws_hub = ws_hub
         return create_kasa_router(self, ws_hub)
 
     def guest_get_paths(self) -> Tuple[str, ...]:

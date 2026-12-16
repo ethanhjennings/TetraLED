@@ -57,6 +57,31 @@
           <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
             <button type="button" id="btnKasaAddIp" class="btn btn-sm">+ Add IP</button>
             <button type="button" id="btnKasaDiscover" class="btn btn-primary btn-sm">Discover &amp; Sync Kasa</button>
+            <button type="button" id="btnKasaPollNow" class="btn btn-sm" title="Poll all Kasa devices over LAN right now to sync physical switch states">Sync State Now</button>
+          </div>
+        </div>
+
+        <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+          <div style="margin-bottom:8px;">
+            <strong style="font-size:0.86rem;">Physical Switch Sync &amp; Show Recovery</strong>
+            <span class="muted" style="font-size:0.75rem; margin-left:6px;">Detects wall paddle / Kasa app toggles &amp; forces resync on show/master actions</span>
+          </div>
+          <div class="form-grid-3">
+            <label class="checkbox-row" style="align-self:center;" title="Periodically poll Kasa devices over LAN so manual wall-switch and Kasa app toggles update the UI and pre-show restore state">
+              <input id="kasaPollEnabledToggle" type="checkbox" checked />
+              <span>Sync manual switch changes (LAN polling)</span>
+            </label>
+            <label title="How often to poll Kasa devices over LAN for physical switch changes (1–60 seconds)">
+              <span>Poll Interval <small class="muted">(seconds)</small></span>
+              <input id="kasaPollIntervalInput" type="number" min="1" max="60" step="0.5" value="4" />
+            </label>
+            <label title="How to handle a managed Kasa light physically turned on during active show/sequencer/bridge playback">
+              <span>Manual Switch During Show</span>
+              <select id="kasaShowManualPolicySelect">
+                <option value="override">Keep On as Temporary Override</option>
+                <option value="enforce">Force Back Off / Dimmed</option>
+              </select>
+            </label>
           </div>
         </div>
 
@@ -132,6 +157,60 @@
       await discoverKasa();
     });
 
+    settingsCardRoot.querySelector("#btnKasaPollNow")?.addEventListener("click", async () => {
+      try {
+        const res = await host.api("/api/kasa/poll-now", { method: "POST" });
+        kasaState = res;
+        renderCard();
+        renderNodesList();
+        host.refreshHomeViews();
+        const n = res.updated_count || 0;
+        host.toast(n ? `Synced ${n} Kasa state change(s) from LAN` : "All Kasa devices already in sync");
+      } catch (e) {
+        host.toast("Kasa state sync failed: " + e.message);
+      }
+    });
+
+    async function saveSyncSettings(patch, toastMsg) {
+      try {
+        kasaState = await host.api("/api/kasa/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        });
+        renderCard();
+        if (toastMsg) host.toast(toastMsg);
+      } catch (e) {
+        host.toast("Kasa sync settings failed: " + e.message);
+        renderCard();
+      }
+    }
+
+    settingsCardRoot.querySelector("#kasaPollEnabledToggle")?.addEventListener("change", async (ev) => {
+      const enabled = !!ev.target.checked;
+      await saveSyncSettings(
+        { poll_enabled: enabled },
+        enabled ? "Kasa manual switch polling enabled" : "Kasa manual switch polling disabled (show force-resync stays active)"
+      );
+    });
+
+    settingsCardRoot.querySelector("#kasaPollIntervalInput")?.addEventListener("change", async (ev) => {
+      const raw = parseFloat(ev.target.value);
+      const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(60, raw)) : 4;
+      ev.target.value = String(clamped);
+      await saveSyncSettings({ poll_interval_sec: clamped }, `Kasa poll interval set to ${clamped}s`);
+    });
+
+    settingsCardRoot.querySelector("#kasaShowManualPolicySelect")?.addEventListener("change", async (ev) => {
+      const pol = ev.target.value === "enforce" ? "enforce" : "override";
+      await saveSyncSettings(
+        { show_manual_switch_policy: pol },
+        pol === "enforce"
+          ? "Mid-show manual Kasa switches will be forced back off/dimmed"
+          : "Mid-show manual Kasa switches allowed as temporary override"
+      );
+    });
+
     settingsCardRoot.querySelector("#btnKasaAddIp")?.addEventListener("click", async () => {
       const ipEl = settingsCardRoot.querySelector("#kasaAddIp");
       const ip = ipEl.value.trim();
@@ -178,12 +257,23 @@
     const badge = settingsCardRoot.querySelector("#kasaStatusBadge");
     const sub = settingsCardRoot.querySelector("#kasaStatusSub");
     const toggle = settingsCardRoot.querySelector("#kasaEnabledToggle");
+    const pollToggle = settingsCardRoot.querySelector("#kasaPollEnabledToggle");
+    const pollIntervalEl = settingsCardRoot.querySelector("#kasaPollIntervalInput");
+    const manualPolEl = settingsCardRoot.querySelector("#kasaShowManualPolicySelect");
     const userEl = settingsCardRoot.querySelector("#kasaUsername");
     const credStatus = settingsCardRoot.querySelector("#kasaCredStatus");
     const listEl = settingsCardRoot.querySelector("#kasaDevicesList");
     if (!dot || !badge || !listEl) return;
 
     if (toggle) toggle.checked = c.enabled !== false;
+    if (pollToggle) pollToggle.checked = c.poll_enabled !== false;
+    if (pollIntervalEl) {
+      if (!pollIntervalEl.matches(":focus")) pollIntervalEl.value = String(c.poll_interval_sec ?? 4);
+      pollIntervalEl.disabled = c.poll_enabled === false;
+    }
+    if (manualPolEl && !manualPolEl.matches(":focus")) {
+      manualPolEl.value = c.show_manual_switch_policy === "enforce" ? "enforce" : "override";
+    }
     if (userEl && !userEl.matches(":focus") && creds.username) userEl.value = creds.username;
     if (credStatus) credStatus.textContent = creds.has_credentials ? "(saved)" : "(optional)";
 
@@ -203,7 +293,11 @@
       badge.className = "badge badge-ok";
       badge.textContent = `CONNECTED · ${online}/${activeDevs.length}`;
       const blockedNote = blockedDevs.length ? ` · ${blockedDevs.length} need login/compatibility` : "";
-      sub.textContent = `${activeDevs.length} active Kasa LAN device(s)${blockedNote} · ${(st.updates_sent || 0).toLocaleString()} LAN syncs · Excluded from shows & Sequencer`;
+      const pollNote =
+        c.poll_enabled !== false
+          ? ` · Polling ${c.poll_interval_sec ?? 4}s (${st.external_syncs || 0} manual syncs)`
+          : " · Polling off";
+      sub.textContent = `${activeDevs.length} active Kasa LAN device(s)${blockedNote} · ${(st.updates_sent || 0).toLocaleString()} LAN writes${pollNote}`;
     } else if (devs.length) {
       dot.className = "status-dot off";
       badge.className = "badge badge-warn";

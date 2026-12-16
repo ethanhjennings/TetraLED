@@ -38,4 +38,7 @@ class KasaDeviceConfig(BaseModel):
 
 class KasaConfig(BaseModel):
     enabled: bool = True
+    poll_enabled: bool = True
+    poll_interval_sec: float = Field(default=4.0, ge=1.0, le=60.0)
+    show_manual_switch_policy: Literal["override", "enforce"] = "override"
     devices: List[KasaDeviceConfig] = Field(default_factory=list)
