@@ -260,6 +260,13 @@ class ControllerConfig(BaseModel):
     temporal_dither: bool = False
     white_dither: bool = False
     sync_interval_s: int = Field(default=60, ge=5, le=600)
+    # Optional hardware power relay (e.g., Gledopto Elite 4D-EXMU: GPIO 18, active-low)
+    relay_enabled: bool = False
+    relay_pin: int = Field(default=18, ge=0, le=48)
+    relay_invert: bool = True
+    relay_power_save: bool = False
+    relay_idle_off_s: int = Field(default=300, ge=5, le=86400)
+    relay_boot_delay_ms: int = Field(default=250, ge=0, le=5000)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     private: bool = False
     strips: List[StripConfig] = Field(
@@ -472,6 +479,15 @@ class ControllerTelemetry(BaseModel):
     sec_sync_err: int = 0
     sec_disc_err: int = 0
     hw_sec: Dict[str, object] = Field(default_factory=dict)
+    # Optional hardware power relay telemetry (TetraNode v1.6.5+)
+    relay_enabled: bool = False
+    relay_pin: int = 18
+    relay_invert: bool = True
+    relay_power_save: bool = False
+    relay_idle_off_s: int = 300
+    relay_boot_delay_ms: int = 250
+    relay_on: bool = False
+    relay_state: str = "disabled"
 
 
 SHOW_PROGRESS_STAGES = (

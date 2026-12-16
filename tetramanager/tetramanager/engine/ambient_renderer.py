@@ -1039,6 +1039,7 @@ class AmbientRendererMixin:
                 global_on_ms=global_on_ms,
                 global_off_ms=global_off_ms,
                 now_mono=now_mono,
+                global_brightness=smooth_global_bri,
             )
             if c_fading:
                 any_fade_active = True
@@ -1188,6 +1189,8 @@ class AmbientRendererMixin:
                     ctrl_eff_fps=ctrl_eff_fps,
                 )
                 if data:
+                    if ctrl.relay_enabled and ctrl.relay_power_save and any(data):
+                        self._note_ctrl_lit(ctrl.id, now_mono)
                     if (not send_immediate) and ctrl_t_ms != target_ms:
                         custom_ts_frames.append((ctrl, data, ctrl_t_ms))
                     else:

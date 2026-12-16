@@ -12,6 +12,7 @@
 #include "clock_sync.h"
 #include "ddp_receiver.h"
 #include "ota_rollback.h"
+#include "relay_controller.h"
 #include "security.h"
 #include "web_api.h"
 
@@ -21,6 +22,7 @@ static MultiStripLedDriver g_ledDriver;
 static ClockSyncClient g_clockSync;
 static DdpReceiver g_ddp;
 static OtaRollbackGuard g_otaGuard;
+static RelayController g_relay;
 static TetraSecurity g_sec;
 static NodeControlApi g_api(g_cfg, g_ledDriver, g_clockSync, g_ddp, g_otaGuard, g_sec);
 static bool g_ddpReady = false;
@@ -60,6 +62,8 @@ static String g_serialLine;
 
 // Forward declarations
 static void applyConfigLive();
+static void applyRelayConfig();
+static void onRelayWake();
 static void triggerIdentify();
 static void onOtaStateChanged(bool active);
 static void onSecurityChanged();
@@ -92,9 +96,68 @@ static void syncDdpWhiteMaskFromConfig() {
   }
 }
 
+static bool relayPinConflictsWithStrips(uint8_t pin) {
+  for (int i = 0; i < g_cfg.stripCount && i < MAX_STRIPS; i++) {
+    if (g_cfg.strips[i].enabled && g_cfg.strips[i].pin == pin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void applyRelayConfigUnlocked(bool isInitialBoot) {
+  const bool conflict = relayPinConflictsWithStrips(g_cfg.relayPin);
+  g_relay.configure(
+      g_cfg.relayEnabled,
+      g_cfg.relayPin,
+      g_cfg.relayInvert,
+      g_cfg.relayPowerSave,
+      g_cfg.relayIdleOffSec,
+      g_cfg.relayBootDelayMs,
+      conflict,
+      esp_timer_get_time(),
+      isInitialBoot);
+  if (g_cfg.relayEnabled) {
+    Serial.printf("[RELAY] GPIO=%u inv=%u powerSave=%u idle=%lus boot=%ums -> %s%s\n",
+                  (unsigned)g_cfg.relayPin,
+                  g_cfg.relayInvert ? 1U : 0U,
+                  g_cfg.relayPowerSave ? 1U : 0U,
+                  (unsigned long)g_cfg.relayIdleOffSec,
+                  (unsigned)g_cfg.relayBootDelayMs,
+                  g_relay.stateStr(),
+                  conflict ? " (PIN CONFLICT WITH STRIP!)" : "");
+  } else if (!isInitialBoot) {
+    Serial.println("[RELAY] Disabled (GPIO released)");
+  }
+}
+
+static void applyRelayConfig() {
+  if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
+  applyRelayConfigUnlocked(false);
+  if (g_ledMutex) xSemaphoreGive(g_ledMutex);
+}
+
+static void onRelayWake() {
+  if (!g_relay.isEnabled()) return;
+  if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
+  const bool wasEnergized = g_relay.isEnergized();
+  bool justReady = false;
+  g_relay.requestWake(esp_timer_get_time(), &justReady);
+  if (justReady) {
+    g_ledDriver.clear();
+  }
+  const char* st = g_relay.stateStr();
+  if (g_ledMutex) xSemaphoreGive(g_ledMutex);
+  if (!wasEnergized) {
+    Serial.printf("[RELAY] Wake requested -> %s\n", st);
+  }
+}
+
 static void applyConfigLive() {
   if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
-  g_ledDriver.begin(g_cfg);
+  g_ledDriver.end();
+  applyRelayConfigUnlocked(false);
+  g_ledDriver.begin(g_cfg, g_relay.isOutputReady());
   g_ddp.reconfigure(g_cfg.totalChannels());
   g_ddp.setInterpEnabled(g_cfg.frameInterp);
   g_ddp.setTemporalDither(g_cfg.temporalDither);
@@ -112,7 +175,12 @@ static void applyConfigLive() {
 }
 
 static void triggerIdentify() {
-  g_identifyUntilUs = esp_timer_get_time() + 3000000LL;  // 3 seconds
+  int64_t extraUs = 0;
+  if (g_relay.isEnabled() && !g_relay.isOutputReady()) {
+    onRelayWake();
+    extraUs = (int64_t)g_cfg.relayBootDelayMs * 1000LL;
+  }
+  g_identifyUntilUs = esp_timer_get_time() + 3000000LL + extraUs;  // 3 seconds (+ warmup if sleeping)
 }
 
 static void onOtaStateChanged(bool active) {
@@ -154,6 +222,10 @@ static void ledOutputTask(void* param) {
   }
 
   bool wasIdentifying = false;
+  uint8_t* pendingBuf = nullptr;
+  size_t pendingLen = 0;
+  bool hasPendingFrame = false;
+  bool pendingNonZero = false;
 
   while (true) {
     if (g_otaInProgress) {
@@ -163,21 +235,62 @@ static void ledOutputTask(void* param) {
 
     int64_t nowLocalUs = esp_timer_get_time();
 
+    // 0. Optional power-relay poll (zero mutex/scan overhead when relay is disabled)
+    if (g_relay.isEnabled()) {
+      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        bool needPreOffClear = false;
+        bool justReady = false;
+        g_relay.poll(nowLocalUs, needPreOffClear, justReady);
+        if (needPreOffClear) {
+          g_ledDriver.clear();
+          g_relay.enterSleep();
+          hasPendingFrame = false;
+          pendingNonZero = false;
+          Serial.println("[RELAY] Idle timeout reached -> OFF (power saving)");
+        } else if (justReady || (hasPendingFrame && g_relay.isOutputReady())) {
+          if (hasPendingFrame && pendingBuf && pendingLen > 0) {
+            if (pendingNonZero) {
+              g_ledDriver.showFrame(pendingBuf, pendingLen);
+              g_relay.noteDemand(nowLocalUs);
+            } else {
+              g_ledDriver.clear();
+            }
+            hasPendingFrame = false;
+            pendingNonZero = false;
+          } else if (justReady) {
+            // Latch clean black right after strip boot so pixels never linger on random power-on state
+            g_ledDriver.clear();
+          }
+          if (justReady) {
+            Serial.println("[RELAY] Strip boot delay complete -> ON");
+          }
+        }
+        xSemaphoreGive(g_ledMutex);
+      }
+    } else if (hasPendingFrame) {
+      hasPendingFrame = false;
+      pendingNonZero = false;
+    }
+
     // 1. Visual Identify flash (overrides stream for 3 seconds, then cleanly clears back to off)
     if (nowLocalUs < g_identifyUntilUs) {
       wasIdentifying = true;
       bool on = ((nowLocalUs / 200000LL) % 2) == 0;
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        if (on) g_ledDriver.fillSolid(255, 220, 140, 128, 128);
-        else    g_ledDriver.fillSolid(0, 40, 120, 0, 0);
+        if (!g_relay.isEnabled() || g_relay.noteDemand(nowLocalUs)) {
+          if (on) g_ledDriver.fillSolid(255, 220, 140, 128, 128);
+          else    g_ledDriver.fillSolid(0, 40, 120, 0, 0);
+        }
         xSemaphoreGive(g_ledMutex);
       }
-      vTaskDelay(pdMS_TO_TICKS(50));
+      vTaskDelay(pdMS_TO_TICKS(25));
       continue;
     } else if (wasIdentifying) {
       wasIdentifying = false;
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        g_ledDriver.clear();
+        if (g_relay.isOutputReady()) {
+          g_ledDriver.clear();
+        }
         xSemaphoreGive(g_ledMutex);
       }
     }
@@ -217,7 +330,9 @@ static void ledOutputTask(void* param) {
         }
       }
       if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        g_ledDriver.showFrame(frameBuf, chLen);
+        if (!g_relay.isEnabled() || g_relay.noteDemand(nowLocalUs)) {
+          g_ledDriver.showFrame(frameBuf, chLen);
+        }
         xSemaphoreGive(g_ledMutex);
       }
       vTaskDelay(pdMS_TO_TICKS(25));
@@ -236,13 +351,62 @@ static void ledOutputTask(void* param) {
 
     if (g_ddp.popDueFrame(nowPiUs, synced, wireTimeUs, frameBuf, MAX_TOTAL_CHANNELS,
                           waitUs, frameTargetMs, frameHasTs, playoutErrUs, frameIsInterp)) {
+      const size_t chLen = g_ddp.frameBytes();
       bool hwOk = false;
-      if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-        hwOk = g_ledDriver.showFrame(frameBuf, g_ddp.frameBytes());
-        xSemaphoreGive(g_ledMutex);
+      bool sentToHw = false;
+      if (!g_relay.isEnabled()) {
+        if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          hwOk = g_ledDriver.showFrame(frameBuf, chLen);
+          sentToHw = true;
+          xSemaphoreGive(g_ledMutex);
+        }
+      } else {
+        const bool nonZero = relayBufferHasNonZero(frameBuf, chLen);
+        if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          const bool wasEnergized = g_relay.isEnergized();
+          if (nonZero) {
+            g_relay.noteDemand(nowLocalUs);
+            if (!wasEnergized && g_relay.isEnergized()) {
+              Serial.printf("[RELAY] Active frame woke strip -> %s\n", g_relay.stateStr());
+            }
+          }
+          if (g_relay.isOutputReady()) {
+            hasPendingFrame = false;
+            pendingNonZero = false;
+            hwOk = g_ledDriver.showFrame(frameBuf, chLen);
+            sentToHw = true;
+          } else if (g_relay.isWarming()) {
+            if (!pendingBuf) {
+              pendingBuf = static_cast<uint8_t*>(malloc(MAX_TOTAL_CHANNELS));
+            }
+            if (pendingBuf && chLen <= MAX_TOTAL_CHANNELS) {
+              memcpy(pendingBuf, frameBuf, chLen);
+              pendingLen = chLen;
+              pendingNonZero = nonZero;
+              hasPendingFrame = true;
+            }
+          }
+          // When RELAY_OFF and frame is all-zero, suppress RMT TX so we don't pulse an unpowered strip.
+          xSemaphoreGive(g_ledMutex);
+        }
       }
-      g_ddp.recordTxResult(hwOk, frameHasTs, frameTargetMs, playoutErrUs, frameIsInterp);
+      if (sentToHw) {
+        g_ddp.recordTxResult(hwOk, frameHasTs, frameTargetMs, playoutErrUs, frameIsInterp);
+      }
     } else {
+      if (g_relay.isWarming()) {
+        int32_t remUs = 5000;
+        if (xSemaphoreTake(g_ledMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+          remUs = g_relay.remainingWarmupUs(nowLocalUs);
+          xSemaphoreGive(g_ledMutex);
+        }
+        if (remUs <= 0) {
+          continue;
+        }
+        if (remUs < waitUs) {
+          waitUs = remUs;
+        }
+      }
       if (waitUs > 1500) {
         vTaskDelay(pdMS_TO_TICKS((waitUs - 1000) / 1000));
       } else if (waitUs > 120) {
@@ -305,6 +469,11 @@ static void printStatus() {
   Serial.printf("Strips:    %u configured, %u LEDs, %u ch, maxBri=%u, freeHeap=%u\n",
                 g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
                 g_cfg.maxBrightness, ESP.getFreeHeap());
+  Serial.printf("Relay:     %s | GPIO=%u | polarity=%s | powerSave=%s (idle=%lus, boot=%ums)\n",
+                g_relay.stateStr(), (unsigned)g_cfg.relayPin,
+                g_cfg.relayInvert ? "active-low" : "active-high",
+                g_cfg.relayPowerSave ? "ON" : "OFF",
+                (unsigned long)g_cfg.relayIdleOffSec, (unsigned)g_cfg.relayBootDelayMs);
   SecCounters sc = g_sec.getCounters();
   const HwSecInfo& hw = g_sec.hwInfo();
   Serial.printf("Security:  mode=%s paired=%s fp=%s arduinoOTA=%s | err(http=%u ddp=%u replay=%u sync=%u disc=%u)\n",
@@ -337,6 +506,7 @@ static void printHelp() {
   Serial.println("  sync <seconds>                 - Set steady-state clock sync interval (5..600)");
   Serial.println("  bri <0..255>                   - Set controller max brightness cap");
   Serial.println("  interp <0|1>                   - Toggle on-node sub-frame interpolation (default 1)");
+  Serial.println("  relay [off|wake|<pin> [inv:0|1] [idle_s] [boot_ms]] - Configure optional power relay");
   Serial.println("  strip <idx> <pin> <count> [type:ws281x|fw1906|ws2805|sk6812_rgbw|tm1814|ws2811_400k|ws2812_wwa] [order] [swap:none|ww_cw|w_first] [rev:0|1]");
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
@@ -391,6 +561,8 @@ static void processSerialCommand(String line) {
                ",\"sec_mode\":\"" + String(secModeName(g_sec.mode())) + "\""
                ",\"sec_paired\":" + String(g_sec.isPaired() ? "true" : "false") +
                ",\"key_fp\":\"" + g_sec.keyFingerprint() + "\""
+               ",\"relay_enabled\":" + String(g_cfg.relayEnabled ? "true" : "false") +
+               ",\"relay_state\":\"" + String(g_relay.stateStr()) + "\""
                ",\"hw_sec\":" + g_sec.buildHwSecJson() + "}";
     Serial.println("TETRA_INFO " + j);
   } else if (cmd == "security") {
@@ -460,6 +632,40 @@ static void processSerialCommand(String line) {
     g_ddp.setInterpEnabled(en);
     ConfigStore::save(g_cfg);
     Serial.printf("[CLI] Frame interpolation set to %s\n", en ? "ON" : "OFF");
+  } else if (cmd == "relay") {
+    if (tokCount == 1) {
+      Serial.printf("[RELAY] enabled=%u state=%s pin=%u inv=%u powerSave=%u idle=%lus boot=%ums\n",
+                    g_cfg.relayEnabled ? 1U : 0U, g_relay.stateStr(), (unsigned)g_cfg.relayPin,
+                    g_cfg.relayInvert ? 1U : 0U, g_cfg.relayPowerSave ? 1U : 0U,
+                    (unsigned long)g_cfg.relayIdleOffSec, (unsigned)g_cfg.relayBootDelayMs);
+    } else if (tokens[1].equalsIgnoreCase("off") || tokens[1].equalsIgnoreCase("disable")) {
+      g_cfg.relayEnabled = false;
+      ConfigStore::save(g_cfg);
+      applyRelayConfig();
+    } else if (tokens[1].equalsIgnoreCase("wake")) {
+      onRelayWake();
+    } else {
+      g_cfg.relayEnabled = true;
+      g_cfg.relayPin = (uint8_t)constrain(tokens[1].toInt(), 0, 48);
+      if (tokCount >= 3) {
+        g_cfg.relayInvert = (tokens[2] != "0" && !tokens[2].equalsIgnoreCase("false") && !tokens[2].equalsIgnoreCase("high"));
+      }
+      if (tokCount >= 4) {
+        long idleS = tokens[3].toInt();
+        if (idleS <= 0) {
+          g_cfg.relayPowerSave = false;
+        } else {
+          g_cfg.relayPowerSave = true;
+          g_cfg.relayIdleOffSec = (uint32_t)constrain(idleS, 5, 86400);
+        }
+      }
+      if (tokCount >= 5) {
+        g_cfg.relayBootDelayMs = (uint16_t)constrain(tokens[4].toInt(), 0, 5000);
+      }
+      g_cfg.normalizeChannels();
+      ConfigStore::save(g_cfg);
+      applyRelayConfig();
+    }
   } else if (cmd == "sync" && tokCount >= 2) {
     g_cfg.syncIntervalSec = (uint16_t)constrain(tokens[1].toInt(), 5, 600);
     g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
@@ -558,7 +764,8 @@ void setup() {
   g_sec.begin(g_macHex);
 
   g_ledMutex = xSemaphoreCreateMutex();
-  g_ledDriver.begin(g_cfg);
+  applyRelayConfigUnlocked(true);
+  g_ledDriver.begin(g_cfg, g_relay.isOutputReady());
   g_ddpReady = g_ddp.begin(g_cfg.totalChannels(), &g_sec);
   g_ddp.setInterpEnabled(g_cfg.frameInterp);
   g_ddp.setTemporalDither(g_cfg.temporalDither);
@@ -569,6 +776,7 @@ void setup() {
 
   startWifi();
   g_api.setSystemTelemetry(&g_wifiReconnects, resetReasonStr(esp_reset_reason()));
+  g_api.setRelayHooks(&g_relay, applyRelayConfig, onRelayWake);
   g_api.begin(g_macHex, applyConfigLive, triggerIdentify, onOtaStateChanged, onSecurityChanged);
 
 #if defined(CONFIG_FREERTOS_UNICORE) && CONFIG_FREERTOS_UNICORE

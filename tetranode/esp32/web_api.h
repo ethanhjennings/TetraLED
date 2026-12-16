@@ -14,6 +14,7 @@
 #include "clock_sync.h"
 #include "ddp_receiver.h"
 #include "ota_rollback.h"
+#include "relay_controller.h"
 #include "security.h"
 
 #define DISCOVERY_PORT 4050
@@ -113,6 +114,8 @@ class NodeControlApi {
   typedef void (*IdentifyCb)();
   typedef void (*OtaStateCb)(bool active);
   typedef void (*SecChangedCb)();
+  typedef void (*RelayConfigCb)();
+  typedef void (*WakeCb)();
 
   NodeControlApi(NodeConfig& cfg, MultiStripLedDriver& led, ClockSyncClient& sync,
                  DdpReceiver& ddp, OtaRollbackGuard& otaGuard, TetraSecurity& sec)
@@ -133,6 +136,9 @@ class NodeControlApi {
         _onIdentify(nullptr),
         _onOtaState(nullptr),
         _onSecChanged(nullptr),
+        _relay(nullptr),
+        _onRelayConfig(nullptr),
+        _onWake(nullptr),
         _otaOk(false),
         _otaHttpStatus(500),
         _otaError(""),
@@ -153,6 +159,12 @@ class NodeControlApi {
   void setSystemTelemetry(const volatile uint32_t* wifiReconnects, const char* resetReason) {
     _wifiReconnects = wifiReconnects;
     _resetReason = resetReason ? resetReason : "unknown";
+  }
+
+  void setRelayHooks(const RelayController* relay, RelayConfigCb relayCfgCb, WakeCb wakeCb) {
+    _relay = relay;
+    _onRelayConfig = relayCfgCb;
+    _onWake = wakeCb;
   }
 
   void begin(const String& macHex, ApplyConfigCb applyCb, IdentifyCb identifyCb,
@@ -273,6 +285,17 @@ class NodeControlApi {
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
     j += ",\"temporal_dither\":" + String(_cfg.temporalDither ? "true" : "false");
     j += ",\"white_dither\":" + String(_cfg.whiteDither ? "true" : "false");
+    const char* rState = _relay ? _relay->stateStr() : "disabled";
+    j += ",\"relay_enabled\":" + String(_cfg.relayEnabled ? "true" : "false");
+    j += ",\"relay_state\":\"" + String(rState) + "\"";
+    if (_cfg.relayEnabled) {
+      j += ",\"relay_pin\":" + String(_cfg.relayPin);
+      j += ",\"relay_invert\":" + String(_cfg.relayInvert ? "true" : "false");
+      j += ",\"relay_power_save\":" + String(_cfg.relayPowerSave ? "true" : "false");
+      j += ",\"relay_idle_off_s\":" + String((unsigned long)_cfg.relayIdleOffSec);
+      j += ",\"relay_boot_delay_ms\":" + String(_cfg.relayBootDelayMs);
+      j += ",\"relay_on\":" + String((_relay && _relay->isEnergized()) ? "true" : "false");
+    }
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"synced\":" + String(cs.synced ? "true" : "false");
     j += ",\"rtt_us\":" + String((long)cs.lastRttUs);
@@ -318,6 +341,13 @@ class NodeControlApi {
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
     j += ",\"temporal_dither\":" + String(_cfg.temporalDither ? "true" : "false");
     j += ",\"white_dither\":" + String(_cfg.whiteDither ? "true" : "false");
+    j += ",\"relay_enabled\":" + String(_cfg.relayEnabled ? "true" : "false");
+    j += ",\"relay_pin\":" + String(_cfg.relayPin);
+    j += ",\"relay_invert\":" + String(_cfg.relayInvert ? "true" : "false");
+    j += ",\"relay_power_save\":" + String(_cfg.relayPowerSave ? "true" : "false");
+    j += ",\"relay_idle_off_s\":" + String((unsigned long)_cfg.relayIdleOffSec);
+    j += ",\"relay_boot_delay_ms\":" + String(_cfg.relayBootDelayMs);
+    j += ",\"relay_state\":\"" + String(_relay ? _relay->stateStr() : "disabled") + "\"";
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"sec_mode\":\"" + String(secModeName(_sec.mode())) + "\"";
     j += ",\"sec_paired\":" + String(_sec.isPaired() ? "true" : "false");
@@ -348,6 +378,9 @@ class NodeControlApi {
   IdentifyCb _onIdentify;
   OtaStateCb _onOtaState;
   SecChangedCb _onSecChanged;
+  const RelayController* _relay;
+  RelayConfigCb _onRelayConfig;
+  WakeCb _onWake;
 
   // Streaming OTA state (with hardware SHA-256 verification + optional AES-256-CTR decrypt)
   bool _otaOk;
@@ -643,6 +676,37 @@ class NodeControlApi {
         _ddp.setWhiteDither(bWdither);
       }
 
+      bool relayChanged = false;
+      bool bRelay = false;
+      if (MiniJson::getBool(body, "relay_enabled", bRelay)) {
+        _cfg.relayEnabled = bRelay;
+        relayChanged = true;
+      }
+      if (MiniJson::getInt(body, "relay_pin", iVal)) {
+        _cfg.relayPin = (uint8_t)constrain(iVal, 0, 48);
+        relayChanged = true;
+      }
+      if (MiniJson::getBool(body, "relay_invert", bRelay)) {
+        _cfg.relayInvert = bRelay;
+        relayChanged = true;
+      }
+      if (MiniJson::getInt(body, "relay_idle_off_s", iVal)) {
+        if (iVal <= 0) {
+          _cfg.relayPowerSave = false;
+        } else {
+          _cfg.relayIdleOffSec = (uint32_t)constrain(iVal, 5, 86400);
+        }
+        relayChanged = true;
+      }
+      if (MiniJson::getBool(body, "relay_power_save", bRelay)) {
+        _cfg.relayPowerSave = bRelay;
+        relayChanged = true;
+      }
+      if (MiniJson::getInt(body, "relay_boot_delay_ms", iVal)) {
+        _cfg.relayBootDelayMs = (uint16_t)constrain(iVal, 0, 5000);
+        relayChanged = true;
+      }
+
       // Parse strips array if present
       int stripsKey = MiniJson::findKey(body, "strips");
       if (stripsKey >= 0) {
@@ -705,6 +769,7 @@ class NodeControlApi {
         _ddp.setTemporalDither(_cfg.temporalDither);
         _ddp.setWhiteDither(_cfg.whiteDither);
         _sync.setSyncInterval(_cfg.syncIntervalSec);
+        if (relayChanged && _onRelayConfig) _onRelayConfig();
       }
 
       sendProtectedJson(200, "POST", "/api/config", nonce, buildConfigJson());
@@ -716,6 +781,16 @@ class NodeControlApi {
       if (!requireAuthenticatedRequest("POST", "/api/identify", unused, nonce)) return;
       if (_onIdentify) _onIdentify();
       sendProtectedJson(200, "POST", "/api/identify", nonce, "{\"ok\":true}");
+    });
+
+    _server.on("/api/wake", HTTP_POST, [this]() {
+      sendSecurityHeaders();
+      String unused, nonce;
+      if (!requireAuthenticatedRequest("POST", "/api/wake", unused, nonce)) return;
+      if (_onWake) _onWake();
+      const char* rState = _relay ? _relay->stateStr() : "disabled";
+      sendProtectedJson(200, "POST", "/api/wake", nonce,
+                        "{\"ok\":true,\"relay_state\":\"" + String(rState) + "\"}");
     });
 
     _server.on("/api/resync", HTTP_POST, [this]() {

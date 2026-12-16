@@ -312,6 +312,14 @@ class ControllerManager:
                 sec_sync_err=int(payload.get("sec_sync_err", 0)),
                 sec_disc_err=int(payload.get("sec_disc_err", 0)),
                 hw_sec=hw_sec,
+                relay_enabled=bool(payload.get("relay_enabled", False)),
+                relay_pin=int(payload.get("relay_pin", 18)),
+                relay_invert=bool(payload.get("relay_invert", True)),
+                relay_power_save=bool(payload.get("relay_power_save", False)),
+                relay_idle_off_s=max(5, min(86400, int(payload.get("relay_idle_off_s", 300) or 300))),
+                relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
+                relay_on=bool(payload.get("relay_on", False)),
+                relay_state=str(payload.get("relay_state", "disabled") or "disabled"),
             )
 
             with self._lock:
@@ -352,6 +360,12 @@ class ControllerManager:
                     temporal_dither=bool(payload.get("temporal_dither", False)),
                     white_dither=bool(payload.get("white_dither", False)),
                     sync_interval_s=int(payload.get("sync_interval_s", 60)),
+                    relay_enabled=bool(payload.get("relay_enabled", False)),
+                    relay_pin=max(0, min(48, int(payload.get("relay_pin", 18)))),
+                    relay_invert=bool(payload.get("relay_invert", True)),
+                    relay_power_save=bool(payload.get("relay_power_save", False)),
+                    relay_idle_off_s=max(5, min(86400, int(payload.get("relay_idle_off_s", 300) or 300))),
+                    relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
                     security_mode=effective_sec_mode,
                     strips=strips,
                 )
@@ -522,6 +536,12 @@ class ControllerManager:
             "frame_interp": bool(ctrl.frame_interp),
             "temporal_dither": bool(ctrl.temporal_dither),
             "white_dither": bool(ctrl.white_dither),
+            "relay_enabled": bool(ctrl.relay_enabled),
+            "relay_pin": int(ctrl.relay_pin),
+            "relay_invert": bool(ctrl.relay_invert),
+            "relay_power_save": bool(ctrl.relay_power_save),
+            "relay_idle_off_s": int(ctrl.relay_idle_off_s),
+            "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
             "strips": ctrl.hardware_strips(),
         }
         return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
@@ -556,8 +576,24 @@ class ControllerManager:
             timeout=3.5,
         )
 
+    async def push_relay_config(self, ctrl: ControllerConfig) -> dict:
+        """Glitch-free live update of node power-relay settings (omits strips so RMT does not reset)."""
+        body = {
+            "relay_enabled": bool(ctrl.relay_enabled),
+            "relay_pin": int(ctrl.relay_pin),
+            "relay_invert": bool(ctrl.relay_invert),
+            "relay_power_save": bool(ctrl.relay_power_save),
+            "relay_idle_off_s": int(ctrl.relay_idle_off_s),
+            "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
+        }
+        return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=3.5)
+
+    async def push_wake(self, ctrl: ControllerConfig) -> dict:
+        """Energize a sleeping power-relay node immediately so its strip begins booting."""
+        return await self._signed_post(ctrl.ip, "/api/wake", None, node_id=ctrl.id, timeout=1.5)
+
     async def send_action(self, ip: str, action: str, node_id: str = "") -> dict:
-        """Send /api/identify, /api/resync, /api/reboot, /api/rollback, or /api/reset-stats."""
+        """Send /api/identify, /api/resync, /api/reboot, /api/rollback, /api/reset-stats, or /api/wake."""
         return await self._signed_post(ip, f"/api/{action}", None, node_id=node_id, timeout=3.5)
 
     async def push_ota(

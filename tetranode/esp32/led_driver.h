@@ -114,7 +114,7 @@ class MultiStripLedDriver {
     _maxWireTimeUs = 0;
   }
 
-  bool begin(const NodeConfig& cfg) {
+  bool begin(const NodeConfig& cfg, bool sendInitialClear = true) {
     end();
     initLedTimings();
     _maxBrightness = cfg.maxBrightness;
@@ -223,7 +223,9 @@ class MultiStripLedDriver {
                     sc.startChannel, (unsigned)wireUs, sc.reversed ? " [REV]" : "");
     }
 
-    clear();
+    if (sendInitialClear) {
+      clear();
+    }
     return _activeCount > 0;
   }
 

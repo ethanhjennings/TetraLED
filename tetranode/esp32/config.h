@@ -5,7 +5,7 @@
 #include <soc/soc_caps.h>
 #include "pixel_codec.h"
 
-#define TETRANODE_FW_VERSION "1.6.4"
+#define TETRANODE_FW_VERSION "1.6.5"
 
 // Maximum strips supported by this chip's hardware RMT TX channels (capped at 8)
 #if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && (SOC_RMT_TX_CANDIDATES_PER_GROUP < 8)
@@ -114,6 +114,12 @@ struct NodeConfig {
   bool frameInterp;         // Sub-frame linear interpolation when node HW FPS > global stream FPS
   bool temporalDither;      // 2-phase temporal dithering during >=100 Hz interpolation (default OFF)
   bool whiteDither;         // Allow temporal dithering on dedicated WW/CW channels (default OFF)
+  bool relayEnabled;        // Optional power relay GPIO (default OFF — never touches GPIO)
+  uint8_t relayPin;         // Relay/MOSFET control GPIO (default 18 for Gledopto Elite 4D-EXMU)
+  bool relayInvert;         // true = active-LOW (Gledopto GL-C-618WL), false = active-HIGH
+  bool relayPowerSave;      // true = cut relay power after relayIdleOffSec of dark/idle output
+  uint32_t relayIdleOffSec; // Seconds of all-black/idle output before cutting power (5..86400)
+  uint16_t relayBootDelayMs;// Delay (ms) after energizing relay before transmitting LED data (0..5000)
   uint8_t stripCount;
   StripConfig strips[MAX_STRIPS];
 
@@ -126,6 +132,12 @@ struct NodeConfig {
     frameInterp = true;
     temporalDither = false;
     whiteDither = false;
+    relayEnabled = false;
+    relayPin = 18;
+    relayInvert = true;
+    relayPowerSave = false;
+    relayIdleOffSec = 300;
+    relayBootDelayMs = 250;
     stripCount = 1;
     for (int i = 0; i < MAX_STRIPS; i++) {
       strips[i].enabled = false;
@@ -185,6 +197,10 @@ struct NodeConfig {
     }
     if (syncIntervalSec < 5) syncIntervalSec = 5;
     if (syncIntervalSec > 600) syncIntervalSec = 600;
+    if (relayPin > 48) relayPin = 18;
+    if (relayIdleOffSec < 5) relayIdleOffSec = 5;
+    if (relayIdleOffSec > 86400) relayIdleOffSec = 86400;
+    if (relayBootDelayMs > 5000) relayBootDelayMs = 5000;
   }
 };
 
@@ -228,6 +244,12 @@ class ConfigStore {
     prefs.putBool("interp", cfg.frameInterp);
     prefs.putBool("tdither", cfg.temporalDither);
     prefs.putBool("wdither", cfg.whiteDither);
+    prefs.putBool("rly_en", cfg.relayEnabled);
+    prefs.putUChar("rly_pin", cfg.relayPin);
+    prefs.putBool("rly_inv", cfg.relayInvert);
+    prefs.putBool("rly_ps", cfg.relayPowerSave);
+    prefs.putUInt("rly_idle", cfg.relayIdleOffSec);
+    prefs.putUShort("rly_boot", cfg.relayBootDelayMs);
     prefs.putUChar("scount", cfg.stripCount);
     prefs.putBytes("strips2", cfg.strips, sizeof(cfg.strips));
     prefs.end();
@@ -299,6 +321,12 @@ class ConfigStore {
     cfg.frameInterp = prefs.getBool("interp", true);
     cfg.temporalDither = prefs.getBool("tdither", false);
     cfg.whiteDither = prefs.getBool("wdither", false);
+    cfg.relayEnabled = prefs.getBool("rly_en", false);
+    cfg.relayPin = prefs.getUChar("rly_pin", 18);
+    cfg.relayInvert = prefs.getBool("rly_inv", true);
+    cfg.relayPowerSave = prefs.getBool("rly_ps", false);
+    cfg.relayIdleOffSec = prefs.getUInt("rly_idle", 300);
+    cfg.relayBootDelayMs = prefs.getUShort("rly_boot", 250);
     cfg.stripCount = prefs.getUChar("scount", 1);
     if (cfg.stripCount > MAX_STRIPS) cfg.stripCount = MAX_STRIPS;
   }

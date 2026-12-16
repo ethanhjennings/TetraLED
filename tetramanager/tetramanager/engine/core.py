@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -167,6 +168,9 @@ class ShowEngine(
         self._last_active_eff: Dict[str, EffectOverride] = {}
         self._ctrl_blackout_tail: Dict[str, int] = {}
         self._ctrl_prev_enabled: Dict[str, bool] = {c.id: bool(c.enabled) for c in self.config.controllers}
+        self._relay_wake_lock = threading.Lock()
+        self._ctrl_last_lit_mono: Dict[str, float] = {}
+        self._ctrl_relay_wake_sent_mono: Dict[str, float] = {}
         self._show_sent_targets: Deque[int] = deque(maxlen=64)
 
         # Live strip/zone visual preview overrides (keyed by controller_id)
@@ -924,6 +928,156 @@ class ShowEngine(
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
+    @staticmethod
+    def validate_controller_relay(ctrl: ControllerConfig) -> None:
+        if not ctrl.relay_enabled:
+            return
+        for s in ctrl.strips:
+            if s.enabled and int(s.pin) == int(ctrl.relay_pin):
+                raise ValueError(
+                    f"Relay GPIO {ctrl.relay_pin} conflicts with an enabled LED strip on GPIO {s.pin}"
+                )
+
+    def _is_ctrl_relay_sleeping(self, ctrl: ControllerConfig, now_mono: float) -> bool:
+        if not ctrl.relay_enabled or not ctrl.relay_power_save:
+            return False
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        telem = telem_map.get(ctrl.id)
+        if telem is not None and bool(getattr(telem, "relay_enabled", False)):
+            rstate = str(getattr(telem, "relay_state", "") or "").lower()
+            if rstate == "off":
+                return True
+            if rstate == "warming":
+                return False
+            if rstate != "on":
+                return False
+        with self._relay_wake_lock:
+            last_lit = float(self._ctrl_last_lit_mono.get(ctrl.id, 0.0))
+        return last_lit > 0.0 and (now_mono - last_lit) >= float(ctrl.relay_idle_off_s)
+
+    def _note_ctrl_lit(self, controller_id: str, now_mono: float) -> None:
+        with self._relay_wake_lock:
+            self._ctrl_last_lit_mono[controller_id] = now_mono
+
+    def _dispatch_relay_wake(self, ctrl: ControllerConfig) -> None:
+        if not ctrl.ip or self._stop.is_set():
+            return
+        ctrl_snap = ctrl.model_copy(deep=True)
+
+        def _worker() -> None:
+            try:
+                asyncio.run(self.controllers.push_wake(ctrl_snap))
+            except Exception as exc:
+                logger.debug("Relay wake HTTP hint failed for %s (%s): %s", ctrl_snap.name, ctrl_snap.ip, exc)
+
+        threading.Thread(target=_worker, name=f"relay-wake-{ctrl_snap.id[:8]}", daemon=True).start()
+
+    def _maybe_arm_relay_wake_holdoff(
+        self,
+        ctrl: ControllerConfig,
+        group_map: Optional[Dict[str, EffectOverride]] = None,
+        global_eff: Optional[EffectOverride] = None,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        """If a power-saving relay node is sleeping and needs light, send `/api/wake` immediately
+        and delay fade onset by `relay_boot_delay_ms` so the smooth turn-on ramp isn't clipped."""
+        t_now = time.monotonic() if now_mono is None else float(now_mono)
+        if not self._is_ctrl_relay_sleeping(ctrl, t_now):
+            return False
+
+        want_tids: List[str] = []
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            if s.zones:
+                for zi, z in enumerate(s.zones):
+                    tid = f"zone:{ctrl.id}:{si}:{zi}"
+                    if self._fader.has_nonzero_power(f"pwr:{tid}"):
+                        return False
+                    if not (s.power and z.power and s.brightness > 0 and z.brightness > 0):
+                        continue
+                    if group_map is not None and global_eff is not None:
+                        if self._resolve_effect(z.effect, tid, group_map, global_eff).mode == "off":
+                            continue
+                    want_tids.append(tid)
+            else:
+                tid = f"strip:{ctrl.id}:{si}"
+                if self._fader.has_nonzero_power(f"pwr:{tid}"):
+                    return False
+                if not (s.power and s.brightness > 0):
+                    continue
+                if group_map is not None and global_eff is not None:
+                    if self._resolve_effect(s.effect, tid, group_map, global_eff).mode == "off":
+                        continue
+                want_tids.append(tid)
+
+        if not want_tids:
+            return False
+
+        cooldown_s = max(2.0, float(ctrl.relay_boot_delay_ms) / 1000.0 + 1.0)
+        with self._relay_wake_lock:
+            prev_wake = float(self._ctrl_relay_wake_sent_mono.get(ctrl.id, 0.0))
+            if prev_wake > 0.0 and (t_now - prev_wake) < cooldown_s:
+                return False
+            self._ctrl_relay_wake_sent_mono[ctrl.id] = t_now
+
+        delay_s = float(ctrl.relay_boot_delay_ms) / 1000.0
+        for tid in want_tids:
+            self._fader.arm_power_holdoff(f"pwr:{tid}", True, delay_s, now_mono=t_now, preserve_longer=True)
+        self._dispatch_relay_wake(ctrl)
+        return True
+
+    def _wake_sleeping_relays_for_show(self) -> None:
+        t_now = time.monotonic()
+        with self._cfg_lock:
+            targets = [c for c in self.config.controllers if c.enabled and c.ip and c.relay_enabled and c.relay_power_save]
+        for ctrl in targets:
+            if not self._is_ctrl_relay_sleeping(ctrl, t_now):
+                continue
+            cooldown_s = max(2.0, float(ctrl.relay_boot_delay_ms) / 1000.0 + 1.0)
+            with self._relay_wake_lock:
+                prev_wake = float(self._ctrl_relay_wake_sent_mono.get(ctrl.id, 0.0))
+                if prev_wake > 0.0 and (t_now - prev_wake) < cooldown_s:
+                    continue
+                self._ctrl_relay_wake_sent_mono[ctrl.id] = t_now
+            self._dispatch_relay_wake(ctrl)
+
+    def update_controller_relay(
+        self,
+        controller_id: str,
+        *,
+        relay_enabled: Optional[bool] = None,
+        relay_pin: Optional[int] = None,
+        relay_invert: Optional[bool] = None,
+        relay_power_save: Optional[bool] = None,
+        relay_idle_off_s: Optional[int] = None,
+        relay_boot_delay_ms: Optional[int] = None,
+    ) -> ControllerConfig:
+        with self._cfg_lock:
+            idx = next((i for i, c in enumerate(self.config.controllers) if c.id == controller_id), None)
+            if idx is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            candidate = self.config.controllers[idx].model_copy(deep=True)
+            if relay_enabled is not None:
+                candidate.relay_enabled = bool(relay_enabled)
+            if relay_pin is not None:
+                candidate.relay_pin = max(0, min(48, int(relay_pin)))
+            if relay_invert is not None:
+                candidate.relay_invert = bool(relay_invert)
+            if relay_power_save is not None:
+                candidate.relay_power_save = bool(relay_power_save)
+            if relay_idle_off_s is not None:
+                candidate.relay_idle_off_s = max(5, min(86400, int(relay_idle_off_s)))
+            if relay_boot_delay_ms is not None:
+                candidate.relay_boot_delay_ms = max(0, min(5000, int(relay_boot_delay_ms)))
+            self.validate_controller_relay(candidate)
+            self.config.controllers[idx] = candidate
+            self._save_config_obj(self.config)
+            saved = candidate.model_copy(deep=True)
+        with self._relay_wake_lock:
+            self._ctrl_relay_wake_sent_mono.pop(controller_id, None)
+        return saved
+
     def upsert_controller(
         self, ctrl: ControllerConfig, allow_security_change: bool = False
     ) -> ControllerConfig:
@@ -963,6 +1117,8 @@ class ShowEngine(
             saved = ctrl.model_copy(deep=True)
         with self._preview_lock:
             self._wb_preview_overrides.pop(ctrl.id, None)
+        with self._relay_wake_lock:
+            self._ctrl_relay_wake_sent_mono.pop(ctrl.id, None)
         return saved
 
     def set_controller_security_mode(self, controller_id: str, mode: str) -> ControllerConfig:

@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .engine import ShowEngine
 from .fseq import inspect_fseq, parse_xlights_networks_xml
@@ -183,6 +183,15 @@ class ControllerDuplicateRequest(BaseModel):
     new_name: str = ""
     new_id: str = ""
     copy_memberships: bool = False
+
+
+class ControllerRelayUpdateRequest(BaseModel):
+    relay_enabled: Optional[bool] = None
+    relay_pin: Optional[int] = Field(default=None, ge=0, le=48)
+    relay_invert: Optional[bool] = None
+    relay_power_save: Optional[bool] = None
+    relay_idle_off_s: Optional[int] = Field(default=None, ge=5, le=86400)
+    relay_boot_delay_ms: Optional[int] = Field(default=None, ge=0, le=5000)
 
 
 class ControllerSwapRequest(BaseModel):
@@ -1234,6 +1243,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     ):
         if not ctrl.id:
             ctrl.id = uuid.uuid4().hex[:12]
+        try:
+            engine.validate_controller_relay(ctrl)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         saved = engine.upsert_controller(ctrl)
         pushed = False
         push_error: Optional[str] = None
@@ -1571,9 +1584,40 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         except IndexError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @app.post("/api/controllers/{controller_id}/relay")
+    async def update_controller_relay(
+        controller_id: str,
+        req: ControllerRelayUpdateRequest,
+        push: bool = Query(default=True, description="Also push relay settings glitch-free to ESP32"),
+    ):
+        try:
+            saved = engine.update_controller_relay(
+                controller_id,
+                relay_enabled=req.relay_enabled,
+                relay_pin=req.relay_pin,
+                relay_invert=req.relay_invert,
+                relay_power_save=req.relay_power_save,
+                relay_idle_off_s=req.relay_idle_off_s,
+                relay_boot_delay_ms=req.relay_boot_delay_ms,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        pushed = False
+        push_error: Optional[str] = None
+        if push and saved.ip:
+            try:
+                await engine.controllers.push_relay_config(saved)
+                pushed = True
+            except Exception as exc:
+                push_error = str(exc)
+        await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
+        return {"ok": True, "controller": saved.model_dump(), "pushed": pushed, "push_error": push_error}
+
     @app.post("/api/controllers/{controller_id}/{action}")
     async def controller_action(controller_id: str, action: str):
-        if action not in ("identify", "resync", "reboot", "reset-stats", "rollback"):
+        if action not in ("identify", "resync", "reboot", "reset-stats", "rollback", "wake"):
             raise HTTPException(status_code=400, detail="Unsupported action")
         cfg = engine.get_config()
         ctrl = next((c for c in cfg.controllers if c.id == controller_id), None)

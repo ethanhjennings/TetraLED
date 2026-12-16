@@ -61,6 +61,7 @@ class ShowPlayerMixin:
             self._show_stop_fade_active = False
             self._command_seq += 1
         self._claim_media_owner()
+        self._wake_sleeping_relays_for_show()
         self._seq_wake.set()
         if need_pre_fade:
             # Arm Hue onset holdoff on lit LEDs so LEDs and Hue fade off in lockstep!

@@ -1952,6 +1952,134 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
             assert eng.sequencer.load_project("p_swap").tracks[0].target_id == "zone:ddeeff001122:1:0"
 
 
+def test_power_relay_config_api_and_wake_holdoff() -> None:
+    """Verify per-node power relay validation, glitch-free push payload, and sleeping-relay wake holdoff."""
+    import tempfile
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+
+    from tetramanager.models import ControllerConfig, ControllerTelemetry, StripConfig
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.controllers._signed_post = AsyncMock(return_value={"ok": True})
+
+            # 1. Default relay disabled; reject pin conflict with enabled strip GPIO 16
+            bad_ctrl = {
+                "id": "rel001122334",
+                "name": "Elite4D",
+                "ip": "192.168.0.199",
+                "relay_enabled": True,
+                "relay_pin": 16,
+                "relay_invert": True,
+                "strips": [{"pin": 16, "count": 50, "strip_type": "ws281x", "color_order": "GRB"}],
+            }
+            assert client.post("/api/controllers?push=false", json=bad_ctrl).status_code == 400
+
+            # 2. Save valid Elite 4D-EXMU relay config (GPIO 18, active-low) and verify full push includes relay fields
+            good_ctrl = dict(bad_ctrl, relay_pin=18, relay_power_save=True, relay_idle_off_s=120, relay_boot_delay_ms=250)
+            r_ok = client.post("/api/controllers?push=true", json=good_ctrl)
+            assert r_ok.status_code == 200 and r_ok.json()["pushed"] is True
+            saved = r_ok.json()["controller"]
+            assert saved["relay_enabled"] is True and saved["relay_pin"] == 18 and saved["relay_invert"] is True
+            assert saved["relay_power_save"] is True and saved["relay_idle_off_s"] == 120 and saved["relay_boot_delay_ms"] == 250
+            push_body = eng.controllers._signed_post.call_args.args[2]
+            assert "strips" in push_body and push_body["relay_pin"] == 18 and push_body["relay_boot_delay_ms"] == 250
+
+            # 3. Partial update via /relay omits strips (glitch-free) and rejects pin conflict
+            eng.controllers._signed_post.reset_mock()
+            assert client.post("/api/controllers/rel001122334/relay?push=false", json={"relay_pin": 16}).status_code == 400
+            r_rel = client.post(
+                "/api/controllers/rel001122334/relay?push=true",
+                json={"relay_idle_off_s": 60, "relay_boot_delay_ms": 300},
+            )
+            assert r_rel.status_code == 200 and r_rel.json()["pushed"] is True
+            rel_body = eng.controllers._signed_post.call_args.args[2]
+            assert "strips" not in rel_body
+            assert rel_body["relay_idle_off_s"] == 60 and rel_body["relay_boot_delay_ms"] == 300
+            assert rel_body["relay_enabled"] is True and rel_body["relay_pin"] == 18
+
+            # 4. Duplicate preserves relay settings
+            r_dup = client.post(
+                "/api/controllers/rel001122334/duplicate?push=false",
+                json={"new_name": "Elite4D-2", "new_ip": "192.168.0.200"},
+            )
+            assert r_dup.status_code == 200
+            dup = r_dup.json()["controller"]
+            assert dup["relay_enabled"] is True and dup["relay_pin"] == 18 and dup["relay_boot_delay_ms"] == 300
+
+            # 5. Wake endpoint dispatches /api/wake
+            eng.controllers._signed_post.reset_mock()
+            r_wake = client.post("/api/controllers/rel001122334/wake")
+            assert r_wake.status_code == 200
+            assert eng.controllers._signed_post.call_args.args[1] == "/api/wake"
+
+            # 6. Sleeping relay wake holdoff (stop idle thread for deterministic stepping)
+            eng._stop.set()
+            woken: list[str] = []
+            eng._dispatch_relay_wake = lambda c: woken.append(c.id)
+            ctrl = ControllerConfig(
+                id="relsleep0001",
+                name="SleepNode",
+                ip="192.168.0.201",
+                enabled=True,
+                relay_enabled=True,
+                relay_pin=18,
+                relay_invert=True,
+                relay_power_save=True,
+                relay_idle_off_s=30,
+                relay_boot_delay_ms=250,
+                strips=[StripConfig(pin=16, count=20, power=True, brightness=255)],
+            )
+            eng.controllers._telemetry[ctrl.id] = ControllerTelemetry(
+                id=ctrl.id,
+                online=True,
+                ip=ctrl.ip,
+                name=ctrl.name,
+                fw="1.6.5",
+                relay_enabled=True,
+                relay_pin=18,
+                relay_invert=True,
+                relay_power_save=True,
+                relay_idle_off_s=30,
+                relay_boot_delay_ms=250,
+                relay_on=False,
+                relay_state="off",
+            )
+            # Global brightness 0 must NOT wake the relay
+            t0 = 100.0
+            s_map, _, _, _ = eng._step_controller_fades(ctrl, 0.01, global_on_ms=400, now_mono=t0, global_brightness=0)
+            assert woken == []
+
+            # Reset fader key to 0.0 (off) and step with brightness > 0 -> wakes ONCE and holds at 0.0 for 250 ms
+            eng._fader.sync_power(f"pwr:strip:{ctrl.id}:0", False)
+            # Pre-arm a shorter holdoff (100 ms): relay 250 ms must extend it
+            eng._fader.arm_power_holdoff(f"pwr:strip:{ctrl.id}:0", True, 0.10, now_mono=t0)
+            s_map, _, should_send, fading = eng._step_controller_fades(ctrl, 0.01, global_on_ms=400, now_mono=t0, global_brightness=255)
+            assert woken == [ctrl.id]
+            assert should_send is True and fading is True
+            assert s_map[f"strip:{ctrl.id}:0"] == 0.0
+
+            # Still held at t0 + 0.20s, and wake is debounced (not sent again)
+            s_map, _, _, _ = eng._step_controller_fades(ctrl, 0.05, global_on_ms=400, now_mono=t0 + 0.20, global_brightness=255)
+            assert woken == [ctrl.id]
+            assert s_map[f"strip:{ctrl.id}:0"] == 0.0
+
+            # Released at t0 + 0.30s -> fades smoothly above 0
+            s_map, _, _, _ = eng._step_controller_fades(ctrl, 0.05, global_on_ms=400, now_mono=t0 + 0.30, global_brightness=255)
+            assert s_map[f"strip:{ctrl.id}:0"] > 0.0
+
+            # preserve_longer keeps a 500 ms Hue holdoff intact instead of shrinking it to 250 ms
+            eng._fader.sync_power("pwr:strip:hue_test:0", False)
+            eng._fader.arm_power_holdoff("pwr:strip:hue_test:0", True, 0.50, now_mono=200.0)
+            eng._fader.arm_power_holdoff("pwr:strip:hue_test:0", True, 0.25, now_mono=200.0, preserve_longer=True)
+            assert eng._fader.step_power("pwr:strip:hue_test:0", True, 0.05, on_sec=0.4, now_mono=200.35) == 0.0
+            assert eng._fader.step_power("pwr:strip:hue_test:0", True, 0.05, on_sec=0.4, now_mono=200.55) > 0.0
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -1969,7 +2097,8 @@ def run_all() -> None:
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
-    print("tests/test_reliability_and_hil.py OK (16 tests)")
+    test_power_relay_config_api_and_wake_holdoff()
+    print("tests/test_reliability_and_hil.py OK (17 tests)")
 
 
 if __name__ == "__main__":

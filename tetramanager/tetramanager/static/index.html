@@ -481,6 +481,19 @@
                 </div>
               </div>
             </div>
+
+            <div class="card" style="margin-top:14px;">
+              <div class="card-head">
+                <div>
+                  <h2>Hardware Power Relay &amp; Idle Power Saving</h2>
+                  <p class="muted" style="margin-top:2px;">Control ESP32 switched-power relays (e.g. Gledopto Elite 4D-EXMU: GPIO 18, Active-Low) and optionally cut strip power when idle, waking instantly on demand after a configurable strip boot delay.</p>
+                </div>
+                <span class="badge">FW v1.6.5+</span>
+              </div>
+              <div id="settingsRelayNodesList">
+                <div class="muted" style="font-size:0.82rem;">Loading controllers&hellip;</div>
+              </div>
+            </div>
           </div>
 
           <!-- SUB-TAB: NODE SETTINGS (ESP32 TETRANODES + INDIVIDUAL PLUGIN LIGHT NODES) -->
@@ -1523,6 +1536,43 @@
               <input id="ctrlPrivate" type="checkbox" />
               <span>Private (Hide from Guests)</span>
             </label>
+          </div>
+
+          <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
+            <div class="btn-row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+              <label class="checkbox-label" style="margin:0;">
+                <input id="ctrlRelayEnabled" type="checkbox" />
+                <span><strong>Enable Power Relay</strong> <small class="muted">(switched LED V+ output)</small></span>
+              </label>
+              <button type="button" id="btnCtrlRelayPresetElite4d" class="btn btn-sm btn-subtle" title="Set GPIO 18, Active-Low for Gledopto Elite 4D-EXMU (GL-C-618WL)">Preset: Elite 4D-EXMU</button>
+            </div>
+            <div id="ctrlRelayFieldsWrap" class="hidden">
+              <div class="form-grid-3">
+                <label>
+                  <span>Relay GPIO <small class="muted">(0–48)</small></span>
+                  <input id="ctrlRelayPin" type="number" min="0" max="48" value="18" />
+                </label>
+                <label>
+                  <span>Strip Boot Delay (ms)</span>
+                  <input id="ctrlRelayBootDelayMs" type="number" min="0" max="5000" step="10" value="250" />
+                </label>
+                <label class="checkbox-label">
+                  <input id="ctrlRelayInvert" type="checkbox" checked />
+                  <span>Invert (Active-Low)</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="ctrlRelayPowerSave" type="checkbox" />
+                  <span>Power Saving (Auto-Off)</span>
+                </label>
+                <label id="ctrlRelayIdleWrap">
+                  <span>Idle Timeout (sec) <small id="ctrlRelayIdleHint" class="muted"></small></span>
+                  <input id="ctrlRelayIdleOffSec" type="number" min="5" max="86400" step="5" value="300" />
+                </label>
+              </div>
+              <div class="muted" style="font-size:0.76rem; margin-top:6px;">
+                When <strong>Power Saving</strong> is off, the relay stays energized while booted. When enabled, the node cuts strip power after the idle timeout of all-black output, wakes instantly when lights or shows start, and holds LED data &amp; fade onset for the <strong>Strip Boot Delay</strong> so pixels finish powering up cleanly.
+              </div>
+            </div>
           </div>
         </div>
 

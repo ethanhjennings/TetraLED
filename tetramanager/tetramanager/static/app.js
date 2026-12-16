@@ -1872,6 +1872,7 @@ async function loadControllers() {
   renderHomeStrips();
   updateOverridesBar();
   renderNodesTree();
+  renderSettingsRelayPanel();
 }
 
 function rgbToHex(rgb, fallback = "#ffbe64") {
@@ -3766,6 +3767,37 @@ function renderNodesTree() {
       const sharedBadge = sharedPeers.length
         ? `<span class="badge badge-warn" title="Shares/overlaps xLights channels with: ${esc(sharedPeers.join(", "))}">SHARED CH</span>`
         : "";
+      const relayCfgOn = !!c.relay_enabled;
+      const relayTelemOn = !!(t && t.relay_enabled);
+      const relayState = String((t && t.relay_state) || "disabled").toLowerCase();
+      let relayBadge = "";
+      let relayMetric = "";
+      if (relayCfgOn || relayTelemOn) {
+        const rPin = relayTelemOn ? (t.relay_pin ?? c.relay_pin ?? 18) : (c.relay_pin ?? 18);
+        const rPs = relayTelemOn ? !!t.relay_power_save : !!c.relay_power_save;
+        const rIdle = relayTelemOn ? (t.relay_idle_off_s ?? c.relay_idle_off_s ?? 300) : (c.relay_idle_off_s ?? 300);
+        const rBoot = relayTelemOn ? (t.relay_boot_delay_ms ?? c.relay_boot_delay_ms ?? 250) : (c.relay_boot_delay_ms ?? 250);
+        const psSuffix = rPs ? ` · sleep ${fmtRelayDuration(rIdle)} / ${rBoot}ms` : "";
+        if (!online) {
+          relayBadge = `<span class="badge" title="Power relay configured on GPIO ${rPin}">RELAY GPIO ${rPin}</span>`;
+          relayMetric = `GPIO ${rPin} · offline${psSuffix}`;
+        } else if (relayCfgOn && !relayTelemOn) {
+          relayBadge = `<span class="badge badge-warn" title="Relay enabled in config — Save &amp; Push or update node to v1.6.5+">RELAY PENDING</span>`;
+          relayMetric = `GPIO ${rPin} · pending push`;
+        } else if (relayState === "on") {
+          relayBadge = `<span class="badge badge-ok" title="Power relay energized (GPIO ${rPin})">RELAY ON</span>`;
+          relayMetric = `GPIO ${rPin} · ON${psSuffix}`;
+        } else if (relayState === "warming") {
+          relayBadge = `<span class="badge badge-warn" title="Power relay energized — waiting ${rBoot} ms for strip boot">RELAY BOOTING</span>`;
+          relayMetric = `GPIO ${rPin} · booting (${rBoot}ms)`;
+        } else if (relayState === "off") {
+          relayBadge = `<span class="badge" title="Power-saving sleep (GPIO ${rPin}) — wakes automatically when lights turn on">RELAY SLEEP</span>`;
+          relayMetric = `GPIO ${rPin} · SLEEP${psSuffix}`;
+        } else if (relayState === "conflict") {
+          relayBadge = `<span class="badge badge-err" title="Relay GPIO ${rPin} is invalid or conflicts with a strip pin">RELAY CONFLICT</span>`;
+          relayMetric = `GPIO ${rPin} · CONFLICT`;
+        }
+      }
       const ipLabel = c.ip ? esc(c.ip) : "No IP";
       const hasIp = !!c.ip;
       const interpLabel = !t
@@ -3787,6 +3819,7 @@ function renderNodesTree() {
                 <span>${esc(c.name)}</span>
                 ${syncBadge}
                 ${secBadge}
+                ${relayBadge}
                 ${sharedBadge}
                 ${c.private ? `<span class="badge badge-private" title="All lights on this node are hidden from Guest Mode">PRIVATE</span>` : ""}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
@@ -3803,6 +3836,7 @@ function renderNodesTree() {
               <button class="btn btn-sm" title="Duplicate this node preserving channels &amp; settings with a new IP" onclick="openControllerTransferModal('${esc(c.id)}', 'duplicate')">Duplicate</button>
               <button class="btn btn-sm" onclick="openNodeSecurityModal('${esc(c.id)}')">Security</button>
               <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'identify')">Identify</button>
+              ${online && hasIp && relayState === "off" ? `<button class="btn btn-sm" title="Energize power relay immediately" onclick="ctrlAction('${esc(c.id)}', 'wake')">Wake</button>` : ""}
               <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="startSingleOta('${esc(c.id)}', '${esc(c.name)}')">OTA</button>
               <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'resync')">Resync</button>
               <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'reboot')">Reboot</button>
@@ -3821,6 +3855,7 @@ function renderNodesTree() {
             <span>RSSI <strong>${rssi}</strong></span>
             <span>Drops <strong>${drops}</strong></span>
             ${t ? `<span>Interp <strong>${interpLabel}</strong></span>` : ""}
+            ${relayMetric ? `<span>Relay <strong>${esc(relayMetric)}</strong></span>` : ""}
             ${hwChip ? `<span>HW <strong>${esc(hwChip)} ${hwSec.hw_aes ? "AES+SHA" : ""}</strong></span>` : ""}
             ${!isLegacyFw && t ? `<span>Sec Err <strong>${secErrTotal}</strong></span>` : ""}
           </div>
@@ -3893,6 +3928,19 @@ window.openControllerEditor = function (id) {
   if (ctrlInterpEl) ctrlInterpEl.checked = c.frame_interp !== false;
   const ctrlPrivEl = document.getElementById("ctrlPrivate");
   if (ctrlPrivEl) ctrlPrivEl.checked = !!c.private;
+  const ctrlRelayEnEl = document.getElementById("ctrlRelayEnabled");
+  if (ctrlRelayEnEl) ctrlRelayEnEl.checked = !!c.relay_enabled;
+  const ctrlRelayPinEl = document.getElementById("ctrlRelayPin");
+  if (ctrlRelayPinEl) ctrlRelayPinEl.value = c.relay_pin ?? 18;
+  const ctrlRelayInvEl = document.getElementById("ctrlRelayInvert");
+  if (ctrlRelayInvEl) ctrlRelayInvEl.checked = c.relay_invert !== false;
+  const ctrlRelayPsEl = document.getElementById("ctrlRelayPowerSave");
+  if (ctrlRelayPsEl) ctrlRelayPsEl.checked = !!c.relay_power_save;
+  const ctrlRelayIdleEl = document.getElementById("ctrlRelayIdleOffSec");
+  if (ctrlRelayIdleEl) ctrlRelayIdleEl.value = c.relay_idle_off_s ?? 300;
+  const ctrlRelayBootEl = document.getElementById("ctrlRelayBootDelayMs");
+  if (ctrlRelayBootEl) ctrlRelayBootEl.value = c.relay_boot_delay_ms ?? 250;
+  updateControllerRelayUi();
 
   let ddpCursorLoad = 0;
   editingStrips = (c.strips || []).map((s) => {
@@ -4551,6 +4599,19 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     copy.start_channel = Math.max(0, Math.floor(+copy.start_channel || 0));
     return copy;
   });
+  const relay_enabled = !!document.getElementById("ctrlRelayEnabled")?.checked;
+  const relay_pin = Math.max(0, Math.min(48, Math.floor(+(document.getElementById("ctrlRelayPin")?.value ?? 18))));
+  const relay_invert = document.getElementById("ctrlRelayInvert")?.checked !== false;
+  const relay_power_save = !!document.getElementById("ctrlRelayPowerSave")?.checked;
+  const relay_idle_off_s = Math.max(5, Math.min(86400, Math.floor(+(document.getElementById("ctrlRelayIdleOffSec")?.value ?? 300) || 300)));
+  const relay_boot_delay_ms = Math.max(0, Math.min(5000, Math.floor(+(document.getElementById("ctrlRelayBootDelayMs")?.value ?? 250) || 0)));
+  if (relay_enabled) {
+    const conflictStrip = cleanStrips.find((s) => s.enabled !== false && Math.floor(+s.pin) === relay_pin);
+    if (conflictStrip) {
+      toast(`Relay GPIO ${relay_pin} conflicts with an enabled LED strip on GPIO ${relay_pin}`);
+      return;
+    }
+  }
   const payload = {
     id,
     name: document.getElementById("ctrlName").value.trim(),
@@ -4562,6 +4623,12 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
     private: !!document.getElementById("ctrlPrivate")?.checked,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
+    relay_enabled,
+    relay_pin,
+    relay_invert,
+    relay_power_save,
+    relay_idle_off_s,
+    relay_boot_delay_ms,
     strips: cleanStrips,
   };
   try {
@@ -4579,6 +4646,152 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     toast("Save error: " + err.message);
   }
 });
+
+// ---------------- POWER RELAY & IDLE POWER-SAVING HELPERS ----------------
+function fmtRelayDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return rem > 0 ? `${h}h ${m}m ${rem}s` : m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
+}
+
+function updateControllerRelayUi() {
+  const en = !!document.getElementById("ctrlRelayEnabled")?.checked;
+  const ps = !!document.getElementById("ctrlRelayPowerSave")?.checked;
+  const wrap = document.getElementById("ctrlRelayFieldsWrap");
+  const idleWrap = document.getElementById("ctrlRelayIdleWrap");
+  const idleEl = document.getElementById("ctrlRelayIdleOffSec");
+  const hintEl = document.getElementById("ctrlRelayIdleHint");
+  if (wrap) wrap.classList.toggle("hidden", !en);
+  if (idleWrap) idleWrap.style.opacity = ps ? "1" : "0.5";
+  if (idleEl) idleEl.disabled = !ps;
+  if (hintEl) {
+    const val = +(idleEl?.value ?? 300) || 300;
+    hintEl.textContent = ps ? `(${fmtRelayDuration(val)})` : "(off)";
+  }
+}
+
+document.getElementById("ctrlRelayEnabled")?.addEventListener("change", updateControllerRelayUi);
+document.getElementById("ctrlRelayPowerSave")?.addEventListener("change", updateControllerRelayUi);
+document.getElementById("ctrlRelayIdleOffSec")?.addEventListener("input", updateControllerRelayUi);
+document.getElementById("btnCtrlRelayPresetElite4d")?.addEventListener("click", () => {
+  const en = document.getElementById("ctrlRelayEnabled");
+  const pin = document.getElementById("ctrlRelayPin");
+  const inv = document.getElementById("ctrlRelayInvert");
+  const boot = document.getElementById("ctrlRelayBootDelayMs");
+  if (en) en.checked = true;
+  if (pin) pin.value = 18;
+  if (inv) inv.checked = true;
+  if (boot && (!boot.value || +boot.value === 0)) boot.value = 250;
+  updateControllerRelayUi();
+  toast("Applied Elite 4D-EXMU preset (GPIO 18, Active-Low) — click Save & Push");
+});
+
+window.saveNodeRelayPatch = async function (id, patch) {
+  try {
+    const res = await api(`/api/controllers/${encodeURIComponent(id)}/relay?push=true`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    await loadControllers();
+    if (res.pushed) toast("Relay settings saved & pushed");
+    else if (res.controller && !res.controller.ip) toast("Relay settings saved (no IP set)");
+    else toast("Relay settings saved (node offline: " + (res.push_error || "unreachable") + ")");
+  } catch (err) {
+    toast("Relay update failed: " + err.message);
+    await loadControllers();
+  }
+};
+
+function renderSettingsRelayPanel() {
+  const wrap = document.getElementById("settingsRelayNodesList");
+  if (!wrap) return;
+  const activeEl = document.activeElement;
+  if (activeEl && wrap.contains(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "SELECT")) {
+    return;
+  }
+  if (!Array.isArray(controllersCache) || !controllersCache.length) {
+    wrap.innerHTML = `<div class="muted" style="font-size:0.82rem;">No ESP32 TetraNodes configured yet.</div>`;
+    return;
+  }
+  const active = controllersCache.filter((x) => x.config && x.config.relay_enabled);
+  const others = controllersCache.filter((x) => x.config && !x.config.relay_enabled);
+
+  const rowsHtml = active.length
+    ? active
+        .map((item) => {
+          const c = item.config;
+          const t = item.telemetry;
+          const online = !!(t && t.online);
+          const st = String((t && t.relay_state) || "disabled").toLowerCase();
+          const stBadge = !online
+            ? `<span class="badge">OFFLINE</span>`
+            : !t.relay_enabled
+            ? `<span class="badge badge-warn">PENDING</span>`
+            : st === "on"
+            ? `<span class="badge badge-ok">ON</span>`
+            : st === "warming"
+            ? `<span class="badge badge-warn">BOOTING</span>`
+            : st === "off"
+            ? `<span class="badge">SLEEP</span>`
+            : st === "conflict"
+            ? `<span class="badge badge-err">CONFLICT</span>`
+            : `<span class="badge">${esc(st.toUpperCase())}</span>`;
+          const idleS = c.relay_idle_off_s ?? 300;
+          const bootMs = c.relay_boot_delay_ms ?? 250;
+          const pol = c.relay_invert !== false ? "active-low" : "active-high";
+          return `
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
+              <div style="min-width:190px;">
+                <div class="btn-row" style="gap:6px;">
+                  <strong>${esc(c.name)}</strong>
+                  <span class="gpio-pill">GPIO ${c.relay_pin ?? 18}</span>
+                  ${stBadge}
+                </div>
+                <div class="muted" style="font-size:0.75rem; margin-top:2px;">
+                  ${pol} &middot; ${c.relay_power_save ? `auto-off after ${fmtRelayDuration(idleS)}` : "always on while booted"} &middot; boot delay ${bootMs} ms
+                </div>
+              </div>
+              <div class="btn-row" style="flex-wrap:wrap; gap:10px; align-items:center;">
+                <label class="checkbox-label" style="margin:0; font-size:0.82rem;">
+                  <input type="checkbox" checked onchange="saveNodeRelayPatch('${esc(c.id)}', { relay_enabled: this.checked })" />
+                  <span>Relay</span>
+                </label>
+                <label class="checkbox-label" style="margin:0; font-size:0.82rem;">
+                  <input type="checkbox" ${c.relay_power_save ? "checked" : ""} onchange="saveNodeRelayPatch('${esc(c.id)}', { relay_power_save: this.checked })" />
+                  <span>Power Save</span>
+                </label>
+                <label style="display:flex; align-items:center; gap:4px; margin:0; font-size:0.78rem;">
+                  <span class="muted">Idle (s)</span>
+                  <input type="number" min="5" max="86400" step="5" value="${idleS}" ${c.relay_power_save ? "" : "disabled"} style="width:76px; padding:4px 6px;" onchange="saveNodeRelayPatch('${esc(c.id)}', { relay_idle_off_s: Math.max(5, Math.min(86400, Math.floor(+this.value || 300))) })" />
+                </label>
+                <label style="display:flex; align-items:center; gap:4px; margin:0; font-size:0.78rem;">
+                  <span class="muted">Boot (ms)</span>
+                  <input type="number" min="0" max="5000" step="10" value="${bootMs}" style="width:72px; padding:4px 6px;" onchange="saveNodeRelayPatch('${esc(c.id)}', { relay_boot_delay_ms: Math.max(0, Math.min(5000, Math.floor(+this.value || 0))) })" />
+                </label>
+                ${online && c.ip && st === "off" ? `<button type="button" class="btn btn-sm" onclick="ctrlAction('${esc(c.id)}', 'wake')">Wake</button>` : ""}
+                <button type="button" class="btn btn-sm btn-subtle" onclick="openControllerEditor('${esc(c.id)}')">Configure</button>
+              </div>
+            </div>`;
+        })
+        .join("")
+    : `<div class="muted" style="font-size:0.82rem; margin-bottom:10px;">No nodes currently have a power relay enabled. Enable one below (or under <strong>Node Settings &rarr; Configure</strong>).</div>`;
+
+  const addHtml = others.length
+    ? `<div class="btn-row" style="gap:8px; margin-top:4px; flex-wrap:wrap;">
+         <select id="settingsRelayAddSelect" style="max-width:280px;">
+           ${others.map((x) => `<option value="${esc(x.config.id)}">${esc(x.config.name)}${x.config.ip ? ` (${esc(x.config.ip)})` : ""}</option>`).join("")}
+         </select>
+         <button type="button" class="btn btn-sm" onclick="openControllerEditor(document.getElementById('settingsRelayAddSelect').value)">Configure Relay&hellip;</button>
+       </div>`
+    : "";
+
+  wrap.innerHTML = rowsHtml + addHtml;
+}
 
 // ---------------- SWAP / REPLACE / DUPLICATE NODE MODAL ----------------
 function updateControllerTransferModalUi() {

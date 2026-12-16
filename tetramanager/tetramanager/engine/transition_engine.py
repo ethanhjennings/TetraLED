@@ -56,8 +56,9 @@ class IncandescentFader:
         target_is_on: bool,
         delay_sec: float,
         now_mono: Optional[float] = None,
+        preserve_longer: bool = False,
     ) -> bool:
-        """Hold `key`'s power transition onset until `now_mono + delay_sec` (aligns fast LEDs with Hue)."""
+        """Hold `key`'s power transition onset until `now_mono + delay_sec` (aligns fast LEDs with Hue/relay boot)."""
         d = max(0.0, float(delay_sec))
         if d <= 0.001:
             return False
@@ -73,8 +74,17 @@ class IncandescentFader:
             if (want_on and cur >= 0.999) or ((not want_on) and cur <= 0.001):
                 self._power_hold.pop(key, None)
                 return False
-            self._power_hold[key] = (want_on, t_now + d)
+            new_rel = t_now + d
+            if preserve_longer:
+                prev = self._power_hold.get(key)
+                if prev is not None and prev[0] == want_on and prev[1] > new_rel:
+                    return True
+            self._power_hold[key] = (want_on, new_rel)
             return True
+
+    def has_nonzero_power(self, key: str) -> bool:
+        with self._lock:
+            return float(self._power.get(key, 0.0)) > 1e-4
 
     def next_hold_release_mono(self) -> float:
         """Return earliest pending holdoff release monotonic timestamp (0.0 if none)."""
@@ -562,11 +572,27 @@ class TransitionEngineMixin:
         global_on_ms: int = 400,
         global_off_ms: int = 550,
         now_mono: Optional[float] = None,
+        global_brightness: int = 255,
     ) -> Tuple[Dict[str, float], Dict[str, EffectOverride], bool, bool]:
         """Advance incandescent power & snappy slider envelopes for all lights on `ctrl`.
 
         Returns (scale_map, render_eff_map, should_send, any_fading).
         """
+        if (
+            ctrl.enabled
+            and ctrl.relay_enabled
+            and ctrl.relay_power_save
+            and ctrl.relay_boot_delay_ms > 0
+            and int(global_brightness) > 0
+            and int(ctrl.brightness) > 0
+        ):
+            self._maybe_arm_relay_wake_holdoff(
+                ctrl,
+                group_map=group_map,
+                global_eff=global_eff,
+                now_mono=now_mono,
+            )
+
         scale_map: Dict[str, float] = {}
         render_eff_map: Dict[str, EffectOverride] = {}
         any_lit = False
