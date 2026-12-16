@@ -3743,43 +3743,67 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
   }
 });
 
-document.getElementById("btnDeleteGroup")?.addEventListener("click", async () => {
-  const id = document.getElementById("groupId").value.trim();
-  if (!id) return;
+async function deleteGroupById(id, { cascade = false, modalToClose = "", confirmAlways = false } = {}) {
+  const gid = (id || "").trim();
+  if (!gid) return false;
   const groups = (appConfig && appConfig.groups) || [];
   const { byId, childrenByParent } = buildGroupTreeMeta(groups);
-  const existing = byId.get(id);
-  const descCount = getGroupDescendantIds(id, childrenByParent).length;
-  const cascade = descCount > 0 && !!document.getElementById("groupDeleteCascade")?.checked;
+  const existing = byId.get(gid);
+  const descIds = getGroupDescendantIds(gid, childrenByParent);
+  const descCount = descIds.length;
+  const doCascade = descCount > 0 && !!cascade;
   if (descCount > 0) {
-    const msg = cascade
+    const msg = doCascade
       ? `Delete "${existing?.name || "this group"}" AND its ${descCount} nested sub-group${descCount === 1 ? "" : "s"}?`
       : `Delete "${existing?.name || "this group"}"? Its ${descCount} sub-group${descCount === 1 ? "" : "s"} will be kept and moved up one level.`;
-    if (!confirm(msg)) return;
+    if (!confirm(msg)) return false;
+  } else if (confirmAlways) {
+    if (!confirm(`Delete group "${existing?.name || "this group"}"? Individual lights will not be removed.`)) {
+      return false;
+    }
   }
   try {
-    await api(`/api/groups/${encodeURIComponent(id)}?cascade=${cascade ? "true" : "false"}`, { method: "DELETE" });
-    const removedIds = cascade ? [id, ...getGroupDescendantIds(id, childrenByParent)] : [id];
+    if (_effMetaDebounceTimer) {
+      clearTimeout(_effMetaDebounceTimer);
+      _effMetaDebounceTimer = null;
+    }
+    if (effModalDirty) effModalDirty.meta = false;
+    const metaDisp = _liveDispatchers.get(`effGroupMeta:${gid}`);
+    if (metaDisp) {
+      if (metaDisp.timer) clearTimeout(metaDisp.timer);
+      metaDisp.hasPending = false;
+      _liveDispatchers.delete(`effGroupMeta:${gid}`);
+    }
+    await api(`/api/groups/${encodeURIComponent(gid)}?cascade=${doCascade ? "true" : "false"}`, { method: "DELETE" });
+    const removedIds = doCascade ? [gid, ...descIds] : [gid];
     let expChanged = false;
     for (const rid of removedIds) {
       if (expandedGroupIds.delete(rid)) expChanged = true;
     }
     if (expChanged) saveExpandedGroups();
-    closeModal("groupModal");
+    if (modalToClose) closeModal(modalToClose);
     await loadConfig();
     if (authRole !== "guest") loadAutoGroupsStatus();
     toast(
       existing && existing.auto_type
         ? `Deleted auto group "${existing.name}" (regenerate anytime in Settings)`
-        : cascade
+        : doCascade
         ? `Deleted "${existing?.name || "group"}" and ${descCount} sub-group${descCount === 1 ? "" : "s"}`
         : descCount > 0
         ? `Deleted "${existing?.name || "group"}" (sub-groups moved up)`
         : "Group deleted"
     );
+    return true;
   } catch (err) {
     toast("Delete group failed: " + err.message);
+    return false;
   }
+}
+
+document.getElementById("btnDeleteGroup")?.addEventListener("click", async () => {
+  const id = document.getElementById("groupId").value.trim();
+  const cascade = !!document.getElementById("groupDeleteCascade")?.checked;
+  await deleteGroupById(id, { cascade, modalToClose: "groupModal" });
 });
 
 async function loadAutoGroupsStatus() {
@@ -4690,6 +4714,12 @@ document.getElementById("btnEffAddSubGroup")?.addEventListener("click", () => {
   closeModal("effectModal");
   window.openGroupEditor(null, gid);
 });
+document.getElementById("btnEffDeleteGroup")?.addEventListener("click", async () => {
+  const gid = effModalTarget && effModalTarget.kind === "group" ? effModalTarget.groupId : "";
+  if (!gid) return;
+  const cascade = !!document.getElementById("effGroupDeleteCascade")?.checked;
+  await deleteGroupById(gid, { cascade, modalToClose: "effectModal", confirmAlways: true });
+});
 
 function _applyMemberEffectClearOptimistic(memberIds, clearEff, clearTr) {
   const set = new Set(memberIds || []);
@@ -5065,6 +5095,7 @@ window.openLightEffectEditor = function (targetId) {
   _mountEffModalIconPicker(curIcon, { name: light.name, kind: light.pluginId || light.kind, supportsDimming: light.supportsDimming });
 
   const defOpenSec = document.getElementById("effDefaultOpenSection");
+  document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
   const defOpenCb = document.getElementById("effDefaultOpenToggle");
   const defOpenHint = document.getElementById("effDefaultOpenHint");
   if (defOpenSec) defOpenSec.classList.toggle("hidden", authRole === "guest");
@@ -5111,7 +5142,7 @@ window.openLightEffectEditor = function (targetId) {
 
 window.openGroupEffectEditor = function (groupId) {
   const groups = (appConfig && appConfig.groups) || [];
-  const { byId, depths } = buildGroupTreeMeta(groups);
+  const { byId, childrenByParent, depths } = buildGroupTreeMeta(groups);
   const grp = byId.get(groupId);
   if (!grp) return;
   _flushEffModalPendingMeta(true);
@@ -5204,6 +5235,18 @@ window.openGroupEffectEditor = function (groupId) {
     }
   }
 
+  const delSec = document.getElementById("effGroupDeleteSection");
+  if (delSec) delSec.classList.toggle("hidden", authRole === "guest");
+  const descCount = getGroupDescendantIds(grp.id, childrenByParent).length;
+  const delCascWrap = document.getElementById("effGroupDeleteCascadeWrap");
+  const delCascCb = document.getElementById("effGroupDeleteCascade");
+  const delCascLbl = document.getElementById("effGroupDeleteCascadeLabel");
+  if (delCascWrap && delCascCb && delCascLbl) {
+    delCascCb.checked = false;
+    delCascWrap.classList.toggle("hidden", descCount === 0);
+    delCascLbl.textContent = `Delete ${descCount} sub-group${descCount === 1 ? "" : "s"} too`;
+  }
+
   const applyRow = document.getElementById("effGroupApplyRow");
   const applyCb = document.getElementById("effGroupApplyMembers");
   const applyLbl = document.getElementById("effGroupApplyLabel");
@@ -5231,6 +5274,7 @@ window.openGlobalEffectEditor = function () {
   document.getElementById("effInheritPill")?.classList.add("hidden");
   document.getElementById("btnEffResetGlobal")?.classList.add("hidden");
   document.getElementById("effModalTabs")?.classList.add("hidden");
+  document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
 
   const applyRow = document.getElementById("effGroupApplyRow");
   const applyCb = document.getElementById("effGroupApplyMembers");

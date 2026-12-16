@@ -2012,6 +2012,18 @@
           </label>
           <div id="effPrivateHint" class="muted hidden" style="font-size:0.74rem; margin-top:4px;"></div>
         </div>
+
+        <!-- Delete Group (groups only) -->
+        <div id="effGroupDeleteSection" class="eff-settings-section hidden" style="border-top:1px solid rgba(248, 113, 113, 0.25); padding-top:12px;">
+          <div class="btn-row" style="gap:10px; flex-wrap:wrap; align-items:center;">
+            <button type="button" id="btnEffDeleteGroup" class="btn btn-danger btn-sm">Delete Group</button>
+            <label id="effGroupDeleteCascadeWrap" class="checkbox-row hidden" style="margin:0; font-size:0.78rem;">
+              <input id="effGroupDeleteCascade" type="checkbox" />
+              <span id="effGroupDeleteCascadeLabel">Delete sub-groups too</span>
+            </label>
+          </div>
+          <div class="muted" style="font-size:0.73rem; margin-top:5px;">Removes this group only &mdash; individual lights stay intact.</div>
+        </div>
       </div>
 
       <label id="effGroupApplyRow" class="checkbox-row hidden" style="margin-top:14px; padding-top:10px; border-top:1px solid var(--border); font-size:0.82rem;">
