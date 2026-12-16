@@ -1804,6 +1804,7 @@ class ShowEngine(
 
     def upsert_group_detailed(self, group: LightGroup) -> Tuple[LightGroup, List[Dict[str, Any]]]:
         group.name = (group.name or "").strip() or "Group"
+        group.description = (group.description or "").strip()[:280]
         group.parent_id = (group.parent_id or "").strip()
         seen = set()
         deduped: List[str] = []

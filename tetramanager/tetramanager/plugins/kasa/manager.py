@@ -1024,75 +1024,91 @@ class KasaManager:
                     self._wake.clear()
                     continue
 
+                by_hkey: Dict[Tuple[str, str], List[str]] = {}
                 for did in sorted(to_send):
-                    if self._stop.is_set():
-                        break
-                    dev_cfg = dev_by_id.get(did)
-                    if dev_cfg is None:
+                    dc = dev_by_id.get(did)
+                    if dc is None:
                         continue
-                    tgt = targets[did]
-                    prev = last_snap.get(did)
-                    new_on = bool(tgt.get("on", False))
-                    if prev is None:
-                        prev_on: Optional[bool] = None
-                    elif (did in forced_active_ids) and prev == tgt:
-                        # Forced power resync (e.g. show turn_off when state was stale) still uses toggle fade!
-                        prev_on = not new_on
-                    else:
-                        prev_on = bool(prev.get("on", False))
+                    by_hkey.setdefault((dc.ip, cred_sig), []).append(did)
 
-                    on_ms, off_ms = tr_map.get(did, (420, 550))
-                    if not new_on:
-                        ch_dur = off_ms if prev_on is True else send_dur
-                    elif prev_on is False:
-                        ch_dur = on_ms
-                    else:
-                        ch_dur = send_dur
+                async def _send_ip_group(hkey: Tuple[str, str], dids: List[str]) -> None:
+                    for did in dids:
+                        if self._stop.is_set():
+                            return
+                        dev_cfg = dev_by_id.get(did)
+                        if dev_cfg is None:
+                            continue
+                        tgt = targets[did]
+                        prev = last_snap.get(did)
+                        new_on = bool(tgt.get("on", False))
+                        if prev is None:
+                            prev_on: Optional[bool] = None
+                        elif (did in forced_active_ids) and prev == tgt:
+                            # Forced power resync (e.g. show turn_off when state was stale) still uses toggle fade!
+                            prev_on = not new_on
+                        else:
+                            prev_on = bool(prev.get("on", False))
 
-                    action = build_kasa_light_action(tgt, dev_cfg, duration_ms=ch_dur)
-                    hkey = (dev_cfg.ip, cred_sig)
-                    try:
-                        dev = handles.get(hkey)
-                        if dev is None:
-                            dev = await Discover.discover_single(dev_cfg.ip, credentials=creds)
-                            await dev.update()
-                            handles[hkey] = dev
+                        on_ms, off_ms = tr_map.get(did, (420, 550))
+                        if not new_on:
+                            ch_dur = off_ms if prev_on is True else send_dur
+                        elif prev_on is False:
+                            ch_dur = on_ms
+                        else:
+                            ch_dur = send_dur
 
-                        target_dev = dev
-                        if dev_cfg.child_index >= 0:
-                            children = list(getattr(dev, "children", None) or [])
-                            if dev_cfg.child_index < len(children):
-                                target_dev = children[dev_cfg.child_index]
+                        action = build_kasa_light_action(tgt, dev_cfg, duration_ms=ch_dur)
+                        try:
+                            dev = handles.get(hkey)
+                            if dev is None:
+                                dev = await Discover.discover_single(dev_cfg.ip, credentials=creds)
+                                await dev.update()
+                                handles[hkey] = dev
 
-                        await self._execute_action(target_dev, action)
-                        with self._lock:
-                            self._last_applied[did] = dict(tgt)
-                            self._device_status[did] = {
-                                "online": True,
-                                "last_error": "",
-                                "last_sync": time.time(),
-                            }
-                        self._last_cmd_until[did] = time.monotonic() + max(2.2, (ch_dur / 1000.0) + 1.8)
-                        self.updates_sent += 1
-                        retry_after.pop(did, None)
-                        poll_retry_after.pop(did, None)
-                    except Exception as exc:
-                        err_msg = str(exc)[:140]
-                        logger.warning("Kasa command failed for '%s' (%s): %s", dev_cfg.name, dev_cfg.ip, err_msg)
-                        self.last_error = f"{dev_cfg.name}: {err_msg}"
-                        retry_after[did] = time.monotonic() + 5.0
-                        bad = handles.pop(hkey, None)
-                        if bad is not None:
-                            try:
-                                await bad.disconnect()
-                            except Exception:
-                                pass
-                        with self._lock:
-                            self._device_status[did] = {
-                                "online": False,
-                                "last_error": err_msg,
-                                "last_sync": time.time(),
-                            }
+                            target_dev = dev
+                            if dev_cfg.child_index >= 0:
+                                children = list(getattr(dev, "children", None) or [])
+                                if dev_cfg.child_index < len(children):
+                                    target_dev = children[dev_cfg.child_index]
+
+                            await self._execute_action(target_dev, action)
+                            with self._lock:
+                                self._last_applied[did] = dict(tgt)
+                                self._device_status[did] = {
+                                    "online": True,
+                                    "last_error": "",
+                                    "last_sync": time.time(),
+                                }
+                            self._last_cmd_until[did] = time.monotonic() + max(2.2, (ch_dur / 1000.0) + 1.8)
+                            self.updates_sent += 1
+                            retry_after.pop(did, None)
+                            poll_retry_after.pop(did, None)
+                        except Exception as exc:
+                            err_msg = str(exc)[:140]
+                            logger.warning("Kasa command failed for '%s' (%s): %s", dev_cfg.name, dev_cfg.ip, err_msg)
+                            self.last_error = f"{dev_cfg.name}: {err_msg}"
+                            retry_after[did] = time.monotonic() + 5.0
+                            bad = handles.pop(hkey, None)
+                            if bad is not None:
+                                try:
+                                    await bad.disconnect()
+                                except Exception:
+                                    pass
+                            with self._lock:
+                                self._device_status[did] = {
+                                    "online": False,
+                                    "last_error": err_msg,
+                                    "last_sync": time.time(),
+                                }
+
+                if len(by_hkey) == 1:
+                    only_hk, only_dids = next(iter(by_hkey.items()))
+                    await _send_ip_group(only_hk, only_dids)
+                elif by_hkey:
+                    await asyncio.gather(
+                        *(_send_ip_group(hk, dids) for hk, dids in by_hkey.items()),
+                        return_exceptions=True,
+                    )
 
                 self._last_static_sync_mono = time.monotonic()
                 if boot_resync_due:

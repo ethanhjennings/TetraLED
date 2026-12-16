@@ -420,6 +420,113 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   background: rgba(56, 228, 255, 0.18);
   border-color: rgba(56, 228, 255, 0.5);
 }
+.group-info-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-deep);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.group-info-btn:hover {
+  color: var(--text);
+  border-color: #46577a;
+}
+.group-info-btn.is-active {
+  color: var(--cyan);
+  border-color: rgba(56, 228, 255, 0.36);
+  background: rgba(56, 228, 255, 0.08);
+}
+.group-desc {
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.35;
+  margin-top: 2px;
+  word-break: break-word;
+}
+.group-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.strip-tile.group-tile.is-info-hidden {
+  padding: 9px 12px;
+  gap: 5px;
+}
+.group-compact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.group-compact-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+.group-compact-title .txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-compact-row .strip-tile-bri {
+  flex: 1 1 88px;
+  min-width: 72px;
+  gap: 6px;
+}
+.group-compact-row .strip-tile-bri strong {
+  font-size: 0.76rem;
+  min-width: 30px;
+}
+.group-compact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.group-compact-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.group-compact-desc {
+  font-size: 0.74rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.group-compact-edit {
+  padding: 1px 7px;
+  font-size: 0.7rem;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.group-compact-foot:not(:has(.group-compact-desc)) {
+  justify-content: flex-end;
+}
 .strip-tile.group-tile.is-branch-head {
   background: linear-gradient(150deg, rgba(56, 228, 255, 0.075), var(--panel));
 }

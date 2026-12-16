@@ -174,6 +174,7 @@ class LightGroup(BaseModel):
     """User-defined group of LED strips, zones, and/or Philips Hue bulbs."""
     id: str = Field(default="")
     name: str = Field(default="Group")
+    description: str = Field(default="")
     # Optional parent LightGroup.id for nested sub-groups ("" = top-level root).
     # Child `members` must always be a subset of parent `members`; max depth is 10 levels.
     parent_id: str = Field(default="")

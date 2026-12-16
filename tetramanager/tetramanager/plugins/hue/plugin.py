@@ -12,6 +12,7 @@ from __future__ import annotations
 import colorsys
 import os
 import re
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -73,7 +74,28 @@ class HuePlugin(LightProviderPlugin):
         self._has_ent_channels: bool = False
         self._show_lead_ms: int = 0
         self._last_static_idle_sig: Optional[Tuple[Any, ...]] = None
+        self._pending_resync_lock = threading.Lock()
+        self._pending_force_all: bool = False
+        self._pending_force_chs: set[int] = set()
         self.streamer = HueEntertainmentStreamer(get_hue_config=self.get_config_snapshot)
+
+    def _queue_force_resync(self, channel_ids: Optional[set[int]] = None) -> None:
+        """Buffer a power resync so it is committed atomically inside `sync_static_snapshot()`
+        alongside updated target maps (prevents waking the Hue worker on stale/partial targets)."""
+        with self._pending_resync_lock:
+            if channel_ids is None:
+                self._pending_force_all = True
+                self._pending_force_chs.clear()
+            elif not self._pending_force_all:
+                self._pending_force_chs.update(int(c) for c in channel_ids)
+
+    def _consume_pending_resync(self) -> Tuple[bool, set[int]]:
+        with self._pending_resync_lock:
+            fa = self._pending_force_all
+            fc = set(self._pending_force_chs)
+            self._pending_force_all = False
+            self._pending_force_chs.clear()
+        return fa, fc
 
     def _refresh_hot_cache(self) -> None:
         c = self.config
@@ -323,7 +345,7 @@ class HuePlugin(LightProviderPlugin):
             elif power is not None:
                 self.engine._idle_wake.set()
         if power is not None or show_behavior is not None:
-            self.streamer.force_power_resync({channel_id})
+            self._queue_force_resync({channel_id})
         self.sync_static_snapshot()
         if needs_persist:
             self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
@@ -398,7 +420,7 @@ class HuePlugin(LightProviderPlugin):
                     clear_effect=clear_effect,
                 )
             if power is not None:
-                self.streamer.force_power_resync({ch_id})
+                self._queue_force_resync({ch_id})
             if clear_transition:
                 ch.transition = None
                 if persist:
@@ -407,7 +429,7 @@ class HuePlugin(LightProviderPlugin):
             return True
         if power is not None:
             ch.power = bool(power)
-            self.streamer.force_power_resync({ch_id})
+            self._queue_force_resync({ch_id})
         if brightness is not None:
             ch.brightness = max(0, min(255, int(brightness)))
         if clear_effect:
@@ -443,7 +465,7 @@ class HuePlugin(LightProviderPlugin):
                 continue
             ch.power = target_on
         self._last_static_idle_sig = None
-        self.streamer.force_power_resync()
+        self._queue_force_resync()
         self.on_config_persisted()
 
     def restore_power_states(self, memory: Dict[str, bool], guest_mode: bool = False) -> int:
@@ -456,7 +478,7 @@ class HuePlugin(LightProviderPlugin):
             if want:
                 lit += 1
         self._last_static_idle_sig = None
-        self.streamer.force_power_resync()
+        self._queue_force_resync()
         self.on_config_persisted()
         return lit
 
@@ -485,7 +507,7 @@ class HuePlugin(LightProviderPlugin):
                 ch.effect = ls.effect.model_copy(deep=True) if ls.effect else None
             else:
                 ch.effect = None
-        self.streamer.force_power_resync()
+        self._queue_force_resync()
         self.on_config_persisted()
 
     # ------------------------------------------------------------------
@@ -541,7 +563,7 @@ class HuePlugin(LightProviderPlugin):
     def on_playback_static_state_changed(self, active: bool) -> None:
         self._last_static_idle_sig = None
         if self._extra_channels:
-            self.streamer.force_power_resync({ch.channel_id for ch in self._extra_channels})
+            self._queue_force_resync({ch.channel_id for ch in self._extra_channels})
 
     def sync_static_snapshot(self) -> None:
         eng = self.engine
@@ -553,6 +575,7 @@ class HuePlugin(LightProviderPlugin):
             cfg = eng.config
             hue_cfg = self.config
             if not hue_cfg.enabled:
+                self._consume_pending_resync()
                 return
             ent_channels = hue_cfg.entertainment_channels()
             extra_channels = hue_cfg.extra_channels()
@@ -621,6 +644,7 @@ class HuePlugin(LightProviderPlugin):
                         ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
                     )
 
+        force_all, force_chs = self._consume_pending_resync()
         if ent_targets is not None or extra_targets is not None:
             self.streamer.submit_native_batch(
                 ent_targets=ent_targets,
@@ -628,7 +652,11 @@ class HuePlugin(LightProviderPlugin):
                 ent_transitions=ent_transitions if ent_targets is not None else None,
                 extra_transitions=extra_transitions if extra_targets is not None else None,
                 turn_on_lead_ms=hue_on_lead_ms,
+                force_all=force_all,
+                force_ch_ids=force_chs or None,
             )
+        elif force_all or force_chs:
+            self.streamer.force_power_resync(None if force_all else force_chs)
 
     # ------------------------------------------------------------------
     # Zero-Overhead 50 Hz Idle & Extra-Light Rendering

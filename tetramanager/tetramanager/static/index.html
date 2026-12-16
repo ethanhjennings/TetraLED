@@ -261,6 +261,7 @@
         <div class="section-head" style="margin-top:4px;">
           <h2>Groups</h2>
           <div class="btn-row">
+            <button id="btnToggleAllGroupsInfo" type="button" class="btn btn-sm btn-subtle hidden" title="Show or hide extra info on all group tiles">Hide Info</button>
             <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Collapse All</button>
             <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
           </div>
@@ -1831,6 +1832,10 @@
           <label>
             <span>Group Name</span>
             <input id="groupName" required placeholder="Walls, Accent Lights, Living Room..." />
+          </label>
+          <label>
+            <span>Description <small class="muted">(optional · shown on group tile)</small></span>
+            <input id="groupDescription" type="text" maxlength="280" placeholder="e.g. Main floor ambient lights excluding ceiling fan" />
           </label>
           <label>
             <span>Parent Group <small class="muted">(optional · up to 10 levels)</small></span>

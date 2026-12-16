@@ -2359,10 +2359,11 @@ window.activateScene = async function (sceneId) {
 // ---------------- HOME TAB: LIGHT GROUPS & POPUP GROUP EDITOR ----------------
 const MAX_GROUP_NESTING_DEPTH = 10;
 const COLLAPSED_GROUPS_KEY = "tetra_collapsed_groups";
+const HIDDEN_INFO_GROUPS_KEY = "tetra_hidden_info_groups";
 
-function loadCollapsedGroups() {
+function loadIdSetFromStorage(key) {
   try {
-    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+    const raw = localStorage.getItem(key);
     const arr = raw ? JSON.parse(raw) : [];
     return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
   } catch (_) {
@@ -2370,11 +2371,18 @@ function loadCollapsedGroups() {
   }
 }
 
-let collapsedGroupIds = loadCollapsedGroups();
+let collapsedGroupIds = loadIdSetFromStorage(COLLAPSED_GROUPS_KEY);
+let hiddenInfoGroupIds = loadIdSetFromStorage(HIDDEN_INFO_GROUPS_KEY);
 
 function saveCollapsedGroups() {
   try {
     localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(Array.from(collapsedGroupIds)));
+  } catch (_) {}
+}
+
+function saveHiddenInfoGroups() {
+  try {
+    localStorage.setItem(HIDDEN_INFO_GROUPS_KEY, JSON.stringify(Array.from(hiddenInfoGroupIds)));
   } catch (_) {}
 }
 
@@ -2499,6 +2507,30 @@ window.toggleGroupCollapse = function (groupId, ev) {
   renderHomeGroups();
 };
 
+window.toggleGroupInfo = function (groupId, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  if (hiddenInfoGroupIds.has(groupId)) hiddenInfoGroupIds.delete(groupId);
+  else hiddenInfoGroupIds.add(groupId);
+  saveHiddenInfoGroups();
+  renderHomeGroups();
+};
+
+document.getElementById("btnToggleAllGroupsInfo")?.addEventListener("click", () => {
+  const groups = (appConfig && appConfig.groups) || [];
+  if (!groups.length) return;
+  const anyShown = groups.some((g) => !hiddenInfoGroupIds.has(g.id));
+  if (anyShown) {
+    for (const g of groups) hiddenInfoGroupIds.add(g.id);
+  } else {
+    hiddenInfoGroupIds.clear();
+  }
+  saveHiddenInfoGroups();
+  renderHomeGroups();
+});
+
 document.getElementById("btnToggleAllGroupsCollapse")?.addEventListener("click", () => {
   const groups = (appConfig && appConfig.groups) || [];
   const { childrenByParent } = buildGroupTreeMeta(groups);
@@ -2518,17 +2550,24 @@ function renderHomeGroups() {
   const grid = document.getElementById("homeGroupsGrid");
   const secEl = document.getElementById("homeGroupsSection");
   const collapseAllBtn = document.getElementById("btnToggleAllGroupsCollapse");
+  const infoAllBtn = document.getElementById("btnToggleAllGroupsInfo");
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
   if (secEl) secEl.classList.toggle("hidden", authRole === "guest" && !groups.length);
   if (!groups.length) {
     if (collapseAllBtn) collapseAllBtn.classList.add("hidden");
+    if (infoAllBtn) infoAllBtn.classList.add("hidden");
     delete grid.dataset.treeSig;
     grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group strips and Hue bulbs together.</div>`;
     return;
   }
 
   const { byId, childrenByParent, roots, depths } = buildGroupTreeMeta(groups);
+  if (infoAllBtn) {
+    infoAllBtn.classList.remove("hidden");
+    const anyShown = groups.some((g) => !hiddenInfoGroupIds.has(g.id));
+    infoAllBtn.textContent = anyShown ? "Hide Info" : "Show Info";
+  }
   const parentsWithKids = groups.filter((g) => (childrenByParent.get(g.id) || []).length > 0);
   if (collapseAllBtn) {
     collapseAllBtn.classList.toggle("hidden", parentsWithKids.length === 0);
@@ -2563,9 +2602,11 @@ function renderHomeGroups() {
     const children = childrenByParent.get(g.id) || [];
     const collapsed = children.length > 0 && collapsedGroupIds.has(g.id);
     const canAddSub = depth + 1 < MAX_GROUP_NESTING_DEPTH;
-    const sig = `${g.name}|${g.parent_id || ""}|${depth}|${children.length}|${collapsed ? 1 : 0}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
+    const desc = (g.description || "").trim();
+    const infoHidden = hiddenInfoGroupIds.has(g.id);
+    const sig = `${g.name}|${desc}|${infoHidden ? 1 : 0}|${g.parent_id || ""}|${depth}|${children.length}|${collapsed ? 1 : 0}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
     itemById.set(g.id, {
-      g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel,
+      g, members, anyOn, bri, desc, infoHidden, subTxt, customEff, effLabel, dotSt, fadeLabel,
       parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
     });
   }
@@ -2609,7 +2650,7 @@ function renderHomeGroups() {
 
   const renderTile = (it, isBranchHead) => {
     const {
-      g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel,
+      g, members, anyOn, bri, desc, infoHidden, subTxt, customEff, effLabel, dotSt, fadeLabel,
       parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
     } = it;
     const privBadge = g.private
@@ -2628,6 +2669,7 @@ function renderHomeGroups() {
     const collapseBtn = children.length > 0
       ? `<button type="button" class="group-collapse-btn" title="${collapsed ? "Expand" : "Collapse"} ${children.length} sub-group${children.length === 1 ? "" : "s"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${collapsed ? "&#9656;" : "&#9662;"} ${children.length}</button>`
       : "";
+    const infoBtn = `<button type="button" class="group-info-btn ${infoHidden ? "" : "is-active"}" title="${infoHidden ? "Show" : "Hide"} group info" aria-label="${infoHidden ? "Show" : "Hide"} group info" aria-expanded="${infoHidden ? "false" : "true"}" onclick="toggleGroupInfo('${esc(g.id)}', event)">&#9432;</button>`;
     const addSubBtn = canAddSub
       ? `<button type="button" class="btn btn-sm btn-subtle admin-only" title="Add a sub-group inside ${esc(g.name)}" onclick="openGroupEditor(null, '${esc(g.id)}')">+ Sub</button>`
       : "";
@@ -2636,7 +2678,34 @@ function renderHomeGroups() {
       g.private || parentPrivate || allMembersPrivate ? "is-private-tile" : "",
       isBranchHead ? "is-branch-head" : "",
       depth > 0 ? "is-sub-tile" : "",
+      infoHidden ? "is-info-hidden" : "",
     ].filter(Boolean).join(" ");
+    if (infoHidden) {
+      return `
+      <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
+        <div class="group-compact-row">
+          <div class="group-compact-title" title="${esc(g.name)}">
+            <span class="txt">${esc(g.name)}</span>
+            ${collapseBtn}
+          </div>
+          <div class="strip-tile-bri">
+            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+            <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
+          </div>
+          <div class="group-compact-actions">
+            ${infoBtn}
+            <label class="power-switch">
+              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
+              <span class="power-slider"></span>
+            </label>
+          </div>
+        </div>
+        <div class="group-compact-foot ${desc ? "" : "admin-only"}">
+          ${desc ? `<span class="group-compact-desc" title="${esc(desc)}">${esc(desc)}</span>` : ""}
+          <button type="button" class="btn btn-sm btn-subtle group-compact-edit admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+        </div>
+      </div>`;
+    }
     return `
       <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
         <div class="strip-tile-head">
@@ -2649,12 +2718,16 @@ function renderHomeGroups() {
               ${fadeBadge}
               ${privBadge}
             </div>
+            ${desc ? `<div class="group-desc">${esc(desc)}</div>` : ""}
             <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
           </div>
-          <label class="power-switch">
-            <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
-            <span class="power-slider"></span>
-          </label>
+          <div class="group-head-actions">
+            ${infoBtn}
+            <label class="power-switch">
+              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
+              <span class="power-slider"></span>
+            </label>
+          </div>
         </div>
         <div class="strip-tile-bri">
           <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
@@ -2886,6 +2959,8 @@ window.openGroupEditor = function (groupId, defaultParentId = "") {
     : "New Light Group";
   document.getElementById("groupId").value = existing ? existing.id : "";
   document.getElementById("groupName").value = existing ? existing.name : "";
+  const grpDescEl = document.getElementById("groupDescription");
+  if (grpDescEl) grpDescEl.value = existing ? (existing.description || "") : "";
   document.getElementById("groupAutoHint")?.classList.toggle("hidden", !(existing && existing.auto_type));
   const grpPrivEl = document.getElementById("groupPrivate");
   if (grpPrivEl) grpPrivEl.checked = !!(existing && existing.private);
@@ -2917,6 +2992,7 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
   const payload = {
     id,
     name,
+    description: (document.getElementById("groupDescription")?.value || "").trim(),
     parent_id,
     members: Array.from(groupDraftMembers),
     power: existing ? existing.power : true,
@@ -2974,6 +3050,7 @@ document.getElementById("btnDeleteGroup")?.addEventListener("click", async () =>
     await api(`/api/groups/${encodeURIComponent(id)}?cascade=${cascade ? "true" : "false"}`, { method: "DELETE" });
     collapsedGroupIds.delete(id);
     saveCollapsedGroups();
+    if (hiddenInfoGroupIds.delete(id)) saveHiddenInfoGroups();
     closeModal("groupModal");
     await loadConfig();
     if (authRole !== "guest") loadAutoGroupsStatus();

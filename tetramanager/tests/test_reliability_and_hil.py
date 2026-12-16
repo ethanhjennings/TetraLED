@@ -2445,6 +2445,144 @@ def test_esp32_browser_flasher_firmware_api():
             os.environ["TETRALED_FIRMWARE_DIR"] = prev_env
 
 
+def test_group_description_and_atomic_parallel_toggle_sync():
+    """Verify LightGroup.description, atomic Hue force-resync queueing, and parallel disjoint Hue dispatch."""
+    from tetramanager.models import HueChannelConfig, LightGroup
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        client = TestClient(app)
+
+        # 1. Group description save, trim/clamp, auto-type preservation, and guest visibility
+        eng.upsert_controller(
+            ControllerConfig(
+                id="c_desc",
+                name="Wall",
+                ip="192.168.0.50",
+                strips=[StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0, power=True)],
+            )
+        )
+        long_desc = "  " + ("Main ambient lights. " * 20)
+        g = LightGroup(id="g_lr", name="Living Room", description=long_desc, members=["strip:c_desc:0"])
+        r = client.post("/api/groups", json=g.model_dump())
+        assert r.status_code == 200
+        saved_g = r.json()["group"]
+        assert len(saved_g["description"]) == 280
+        assert saved_g["description"].startswith("Main ambient lights.")
+
+        auto_led = next((x for x in eng.get_config().groups if x.auto_type == "strip_type:ws281x"), None)
+        if auto_led is not None:
+            upd = auto_led.model_copy(update={"description": "All WS281x strips"})
+            r_auto = client.post("/api/groups", json=upd.model_dump())
+            assert r_auto.status_code == 200 and r_auto.json()["group"]["auto_type"] == "strip_type:ws281x"
+            assert r_auto.json()["group"]["description"] == "All WS281x strips"
+
+        eng.security.set_ui_password("adminpw", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+        assert client.post("/api/auth/guest").status_code == 200
+        guest_groups = client.get("/api/groups").json()["groups"]
+        assert any(x["id"] == "g_lr" and x["description"].startswith("Main ambient lights.") for x in guest_groups)
+
+        # 2. HuePlugin.apply_member_state does NOT prematurely wake Hue worker before sync_static_snapshot
+        eng.enable_plugin("hue")
+        hue_p = eng.plugins.get("hue")
+        hue_p.update_config(
+            {
+                "enabled": True,
+                "bridge_ip": "192.168.0.245",
+                "username": "u",
+                "area_id": "area1",
+                "native_static_idle": True,
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="L1", light_id="l1", power=False, in_entertainment=True).model_dump(),
+                    HueChannelConfig(channel_id=1, name="L2", light_id="l2", power=False, in_entertainment=True).model_dump(),
+                    HueChannelConfig(channel_id=100, name="E1", light_id="e1", power=False, in_entertainment=False).model_dump(),
+                ],
+            }
+        )
+        hue_p.streamer._wake.clear()
+        hue_p.streamer._extra_wake.clear()
+        with hue_p.streamer._lock:
+            hue_p.streamer._force_resync_all = False
+            hue_p.streamer._force_resync_chs.clear()
+
+        for mid in ("hue:0", "hue:1", "hue:100"):
+            assert hue_p.apply_member_state(mid, power=True, brightness=None, clear_effect=False, persist=False) is True
+        # Worker MUST still be asleep and streamer resync set empty until sync_static_snapshot runs!
+        assert not hue_p.streamer._wake.is_set()
+        assert not hue_p.streamer._extra_wake.is_set()
+        with hue_p.streamer._lock:
+            assert hue_p.streamer._force_resync_chs == set()
+            assert hue_p.streamer._native_targets[0]["on"] is False
+
+        hue_p.sync_static_snapshot()
+        assert hue_p.streamer._wake.is_set()
+        with hue_p.streamer._lock:
+            assert hue_p.streamer._force_resync_chs == {0, 1, 100}
+            assert hue_p.streamer._native_targets[0]["on"] is True
+            assert hue_p.streamer._native_targets[1]["on"] is True
+            assert hue_p.streamer._extra_targets[100]["on"] is True
+
+        # 3. Disjoint grouped_light + independent individual light PUTs run concurrently;
+        #    minority-outlier trim inside a grouped_light runs strictly AFTER its groupcast.
+        streamer = HueEntertainmentStreamer(get_hue_config=hue_p.get_config_snapshot)
+        barrier = threading.Barrier(2, timeout=1.5)
+        order: list[str] = []
+        order_lock = threading.Lock()
+        barrier_broken = [False]
+
+        class _FakeResp:
+            def __init__(self, url: str):
+                self.status_code = 200
+                self.url = url
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def json(self) -> dict:
+                return {"errors": [], "data": []}
+
+        class _OverlapClient:
+            def put(self, url, headers=None, json=None):
+                short = url.rsplit("/", 2)[-2] + "/" + url.rsplit("/", 1)[-1]
+                if short in ("grouped_light/g_zone", "light/indep_1"):
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        barrier_broken[0] = True
+                if short == "grouped_light/g_zone":
+                    time.sleep(0.03)
+                with order_lock:
+                    order.append(short)
+                return _FakeResp(url)
+
+        targets = {
+            "z1": {"on": True, "brightness": 100.0, "mirek": 340},
+            "z2": {"on": True, "brightness": 100.0, "mirek": 340},
+            "z3": {"on": True, "brightness": 100.0, "mirek": 340},
+            "z4": {"on": True, "brightness": 70.0, "mirek": 340},  # minority outlier trim inside g_zone (<=45 delta)
+            "indep_1": {"on": True, "brightness": 100.0, "mirek": 340},  # strictly disjoint
+        }
+        bridge_groups = [("g_zone", frozenset({"z1", "z2", "z3", "z4"}), "Zone:Lounge")]
+        succ, err = streamer._execute_grouped_clip_v2_batch(
+            client=_OverlapClient(),  # type: ignore[arg-type]
+            base="https://127.0.0.1",
+            headers={},
+            all_targets=targets,
+            changed_lids=set(targets.keys()),
+            durations_by_lid={k: 500 for k in targets},
+            caps_map={},
+            bridge_groups=bridge_groups,
+        )
+        assert err == "" and succ == set(targets.keys())
+        assert barrier_broken[0] is False, f"Expected g_zone and indep_1 to overlap concurrently; order={order}"
+        assert order.index("grouped_light/g_zone") < order.index("light/z4"), f"Outlier ran before groupcast: {order}"
+
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2466,7 +2604,8 @@ def run_all() -> None:
     test_nested_subgroups_subset_depth_specificity_and_privacy()
     test_color_fx_builtin_modes_palettes_spaces_and_scenes()
     test_esp32_browser_flasher_firmware_api()
-    print("tests/test_reliability_and_hil.py OK (20 tests)")
+    test_group_description_and_atomic_parallel_toggle_sync()
+    print("tests/test_reliability_and_hil.py OK (21 tests)")
 
 
 if __name__ == "__main__":
