@@ -534,7 +534,7 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
         s.enabled and s.count > 0 and s.ddp_channels_per_led() > 3 and s.fseq_mode != "native"
         for s in ctrl.strips
     )
-    if not needs_convert:
+    if (not needs_convert) and (not ctrl.has_custom_channel_layout()):
         chunk = raw_frame[ch_start : ch_start + total_ddp]
         if len(chunk) < total_ddp:
             chunk = chunk + bytes(total_ddp - len(chunk))
@@ -550,17 +550,25 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
             continue
         ddp_bpp = s.ddp_channels_per_led()
         fseq_bpp = s.fseq_channels_per_led()
+        src_base = (
+            max(0, int(s.fseq_start_channel) - 1)
+            if (s.fseq_start_channel is not None and int(s.fseq_start_channel) >= 1)
+            else src_cursor
+        )
         dst_base = s.start_channel if s.start_channel >= 0 else dst_cursor
 
         if ddp_bpp == fseq_bpp:
             span = s.count * ddp_bpp
-            chunk = raw_frame[src_cursor : src_cursor + span]
-            out[dst_base : dst_base + len(chunk)] = chunk
+            chunk = raw_frame[src_base : src_base + span]
+            if chunk:
+                write_len = min(len(chunk), max(0, total_ddp - dst_base))
+                if write_len > 0:
+                    out[dst_base : dst_base + write_len] = chunk[:write_len]
         else:
             # 3-ch xLights RGB -> 4-ch RGBW or 5-ch RGBCCT (FW1906 / WS2805)
             auto_w = s.fseq_mode == "rgb_auto_white"
             for p in range(s.count):
-                so = src_cursor + p * 3
+                so = src_base + p * 3
                 do = dst_base + p * ddp_bpp
                 if so + 2 >= raw_len or do + ddp_bpp > total_ddp:
                     break
@@ -582,7 +590,7 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
                     out[do + 1] = g
                     out[do + 2] = b
 
-        src_cursor += s.count * fseq_bpp
+        src_cursor = src_base + s.count * fseq_bpp
         dst_cursor = dst_base + s.count * ddp_bpp
 
     return bytes(out)

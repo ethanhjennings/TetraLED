@@ -336,7 +336,7 @@ class ControllerManager:
 
                 next_start = 1
                 for c in existing.values():
-                    end = c.fseq_start_channel + c.total_channels()
+                    end = max(c.fseq_start_channel + c.total_channels(), c.fseq_end_channel() + 1)
                     if end > next_start:
                         next_start = end
 

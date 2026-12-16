@@ -136,15 +136,20 @@ def build_room_layout(
 
             # Channel scatter indices for FSEQ
             fseq_bpp = s.fseq_channels_per_led()
+            fseq_base = (
+                max(0, int(s.fseq_start_channel) - 1)
+                if (s.fseq_start_channel is not None and int(s.fseq_start_channel) >= 1)
+                else fseq_cursor
+            )
             led_ids = np.arange(start_led, end_led, dtype=np.int32)
-            ch_offs = fseq_cursor + np.arange(cnt, dtype=np.int32) * fseq_bpp
+            ch_offs = fseq_base + np.arange(cnt, dtype=np.int32) * fseq_bpp
             if fseq_bpp >= 5:
                 ch5_led_idx_list.append(led_ids)
                 ch5_ch_off_list.append(ch_offs)
             else:
                 rgb_led_idx_list.append(led_ids)
                 rgb_ch_off_list.append(ch_offs)
-            fseq_cursor += cnt * fseq_bpp
+            fseq_cursor = fseq_base + cnt * fseq_bpp
             if fseq_cursor > max_fseq_ch:
                 max_fseq_ch = fseq_cursor
 
@@ -557,7 +562,7 @@ class SequencerManager:
             else extract_show_layout_lights_from_config(cfg)
         )
         sig_parts = [
-            f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
+            f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.fseq_start_channel, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
             for c in cfg.controllers
         ]
         pl_sig = [(pl.id, pl.fseq_start_channel, pl.fseq_bpp, pl.private) for pl in show_lights]

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field, model_validator
 
 # DDP channels per pixel expected by TetraNode for each strip protocol
@@ -181,7 +181,9 @@ class StripConfig(BaseModel):
     # "rgb_auto_white" (3ch xLights RGB -> auto WW/CW), "rgb_only" (3ch RGB), "native" (4ch/5ch direct)
     fseq_mode: str = Field(default="rgb_auto_white")
     reversed: bool = False
-    start_channel: int = Field(default=0, ge=0)  # Local byte offset on this TetraNode
+    start_channel: int = Field(default=0, ge=0)  # Local 0-based DDP byte offset on this TetraNode
+    # Optional explicit 1-based xLights/FSEQ start channel override (None = auto-chain after previous GPIO)
+    fseq_start_channel: Optional[int] = Field(default=None, ge=1)
     # Optional logical strips within this GPIO output (0-based relative to this output).
     # Empty => defaults to 1 strip covering all `count` LEDs; non-empty => uncovered pixels stay black.
     zones: List[StripZone] = Field(default_factory=list)
@@ -202,7 +204,13 @@ class StripConfig(BaseModel):
             if not str(data.get("id") or "").strip():
                 if not changed:
                     data = dict(data)
+                    changed = True
                 data["id"] = uuid.uuid4().hex[:10]
+            if "fseq_start_channel" in data and data["fseq_start_channel"] in ("", 0, "0"):
+                if not changed:
+                    data = dict(data)
+                    changed = True
+                data["fseq_start_channel"] = None
         return data
 
     @model_validator(mode="after")
@@ -290,6 +298,44 @@ class ControllerConfig(BaseModel):
                 max_end = end
             cursor = end
         return max_end
+
+    def strip_fseq_ranges(self) -> List[Tuple[int, int, int]]:
+        """Return `(strip_idx, start_ch_1based, length)` for each enabled strip with count > 0."""
+        out: List[Tuple[int, int, int]] = []
+        cursor = max(1, int(self.fseq_start_channel))
+        for si, s in enumerate(self.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            start_1b = (
+                max(1, int(s.fseq_start_channel))
+                if (s.fseq_start_channel is not None and int(s.fseq_start_channel) >= 1)
+                else cursor
+            )
+            length = s.count * s.fseq_channels_per_led()
+            out.append((si, start_1b, length))
+            cursor = start_1b + length
+        return out
+
+    def fseq_end_channel(self) -> int:
+        """Highest 1-based xLights/FSEQ channel occupied by any enabled strip."""
+        ranges = self.strip_fseq_ranges()
+        if not ranges:
+            return max(0, int(self.fseq_start_channel) - 1)
+        return max(st + ln - 1 for _, st, ln in ranges)
+
+    def has_custom_channel_layout(self) -> bool:
+        """Return True if any enabled strip has an explicit xLights start channel or non-contiguous DDP offset."""
+        ddp_cursor = 0
+        for s in self.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            if s.fseq_start_channel is not None and int(s.fseq_start_channel) >= 1:
+                return True
+            start = s.start_channel if s.start_channel >= 0 else ddp_cursor
+            if start != ddp_cursor:
+                return True
+            ddp_cursor = start + s.count * s.ddp_channels_per_led()
+        return False
 
     def total_fseq_channels(self) -> int:
         """Total channels consumed from the xLights .fseq frame."""

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 
@@ -36,8 +37,8 @@ from ..models import (
     TransitionConfig,
     WhiteBalanceConfig,
 )
-from ..plugin_host import PluginHost, ShowLayoutLight
-from ..security import SecurityManager, VALID_SEC_MODES
+from ..plugin_host import PluginHost, ShowLayoutLight, validate_lan_ip
+from ..security import SecurityManager, VALID_SEC_MODES, normalize_mac
 from ..sequencer_effects import ShaderStateBox
 from ..sequencer_engine import SequencerManager
 from ..time_sync import TimeSyncServer, master_clock_ms, master_clock_us
@@ -2295,6 +2296,358 @@ class ShowEngine(
                 self._sync_auto_groups_unlocked(self.config)
                 self._save_config_obj(self.config)
             return changed
+
+    @staticmethod
+    def _normalize_controller_id(raw: str) -> str:
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return ""
+        if re.fullmatch(r"[0-9a-fA-F:\-]{12,17}", cleaned):
+            mac = normalize_mac(cleaned)
+            if len(mac) == 12:
+                return mac
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", cleaned):
+            return cleaned
+        raise ValueError("Node ID must be a 12-char MAC hex or alphanumeric/dash/underscore (max 48 chars)")
+
+    @staticmethod
+    def _remap_target_ref(raw_id: str, id_map: Dict[str, str]) -> Optional[str]:
+        """Rewrite `strip:<cid>:*` / `zone:<cid>:*` (and optional `pwr:`/`bri:` prefix) via simultaneous `id_map`.
+
+        Returns the updated ID string (or unchanged `raw_id`), or `None` if mapped to `""` (dropped).
+        """
+        if not raw_id:
+            return raw_id
+        prefix = ""
+        body = raw_id
+        if body.startswith(("pwr:", "bri:")):
+            prefix = body[:4]
+            body = body[4:]
+        if body.startswith(("strip:", "zone:")):
+            parts = body.split(":")
+            if len(parts) >= 3 and parts[1] in id_map:
+                mapped = id_map[parts[1]]
+                if mapped == "":
+                    return None
+                parts[1] = mapped
+                return prefix + ":".join(parts)
+        return raw_id
+
+    def _remap_external_controller_refs(self, id_map: Dict[str, str], affected_ids: set[str]) -> Dict[str, int]:
+        """Remap runtime caches, 3D spatial map, sequencer projects & xLights registry outside `_cfg_lock`."""
+        stats = {"spatial": 0, "projects": 0, "tracks": 0, "xlights_models": 0}
+        with self._preview_lock:
+            for cid in affected_ids:
+                self._wb_preview_overrides.pop(cid, None)
+                self._preview_overrides.pop(cid, None)
+
+        if id_map:
+            with self._fader._lock:
+                for d in (self._fader._power, self._fader._power_dir, self._fader._power_hold, self._fader._slider):
+                    new_d: Dict[str, Any] = {}
+                    for k, v in d.items():
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk is not None:
+                            new_d[nk] = v
+                    d.clear()
+                    d.update(new_d)
+
+            try:
+                smap = self.sequencer.get_spatial_map()
+                if smap.points:
+                    new_pts = {}
+                    s_changed = False
+                    for k, v in smap.points.items():
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            s_changed = True
+                            stats["spatial"] += 1
+                        if nk is not None:
+                            new_pts[nk] = v
+                    if s_changed:
+                        smap.points = new_pts
+                        self.sequencer.save_spatial_map(smap)
+            except Exception as exc:
+                logger.warning("Spatial map remap skipped during controller swap: %s", exc)
+
+            try:
+                active_proj = self.sequencer.get_active_project()
+                active_id = active_proj.id if active_proj is not None else ""
+                for meta in self.sequencer.list_projects():
+                    pid = str(meta.get("id") or "")
+                    if not pid:
+                        continue
+                    try:
+                        proj = self.sequencer.load_project(pid)
+                    except Exception:
+                        continue
+                    p_changed = False
+                    for tr in proj.tracks:
+                        nt = self._remap_target_ref(tr.target_id, id_map)
+                        if nt is not None and nt != tr.target_id:
+                            tr.target_id = nt
+                            p_changed = True
+                            stats["tracks"] += 1
+                    if p_changed:
+                        saved_p = self.sequencer.save_project(proj, force=True)
+                        stats["projects"] += 1
+                        if pid == active_id:
+                            self.sequencer.set_active_project(saved_p)
+            except Exception as exc:
+                logger.warning("Sequencer project remap skipped during controller swap: %s", exc)
+
+            try:
+                rules_store = getattr(self.sequencer, "xlights_rules", None)
+                if rules_store is not None:
+                    reg = rules_store.get_registry()
+                    x_changed = False
+                    for m in reg.models:
+                        if m.mapped_target_id:
+                            nt = self._remap_target_ref(m.mapped_target_id, id_map)
+                            if nt is None:
+                                m.mapped_target_id = ""
+                                x_changed = True
+                                stats["xlights_models"] += 1
+                            elif nt != m.mapped_target_id:
+                                m.mapped_target_id = nt
+                                x_changed = True
+                                stats["xlights_models"] += 1
+                    if x_changed:
+                        rules_store.upsert_registry(reg.models, reg.groups)
+            except Exception as exc:
+                logger.warning("xLights registry remap skipped during controller swap: %s", exc)
+
+        self._idle_wake.set()
+        return stats
+
+    def duplicate_controller(
+        self,
+        source_id: str,
+        *,
+        new_ip: str = "",
+        new_name: str = "",
+        new_id: str = "",
+        copy_memberships: bool = False,
+    ) -> ControllerConfig:
+        """Duplicate a controller preserving channel numbers and all strip/zone settings except IP/ID."""
+        clean_ip = validate_lan_ip(new_ip, "IP Address") if (new_ip or "").strip() else ""
+        norm_new_id = self._normalize_controller_id(new_id) if (new_id or "").strip() else ""
+
+        with self._cfg_lock:
+            src_idx = next((i for i, c in enumerate(self.config.controllers) if c.id == source_id), None)
+            if src_idx is None:
+                raise KeyError(f"Controller '{source_id}' not found")
+            src = self.config.controllers[src_idx]
+
+            existing_ids = {c.id for c in self.config.controllers}
+            if norm_new_id:
+                if norm_new_id in existing_ids:
+                    raise ValueError(f"A controller with ID '{norm_new_id}' already exists")
+                clone_id = norm_new_id
+            else:
+                clone_id = uuid.uuid4().hex[:12]
+                while clone_id in existing_ids:
+                    clone_id = uuid.uuid4().hex[:12]
+
+            clone = src.model_copy(deep=True)
+            clone.id = clone_id
+            clone.name = (new_name or "").strip() or f"{src.name} (Copy)"
+            clone.ip = clean_ip
+            clone.security_mode = "open"
+            for s in clone.strips:
+                s.id = uuid.uuid4().hex[:10]
+
+            self.config.controllers.insert(src_idx + 1, clone)
+            if clone.enabled:
+                self._ctrl_prev_enabled[clone.id] = True
+
+            if copy_memberships:
+                src_map = {src.id: clone.id}
+                for grp in self.config.groups:
+                    if grp.auto_type:
+                        continue
+                    additions: List[str] = []
+                    for mid in grp.members:
+                        mapped = self._remap_target_ref(mid, src_map)
+                        if mapped and mapped != mid and mapped not in grp.members and mapped not in additions:
+                            additions.append(mapped)
+                    if additions:
+                        grp.members.extend(additions)
+                for sc in self.config.scenes:
+                    new_entries: Dict[str, SceneLightState] = {}
+                    for k, v in sc.lights.items():
+                        mapped = self._remap_target_ref(k, src_map)
+                        if mapped and mapped != k and mapped not in sc.lights:
+                            new_entries[mapped] = v.model_copy(deep=True)
+                    if new_entries:
+                        sc.lights.update(new_entries)
+
+            self._sync_auto_groups_unlocked(self.config)
+            self._save_config_obj(self.config)
+            saved = clone.model_copy(deep=True)
+
+        self._idle_wake.set()
+        return saved
+
+    def swap_or_replace_controller(
+        self,
+        source_id: str,
+        *,
+        mode: Literal["replace", "swap", "update_ip"] = "update_ip",
+        target_id: str = "",
+        new_ip: str = "",
+        new_id: str = "",
+        swap_ids: bool = True,
+    ) -> Dict[str, Any]:
+        """Swap hardware IP/ID or replace a node with another while preserving channels and all references.
+
+        - `replace`: Move `source`'s full config (name, channels, strips, zones, groups, scenes, 3D map,
+          sequencer tracks) onto existing `target`'s hardware `(id, ip, security_mode)` and remove `target`'s
+          old entry. Ideal when replacing a broken ESP32 with a newly discovered board.
+        - `swap`: Exchange hardware `(ip, id, security_mode)` (or IP only when `swap_ids=False`) between
+          `source` and `target`, keeping both nodes' configs, channels, and references intact.
+        - `update_ip`: Update `source.ip` (and optionally remap `source.id` to a new MAC/ID) directly.
+        """
+        if mode not in ("replace", "swap", "update_ip"):
+            raise ValueError(f"Unsupported swap mode '{mode}'")
+
+        id_map: Dict[str, str] = {}
+        affected_ids: set[str] = {source_id}
+        cfg_stats = {"groups": 0, "scenes": 0, "power_memory": 0}
+        removed_id: Optional[str] = None
+        saved_secondary: Optional[ControllerConfig] = None
+
+        with self._cfg_lock:
+            src_idx = next((i for i, c in enumerate(self.config.controllers) if c.id == source_id), None)
+            if src_idx is None:
+                raise KeyError(f"Controller '{source_id}' not found")
+            src = self.config.controllers[src_idx]
+
+            if mode == "update_ip":
+                clean_ip = validate_lan_ip(new_ip, "IP Address")
+                for c in self.config.controllers:
+                    if c.id != source_id and c.ip == clean_ip:
+                        raise ValueError(
+                            f"IP {clean_ip} is already assigned to '{c.name}'. "
+                            "Use Replace or Swap mode and select that node instead."
+                        )
+                norm_new_id = self._normalize_controller_id(new_id) if (new_id or "").strip() else ""
+                if norm_new_id and norm_new_id != source_id:
+                    if any(c.id == norm_new_id for c in self.config.controllers):
+                        raise ValueError(
+                            f"Node ID '{norm_new_id}' is already assigned to another node. "
+                            "Use Replace or Swap mode and select that node instead."
+                        )
+                    id_map = {source_id: norm_new_id}
+                    affected_ids.add(norm_new_id)
+                    src.id = norm_new_id
+                    src.security_mode = "open"
+                src.ip = clean_ip
+                primary = src
+
+            else:
+                if not target_id or target_id == source_id:
+                    raise ValueError("Select a different target node to swap or replace with")
+                dst_idx = next((i for i, c in enumerate(self.config.controllers) if c.id == target_id), None)
+                if dst_idx is None:
+                    raise KeyError(f"Target controller '{target_id}' not found")
+                dst = self.config.controllers[dst_idx]
+                affected_ids.add(target_id)
+
+                if mode == "replace":
+                    dst_id, dst_ip, dst_sec = dst.id, dst.ip, dst.security_mode
+                    # Remove target's old entry, then transfer its hardware identity onto source
+                    self.config.controllers.pop(dst_idx)
+                    src.id = dst_id
+                    src.ip = dst_ip
+                    src.security_mode = dst_sec
+                    # Drop stale references to target's discarded config, remap source -> target's MAC
+                    id_map = {dst_id: "", source_id: dst_id}
+                    removed_id = source_id
+                    primary = src
+                else:  # "swap"
+                    if swap_ids:
+                        src.id, dst.id = dst.id, src.id
+                        src.ip, dst.ip = dst.ip, src.ip
+                        src.security_mode, dst.security_mode = dst.security_mode, src.security_mode
+                        id_map = {source_id: target_id, target_id: source_id}
+                    else:
+                        src.ip, dst.ip = dst.ip, src.ip
+                    primary = src
+                    saved_secondary = dst.model_copy(deep=True)
+
+            if id_map:
+                for grp in self.config.groups:
+                    if grp.auto_type:
+                        continue
+                    new_members: List[str] = []
+                    g_changed = False
+                    for mid in grp.members:
+                        nm = self._remap_target_ref(mid, id_map)
+                        if nm != mid:
+                            g_changed = True
+                        if nm is not None and nm not in new_members:
+                            new_members.append(nm)
+                    if g_changed or len(new_members) != len(grp.members):
+                        grp.members = new_members
+                        cfg_stats["groups"] += 1
+
+                for sc in self.config.scenes:
+                    new_lights: Dict[str, SceneLightState] = {}
+                    s_changed = False
+                    # Insert remapped entries after non-remapped? Drop-mapped (`""`) return None,
+                    # and simultaneous map guarantees no collision between remapped IDs.
+                    for k, v in sc.lights.items():
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            s_changed = True
+                        if nk is not None:
+                            new_lights[nk] = v
+                    if s_changed:
+                        sc.lights = new_lights
+                        cfg_stats["scenes"] += 1
+
+                if self.config.master_power_memory:
+                    new_mem: Dict[str, bool] = {}
+                    m_changed = False
+                    for k, v in self.config.master_power_memory.items():
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            m_changed = True
+                        if nk is not None:
+                            new_mem[nk] = v
+                    if m_changed:
+                        self.config.master_power_memory = new_mem
+                        cfg_stats["power_memory"] += 1
+
+                new_last_eff: Dict[str, EffectOverride] = {}
+                for k, v in self._last_active_eff.items():
+                    nk = self._remap_target_ref(k, id_map)
+                    if nk is not None:
+                        new_last_eff[nk] = v
+                self._last_active_eff = new_last_eff
+
+                for cid in affected_ids:
+                    self._ctrl_blackout_tail.pop(cid, None)
+                    self._ctrl_prev_enabled.pop(cid, None)
+                for c in self.config.controllers:
+                    if c.id in affected_ids and c.enabled:
+                        self._ctrl_prev_enabled[c.id] = True
+
+            self._sync_auto_groups_unlocked(self.config)
+            self._save_config_obj(self.config)
+            saved_primary = primary.model_copy(deep=True)
+            if saved_secondary is not None:
+                saved_secondary = dst.model_copy(deep=True)
+
+        ext_stats = self._remap_external_controller_refs(id_map, affected_ids)
+        return {
+            "mode": mode,
+            "primary": saved_primary,
+            "secondary": saved_secondary,
+            "removed_id": removed_id,
+            "remapped": {**cfg_stats, **ext_stats},
+        }
 
     def upsert_show(self, show: ShowItem) -> ShowItem:
         if show.media_file and show.media_type == "none":

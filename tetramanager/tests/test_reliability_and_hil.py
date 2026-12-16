@@ -1693,6 +1693,265 @@ def test_show_start_and_stop_use_toggle_fade_settings() -> None:
             eng.stop()
 
 
+def test_controller_configurable_channels_duplicate_and_swap() -> None:
+    """Verify per-GPIO configurable xLights/DDP channels and node duplicate/swap/replace reference remapping."""
+    from tetramanager.engine.channel_mapper import extract_controller_fseq_frame
+    from tetramanager.models import (
+        EffectOverride,
+        LightGroup,
+        SceneItem,
+        SceneLightState,
+        SpatialMapConfig,
+        SpatialPoint3D,
+        StripZone,
+        WhiteBalanceConfig,
+        XlightsImportedModel,
+    )
+    from tetramanager.xlights_importer import auto_match_target_id
+
+    # 1. Configurable channel numbers (blank/0 coercion, ranges, fast-path gating, FSEQ extraction)
+    s_blank = StripConfig(pin=16, count=2, strip_type="ws281x", fseq_start_channel="")  # type: ignore[arg-type]
+    assert s_blank.fseq_start_channel is None
+    s_zero = StripConfig(pin=16, count=2, strip_type="ws281x", fseq_start_channel=0)  # type: ignore[arg-type]
+    assert s_zero.fseq_start_channel is None
+
+    c_packed = ControllerConfig(
+        id="pk1",
+        name="Packed",
+        ip="192.168.0.60",
+        fseq_start_channel=10,
+        strips=[
+            StripConfig(pin=16, count=2, strip_type="ws281x", start_channel=0),
+            StripConfig(pin=2, count=2, strip_type="ws281x", start_channel=6),
+        ],
+    )
+    assert c_packed.has_custom_channel_layout() is False
+    assert c_packed.strip_fseq_ranges() == [(0, 10, 6), (1, 16, 6)]
+    assert c_packed.fseq_end_channel() == 21
+    assert c_packed.total_channels() == 12
+
+    c_custom = ControllerConfig(
+        id="cu1",
+        name="CustomCh",
+        ip="192.168.0.61",
+        fseq_start_channel=10,
+        strips=[
+            StripConfig(pin=16, count=2, strip_type="ws281x", start_channel=0, fseq_start_channel=None),
+            StripConfig(pin=2, count=2, strip_type="ws281x", start_channel=20, fseq_start_channel=100),
+            StripConfig(pin=17, count=1, strip_type="fw1906", fseq_mode="rgb_only", start_channel=30, fseq_start_channel=200),
+        ],
+    )
+    assert c_custom.has_custom_channel_layout() is True
+    assert c_custom.strip_fseq_ranges() == [(0, 10, 6), (1, 100, 6), (2, 200, 3)]
+    assert c_custom.fseq_end_channel() == 202
+    assert c_custom.total_channels() == 35
+
+    raw = bytearray(300)
+    raw[9:15] = bytes([11, 12, 13, 14, 15, 16])       # 1-based ch 10..15 -> strip 0 @ DDP 0..5
+    raw[99:105] = bytes([21, 22, 23, 24, 25, 26])     # 1-based ch 100..105 -> strip 1 @ DDP 20..25
+    raw[199:202] = bytes([31, 32, 33])                # 1-based ch 200..202 -> strip 2 @ DDP 30..32 (WW/CW=0)
+    extracted = extract_controller_fseq_frame(c_custom, bytes(raw))
+    assert len(extracted) == 35
+    assert list(extracted[0:6]) == [11, 12, 13, 14, 15, 16]
+    assert all(b == 0 for b in extracted[6:20])
+    assert list(extracted[20:26]) == [21, 22, 23, 24, 25, 26]
+    assert list(extracted[30:35]) == [31, 32, 33, 0, 0]
+
+    # 2. Duplicate, update_ip, swap (with & without ID swap), and replace + full reference remapping via API
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            ctrl_a = ControllerConfig(
+                id="aaaa11112222",
+                name="Tree",
+                ip="192.168.0.23",
+                fseq_start_channel=1881,
+                max_brightness=210,
+                security_mode="encrypted",
+                private=True,
+                strips=[
+                    StripConfig(
+                        id="st_a0",
+                        name="Tree Main",
+                        pin=16,
+                        count=4,
+                        strip_type="ws281x",
+                        color_order="RGB",
+                        start_channel=0,
+                        white_balance=WhiteBalanceConfig(r=1.0, g=0.95, b=0.85),
+                    ),
+                    StripConfig(
+                        id="st_a1",
+                        name="Tree Star",
+                        pin=2,
+                        count=4,
+                        strip_type="ws281x",
+                        color_order="RGB",
+                        start_channel=24,
+                        fseq_start_channel=2501,
+                        zones=[StripZone(name="Star Top", start_led=0, stop_led=2, reversed=True)],
+                        effect=EffectOverride(mode="solid", solid_color=[255, 200, 100]),
+                    ),
+                ],
+            )
+            ctrl_b = ControllerConfig(
+                id="bbbb33334444",
+                name="Wreath",
+                ip="192.168.0.27",
+                fseq_start_channel=1581,
+                security_mode="auth",
+                strips=[StripConfig(id="st_b0", name="Wreath Ring", pin=16, count=3, strip_type="ws281x", color_order="GRB")],
+            )
+            ctrl_new = ControllerConfig(
+                id="cccc55556666",
+                name="TetraNode-5566",
+                ip="192.168.0.205",
+                fseq_start_channel=3001,
+                security_mode="encrypted",
+                strips=[StripConfig(id="st_c0", pin=16, count=100, strip_type="ws281x")],
+            )
+            eng.upsert_controller(ctrl_a, allow_security_change=True)
+            eng.upsert_controller(ctrl_b, allow_security_change=True)
+            eng.upsert_controller(ctrl_new, allow_security_change=True)
+
+            # Verify sequencer room layout + xLights channel matching honor strip fseq_start_channel=2501
+            layout = eng.sequencer.get_room_layout(eng.get_config())
+            assert layout.fseq_channel_count >= 2512
+            sl_a1 = layout.targets["strip:aaaa11112222:1"]
+            st_off = int(layout.fseq_rgb_ch_off[layout.fseq_rgb_led_idx == sl_a1.indices[0]][0])
+            assert st_off == 2500  # 1-based 2501 -> 0-based 2500
+            matched_tid, matched_reason = auto_match_target_id("UnknownName", eng.get_config(), layout.targets, start_channel=2501)
+            assert matched_tid == "strip:aaaa11112222:1" and matched_reason == "start_channel"
+
+            # Attach references across groups, scenes, power memory, 3D spatial map, sequencer project, xLights registry
+            with eng._cfg_lock:
+                eng.config.groups.append(
+                    LightGroup(id="grp_man", name="Holiday", members=["strip:aaaa11112222:0", "zone:aaaa11112222:1:0", "strip:bbbb33334444:0"])
+                )
+                eng.config.scenes.append(
+                    SceneItem(
+                        id="sc_1",
+                        name="Warm",
+                        lights={
+                            "strip:aaaa11112222:0": SceneLightState(power=True, brightness=180),
+                            "strip:bbbb33334444:0": SceneLightState(power=False, brightness=100),
+                        },
+                    )
+                )
+                eng.config.master_power_memory = {"strip:aaaa11112222:0": True, "strip:bbbb33334444:0": False}
+                eng._save_config_obj(eng.config)
+            eng.sequencer.save_spatial_map(
+                SpatialMapConfig(
+                    source="manual",
+                    mapped_leds=7,
+                    points={
+                        "strip:aaaa11112222:0": [SpatialPoint3D(x=0.1, y=0.2, z=0.3)] * 4,
+                        "strip:bbbb33334444:0": [SpatialPoint3D(x=0.9, y=0.8, z=0.7)] * 3,
+                    },
+                )
+            )
+            proj = eng.sequencer.save_project(
+                SequenceProject(
+                    id="p_swap",
+                    name="SwapProj",
+                    duration_ms=1000.0,
+                    fps=40,
+                    tracks=[
+                        TimelineTrack(id="ta", target_id="zone:aaaa11112222:1:0", target_kind="zone", name="Star"),
+                        TimelineTrack(id="tb", target_id="strip:bbbb33334444:0", target_kind="strip", name="Wreath"),
+                    ],
+                )
+            )
+            eng.sequencer.set_active_project(proj)
+            eng.sequencer.xlights_rules.upsert_registry(
+                [
+                    XlightsImportedModel(name="StarModel", mapped_target_id="strip:aaaa11112222:1"),
+                    XlightsImportedModel(name="WreathModel", mapped_target_id="strip:bbbb33334444:0"),
+                ],
+                [],
+            )
+
+            # 2a. Duplicate Tree preserving channels & all settings with new IP (and without copying memberships first)
+            r_dup = client.post(
+                "/api/controllers/aaaa11112222/duplicate?push=false",
+                json={"new_name": "Tree Mirror", "new_ip": "192.168.0.210", "copy_memberships": True},
+            )
+            assert r_dup.status_code == 200, r_dup.text
+            dup = r_dup.json()["controller"]
+            assert dup["id"] != "aaaa11112222" and dup["ip"] == "192.168.0.210"
+            assert dup["name"] == "Tree Mirror" and dup["security_mode"] == "open"
+            assert dup["fseq_start_channel"] == 1881 and dup["max_brightness"] == 210 and dup["private"] is True
+            assert dup["strips"][0]["id"] != "st_a0" and dup["strips"][0]["white_balance"]["b"] == 0.85
+            assert dup["strips"][1]["start_channel"] == 24 and dup["strips"][1]["fseq_start_channel"] == 2501
+            assert dup["strips"][1]["zones"][0]["name"] == "Star Top"
+            dup_id = dup["id"]
+            # Membership copied
+            cfg_now = eng.get_config()
+            grp_man = next(g for g in cfg_now.groups if g.id == "grp_man")
+            assert f"strip:{dup_id}:0" in grp_man.members and "strip:aaaa11112222:0" in grp_man.members
+            assert client.delete(f"/api/controllers/{dup_id}").status_code == 200
+
+            # Duplicate rejects non-LAN IP
+            r_bad_ip = client.post("/api/controllers/aaaa11112222/duplicate?push=false", json={"new_ip": "8.8.8.8"})
+            assert r_bad_ip.status_code == 400
+
+            # 2b. Swap hardware between Tree (aaaa) and Wreath (bbbb) with swap_ids=True
+            r_sw = client.post(
+                "/api/controllers/aaaa11112222/swap?push=false",
+                json={"mode": "swap", "target_id": "bbbb33334444", "swap_ids": True},
+            )
+            assert r_sw.status_code == 200, r_sw.text
+            cfg_sw = eng.get_config()
+            tree_after = next(c for c in cfg_sw.controllers if c.name == "Tree")
+            wreath_after = next(c for c in cfg_sw.controllers if c.name == "Wreath")
+            assert tree_after.id == "bbbb33334444" and tree_after.ip == "192.168.0.27" and tree_after.security_mode == "auth"
+            assert tree_after.fseq_start_channel == 1881 and tree_after.strips[1].fseq_start_channel == 2501
+            assert wreath_after.id == "aaaa11112222" and wreath_after.ip == "192.168.0.23" and wreath_after.security_mode == "encrypted"
+            assert wreath_after.fseq_start_channel == 1581
+            # Scene, spatial map, sequencer project, and xLights registry followed each logical node!
+            sc_sw = next(s for s in cfg_sw.scenes if s.id == "sc_1")
+            assert sc_sw.lights["strip:bbbb33334444:0"].brightness == 180
+            assert sc_sw.lights["strip:aaaa11112222:0"].brightness == 100
+            sm_sw = eng.sequencer.get_spatial_map()
+            assert abs(sm_sw.points["strip:bbbb33334444:0"][0].x - 0.1) < 1e-5
+            assert abs(sm_sw.points["strip:aaaa11112222:0"][0].x - 0.9) < 1e-5
+            p_sw = eng.sequencer.load_project("p_swap")
+            assert p_sw.tracks[0].target_id == "zone:bbbb33334444:1:0"
+            assert p_sw.tracks[1].target_id == "strip:aaaa11112222:0"
+            reg_sw = {m.name: m.mapped_target_id for m in eng.sequencer.xlights_rules.get_registry().models}
+            assert reg_sw["StarModel"] == "strip:bbbb33334444:1"
+            assert reg_sw["WreathModel"] == "strip:aaaa11112222:0"
+
+            # 2c. Replace Tree (currently bbbb) with newly discovered TetraNode-5566 (cccc, .205, encrypted)
+            r_rep = client.post(
+                "/api/controllers/bbbb33334444/swap?push=false",
+                json={"mode": "replace", "target_id": "cccc55556666"},
+            )
+            assert r_rep.status_code == 200, r_rep.text
+            cfg_rep = eng.get_config()
+            assert len(cfg_rep.controllers) == 2
+            tree_rep = next(c for c in cfg_rep.controllers if c.name == "Tree")
+            assert tree_rep.id == "cccc55556666" and tree_rep.ip == "192.168.0.205" and tree_rep.security_mode == "encrypted"
+            assert tree_rep.fseq_start_channel == 1881 and tree_rep.strips[1].start_channel == 24
+            assert eng.sequencer.load_project("p_swap").tracks[0].target_id == "zone:cccc55556666:1:0"
+
+            # 2d. Direct update_ip with colon-formatted MAC normalization; rejects colliding IP
+            r_coll = client.post(
+                "/api/controllers/cccc55556666/swap?push=false",
+                json={"mode": "update_ip", "new_ip": "192.168.0.23"},
+            )
+            assert r_coll.status_code == 400
+            r_upd = client.post(
+                "/api/controllers/cccc55556666/swap?push=false",
+                json={"mode": "update_ip", "new_ip": "192.168.0.220", "new_id": "DD:EE:FF:00:11:22"},
+            )
+            assert r_upd.status_code == 200, r_upd.text
+            upd_c = r_upd.json()["controller"]
+            assert upd_c["id"] == "ddeeff001122" and upd_c["ip"] == "192.168.0.220" and upd_c["fseq_start_channel"] == 1881
+            assert eng.sequencer.load_project("p_swap").tracks[0].target_id == "zone:ddeeff001122:1:0"
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -1709,7 +1968,8 @@ def run_all() -> None:
     test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
     test_show_start_and_stop_use_toggle_fade_settings()
-    print("tests/test_reliability_and_hil.py OK (15 tests)")
+    test_controller_configurable_channels_duplicate_and_swap()
+    print("tests/test_reliability_and_hil.py OK (16 tests)")
 
 
 if __name__ == "__main__":

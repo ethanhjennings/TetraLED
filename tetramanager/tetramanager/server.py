@@ -11,7 +11,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -176,6 +176,21 @@ class StripPreviewRequest(BaseModel):
     highlight_strip: int = -1
     highlight_zone: int = -1
     duration_sec: float = 30.0
+
+
+class ControllerDuplicateRequest(BaseModel):
+    new_ip: str = ""
+    new_name: str = ""
+    new_id: str = ""
+    copy_memberships: bool = False
+
+
+class ControllerSwapRequest(BaseModel):
+    mode: Literal["replace", "swap", "update_ip"] = "replace"
+    target_id: str = ""
+    new_ip: str = ""
+    new_id: str = ""
+    swap_ids: bool = True
 
 
 class UiLoginRequest(BaseModel):
@@ -1206,6 +1221,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         "total_leds": ctrl.total_leds(),
                         "total_channels": ctrl.total_channels(),
                         "total_fseq_channels": ctrl.total_fseq_channels(),
+                        "fseq_end_channel": ctrl.fseq_end_channel(),
                         "telemetry": telem_out,
                     }
                 )
@@ -1233,7 +1249,79 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def delete_controller(controller_id: str):
         if not engine.delete_controller(controller_id):
             raise HTTPException(status_code=404, detail="Controller not found")
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True}
+
+    @app.post("/api/controllers/{controller_id}/duplicate")
+    async def duplicate_controller(
+        controller_id: str,
+        req: ControllerDuplicateRequest,
+        push: bool = Query(default=True, description="Also push strip config to duplicated ESP32 if IP is set"),
+    ):
+        try:
+            saved = engine.duplicate_controller(
+                controller_id,
+                new_ip=req.new_ip,
+                new_name=req.new_name,
+                new_id=req.new_id,
+                copy_memberships=bool(req.copy_memberships),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        pushed = False
+        push_error: Optional[str] = None
+        if push and saved.ip:
+            try:
+                await engine.controllers.push_config(saved)
+                pushed = True
+            except Exception as exc:
+                push_error = str(exc)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "controller": saved.model_dump(), "pushed": pushed, "push_error": push_error}
+
+    @app.post("/api/controllers/{controller_id}/swap")
+    async def swap_controller(
+        controller_id: str,
+        req: ControllerSwapRequest,
+        push: bool = Query(default=True, description="Also push updated config(s) to affected ESP32(s)"),
+    ):
+        try:
+            res = engine.swap_or_replace_controller(
+                controller_id,
+                mode=req.mode,
+                target_id=req.target_id,
+                new_ip=req.new_ip,
+                new_id=req.new_id,
+                swap_ids=bool(req.swap_ids),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        pushed_ids: List[str] = []
+        push_errors: Dict[str, str] = {}
+        if push:
+            for ctrl_obj in (res["primary"], res["secondary"]):
+                if ctrl_obj is not None and ctrl_obj.ip:
+                    try:
+                        await engine.controllers.push_config(ctrl_obj)
+                        pushed_ids.append(ctrl_obj.id)
+                    except Exception as exc:
+                        push_errors[ctrl_obj.id] = str(exc)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {
+            "ok": True,
+            "mode": res["mode"],
+            "controller": res["primary"].model_dump(),
+            "secondary": res["secondary"].model_dump() if res["secondary"] is not None else None,
+            "removed_id": res["removed_id"],
+            "remapped": res["remapped"],
+            "pushed_ids": pushed_ids,
+            "push_errors": push_errors,
+        }
 
     @app.post("/api/controllers/{controller_id}/push")
     async def push_controller_config(controller_id: str):

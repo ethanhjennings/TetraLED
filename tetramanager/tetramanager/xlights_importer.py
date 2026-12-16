@@ -1771,13 +1771,9 @@ def auto_match_target_id(
     # 4. Channel range match (if StartChannel provided from rgbeffects.xml / registry)
     if start_channel > 0:
         for ctrl in cfg.controllers:
-            c_ch = int(ctrl.fseq_start_channel)
-            for si, s in enumerate(ctrl.strips):
-                if not s.enabled or s.count <= 0:
-                    continue
+            for si, c_ch, _ in ctrl.strip_fseq_ranges():
                 if c_ch == start_channel and f"strip:{ctrl.id}:{si}" in layout_targets:
                     return (f"strip:{ctrl.id}:{si}", "start_channel")
-                c_ch += s.count * s.fseq_channels_per_led()
         for pl in extract_show_layout_lights_from_config(cfg):
             if pl.fseq_start_channel == start_channel and pl.id in layout_targets:
                 return (pl.id, "start_channel")

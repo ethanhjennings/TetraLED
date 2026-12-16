@@ -3560,6 +3560,56 @@ function isLegacyNodeFw(fwStr) {
   return maj < 1 || (maj === 1 && min < 5);
 }
 
+function computeControllerStripRanges(ctrl) {
+  const ranges = [];
+  let xCursor = Math.max(1, +(ctrl?.fseq_start_channel) || 1);
+  let ddpCursor = 0;
+  let minX = null;
+  let maxX = 0;
+  for (const [si, s] of (ctrl?.strips || []).entries()) {
+    const enabled = s.enabled !== false;
+    const count = Math.max(0, +s.count || 0);
+    const meta = stripTypeMeta(s.strip_type);
+    const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
+    const xCount = count * fseqBpp;
+    const ddpCount = count * meta.ch;
+    const rawX = s.fseq_start_channel != null && s.fseq_start_channel !== "" ? +s.fseq_start_channel : null;
+    const hasCustomX = rawX !== null && Number.isFinite(rawX) && rawX >= 1;
+    const xStart = hasCustomX ? Math.floor(rawX) : xCursor;
+    const xEnd = xCount > 0 ? xStart + xCount - 1 : xStart;
+    const ddpStart = s.start_channel != null && +s.start_channel >= 0 ? Math.floor(+s.start_channel) : ddpCursor;
+    const hasCustomDdp = enabled && count > 0 && ddpStart !== ddpCursor;
+    const ddpEnd = ddpCount > 0 ? ddpStart + ddpCount - 1 : ddpStart;
+    ranges.push({
+      si,
+      enabled,
+      count,
+      fseqBpp,
+      ddpBpp: meta.ch,
+      xStart,
+      xEnd,
+      xCount,
+      hasCustomX,
+      ddpStart,
+      ddpEnd,
+      ddpCount,
+      hasCustomDdp,
+    });
+    if (enabled && count > 0) {
+      if (minX === null || xStart < minX) minX = xStart;
+      if (xEnd > maxX) maxX = xEnd;
+      xCursor = xStart + xCount;
+      ddpCursor = ddpStart + ddpCount;
+    }
+  }
+  return {
+    ranges,
+    minX: minX !== null ? minX : Math.max(1, +(ctrl?.fseq_start_channel) || 1),
+    maxX: minX !== null ? maxX : Math.max(1, +(ctrl?.fseq_start_channel) || 1),
+    hasLit: minX !== null,
+  };
+}
+
 function renderNodesTree() {
   const wrap = document.getElementById("nodesTree");
   if (!wrap || authRole === "guest") return;
@@ -3567,6 +3617,28 @@ function renderNodesTree() {
   if (!controllersCache.length) {
     wrap.innerHTML = `<div class="card muted">No TetraNodes found yet. Power on a TetraNode on the same Wi-Fi, or click <strong>+ Add Node</strong>.</div>`;
     return;
+  }
+
+  // Detect overlapping/shared xLights channel ranges across nodes (informational; allowed for duplicates)
+  const rangesByCtrl = new Map();
+  for (const item of controllersCache) {
+    rangesByCtrl.set(item.config.id, computeControllerStripRanges(item.config));
+  }
+  const sharedPeersByCtrl = new Map();
+  for (let i = 0; i < controllersCache.length; i++) {
+    const a = controllersCache[i].config;
+    const ra = rangesByCtrl.get(a.id).ranges.filter((r) => r.enabled && r.xCount > 0);
+    for (let j = i + 1; j < controllersCache.length; j++) {
+      const b = controllersCache[j].config;
+      const rb = rangesByCtrl.get(b.id).ranges.filter((r) => r.enabled && r.xCount > 0);
+      const overlaps = ra.some((xa) => rb.some((xb) => xa.xStart <= xb.xEnd && xb.xStart <= xa.xEnd));
+      if (overlaps) {
+        if (!sharedPeersByCtrl.has(a.id)) sharedPeersByCtrl.set(a.id, []);
+        if (!sharedPeersByCtrl.has(b.id)) sharedPeersByCtrl.set(b.id, []);
+        sharedPeersByCtrl.get(a.id).push(b.name);
+        sharedPeersByCtrl.get(b.id).push(a.name);
+      }
+    }
   }
 
   wrap.innerHTML = controllersCache
@@ -3610,24 +3682,26 @@ function renderNodesTree() {
         ? (t.sec_http_err || 0) + (t.sec_ddp_err || 0) + (t.sec_replay_drop || 0) + (t.sec_sync_err || 0) + (t.sec_disc_err || 0)
         : 0;
 
-      let xlightsCursor = c.fseq_start_channel || 1;
+      const ctrlRangesInfo = rangesByCtrl.get(c.id) || computeControllerStripRanges(c);
       const gpiosHtml = (c.strips || [])
-        .map((s, si) => ({ s, si }))
+        .map((s, si) => ({ s, si, r: ctrlRangesInfo.ranges[si] }))
         .filter(({ s }) => s.enabled)
-        .map(({ s, si }) => {
+        .map(({ s, si, r }) => {
           const meta = stripTypeMeta(s.strip_type);
           const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
           const wbTxt = formatWhiteBalanceSummary(s);
-          const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
-          const xChCount = s.count * fseqBpp;
-          const ddpChCount = s.count * meta.ch;
-          const xStart = xlightsCursor;
-          const xEnd = xStart + Math.max(0, xChCount - 1);
-          xlightsCursor += xChCount;
+          const fseqBpp = r ? r.fseqBpp : meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
+          const xChCount = r ? r.xCount : s.count * fseqBpp;
+          const ddpChCount = r ? r.ddpCount : s.count * meta.ch;
+          const xStart = r ? r.xStart : c.fseq_start_channel || 1;
+          const xEnd = r ? r.xEnd : xStart + Math.max(0, xChCount - 1);
+          const ddpStart = r ? r.ddpStart : s.start_channel || 0;
+          const customXTag = r?.hasCustomX ? " (custom)" : "";
+          const ddpOffTag = r?.hasCustomDdp ? ` @ DDP ${ddpStart}` : "";
           const chInfo =
             ddpChCount !== xChCount
-              ? ` · xLights Ch ${xStart}–${xEnd} (${fseqBpp}ch/px) · DDP ${ddpChCount} ch (${meta.ch}ch/px)`
-              : ` · xLights Ch ${xStart}–${xEnd} (${xChCount} ch)`;
+              ? ` · xLights Ch ${xStart}–${xEnd}${customXTag} (${fseqBpp}ch/px) · DDP ${ddpChCount} ch (${meta.ch}ch/px)${ddpOffTag}`
+              : ` · xLights Ch ${xStart}–${xEnd}${customXTag} (${xChCount} ch)${ddpOffTag}`;
           const zones = s.zones || [];
 
           let leavesHtml = "";
@@ -3686,7 +3760,14 @@ function renderNodesTree() {
 
       const fseqChTotal = item.total_fseq_channels ?? item.total_channels;
       const ddpChTotal = item.total_channels ?? 0;
-      const xRangeEnd = c.fseq_start_channel + Math.max(0, fseqChTotal - 1);
+      const xRangeStart = ctrlRangesInfo.minX;
+      const xRangeEnd = ctrlRangesInfo.maxX;
+      const sharedPeers = sharedPeersByCtrl.get(c.id) || [];
+      const sharedBadge = sharedPeers.length
+        ? `<span class="badge badge-warn" title="Shares/overlaps xLights channels with: ${esc(sharedPeers.join(", "))}">SHARED CH</span>`
+        : "";
+      const ipLabel = c.ip ? esc(c.ip) : "No IP";
+      const hasIp = !!c.ip;
       const interpLabel = !t
         ? "—"
         : t.frame_interp === false
@@ -3706,25 +3787,28 @@ function renderNodesTree() {
                 <span>${esc(c.name)}</span>
                 ${syncBadge}
                 ${secBadge}
+                ${sharedBadge}
                 ${c.private ? `<span class="badge badge-private" title="All lights on this node are hidden from Guest Mode">PRIVATE</span>` : ""}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
                 ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
               <div class="muted" style="margin-top:2px;">
-                ${esc(c.ip)} · ${item.total_leds} LEDs · xLights Ch ${c.fseq_start_channel}–${xRangeEnd} (${fseqChTotal} ch) · DDP ${ddpChTotal} ch
+                ${ipLabel} · ID ${esc(c.id)} · ${item.total_leds} LEDs · xLights Ch ${xRangeStart}–${xRangeEnd} (${fseqChTotal} ch) · DDP ${ddpChTotal} ch
               </div>
             </div>
 
             <div class="btn-row">
-              <button class="btn btn-primary btn-sm" onclick="openControllerEditor('${c.id}')">Configure</button>
-              <button class="btn btn-sm" onclick="openNodeSecurityModal('${c.id}')">Security</button>
-              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'identify')">Identify</button>
-              <button class="btn btn-sm" onclick="startSingleOta('${c.id}', '${esc(c.name)}')">OTA</button>
-              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'resync')">Resync</button>
-              <button class="btn btn-sm" onclick="ctrlAction('${c.id}', 'reboot')">Reboot</button>
-              <button class="btn btn-danger btn-sm" onclick="removeController('${c.id}')">Remove</button>
+              <button class="btn btn-primary btn-sm" onclick="openControllerEditor('${esc(c.id)}')">Configure</button>
+              <button class="btn btn-sm" title="Swap or replace hardware IP/MAC while preserving channels &amp; settings" onclick="openControllerTransferModal('${esc(c.id)}', 'replace')">Swap</button>
+              <button class="btn btn-sm" title="Duplicate this node preserving channels &amp; settings with a new IP" onclick="openControllerTransferModal('${esc(c.id)}', 'duplicate')">Duplicate</button>
+              <button class="btn btn-sm" onclick="openNodeSecurityModal('${esc(c.id)}')">Security</button>
+              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'identify')">Identify</button>
+              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="startSingleOta('${esc(c.id)}', '${esc(c.name)}')">OTA</button>
+              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'resync')">Resync</button>
+              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'reboot')">Reboot</button>
+              <button class="btn btn-danger btn-sm" onclick="removeController('${esc(c.id)}')">Remove</button>
               <label class="power-switch" title="Node power">
-                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${c.id}', '${esc(c.name)}', this.checked)" />
+                <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${esc(c.id)}', '${esc(c.name)}', this.checked)" />
                 <span class="power-slider"></span>
               </label>
             </div>
@@ -3810,34 +3894,45 @@ window.openControllerEditor = function (id) {
   const ctrlPrivEl = document.getElementById("ctrlPrivate");
   if (ctrlPrivEl) ctrlPrivEl.checked = !!c.private;
 
-  editingStrips = (c.strips || []).map((s) => ({
-    id: s.id || ("st_" + Math.random().toString(16).slice(2, 10)),
-    name: s.name || "",
-    enabled: s.enabled !== false,
-    power: s.power !== false,
-    brightness: s.brightness ?? 255,
-    pin: s.pin ?? 16,
-    count: s.count ?? 100,
-    strip_type: s.strip_type || "ws281x",
-    color_order: s.color_order || "GRB",
-    swap_white: s.swap_white || "none",
-    fseq_mode: s.fseq_mode || "rgb_auto_white",
-    reversed: !!s.reversed,
-    start_channel: s.start_channel ?? 0,
-    private: !!s.private,
-    white_balance: normalizeWhiteBalance(s.white_balance),
-    zones: (s.zones || []).map((z) => ({
-      name: z.name || "Strip",
-      start_led: z.start_led ?? 0,
-      stop_led: z.stop_led ?? 50,
-      power: z.power !== false,
-      brightness: z.brightness ?? 255,
-      reversed: !!z.reversed,
-      private: !!z.private,
-    })),
-  }));
+  let ddpCursorLoad = 0;
+  editingStrips = (c.strips || []).map((s) => {
+    const enabled = s.enabled !== false;
+    const count = s.count ?? 100;
+    const meta = stripTypeMeta(s.strip_type || "ws281x");
+    const sc = s.start_channel != null ? Math.max(0, Math.floor(+s.start_channel)) : ddpCursorLoad;
+    const customDdp = enabled && count > 0 && sc !== ddpCursorLoad;
+    if (enabled && count > 0) ddpCursorLoad = sc + count * meta.ch;
+    return {
+      id: s.id || ("st_" + Math.random().toString(16).slice(2, 10)),
+      name: s.name || "",
+      enabled,
+      power: s.power !== false,
+      brightness: s.brightness ?? 255,
+      pin: s.pin ?? 16,
+      count,
+      strip_type: s.strip_type || "ws281x",
+      color_order: s.color_order || "GRB",
+      swap_white: s.swap_white || "none",
+      fseq_mode: s.fseq_mode || "rgb_auto_white",
+      reversed: !!s.reversed,
+      start_channel: sc,
+      fseq_start_channel: s.fseq_start_channel != null && +s.fseq_start_channel >= 1 ? Math.floor(+s.fseq_start_channel) : null,
+      _custom_ddp_start: customDdp,
+      private: !!s.private,
+      white_balance: normalizeWhiteBalance(s.white_balance),
+      zones: (s.zones || []).map((z) => ({
+        name: z.name || "Strip",
+        start_led: z.start_led ?? 0,
+        stop_led: z.stop_led ?? 50,
+        power: z.power !== false,
+        brightness: z.brightness ?? 255,
+        reversed: !!z.reversed,
+        private: !!z.private,
+      })),
+    };
+  });
   if (!editingStrips.length) {
-    editingStrips.push({ id: "st_" + Math.random().toString(16).slice(2, 10), name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, white_balance: normalizeWhiteBalance(null), zones: [] });
+    editingStrips.push({ id: "st_" + Math.random().toString(16).slice(2, 10), name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, fseq_start_channel: null, _custom_ddp_start: false, private: false, white_balance: normalizeWhiteBalance(null), zones: [] });
   }
   editorWbPreviewCtrlId = c.id || "";
   editorWbPreviewDirty = false;
@@ -3964,12 +4059,26 @@ document.getElementById("btnPreviewAllStrips").addEventListener("click", () => t
 document.getElementById("btnPreviewStop").addEventListener("click", () => stopEditorPreview(true));
 document.getElementById("ctrlStartCh").addEventListener("input", () => renderStripsEditor());
 
-function recalcStripOffsets() {
+document.getElementById("btnAutoPackChannels")?.addEventListener("click", () => {
+  for (const s of editingStrips) {
+    s.fseq_start_channel = null;
+    s._custom_ddp_start = false;
+  }
+  recalcStripOffsets(true);
+  renderStripsEditor();
+  toast("Auto-packed xLights & DDP channel offsets");
+});
+
+function recalcStripOffsets(forcePack = false) {
   let cursor = 0;
   for (const s of editingStrips) {
-    s.start_channel = cursor;
+    if (forcePack || !s._custom_ddp_start) {
+      s.start_channel = cursor;
+    } else {
+      s.start_channel = Math.max(0, Math.floor(+s.start_channel || 0));
+    }
     if (s.enabled && s.count > 0) {
-      cursor += s.count * stripTypeMeta(s.strip_type).ch;
+      cursor = s.start_channel + s.count * stripTypeMeta(s.strip_type).ch;
     }
   }
 }
@@ -3992,7 +4101,10 @@ function buildCoverageBar(count, zones) {
 function renderStripsEditor() {
   const wrap = document.getElementById("stripsEditor");
   const ctrlId = document.getElementById("ctrlId").value || "";
-  let xCursor = Math.max(1, +document.getElementById("ctrlStartCh").value || 1);
+  const nodeStartCh = Math.max(1, +document.getElementById("ctrlStartCh").value || 1);
+  let xCursor = nodeStartCh;
+  let totalXCh = 0;
+  let maxXEnd = nodeStartCh;
 
   wrap.innerHTML = editingStrips
     .map((s, i) => {
@@ -4001,9 +4113,17 @@ function renderStripsEditor() {
       const fseqBpp = meta.ch > 3 && s.fseq_mode !== "native" ? 3 : meta.ch;
       const xChCount = (s.count || 0) * fseqBpp;
       const ddpChCount = (s.count || 0) * meta.ch;
-      const gpioXStart = xCursor;
+      const autoXStart = xCursor;
+      const hasCustomX = s.fseq_start_channel != null && +s.fseq_start_channel >= 1;
+      const gpioXStart = hasCustomX ? Math.floor(+s.fseq_start_channel) : autoXStart;
       const gpioXEnd = gpioXStart + Math.max(0, xChCount - 1);
-      if (s.enabled !== false && s.count > 0) xCursor += xChCount;
+      const ddpStart = Math.max(0, Math.floor(+s.start_channel || 0));
+      const ddpEnd = ddpStart + Math.max(0, ddpChCount - 1);
+      if (s.enabled !== false && s.count > 0) {
+        xCursor = gpioXStart + xChCount;
+        totalXCh += xChCount;
+        if (gpioXEnd > maxXEnd) maxXEnd = gpioXEnd;
+      }
 
       const zones = s.zones || [];
       const maxEnd = Math.max(0, (s.count || 0) - 1);
@@ -4095,7 +4215,7 @@ function renderStripsEditor() {
           <div class="btn-row">
             <span class="gpio-pill">GPIO ${s.pin}</span>
             <strong>Output ${i + 1}</strong>
-            <span class="muted">${s.count} LEDs · ${meta.short} · xLights Ch ${gpioXStart}–${gpioXEnd} (${xChCount} ch) / DDP ${ddpChCount} ch</span>
+            <span class="muted">${s.count} LEDs · ${meta.short} · xLights Ch ${gpioXStart}–${gpioXEnd} (${xChCount} ch) · DDP ${ddpStart}–${ddpEnd} (${ddpChCount} ch)</span>
           </div>
           <div class="btn-row">
             <button type="button" class="btn btn-sm btn-lightup ${gpioLit ? "active" : ""}" ${!ctrlId ? "disabled" : ""} onclick="toggleEditorPreview(${i}, -1)">${gpioLit ? "Lighting Up" : "Light Up GPIO"}</button>
@@ -4142,6 +4262,14 @@ function renderStripsEditor() {
               <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch)</option>
             </select>
           </label>` : ""}
+          <label title="Optional 1-based xLights/FSEQ start channel override for this GPIO (leave blank to auto-chain)">
+            <span>xLights Start Ch</span>
+            <input type="number" min="1" value="${hasCustomX ? gpioXStart : ""}" placeholder="Auto (${autoXStart})" onchange="updateStripFseqStart(${i}, this.value)" />
+          </label>
+          <label title="0-based local DDP byte offset on this TetraNode">
+            <span>DDP Start Ch</span>
+            <input type="number" min="0" value="${ddpStart}" onchange="updateStripDdpStart(${i}, this.value)" />
+          </label>
           <label class="checkbox-label" style="padding-top:18px;">
             <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
             <span>Reversed</span>
@@ -4182,7 +4310,39 @@ function renderStripsEditor() {
       </div>`;
     })
     .join("");
+  const rangeHint = document.getElementById("ctrlChRangeHint");
+  if (rangeHint) {
+    rangeHint.textContent = totalXCh > 0 ? `(ends Ch ${maxXEnd} · ${totalXCh} ch)` : "";
+  }
 }
+
+window.updateStripFseqStart = function (idx, rawVal) {
+  const s = editingStrips[idx];
+  if (!s) return;
+  const trimmed = String(rawVal ?? "").trim();
+  if (!trimmed) {
+    s.fseq_start_channel = null;
+  } else {
+    const n = Math.floor(Number(trimmed));
+    s.fseq_start_channel = Number.isFinite(n) && n >= 1 ? n : null;
+  }
+  renderStripsEditor();
+};
+
+window.updateStripDdpStart = function (idx, rawVal) {
+  const s = editingStrips[idx];
+  if (!s) return;
+  const trimmed = String(rawVal ?? "").trim();
+  if (!trimmed) {
+    s._custom_ddp_start = false;
+  } else {
+    const n = Math.max(0, Math.floor(Number(trimmed) || 0));
+    s.start_channel = n;
+    s._custom_ddp_start = true;
+  }
+  recalcStripOffsets(false);
+  renderStripsEditor();
+};
 
 window.updateStrip = function (idx, field, val, rerender = false) {
   editingStrips[idx][field] = val;
@@ -4365,6 +4525,8 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     fseq_mode: editingStrips[0]?.fseq_mode || "rgb_auto_white",
     reversed: false,
     start_channel: 0,
+    fseq_start_channel: null,
+    _custom_ddp_start: false,
     private: false,
     white_balance: normalizeWhiteBalance(null),
     zones: [],
@@ -4375,9 +4537,20 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
 
 document.getElementById("controllerForm").addEventListener("submit", async (e) => {
   e.preventDefault();
-  recalcStripOffsets();
+  recalcStripOffsets(false);
   const id = document.getElementById("ctrlId").value || "";
   const existing = controllersCache.find((x) => x.config.id === id);
+  const cleanStrips = editingStrips.map((s) => {
+    const copy = { ...s };
+    delete copy._custom_ddp_start;
+    if (copy.fseq_start_channel === "" || copy.fseq_start_channel === 0 || copy.fseq_start_channel == null) {
+      copy.fseq_start_channel = null;
+    } else {
+      copy.fseq_start_channel = Math.max(1, Math.floor(+copy.fseq_start_channel));
+    }
+    copy.start_channel = Math.max(0, Math.floor(+copy.start_channel || 0));
+    return copy;
+  });
   const payload = {
     id,
     name: document.getElementById("ctrlName").value.trim(),
@@ -4389,7 +4562,7 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
     private: !!document.getElementById("ctrlPrivate")?.checked,
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
-    strips: editingStrips,
+    strips: cleanStrips,
   };
   try {
     const res = await api("/api/controllers?push=true", {
@@ -4399,10 +4572,156 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     });
     closeModal("controllerModal");
     await loadControllers();
-    if (res.pushed) toast("Saved & pushed to TetraNode");
+    if (!payload.ip) toast("Saved (no IP set — not pushed)");
+    else if (res.pushed) toast("Saved & pushed to TetraNode");
     else toast("Saved (TetraNode offline: " + (res.push_error || "unreachable") + ")");
   } catch (err) {
     toast("Save error: " + err.message);
+  }
+});
+
+// ---------------- SWAP / REPLACE / DUPLICATE NODE MODAL ----------------
+function updateControllerTransferModalUi() {
+  const mode = document.getElementById("ctrlTransferMode")?.value || "replace";
+  const targetWrap = document.getElementById("ctrlTransferTargetWrap");
+  const swapIdsWrap = document.getElementById("ctrlTransferSwapIdsWrap");
+  const ipWrap = document.getElementById("ctrlTransferIpWrap");
+  const nameWrap = document.getElementById("ctrlTransferNameWrap");
+  const copyMemWrap = document.getElementById("ctrlTransferCopyMemWrap");
+  const helpEl = document.getElementById("ctrlTransferHelp");
+  const targetLbl = document.getElementById("ctrlTransferTargetLabel");
+  const ipLbl = document.getElementById("ctrlTransferIpLabel");
+  const newIpEl = document.getElementById("ctrlTransferNewIp");
+  const newIdEl = document.getElementById("ctrlTransferNewId");
+  const submitBtn = document.getElementById("ctrlTransferSubmitBtn");
+
+  const needsTarget = mode === "replace" || mode === "swap";
+  targetWrap?.classList.toggle("hidden", !needsTarget);
+  swapIdsWrap?.classList.toggle("hidden", mode !== "swap");
+  ipWrap?.classList.toggle("hidden", needsTarget);
+  nameWrap?.classList.toggle("hidden", mode !== "duplicate");
+  copyMemWrap?.classList.toggle("hidden", mode !== "duplicate");
+
+  if (mode === "replace") {
+    if (targetLbl) targetLbl.textContent = "Replacement Node (target hardware)";
+    if (helpEl) helpEl.textContent = "Moves this node's name, channel numbers, GPIOs, zones, white balance, groups, scenes, 3D map, and sequencer tracks onto the selected ESP32, then removes its old entry.";
+    if (submitBtn) submitBtn.textContent = "Replace Hardware";
+  } else if (mode === "swap") {
+    if (targetLbl) targetLbl.textContent = "Node to Swap Hardware With";
+    if (helpEl) helpEl.textContent = "Exchanges IP address (and Node ID/MAC + security if checked) between both nodes while keeping each node's channels, strips, groups, scenes, and 3D map intact.";
+    if (submitBtn) submitBtn.textContent = "Swap Hardware";
+  } else if (mode === "update_ip") {
+    if (ipLbl) ipLbl.textContent = "New IP Address";
+    if (newIpEl) newIpEl.placeholder = "192.168.0.205";
+    if (newIdEl) newIdEl.placeholder = "Leave blank to keep current Node ID";
+    if (helpEl) helpEl.textContent = "Preserves channel numbers and all settings while pointing this node at a new IP address (and optionally remapping its Node ID / MAC).";
+    if (submitBtn) submitBtn.textContent = "Update IP / ID";
+  } else {
+    if (ipLbl) ipLbl.textContent = "New IP Address (optional)";
+    if (newIpEl) newIpEl.placeholder = "Leave blank to assign later";
+    if (newIdEl) newIdEl.placeholder = "Auto-generated if blank";
+    if (helpEl) helpEl.textContent = "Creates a duplicate node keeping the exact same channel numbers, GPIOs, zones, white balance, and settings with a separate IP address.";
+    if (submitBtn) submitBtn.textContent = "Duplicate Node";
+  }
+}
+
+window.openControllerTransferModal = function (id, initialMode = "replace") {
+  const found = controllersCache.find((x) => x.config.id === id);
+  if (!found) return;
+  const c = found.config;
+  const rInfo = computeControllerStripRanges(c);
+  document.getElementById("ctrlTransferSourceId").value = c.id;
+  document.getElementById("ctrlTransferTitle").textContent = `Swap / Duplicate · ${c.name}`;
+  document.getElementById("ctrlTransferSourceSummary").textContent =
+    `${c.name} · ${c.ip || "No IP"} · ID ${c.id} · ${found.total_leds} LEDs · xLights Ch ${rInfo.minX}–${rInfo.maxX}`;
+
+  const others = controllersCache
+    .filter((x) => x.config.id !== c.id)
+    .sort((a, b) => Number(!!b.telemetry?.online) - Number(!!a.telemetry?.online));
+  const sel = document.getElementById("ctrlTransferTargetId");
+  sel.innerHTML = others.length
+    ? others
+        .map((x) => {
+          const oc = x.config;
+          const st = x.telemetry?.online ? "online" : "offline";
+          return `<option value="${esc(oc.id)}">${esc(oc.name)} · ${esc(oc.ip || "No IP")} · ${esc(oc.id)} (${st})</option>`;
+        })
+        .join("")
+    : `<option value="">No other nodes available</option>`;
+
+  const modeEl = document.getElementById("ctrlTransferMode");
+  let chosen = initialMode;
+  if ((chosen === "replace" || chosen === "swap") && !others.length) {
+    chosen = "update_ip";
+  }
+  modeEl.value = chosen;
+  document.getElementById("ctrlTransferNewName").value = `${c.name} (Copy)`;
+  document.getElementById("ctrlTransferNewIp").value = "";
+  document.getElementById("ctrlTransferNewId").value = "";
+  document.getElementById("ctrlTransferSwapIds").checked = true;
+  document.getElementById("ctrlTransferCopyMemberships").checked = false;
+  document.getElementById("ctrlTransferPush").checked = true;
+
+  updateControllerTransferModalUi();
+  document.getElementById("controllerTransferModal").classList.remove("hidden");
+};
+
+document.getElementById("ctrlTransferMode")?.addEventListener("change", updateControllerTransferModalUi);
+
+document.getElementById("controllerTransferForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const srcId = document.getElementById("ctrlTransferSourceId").value;
+  const mode = document.getElementById("ctrlTransferMode").value;
+  const push = !!document.getElementById("ctrlTransferPush").checked;
+  if (!srcId) return;
+
+  try {
+    if (mode === "duplicate") {
+      const res = await api(`/api/controllers/${encodeURIComponent(srcId)}/duplicate?push=${push ? "true" : "false"}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          new_name: document.getElementById("ctrlTransferNewName").value.trim(),
+          new_ip: document.getElementById("ctrlTransferNewIp").value.trim(),
+          new_id: document.getElementById("ctrlTransferNewId").value.trim(),
+          copy_memberships: !!document.getElementById("ctrlTransferCopyMemberships").checked,
+        }),
+      });
+      closeModal("controllerTransferModal");
+      await Promise.all([loadControllers(), loadConfig()]);
+      const name = res.controller?.name || "Copy";
+      if (!res.controller?.ip) toast(`Duplicated '${name}' (no IP set)`);
+      else if (res.pushed) toast(`Duplicated '${name}' & pushed config`);
+      else toast(`Duplicated '${name}' (push failed: ${res.push_error || "offline"})`);
+      return;
+    }
+
+    const body = {
+      mode,
+      target_id: document.getElementById("ctrlTransferTargetId").value,
+      new_ip: document.getElementById("ctrlTransferNewIp").value.trim(),
+      new_id: document.getElementById("ctrlTransferNewId").value.trim(),
+      swap_ids: !!document.getElementById("ctrlTransferSwapIds").checked,
+    };
+    if ((mode === "replace" || mode === "swap") && !body.target_id) {
+      return toast("Select a target node first");
+    }
+    if (mode === "update_ip" && !body.new_ip) {
+      return toast("Enter a new IP address");
+    }
+    const res = await api(`/api/controllers/${encodeURIComponent(srcId)}/swap?push=${push ? "true" : "false"}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    closeModal("controllerTransferModal");
+    await Promise.all([loadControllers(), loadConfig()]);
+    const errs = Object.values(res.push_errors || {});
+    const label = mode === "replace" ? "Replaced node" : mode === "swap" ? "Swapped nodes" : "Updated node IP/ID";
+    const pushNote = errs.length ? ` (push offline: ${errs[0]})` : (res.pushed_ids?.length ? " & pushed config" : "");
+    toast(`${label}${pushNote}`);
+  } catch (err) {
+    toast("Operation failed: " + err.message);
   }
 });
 
