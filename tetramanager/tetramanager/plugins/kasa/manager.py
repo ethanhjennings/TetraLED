@@ -332,7 +332,7 @@ async def discover_kasa_devices(
         mac_id = normalize_kasa_id(res.get("mac") or res.get("device_id") or ip)
         is_dim_model = model.upper().startswith(("HS220", "KS220", "KS230", "KP405", "ES20M"))
         reason = (
-            "TPAP firmware — enable Third-Party Compatibility in Kasa/Tapo app (Me → Third-Party Services) for local control"
+            "TPAP firmware — enable Third-Party Compatibility (Kasa: Me → Settings → Third-Party Compatibility; Tapo: Me → Third-Party Services) for local control"
             if enc == "tpap"
             else f"Unsupported protocol ({enc.upper()})"
         )
@@ -414,6 +414,7 @@ def merge_kasa_devices(
             prev_is_placeholder = (not prev.name) or prev.name.startswith("Kasa ")
             raw_is_placeholder = raw_name.startswith("Kasa ")
             name = raw_name if (prev_is_placeholder and not raw_is_placeholder) else (prev.name or raw_name)
+            newly_supported = bool(prev.unsupported_reason) and not bool(raw.get("unsupported_reason"))
             merged.append(
                 KasaDeviceConfig(
                     id=did,
@@ -423,8 +424,12 @@ def merge_kasa_devices(
                     device_type=str(raw.get("device_type") or prev.device_type),
                     protocol=str(raw.get("protocol") or prev.protocol),
                     child_index=int(raw.get("child_index", prev.child_index)),
-                    power=prev.power,
-                    brightness=prev.brightness,
+                    power=bool(raw.get("power", False)) if newly_supported else prev.power,
+                    brightness=(
+                        max(1, min(255, int(raw.get("brightness", prev.brightness))))
+                        if newly_supported
+                        else prev.brightness
+                    ),
                     effect=prev.effect.model_copy(deep=True) if prev.effect is not None else None,
                     transition=prev.transition.model_copy(deep=True) if prev.transition is not None else None,
                     private=bool(prev.private),
@@ -757,13 +762,17 @@ class KasaManager:
                 local_obs: Dict[str, Dict[str, Any]] = {}
                 try:
                     dev = handles.get(hkey)
+                    is_fresh = dev is None
+                    is_tpap = any((d.protocol or "").lower() == "tpap" for d in devs_for_ip)
+                    disc_timeout = max(per_ip_timeout, 2.0) if (is_fresh and is_tpap and not fast) else per_ip_timeout
+                    upd_timeout = max(per_ip_timeout, 5.0) if (is_fresh and is_tpap and not fast) else per_ip_timeout
                     if dev is None:
                         dev = await asyncio.wait_for(
                             Discover.discover_single(ip_addr, credentials=creds),
-                            timeout=per_ip_timeout,
+                            timeout=disc_timeout,
                         )
                         handles[hkey] = dev
-                    await asyncio.wait_for(dev.update(), timeout=per_ip_timeout)
+                    await asyncio.wait_for(dev.update(), timeout=upd_timeout)
                     ts_now = time.time()
                     children = list(getattr(dev, "children", None) or [])
                     for d_cfg in devs_for_ip:
