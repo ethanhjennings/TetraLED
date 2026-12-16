@@ -29,12 +29,13 @@ logger = logging.getLogger(__name__)
 
 try:
     import kasa  # type: ignore
-    from kasa import Credentials, Discover, LightState, Module  # type: ignore
+    from kasa import Credentials, Device, Discover, LightState, Module  # type: ignore
 
     KASA_AVAILABLE = True
 except Exception:  # pragma: no cover - optional fallback if not installed
     kasa = None  # type: ignore
     Credentials = None  # type: ignore
+    Device = None  # type: ignore
     Discover = None  # type: ignore
     LightState = None  # type: ignore
     Module = None  # type: ignore
@@ -260,6 +261,42 @@ def _extract_kasa_device_entries(dev: Any, ip: str, protocol: str) -> List[Dict[
     ]
 
 
+async def _maybe_upgrade_iot_dimmer(dev: Any, *, timeout: Optional[float] = None) -> Any:
+    """Upgrade KLAP-discovered dimmers (e.g. KP405 fw 1.1.0) returned as IotPlug.
+
+    UDP 20002 reports ``IOT.SMARTPLUGSWITCH`` without ``dev_name``, so
+    ``Discover.discover*`` can construct an ``IotPlug`` lacking ``Module.Light``
+    even when ``sys_info`` exposes ``brightness``. ``Device.connect(config=...)``
+    inspects sysinfo over the same KLAP transport and returns ``IotDimmer``.
+    """
+    if Device is None or type(dev).__name__ != "IotPlug":
+        return dev
+    if Module is not None and (getattr(dev, "modules", None) or {}).get(Module.Light) is not None:
+        return dev
+    si = getattr(dev, "sys_info", None)
+    if not isinstance(si, dict) or "brightness" not in si:
+        return dev
+    cfg = getattr(dev, "config", None)
+    if cfg is None:
+        return dev
+    if getattr(cfg, "http_client", None) is not None:
+        from dataclasses import is_dataclass, replace as _dc_replace
+
+        if is_dataclass(cfg):
+            cfg = _dc_replace(cfg, http_client=None)
+    try:
+        coro = Device.connect(config=cfg)
+        upgraded = await (asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro)
+    except Exception:
+        return dev
+    if upgraded is not dev:
+        try:
+            await dev.disconnect()
+        except Exception:
+            pass
+    return upgraded
+
+
 async def discover_kasa_devices(
     username: str = "",
     password: str = "",
@@ -285,6 +322,7 @@ async def discover_kasa_devices(
 
         try:
             await dev.update()
+            dev = await _maybe_upgrade_iot_dimmer(dev)
             out.extend(_extract_kasa_device_entries(dev, ip, proto))
         except Exception as exc:
             err_txt = str(exc)
@@ -375,6 +413,7 @@ async def probe_single_kasa_device(
         ct = getattr(getattr(dev, "config", None), "connection_type", None)
         proto = str(getattr(getattr(ct, "encryption_type", None), "value", "XOR") or "xor").lower()
         await dev.update()
+        dev = await _maybe_upgrade_iot_dimmer(dev)
         return _extract_kasa_device_entries(dev, ip.strip(), proto)
     finally:
         try:
@@ -773,6 +812,11 @@ class KasaManager:
                         )
                         handles[hkey] = dev
                     await asyncio.wait_for(dev.update(), timeout=upd_timeout)
+                    if not fast and type(dev).__name__ == "IotPlug":
+                        upgraded = await _maybe_upgrade_iot_dimmer(dev, timeout=max(upd_timeout, 3.0))
+                        if upgraded is not dev:
+                            dev = upgraded
+                            handles[hkey] = dev
                     ts_now = time.time()
                     children = list(getattr(dev, "children", None) or [])
                     for d_cfg in devs_for_ip:
@@ -1071,8 +1115,13 @@ class KasaManager:
                             dev = handles.get(hkey)
                             if dev is None:
                                 dev = await Discover.discover_single(dev_cfg.ip, credentials=creds)
-                                await dev.update()
                                 handles[hkey] = dev
+                                await dev.update()
+                            if type(dev).__name__ == "IotPlug" and dev_cfg.supports_dimming:
+                                upgraded = await _maybe_upgrade_iot_dimmer(dev)
+                                if upgraded is not dev:
+                                    dev = upgraded
+                                    handles[hkey] = dev
 
                             target_dev = dev
                             if dev_cfg.child_index >= 0:

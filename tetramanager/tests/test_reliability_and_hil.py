@@ -1535,6 +1535,68 @@ def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
                 kasa_plg._ws_hub = orig_hub
 
 
+def test_kasa_maybe_upgrade_iot_dimmer() -> None:
+    """Verify KLAP-discovered dimmers (e.g. KP405 fw 1.1.0) returned as IotPlug upgrade safely."""
+    import asyncio
+    from dataclasses import dataclass
+    from tetramanager.plugins.kasa import manager as km
+
+    @dataclass
+    class _FakeCfg:
+        host: str = "192.168.0.52"
+        http_client: object = "shared_sess"
+
+    class IotPlug:
+        def __init__(self, sys_info: dict):
+            self.sys_info = sys_info
+            self.modules: dict = {}
+            self.config = _FakeCfg()
+            self.disconnected = False
+
+        async def disconnect(self) -> None:
+            self.disconnected = True
+
+    class IotDimmer:
+        pass
+
+    async def _run() -> None:
+        orig_dev = km.Device
+        try:
+            seen_cfgs = []
+
+            class _DevOk:
+                @staticmethod
+                async def connect(config=None):
+                    seen_cfgs.append(config)
+                    return IotDimmer()
+
+            km.Device = _DevOk
+            plain = IotPlug({"relay_state": 0})
+            assert await km._maybe_upgrade_iot_dimmer(plain) is plain
+            assert not plain.disconnected and not seen_cfgs
+
+            kp = IotPlug({"relay_state": 0, "brightness": 75})
+            upgraded = await km._maybe_upgrade_iot_dimmer(kp)
+            assert isinstance(upgraded, IotDimmer)
+            assert kp.disconnected is True
+            assert len(seen_cfgs) == 1 and seen_cfgs[0].http_client is None
+            assert kp.config.http_client == "shared_sess"
+
+            class _DevErr:
+                @staticmethod
+                async def connect(config=None):
+                    raise RuntimeError("transient")
+
+            km.Device = _DevErr
+            kp_err = IotPlug({"relay_state": 0, "brightness": 50})
+            assert await km._maybe_upgrade_iot_dimmer(kp_err) is kp_err
+            assert kp_err.disconnected is False
+        finally:
+            km.Device = orig_dev
+
+    asyncio.run(_run())
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -2832,6 +2894,7 @@ def run_all() -> None:
     test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits()
     test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
+    test_kasa_maybe_upgrade_iot_dimmer()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
