@@ -2731,17 +2731,79 @@ document.querySelectorAll("#homeLightsFilterPills .pill").forEach((pill) => {
   });
 });
 
+const _HUE_CONTROL_SEL = "button, input, label.power-switch, .hue-actions, .strip-tile-bri, select, a";
+let _hueControlPointerActive = false;
+let _suppressHueCardClickUntil = 0;
+
+function _isPointNearHueControls(card, x, y) {
+  if (!card) return false;
+  const bri = card.querySelector(":scope > .hue-row > .strip-tile-bri");
+  if (bri) {
+    const r = bri.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && x >= r.left - 16 && x <= r.right + 16 && y >= r.top - 16 && y <= r.bottom + 16) {
+      return true;
+    }
+  }
+  const act = card.querySelector(":scope > .hue-row > .hue-actions");
+  if (act) {
+    const r = act.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0 && x >= r.left - 14 && y >= r.top - 16 && y <= r.bottom + 16) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function _onHueGridPointerDown(ev) {
+  const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
+  if (!card) return;
+  const onCtrl = !!(ev.target && ev.target.closest && ev.target.closest(_HUE_CONTROL_SEL));
+  const nearCtrl = _isPointNearHueControls(card, ev.clientX, ev.clientY);
+  if (onCtrl || nearCtrl) {
+    _hueControlPointerActive = true;
+    _suppressHueCardClickUntil = 0;
+  } else {
+    _hueControlPointerActive = false;
+    _suppressHueCardClickUntil = 0;
+  }
+}
+
+window.addEventListener(
+  "pointerup",
+  () => {
+    if (_hueControlPointerActive) {
+      _hueControlPointerActive = false;
+      _suppressHueCardClickUntil = performance.now() + 120;
+    }
+  },
+  { passive: true }
+);
+window.addEventListener(
+  "pointercancel",
+  () => {
+    _hueControlPointerActive = false;
+  },
+  { passive: true }
+);
+
 function _onHueGridClick(ev) {
-  if (ev.target && ev.target.closest && ev.target.closest("button, input, label.power-switch, .strip-tile-bri, select, a")) {
+  if (performance.now() < _suppressHueCardClickUntil) return;
+  if (ev.target && ev.target.closest && ev.target.closest(_HUE_CONTROL_SEL)) {
     return;
   }
   const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
   if (!card) return;
+  if ((ev.detail !== 0 || ev.clientX !== 0 || ev.clientY !== 0) && _isPointNearHueControls(card, ev.clientX, ev.clientY)) {
+    return;
+  }
   if (card.dataset.groupId) window.openGroupEffectEditor(card.dataset.groupId);
   else if (card.dataset.lightId) window.openLightEffectEditor(card.dataset.lightId);
 }
-document.getElementById("homeGroupsGrid")?.addEventListener("click", _onHueGridClick);
-document.getElementById("homeStripsGrid")?.addEventListener("click", _onHueGridClick);
+for (const gridId of ["homeGroupsGrid", "homeStripsGrid"]) {
+  const el = document.getElementById(gridId);
+  el?.addEventListener("pointerdown", _onHueGridPointerDown, { passive: true });
+  el?.addEventListener("click", _onHueGridClick);
+}
 
 function _getGlobalEffectiveEffect() {
   const c = appConfig || {};

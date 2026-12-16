@@ -421,7 +421,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   border: 1px solid var(--card-border, var(--border));
   background: var(--panel);
   contain: layout style paint;
-  cursor: pointer;
+  cursor: default;
   min-width: 0;
   transition: opacity 0.14s ease, border-color 0.14s ease;
 }
@@ -471,7 +471,6 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   border-color: rgba(148, 163, 184, 0.22);
   background: var(--panel);
   animation: none;
-  cursor: pointer;
 }
 .strip-tile.hue-card.is-offline:hover {
   opacity: 0.78;
@@ -618,6 +617,8 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   flex-direction: column;
   min-width: 90px;
   flex: 1 1 140px;
+  margin-right: 6px;
+  cursor: pointer;
 }
 .hue-name-row {
   display: inline-flex;
@@ -657,12 +658,13 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
 }
 
 .strip-tile.hue-card .strip-tile-bri {
-  flex: 0 1 160px;
-  width: 160px;
-  min-width: 88px;
-  max-width: 175px;
+  flex: 0 1 220px;
+  width: 220px;
+  min-width: 100px;
+  max-width: 240px;
   gap: 6px;
   margin-left: auto;
+  cursor: default;
 }
 .strip-tile.hue-card .strip-tile-bri strong {
   font-size: 0.75rem;
@@ -731,6 +733,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+  cursor: default;
 }
 .eff-modal-tabs {
   display: inline-flex;
@@ -938,6 +941,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   }
   .hue-title-wrap {
     flex: 1 1 110px;
+    margin-right: 0;
   }
   .hue-actions {
     margin-left: auto;
