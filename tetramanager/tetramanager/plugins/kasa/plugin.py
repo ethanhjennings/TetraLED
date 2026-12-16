@@ -31,6 +31,7 @@ from ...models import (
     SceneLightState,
     StripConfig,
     TransitionConfig,
+    apply_visibility_update,
 )
 from ...plugin_host import LightProviderPlugin, PluginMetadata
 from .manager import KASA_AVAILABLE, KasaManager, rgb_to_kasa_hsv, warmth_to_kelvin
@@ -213,7 +214,7 @@ class KasaPlugin(LightProviderPlugin):
         out["devices"] = [
             self._device_dict_with_playback_overlay(d, strip_ip=True)
             for d in k.devices
-            if not d.private
+            if d.visibility != "invisible"
         ]
         return out
 
@@ -263,6 +264,7 @@ class KasaPlugin(LightProviderPlugin):
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        visibility: Optional[str] = None,
         show_behavior: Optional[str] = None,
         animate_behavior: Optional[str] = None,
         defer_save: bool = False,
@@ -281,8 +283,7 @@ class KasaPlugin(LightProviderPlugin):
             if clear_transition or transition is not None:
                 dev.transition = self.engine._normalize_transition(transition, clear_transition)
                 needs_persist = True
-            if private is not None:
-                dev.private = bool(private)
+            if apply_visibility_update(dev, visibility, private):
                 needs_persist = True
             if show_behavior is not None and show_behavior in ("global", "turn_off", "dim", "keep"):
                 dev.show_behavior = show_behavior  # type: ignore[assignment]
@@ -350,6 +351,9 @@ class KasaPlugin(LightProviderPlugin):
     # ------------------------------------------------------------------
     def get_private_member_ids(self) -> set[str]:
         return {f"kasa:{d.id}" for d in self.config.devices if d.private}
+
+    def get_invisible_member_ids(self) -> set[str]:
+        return {f"kasa:{d.id}" for d in self.config.devices if d.visibility == "invisible"}
 
     def get_auto_group_specs(self) -> List[Tuple[str, str, str, List[str]]]:
         if not self.config.enabled or not self.config.devices:
@@ -568,7 +572,7 @@ class KasaPlugin(LightProviderPlugin):
                     needs_persist = True
                     needs_snapshot = True
                     any_ui_change = True
-                    changed_private_flags.append(bool(dev.private))
+                    changed_private_flags.append(dev.visibility == "invisible")
                     logger.info(
                         "Kasa pre-show poll captured physical state for '%s' (on=%s%s)",
                         dev.name,
@@ -585,7 +589,7 @@ class KasaPlugin(LightProviderPlugin):
                         self.manager.record_observed_state(did, observed_target)
                         needs_snapshot = True
                         any_ui_change = True
-                        changed_private_flags.append(bool(dev.private))
+                        changed_private_flags.append(dev.visibility == "invisible")
                         logger.info(
                             "Kasa mid-show physical switch override for '%s' (on=%s)",
                             dev.name,
@@ -608,7 +612,7 @@ class KasaPlugin(LightProviderPlugin):
                     needs_persist = True
                     needs_snapshot = True
                     any_ui_change = True
-                    changed_private_flags.append(bool(dev.private))
+                    changed_private_flags.append(dev.visibility == "invisible")
                     logger.info(
                         "Kasa physical state synced for '%s' (on=%s%s)",
                         dev.name,
@@ -952,6 +956,7 @@ class KasaPlugin(LightProviderPlugin):
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -972,6 +977,7 @@ class KasaPlugin(LightProviderPlugin):
             transition=req.transition,
             clear_transition=req.clear_transition,
             private=req.private,
+            visibility=req.visibility,
             show_behavior=req.show_behavior,
             animate_behavior=req.animate_behavior,
             defer_save=req.live,
@@ -981,6 +987,6 @@ class KasaPlugin(LightProviderPlugin):
         d_list = [
             self._device_dict_with_playback_overlay(d, strip_ip=is_guest)
             for d in saved.devices
-            if (not is_guest) or (not d.private)
+            if (not is_guest) or (d.visibility != "invisible")
         ]
         return {"ok": True, "devices": d_list}

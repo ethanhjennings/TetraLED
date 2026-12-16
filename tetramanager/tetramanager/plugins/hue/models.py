@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from ...models import EffectOverride, TransitionConfig
+from ...models import EffectOverride, TransitionConfig, VisibilityLevel, VisibilitySyncMixin, normalize_visibility_fields
 
 
-class HueChannelConfig(BaseModel):
+class HueChannelConfig(VisibilitySyncMixin, BaseModel):
     """One Philips Hue light managed by TetraLED.
 
     - `in_entertainment=True` (`channel_id` 0..19): inside the selected Entertainment Area;
@@ -24,6 +24,7 @@ class HueChannelConfig(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    visibility: VisibilityLevel = "public"
     show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
     in_entertainment: bool = True
     light_id: str = Field(default="")
@@ -31,6 +32,11 @@ class HueChannelConfig(BaseModel):
     supports_color: bool = True
     supports_ct: bool = True
     supports_dimming: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_visibility(cls, data):
+        return normalize_visibility_fields(data)
 
 
 class HueConfig(BaseModel):

@@ -54,6 +54,7 @@ class HueChannelPatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    visibility: Optional[Literal["public", "private", "invisible"]] = None
     show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     live: bool = False
 
@@ -69,7 +70,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
         if is_guest:
             cfg_safe["bridge_ip"] = ""
             cfg_safe["channels"] = [
-                plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels if not ch.private
+                plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels if ch.visibility != "invisible"
             ]
         else:
             cfg_safe["channels"] = [
@@ -184,6 +185,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -207,6 +209,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 show_behavior=req.show_behavior,
                 defer_save=req.live,
             )
@@ -219,7 +222,7 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
             ch_list = [
                 plugin._channel_dict_with_playback_overlay(c)
                 for c in saved.channels
-                if (not is_guest) or (not c.private)
+                if (not is_guest) or (c.visibility != "invisible")
             ]
             return {"ok": True, "channels": ch_list}
         except KeyError as exc:

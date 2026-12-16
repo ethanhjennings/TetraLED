@@ -1688,6 +1688,168 @@ def test_group_move_reorder_reparent_and_expand_ancestors() -> None:
             assert r_guest.status_code in (401, 403)
 
 
+def test_three_tier_visibility_public_private_invisible() -> None:
+    """Verify public/private/invisible migration, guest redaction, real-state visibility, and 403 write locks."""
+    from fastapi.testclient import TestClient
+    from tetramanager.models import ControllerConfig, LightGroup, StripConfig, StripZone
+    from tetramanager.plugins.hue.models import HueChannelConfig
+    from tetramanager.plugins.kasa.models import KasaDeviceConfig
+    from tetramanager.server import create_app
+
+    # 1. Migration & sync
+    g_legacy = LightGroup(id="lg", name="Legacy", private=True)
+    assert g_legacy.visibility == "invisible" and g_legacy.private is True
+    g_priv = LightGroup(id="gp", name="Priv", visibility="private")
+    assert g_priv.visibility == "private" and g_priv.private is True
+    g_pub_win = LightGroup(id="gw", name="Win", visibility="public", private=True)
+    assert g_pub_win.visibility == "public" and g_pub_win.private is False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.plugins.enable("hue")
+            eng.plugins.enable("kasa")
+            kasa_plg = eng.plugins.get_active("kasa")
+            if kasa_plg:
+                kasa_plg.manager.stop()
+
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "vc_inv",
+                    "name": "InvNode",
+                    "ip": "192.168.0.210",
+                    "visibility": "invisible",
+                    "strips": [{"name": "S", "pin": 16, "count": 4}],
+                },
+            ).status_code == 200
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "vc_mix",
+                    "name": "MixNode",
+                    "ip": "192.168.0.211",
+                    "strips": [
+                        {"name": "PubStrip", "pin": 16, "count": 4, "power": True, "brightness": 180, "visibility": "public"},
+                        {"name": "PrivStrip", "pin": 17, "count": 4, "power": True, "brightness": 123, "visibility": "private"},
+                        {"name": "InvStrip", "pin": 18, "count": 4, "power": True, "brightness": 99, "visibility": "invisible"},
+                    ],
+                },
+            ).status_code == 200
+            assert client.post(
+                "/api/hue/config",
+                json={
+                    "enabled": True,
+                    "channels": [
+                        HueChannelConfig(channel_id=10, name="HuePub", power=True, visibility="public").model_dump(),
+                        HueChannelConfig(channel_id=11, name="HuePriv", power=True, brightness=77, visibility="private").model_dump(),
+                        HueChannelConfig(channel_id=12, name="HueInv", power=True, visibility="invisible").model_dump(),
+                    ],
+                },
+            ).status_code == 200
+            kasa_plg.update_config(
+                {
+                    "enabled": True,
+                    "devices": [
+                        KasaDeviceConfig(id="kp_pub", name="KPub", ip="192.168.0.220", power=True, visibility="public").model_dump(),
+                        KasaDeviceConfig(id="kp_priv", name="KPriv", ip="192.168.0.221", power=True, brightness=88, supports_dimming=True, visibility="private").model_dump(),
+                        KasaDeviceConfig(id="kp_inv", name="KInv", ip="192.168.0.222", power=True, visibility="invisible").model_dump(),
+                    ],
+                }
+            )
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_mix", "name": "Mix", "visibility": "public", "members": ["strip:vc_mix:0", "strip:vc_mix:1", "strip:vc_mix:2", "hue:10", "hue:11", "hue:12", "kasa:kp_pub", "kasa:kp_priv", "kasa:kp_inv"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_priv_ro", "name": "BedRO", "visibility": "private", "members": ["strip:vc_mix:1", "hue:11", "kasa:kp_priv"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_priv_child", "name": "BedROChild", "parent_id": "g_priv_ro", "visibility": "public", "members": ["strip:vc_mix:1"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_inv", "name": "Secret", "visibility": "invisible", "members": ["strip:vc_mix:2"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_allinv", "name": "AllInv", "visibility": "public", "members": ["strip:vc_mix:2"]},
+            ).status_code == 200
+
+            # Admin can PATCH visibility to private and back
+            r_vis = client.patch("/api/controllers/vc_mix/strips/1", json={"visibility": "private"})
+            assert r_vis.status_code == 200 and r_vis.json()["controller"]["strips"][1]["visibility"] == "private"
+
+            # Enable guest mode and sign in as guest
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            guest = TestClient(app)
+            assert guest.post("/api/auth/guest").status_code == 200
+
+            g_cfg = guest.get("/api/config").json()
+            ctrl_ids = [c["id"] for c in g_cfg["controllers"]]
+            assert ctrl_ids == ["vc_mix"]
+            strip_names = [(s["name"], s["visibility"], s["brightness"]) for s in g_cfg["controllers"][0]["strips"]]
+            assert ("PubStrip", "public", 180) in strip_names
+            assert ("PrivStrip", "private", 123) in strip_names
+            assert all(n != "InvStrip" for n, _, _ in strip_names)
+
+            grp_map = {g["id"]: g for g in guest.get("/api/groups").json()["groups"]}
+            assert {"g_mix", "g_priv_ro", "g_priv_child"} <= set(grp_map)
+            assert "g_inv" not in grp_map and "g_allinv" not in grp_map
+            assert "strip:vc_mix:1" in grp_map["g_mix"]["members"]
+            assert "strip:vc_mix:2" not in grp_map["g_mix"]["members"]
+            assert "hue:11" in grp_map["g_mix"]["members"] and "hue:12" not in grp_map["g_mix"]["members"]
+            assert "kasa:kp_priv" in grp_map["g_mix"]["members"] and "kasa:kp_inv" not in grp_map["g_mix"]["members"]
+
+            hue_chs = {c["channel_id"]: c for c in guest.get("/api/hue/status").json()["config"]["channels"]}
+            assert set(hue_chs) == {10, 11} and hue_chs[11]["brightness"] == 77 and hue_chs[11]["visibility"] == "private"
+
+            kasa_devs = {d["id"]: d for d in guest.get("/api/kasa/status").json()["config"]["devices"]}
+            assert set(kasa_devs) == {"kp_pub", "kp_priv"} and kasa_devs["kp_priv"]["brightness"] == 88 and kasa_devs["kp_priv"]["ip"] == ""
+
+            # Guest write locks: public OK, private & invisible & child-of-private -> 403, visibility change -> 403
+            assert guest.patch("/api/controllers/vc_mix/strips/0", json={"power": False}).status_code == 200
+            assert guest.patch("/api/controllers/vc_mix/strips/1", json={"power": False}).status_code == 403
+            assert guest.patch("/api/controllers/vc_mix/strips/2", json={"power": False}).status_code == 403
+            assert guest.patch("/api/controllers/vc_mix/strips/0", json={"visibility": "private"}).status_code == 403
+            assert guest.patch("/api/hue/channels/10", json={"power": False}).status_code == 200
+            assert guest.patch("/api/hue/channels/11", json={"power": False}).status_code == 403
+            assert guest.patch("/api/hue/channels/12", json={"power": False}).status_code == 403
+            assert guest.patch("/api/hue/channels/10", json={"visibility": "invisible"}).status_code == 403
+            assert guest.patch("/api/kasa/devices/kp_pub", json={"power": False}).status_code == 200
+            assert guest.patch("/api/kasa/devices/kp_priv", json={"power": False}).status_code == 403
+            assert guest.patch("/api/kasa/devices/kp_inv", json={"power": False}).status_code == 403
+            assert guest.patch("/api/kasa/devices/kp_pub", json={"visibility": "private"}).status_code == 403
+            assert guest.patch("/api/groups/g_priv_ro/state", json={"power": False}).status_code == 403
+            assert guest.patch("/api/groups/g_priv_child/state", json={"power": False}).status_code == 403
+            assert guest.patch("/api/groups/g_inv/state", json={"power": False}).status_code == 403
+
+            # Master power & mixed group toggle by guest must NOT modify private or invisible lights
+            assert guest.post("/api/lights/master-power", json={"power": False}).status_code == 200
+            c_mix = next(c for c in eng.get_config().controllers if c.id == "vc_mix")
+            assert c_mix.strips[0].power is False
+            assert c_mix.strips[1].power is True and c_mix.strips[2].power is True
+
+            # Kasa physical switch broadcast: private -> admin_only=False, invisible -> admin_only=True
+            events = []
+            class _Hub:
+                def push_event_from_thread(self, ev, data, admin_only=False):
+                    events.append((ev, data, bool(admin_only)))
+            orig_hub = kasa_plg._ws_hub
+            kasa_plg._ws_hub = _Hub()
+            try:
+                kasa_plg._handle_external_state_changes({"kp_priv": {"on": False, "brightness": 88}}, False)
+                assert events and events[-1][2] is False
+                kasa_plg._handle_external_state_changes({"kp_inv": {"on": False, "brightness": None}}, False)
+                assert events[-1][2] is True
+            finally:
+                kasa_plg._ws_hub = orig_hub
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -2987,6 +3149,7 @@ def run_all() -> None:
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
     test_kasa_maybe_upgrade_iot_dimmer()
     test_group_move_reorder_reparent_and_expand_ancestors()
+    test_three_tier_visibility_public_private_invisible()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()

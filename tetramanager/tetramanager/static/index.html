@@ -1443,9 +1443,13 @@
               <input id="ctrlFrameInterp" type="checkbox" checked />
               <span>Frame Interpolation</span>
             </label>
-            <label class="checkbox-label">
-              <input id="ctrlPrivate" type="checkbox" />
-              <span>Private (Hide from Guests)</span>
+            <label>
+              <span>Guest Visibility</span>
+              <select id="ctrlVisibility">
+                <option value="public">Public (all can control)</option>
+                <option value="private">Private (grayed out, read-only)</option>
+                <option value="invisible">Invisible (admin only)</option>
+              </select>
             </label>
           </div>
 
@@ -1749,10 +1753,18 @@
           </label>
           <div id="groupParentScopeHint" class="muted hidden" style="font-size:0.76rem; margin-top:-4px;"></div>
           <div id="groupPruneHint" class="sec-hw-note hidden" style="font-size:0.78rem; color:var(--warn);"></div>
-          <label class="checkbox-row">
-            <input id="groupPrivate" type="checkbox" />
-            <span>Private (hide from Guest Mode)</span>
-          </label>
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <input type="hidden" id="groupVisibility" value="public" />
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+              <span style="font-size:0.8rem; color:var(--muted);">Guest Mode Visibility</span>
+              <div class="mode-pills visibility-pills" id="groupVisibilityPills" style="margin:0;">
+                <button type="button" class="pill active" data-vis="public">Public</button>
+                <button type="button" class="pill" data-vis="private">Private</button>
+                <button type="button" class="pill" data-vis="invisible">Invisible</button>
+              </div>
+            </div>
+            <div id="groupVisibilityHint" class="muted" style="font-size:0.74rem;"></div>
+          </div>
           <div>
             <div class="section-head" style="margin-bottom:8px;">
               <span style="font-size:0.82rem; color:var(--muted);">Lights in Group (<strong id="groupSelCount">0</strong> selected)</span>
@@ -1792,9 +1804,9 @@
         <button type="button" class="btn-icon" onclick="closeModal('effectModal')">&times;</button>
       </div>
 
-      <div id="effModalTabs" class="eff-modal-tabs admin-only">
+      <div id="effModalTabs" class="eff-modal-tabs">
         <button type="button" class="pill active" data-eff-tab="effect">Effect</button>
-        <button type="button" class="pill" data-eff-tab="settings">Settings</button>
+        <button type="button" class="pill" id="effSettingsTabBtn" data-eff-tab="settings">Settings</button>
       </div>
 
       <div id="effTabEffect">
@@ -2009,13 +2021,17 @@
           <div id="effDefaultOpenHint" class="muted hidden" style="font-size:0.74rem; margin-top:4px;"></div>
         </div>
 
-        <!-- Privacy Toggle -->
+        <!-- Visibility Selector -->
         <div id="effPrivacySection" class="eff-settings-section">
-          <label class="checkbox-row" style="margin:0;">
-            <input id="effPrivateToggle" type="checkbox" />
-            <span>Private <small class="muted">(hide from Guest Mode)</small></span>
-          </label>
-          <div id="effPrivateHint" class="muted hidden" style="font-size:0.74rem; margin-top:4px;"></div>
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+            <strong style="font-size:0.88rem;">Guest Mode Visibility</strong>
+            <div class="mode-pills visibility-pills" id="effVisibilityPills" style="margin:0;">
+              <button type="button" class="pill active" data-vis="public">Public</button>
+              <button type="button" class="pill" data-vis="private">Private</button>
+              <button type="button" class="pill" data-vis="invisible">Invisible</button>
+            </div>
+          </div>
+          <div id="effPrivateHint" class="muted" style="font-size:0.74rem; margin-top:6px;"></div>
         </div>
 
         <!-- Delete Group (groups only) -->

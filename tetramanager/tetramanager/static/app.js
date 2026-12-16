@@ -913,9 +913,76 @@ async function loadConfig() {
   renderShows();
 }
 
+const _VIS_RANK = { public: 0, private: 1, invisible: 2 };
+const _VIS_DESC = {
+  public: "Visible and controllable by everyone (Settings tab is disabled in Guest Mode).",
+  private: "Shown grayed out in Guest Mode matching real state, but cannot be controlled by guests.",
+  invisible: "Only visible when signed in as admin — completely hidden from Guest Mode.",
+};
+function _normVis(vis, legacyPriv) {
+  if (vis === "public" || vis === "private" || vis === "invisible") return vis;
+  return legacyPriv ? "invisible" : "public";
+}
+function _maxVis(...vals) {
+  let best = "public";
+  let bestR = 0;
+  for (const v of vals) {
+    const r = _VIS_RANK[v] || 0;
+    if (r > bestR) {
+      bestR = r;
+      best = v;
+    }
+  }
+  return best;
+}
+function _visBadgeHtml(vis, { title = "", mini = true } = {}) {
+  const cls = mini ? " hue-pill-mini" : "";
+  if (vis === "invisible") {
+    return `<span class="badge badge-invisible${cls} admin-only" title="${esc(title || "Admin only — hidden from Guest Mode")}">Invisible</span>`;
+  }
+  if (vis === "private") {
+    return `<span class="badge badge-private${cls}" title="${esc(title || "Visible read-only in Guest Mode")}">Private</span>`;
+  }
+  return "";
+}
+function _syncVisibilityPills(containerId, ownVis, minVis = "public", hintEl = null, inheritNote = "") {
+  const wrap = document.getElementById(containerId);
+  const effVis = _maxVis(ownVis, minVis);
+  const minR = _VIS_RANK[minVis] || 0;
+  if (wrap) {
+    wrap.querySelectorAll(".pill[data-vis]").forEach((p) => {
+      const v = p.dataset.vis;
+      const locked = (_VIS_RANK[v] || 0) < minR;
+      p.disabled = locked;
+      p.classList.toggle("active", v === effVis);
+    });
+  }
+  if (hintEl) {
+    const base = _VIS_DESC[effVis] || "";
+    hintEl.textContent = minR > 0 && inheritNote ? `${inheritNote} ${base}` : base;
+    hintEl.classList.remove("hidden");
+  }
+}
+
+function _isGuestControllableLight(l) {
+  if (authRole !== "guest") return true;
+  return !l?.isPrivate;
+}
+
+function _syncEffModalTabsForRole(isGlobal) {
+  const tabs = document.getElementById("effModalTabs");
+  if (tabs) tabs.classList.toggle("hidden", !!isGlobal);
+  const sBtn = document.getElementById("effSettingsTabBtn") || tabs?.querySelector('.pill[data-eff-tab="settings"]');
+  if (sBtn) {
+    const disabled = authRole === "guest" || !!isGlobal;
+    sBtn.disabled = disabled;
+    sBtn.title = authRole === "guest" ? "Admin login required to edit settings" : "";
+  }
+}
+
 function syncGlobalBriSliderDisplay() {
   if (!appConfig) return;
-  const lights = getAllHomeLights();
+  const lights = getAllHomeLights().filter(_isGuestControllableLight);
   const masterOn = !lights.length || !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
   const saved = appConfig.global_brightness ?? 255;
   const fade = lights.length > 0
@@ -1342,7 +1409,7 @@ let _masterBriTurningOn = false;
     _snapPowerFade("global", val > 0);
     const vEl = document.getElementById("globalBriPct");
     if (vEl) vEl.textContent = pct(val);
-    const lights = getAllHomeLights();
+    const lights = getAllHomeLights().filter(_isGuestControllableLight);
     const wasMasterOff = lights.length > 0 && !activeShowId && !lights.some((l) => isLightEffectivelyOn(l));
     if (val === 0 && wasMasterOff) return;
     if (val > 0 && wasMasterOff && !_masterBriTurningOn) {
@@ -1632,7 +1699,7 @@ function isLightEffectivelyOn(l) {
 function resolveMasterRestoreMap() {
   const mem = appConfig && appConfig.master_power_memory;
   if (!mem || typeof mem !== "object") return null;
-  const lights = getAllHomeLights();
+  const lights = getAllHomeLights().filter(_isGuestControllableLight);
   if (lights.some((l) => !!mem[l.id])) return mem;
   return null;
 }
@@ -1642,7 +1709,7 @@ function syncMasterPowerToggle(force = false) {
   const wrap = document.getElementById("masterPowerSwitchWrap");
   if (!el) return;
   if (!force && performance.now() < _masterAnimUntil) return;
-  const lights = getAllHomeLights();
+  const lights = getAllHomeLights().filter(_isGuestControllableLight);
   const anyOn = !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
   if (el.checked !== anyOn) el.checked = anyOn;
   syncGlobalBriSliderDisplay();
@@ -1867,7 +1934,7 @@ function _paintTileFadeState(tile, fade, on, savedBri, explicitLbl = null) {
       tile.style.setProperty("--fade-dur-ms", `${Math.max(16, Math.round(fade.remMs))}ms`);
       tile.classList.add("is-fading");
     }
-    if (!tile.classList.contains("is-offline")) {
+    if (!tile.classList.contains("is-offline") && !tile.classList.contains("is-guest-locked")) {
       tile.style.opacity = (0.72 + 0.28 * fade.frac).toFixed(3);
       let bgEl = tile._bgEl;
       if (!bgEl || !bgEl.isConnected) {
@@ -1985,29 +2052,34 @@ function _stepPowerFades(now) {
 
 function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
   const desired = !!targetPower;
+  const isGuest = authRole === "guest";
   const now = performance.now();
   const allLights = getAllHomeLights();
   const lightById = new Map(allLights.map((l) => [l.id, l]));
   const fadeByLight = new Map();
   for (const l of allLights) {
+    if (isGuest && l.isPrivate) continue;
     const on = powerMap ? !!powerMap[l.id] : desired;
     const saved = l.brightness ?? 255;
     fadeByLight.set(l.id, _trackPowerFade(l.id, on, saved, _resolveLightFadeMs(l, on), { now }));
   }
   document.querySelectorAll('.strip-tile[data-light-id]').forEach((tile) => {
     const lid = tile.dataset.lightId || "";
+    const lObj = lightById.get(lid);
+    if (isGuest && lObj?.isPrivate) return;
     const on = powerMap ? !!powerMap[lid] : desired;
     const cb = tile.querySelector('.power-switch input[type="checkbox"]');
     if (cb && cb.checked !== on) cb.checked = on;
     tile.classList.toggle("is-on", on);
     tile.classList.toggle("is-off", !on);
-    const saved = lightById.get(lid)?.brightness ?? 255;
+    const saved = lObj?.brightness ?? 255;
     _paintTileFadeState(tile, fadeByLight.get(lid) || null, on, saved);
   });
   const groups = (appConfig && appConfig.groups) || [];
   const { byId: groupsById } = buildGroupTreeMeta(groups);
   const fadeByGroup = new Map();
   for (const g of groups) {
+    if (isGuest && _isGroupPrivateEffective(g, groupsById, lightById)) continue;
     let on = desired;
     if (powerMap) {
       const members = g.members || [];
@@ -2021,6 +2093,7 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
     groupsGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
       const gid = tile.dataset.groupId || "";
       const g = groupsById.get(gid);
+      if (isGuest && g && _isGroupPrivateEffective(g, groupsById, lightById)) return;
       let on = desired;
       if (powerMap) {
         const members = (g && g.members) || [];
@@ -2053,13 +2126,20 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
 
 function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
   const desired = !!targetPower;
+  const isGuest = authRole === "guest";
+  const allLights = getAllHomeLights();
+  const lightById = new Map(allLights.map((l) => [l.id, l]));
+  const { byId: groupsById } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
   if (!desired && appConfig) {
     // Optimistically snapshot currently visible ON states before turning OFF
-    const lights = getAllHomeLights();
+    const lights = allLights.filter(_isGuestControllableLight);
     if (lights.some((l) => !!l.power)) {
       const mem = {};
       for (const l of lights) mem[l.id] = !!l.power;
-      for (const g of appConfig.groups || []) mem[`group:${g.id}`] = !!g.power;
+      for (const g of appConfig.groups || []) {
+        if (isGuest && _isGroupPrivateEffective(g, groupsById, lightById)) continue;
+        mem[`group:${g.id}`] = !!g.power;
+      }
       appConfig.master_power_memory = mem;
     }
   }
@@ -2069,16 +2149,26 @@ function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
   for (const item of controllersCache) {
     const c = item.config;
     if (!c) continue;
+    if (isGuest && c.private) continue;
     const activeStrips = (c.strips || []).filter((s) => s.enabled && s.count > 0);
+    const hasAnyPriv = isGuest && activeStrips.some((s) => s.private || (s.zones || []).some((z) => z.private));
     const logicalCount = activeStrips.reduce((acc, s) => acc + ((s.zones && s.zones.length) ? s.zones.length : 1), 0);
     if (powerMap) {
       let ctrlAny = false;
       (c.strips || []).forEach((s, si) => {
         if (!s.enabled || s.count <= 0) return;
         const sIdx = s.strip_idx != null ? s.strip_idx : si;
+        if (isGuest && s.private) {
+          if (s.power) ctrlAny = true;
+          return;
+        }
         if (s.zones && s.zones.length) {
           let stripAny = false;
           s.zones.forEach((z, zi) => {
+            if (isGuest && z.private) {
+              if (z.power) stripAny = true;
+              return;
+            }
             const zIdx = z.zone_idx != null ? z.zone_idx : zi;
             z.power = !!powerMap[`zone:${c.id}:${sIdx}:${zIdx}`];
             if (z.power) stripAny = true;
@@ -2094,15 +2184,24 @@ function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
     } else if (desired) {
       c.enabled = true;
       for (const s of activeStrips) {
+        if (isGuest && s.private) continue;
         s.power = true;
-        for (const z of s.zones || []) z.power = true;
+        for (const z of s.zones || []) {
+          if (isGuest && z.private) continue;
+          z.power = true;
+        }
       }
-    } else if (logicalCount <= 1) {
+    } else if (logicalCount <= 1 && !hasAnyPriv) {
       c.enabled = false;
     } else {
       for (const s of activeStrips) {
+        if (isGuest && s.private) continue;
         if (s.zones && s.zones.length) {
-          for (const z of s.zones) z.power = false;
+          for (const z of s.zones) {
+            if (isGuest && z.private) continue;
+            z.power = false;
+          }
+          if (isGuest) s.power = s.zones.some((z) => z.power);
         } else {
           s.power = false;
         }
@@ -2112,6 +2211,7 @@ function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
   window.TetraPlugins?.setAllPowerLocal(desired, powerMap);
   if (appConfig && Array.isArray(appConfig.groups)) {
     for (const g of appConfig.groups) {
+      if (isGuest && _isGroupPrivateEffective(g, groupsById, lightById)) continue;
       if (powerMap) {
         const members = g.members || [];
         g.power = members.length ? members.some((m) => !!powerMap[m]) : !!powerMap[`group:${g.id}`];
@@ -2165,8 +2265,14 @@ async function setMasterPower(targetPower, { restoreLast = false } = {}) {
   if (masterEl && masterEl.checked !== desired) masterEl.checked = desired;
   // Hold full DOM rebuilds briefly so every toggle plays the exact same smooth slide as a manual click
   _masterAnimUntil = performance.now() + 230;
-  const allLightIds = getAllHomeLights().map((l) => l.id);
-  const allGroupKeys = ((appConfig && appConfig.groups) || []).map((g) => `group:${g.id}`);
+  const allLights = getAllHomeLights();
+  const isGuest = authRole === "guest";
+  const lightById = new Map(allLights.map((l) => [l.id, l]));
+  const { byId: groupsById } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
+  const allLightIds = allLights.filter(_isGuestControllableLight).map((l) => l.id);
+  const allGroupKeys = ((appConfig && appConfig.groups) || [])
+    .filter((g) => !(isGuest && _isGroupPrivateEffective(g, groupsById, lightById)))
+    .map((g) => `group:${g.id}`);
   const guardedIds = [...allLightIds, ...allGroupKeys];
   if (powerMap) {
     const fullMap = {};
@@ -2630,8 +2736,12 @@ function getAllHomeLights() {
         const isSingle = stripTotalOnNode === 1;
         const label = s.name || (isSingle ? nodeLabel : `${nodeLabel} · GPIO ${s.pin}`);
         const parentHint = !isSingle && s.name ? nodeLabel : "";
-        const ownPrivate = !!s.private;
-        const parentPrivate = !!c.private;
+        const cVis = _normVis(c.visibility, c.private);
+        const ownVisibility = _normVis(s.visibility, s.private);
+        const parentVisibility = cVis;
+        const visibility = _maxVis(ownVisibility, parentVisibility);
+        const ownPrivate = ownVisibility !== "public";
+        const parentPrivate = parentVisibility !== "public";
         lights.push({
           id: `strip:${c.id}:${realSIdx}`,
           kind: "strip",
@@ -2647,6 +2757,9 @@ function getAllHomeLights() {
           ownPrivate,
           parentPrivate,
           isPrivate: ownPrivate || parentPrivate,
+          ownVisibility,
+          parentVisibility,
+          visibility,
           ctrlId: c.id,
           stripIdx: realSIdx,
           zoneIdx: -1,
@@ -2655,8 +2768,11 @@ function getAllHomeLights() {
         zones.forEach((z, zIdx) => {
           const realZIdx = z.zone_idx ?? zIdx;
           const isSingle = stripTotalOnNode === 1;
-          const ownPrivate = !!z.private;
-          const parentPrivate = !!(c.private || s.private);
+          const ownVisibility = _normVis(z.visibility, z.private);
+          const parentVisibility = _maxVis(_normVis(c.visibility, c.private), _normVis(s.visibility, s.private));
+          const visibility = _maxVis(ownVisibility, parentVisibility);
+          const ownPrivate = ownVisibility !== "public";
+          const parentPrivate = parentVisibility !== "public";
           lights.push({
             id: `zone:${c.id}:${realSIdx}:${realZIdx}`,
             kind: "zone",
@@ -2672,6 +2788,9 @@ function getAllHomeLights() {
             ownPrivate,
             parentPrivate,
             isPrivate: ownPrivate || parentPrivate,
+            ownVisibility,
+            parentVisibility,
+            visibility,
             ctrlId: c.id,
             stripIdx: realSIdx,
             zoneIdx: realZIdx,
@@ -3057,7 +3176,7 @@ function _isPointNearHueControls(card, x, y) {
 
 function _onHueGridPointerDown(ev) {
   const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
-  if (!card) return;
+  if (!card || card.classList.contains("is-guest-locked")) return;
   const onCtrl = !!(ev.target && ev.target.closest && ev.target.closest(_HUE_CONTROL_SEL));
   const nearCtrl = _isPointNearHueControls(card, ev.clientX, ev.clientY);
   if (onCtrl || nearCtrl) {
@@ -3093,7 +3212,7 @@ function _onHueGridClick(ev) {
     return;
   }
   const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
-  if (!card) return;
+  if (!card || card.classList.contains("is-guest-locked")) return;
   if ((ev.detail !== 0 || ev.clientX !== 0 || ev.clientY !== 0) && _isPointNearHueControls(card, ev.clientX, ev.clientY)) {
     return;
   }
@@ -3415,17 +3534,24 @@ function renderHueLightRow(l, opts = {}) {
   const eff = _resolveEffectiveEffectForLight(l);
   const cState = _computeCardColorState(eff, isOn || !!fade, bri, liveTileColors[l.id] || null, inShow);
   const isOffline = !l.online;
+  const isGuestLockedPre = authRole === "guest" && !!l.isPrivate;
   const fadeCardCss = fade
-    ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${isOffline ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
+    ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${(isOffline || isGuestLockedPre) ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
     : "";
   const baseVarsCss = isOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
   const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
-  const bgOpacityCss = fade && !isOffline ? `;opacity:${fade.frac.toFixed(3)}` : "";
+  const bgOpacityCss = fade && !isOffline && !isGuestLockedPre ? `;opacity:${fade.frac.toFixed(3)}` : "";
   const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
 
-  const privBadge = l.isPrivate
-    ? `<span class="badge badge-private hue-pill-mini admin-only" title="${l.parentPrivate && !l.ownPrivate ? "Inherited from parent node/GPIO" : "Hidden from Guest Mode"}">Private</span>`
-    : "";
+  const vis = _normVis(l.visibility, l.isPrivate);
+  const isGuestLocked = authRole === "guest" && vis !== "public";
+  const disAttr = isGuestLocked ? " disabled" : "";
+  const privTitle = vis === "invisible"
+    ? (l.parentVisibility === "invisible" && l.ownVisibility !== "invisible" ? "Inherited from invisible parent node/GPIO" : "Admin only — hidden from Guest Mode")
+    : isGuestLocked
+    ? "Private — visible only (cannot be controlled in Guest Mode)"
+    : (l.parentPrivate && !l.ownPrivate ? "Inherited from private parent node/GPIO" : "Visible read-only in Guest Mode");
+  const privBadge = _visBadgeHtml(vis, { title: privTitle });
   const pbBadge =
     l.playbackStatus === "override"
       ? `<span class="badge badge-warn hue-pill-mini" title="Temporarily changed during playback — automatically restores when playback stops">Temp</span>`
@@ -3448,34 +3574,37 @@ function renderHueLightRow(l, opts = {}) {
     if (l.supportsDimming !== false) {
       const idAttr = inGroup ? "" : ` id="pbri-${esc(l.id)}"`;
       briHtml = `<div class="strip-tile-bri">
-        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
         <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
       </div>`;
     } else {
       briHtml = `<div class="hue-bri-spacer">Switch</div>`;
     }
     toggleHtml = `<label class="power-switch">
-      <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
+      <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
       <span class="power-slider"></span>
     </label>`;
   } else {
     const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
     const idAttr = inGroup ? "" : ` id="${esc(briId)}"`;
     briHtml = `<div class="strip-tile-bri">
-      <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
+      <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}"${disAttr} oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
       <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
     </div>`;
     toggleHtml = `<label class="power-switch">
-      <input type="checkbox" ${isOn ? "checked" : ""} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
+      <input type="checkbox" ${isOn ? "checked" : ""}${disAttr} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
       <span class="power-slider"></span>
     </label>`;
   }
 
-  const editTitle = authRole === "guest" ? "Click to edit effect" : "Click to edit effect & settings";
+  const editTitle = isGuestLocked
+    ? "Private light — read-only in Guest Mode"
+    : (authRole === "guest" ? "Click to edit effect" : "Click to edit effect & settings");
   const showCls = inShow ? (activeShowPaused ? "is-in-show is-show-paused" : "is-in-show") : "";
+  const visCls = vis === "invisible" ? "is-invisible-tile" : vis === "private" ? "is-private-tile" : "";
   const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
   return `
-    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${fade ? "is-fading" : ""} ${showCls} ${l.isPrivate ? "is-private-tile" : ""}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
+    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${isGuestLocked ? "is-guest-locked" : ""} ${fade ? "is-fading" : ""} ${showCls} ${visCls}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
       <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
       <div class="hue-row">
         <span class="hue-icon-badge" aria-hidden="true">${iconSvg}${offlineDot}</span>
@@ -3497,11 +3626,18 @@ function renderHueLightRow(l, opts = {}) {
 function _patchLightRowInPlace(tile, l) {
   if (!tile || !l) return;
   const isOn = !!l.power;
+  const isGuestLocked = authRole === "guest" && !!l.isPrivate;
   const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-  if (cb && cb.checked !== isOn) cb.checked = isOn;
+  if (cb) {
+    if (cb.checked !== isOn) cb.checked = isOn;
+    cb.disabled = isGuestLocked;
+  }
+  const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+  if (rng) rng.disabled = isGuestLocked;
   tile.classList.toggle("is-on", isOn);
   tile.classList.toggle("is-off", !isOn);
   tile.classList.toggle("is-offline", !l.online);
+  tile.classList.toggle("is-guest-locked", isGuestLocked);
   const savedBri = l.brightness ?? 255;
   const fade = _trackPowerFade(l.id, isOn, savedBri, _resolveLightFadeMs(l, isOn));
   _paintTileFadeState(tile, fade, isOn, savedBri);
@@ -3609,16 +3745,42 @@ function findInheritedGroupEffect(group, byId) {
   return null;
 }
 
-function hasPrivateGroupAncestor(group, byId) {
-  const seen = new Set([group.id]);
-  let cur = (group.parent_id || "").trim();
+function getGroupAncestorVisibility(group, byId) {
+  let best = "public";
+  const seen = new Set([group && group.id]);
+  let cur = ((group && group.parent_id) || "").trim();
   while (cur && byId.has(cur) && !seen.has(cur)) {
     seen.add(cur);
     const anc = byId.get(cur);
-    if (anc.private) return true;
+    best = _maxVis(best, _normVis(anc.visibility, anc.private));
+    if (best === "invisible") return "invisible";
     cur = (anc.parent_id || "").trim();
   }
-  return false;
+  return best;
+}
+
+function hasPrivateGroupAncestor(group, byId) {
+  return getGroupAncestorVisibility(group, byId) !== "public";
+}
+
+function _getGroupEffectiveVisibility(group, byId, lightMap) {
+  const ownVis = _normVis(group.visibility, group.private);
+  const parentVis = getGroupAncestorVisibility(group, byId);
+  const members = (group.members || []).map((id) => lightMap && lightMap.get(id)).filter(Boolean);
+  let membersVis = "public";
+  if (members.length > 0 && members.every((m) => _normVis(m.visibility, m.isPrivate) !== "public")) {
+    membersVis = members.every((m) => _normVis(m.visibility, m.isPrivate) === "invisible") ? "invisible" : "private";
+  }
+  return {
+    ownVis,
+    parentVis,
+    membersVis,
+    effectiveVis: _maxVis(ownVis, parentVis, membersVis),
+  };
+}
+
+function _isGroupPrivateEffective(group, byId, lightMap) {
+  return _getGroupEffectiveVisibility(group, byId, lightMap).effectiveVis !== "public";
 }
 
 function findInheritedGroupTransition(group, byId) {
@@ -3751,8 +3913,13 @@ function renderHomeGroups() {
     const rawAnyOn = members.length ? members.some((m) => m.power) : g.power !== false;
     const anyOn = _applyPendingPower(`group:${g.id}`, rawAnyOn);
     const bri = g.brightness ?? 255;
-    const parentPrivate = !g.private && hasPrivateGroupAncestor(g, byId);
-    const allMembersPrivate = !g.private && !parentPrivate && members.length > 0 && members.every((m) => m.isPrivate);
+    const visMeta = _getGroupEffectiveVisibility(g, byId, lightMap);
+    const ownVis = visMeta.ownVis;
+    const parentVis = visMeta.parentVis;
+    const effectiveVis = visMeta.effectiveVis;
+    const parentPrivate = ownVis === "public" && parentVis !== "public";
+    const allMembersPrivate = ownVis === "public" && parentVis === "public" && visMeta.membersVis !== "public";
+    const isGuestLocked = authRole === "guest" && effectiveVis !== "public";
     const depth = depths.get(g.id) || 0;
     const children = childrenByParent.get(g.id) || [];
     const directLights = arranging ? [] : _getDirectGroupLights(g, childrenByParent, lightMap);
@@ -3774,10 +3941,11 @@ function renderHomeGroups() {
     const showFallback = inShow && !showMembers.some(_lightSupportsLiveTileColor);
     const showSig = inShow ? (activeShowPaused ? 2 : 1) + (showFallback ? "f" : "") : "0";
     const arrSig = arranging ? `|1|${sp.idx}/${sp.len}|${canIndent ? 1 : 0}${canOutdent ? 1 : 0}|${members.length}` : "|0";
-    const sig = `${g.name}|${iconId}|${desc}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${showSig}${arrSig}`;
+    const sig = `${g.name}|${iconId}|${desc}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${ownVis}|${parentVis}|${effectiveVis}|${isGuestLocked ? 1 : 0}|${showSig}${arrSig}`;
     itemById.set(g.id, {
       g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showFallback,
-      parentPrivate, allMembersPrivate, depth, children, hasExpandable, expanded, sig,
+      parentPrivate, allMembersPrivate, ownVis, parentVis, effectiveVis, isGuestLocked,
+      depth, children, hasExpandable, expanded, sig,
       sibIdx: sp.idx, sibLen: sp.len, canIndent, canOutdent,
     });
   }
@@ -3836,9 +4004,15 @@ function renderHomeGroups() {
         }
       }
       const cb = tile.querySelector('.power-switch input[type="checkbox"]');
-      if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
+      if (cb) {
+        if (cb.checked !== it.anyOn) cb.checked = it.anyOn;
+        cb.disabled = !!it.isGuestLocked;
+      }
+      const gRng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      if (gRng) gRng.disabled = !!it.isGuestLocked;
       tile.classList.toggle("is-on", it.anyOn);
       tile.classList.toggle("is-off", !it.anyOn);
+      tile.classList.toggle("is-guest-locked", !!it.isGuestLocked);
       const fade = _trackPowerFade(`group:${it.g.id}`, it.anyOn, it.bri, _resolveGroupFadeMs(it.g, it.anyOn, byId));
       _paintTileFadeState(tile, fade, it.anyOn, it.bri, document.getElementById(`gbri-${it.g.id}`));
       const cState = _computeCardColorState(it.eff, it.anyOn || !!fade, it.bri, _pickGroupLiveStops(it.g, lightMap), it.inShow);
@@ -3864,18 +4038,19 @@ function renderHomeGroups() {
   const renderTile = (it, isBranchHead) => {
     const {
       g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showFallback,
-      parentPrivate, allMembersPrivate, depth, children, hasExpandable, expanded, sig,
+      parentPrivate, allMembersPrivate, ownVis, parentVis, effectiveVis, isGuestLocked,
+      depth, children, hasExpandable, expanded, sig,
       sibIdx, sibLen, canIndent, canOutdent,
     } = it;
     const fade = _getActivePowerFade(`group:${g.id}`);
     const shownBri = fade ? fade.shownBri : (anyOn ? bri : 0);
     const cState = _computeCardColorState(eff, anyOn || !!fade, bri, _pickGroupLiveStops(g, lightMap), inShow);
     const fadeCardCss = fade
-      ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`
+      ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${isGuestLocked ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
       : "";
     const baseVarsCss = anyOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
     const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
-    const bgOpacityCss = fade ? `;opacity:${fade.frac.toFixed(3)}` : "";
+    const bgOpacityCss = fade && !isGuestLocked ? `;opacity:${fade.frac.toFixed(3)}` : "";
     const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
     const iconSvg = ti
       ? ti.renderIconSvg(iconId, { name: g.name, kind: "group", autoType: g.auto_type })
@@ -3885,29 +4060,35 @@ function renderHomeGroups() {
       ? `<button type="button" class="group-collapse-btn ${expanded ? "is-expanded" : ""}" title="${esc(expHint)}" aria-label="${esc(expHint)}" aria-expanded="${expanded ? "true" : "false"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${chevronHtml}</button>`
       : `<span class="group-collapse-spacer" aria-hidden="true"></span>`;
 
-    const isPrivateGroup = !!(g.private || parentPrivate || allMembersPrivate);
+    const visCls = effectiveVis === "invisible" ? "is-invisible-tile" : effectiveVis === "private" ? "is-private-tile" : "";
     const extraCls = [
       anyOn ? "is-on" : "is-off",
       fade ? "is-fading" : "",
+      isGuestLocked ? "is-guest-locked" : "",
       inShow ? "is-in-show" : "",
       inShow && activeShowPaused ? "is-show-paused" : "",
-      isPrivateGroup ? "is-private-tile" : "",
+      visCls,
       isBranchHead ? "is-branch-head" : "",
       depth > 0 ? "is-sub-tile" : "",
     ].filter(Boolean).join(" ");
     const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
-    const privTitle = g.private
-      ? "Hidden from Guest Mode"
+    const privTitle = effectiveVis === "invisible"
+      ? (ownVis === "invisible" ? "Admin only — hidden from Guest Mode" : parentVis === "invisible" ? "Inherited from invisible parent group" : "All lights in this group are invisible (admin only)")
+      : isGuestLocked
+      ? "Private group — visible only (cannot be controlled in Guest Mode)"
+      : ownVis === "private"
+      ? "Visible read-only in Guest Mode"
       : parentPrivate
       ? "Inherited from private parent group"
-      : "All lights in this group are private (hidden from Guest Mode)";
-    const privBadge = isPrivateGroup
-      ? `<span class="badge badge-private hue-pill-mini admin-only" title="${privTitle}">Private</span>`
-      : "";
+      : "All lights in this group are private (read-only in Guest Mode)";
+    const privBadge = _visBadgeHtml(effectiveVis, { title: privTitle });
     const showBadge = inShow ? _renderShowMiniPill() : "";
+    const disAttr = isGuestLocked ? " disabled" : "";
 
     const cardTitle = arranging
       ? "Drag handle to reorder or nest, or use arrows"
+      : isGuestLocked
+      ? "Private group — read-only in Guest Mode"
       : (authRole === "guest" ? "Click to edit group effect" : "Click to edit group effect & settings");
     const dragHandleHtml = arranging
       ? `<button type="button" class="group-drag-handle" data-drag-group="${esc(g.id)}" title="Drag to reorder or nest" aria-label="Drag ${esc(g.name)}"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="3" r="1.2"/><circle cx="9.5" cy="3" r="1.2"/><circle cx="4.5" cy="7" r="1.2"/><circle cx="9.5" cy="7" r="1.2"/><circle cx="4.5" cy="11" r="1.2"/><circle cx="9.5" cy="11" r="1.2"/></svg></button>`
@@ -3923,12 +4104,12 @@ function renderHomeGroups() {
             <button type="button" class="group-arrange-btn" title="Nest inside previous group" aria-label="Nest ${esc(g.name)} inside previous group" ${!canIndent ? "disabled" : ""} onclick="moveGroupStep('${esc(g.id)}', 'indent', event)">&#8594;</button>
           </div>`
       : `<div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${shownBri}" style="--bri-pct:${_briPctStr(shownBri)}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+            <input type="range" min="0" max="255" value="${shownBri}" style="--bri-pct:${_briPctStr(shownBri)}"${disAttr} oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
             <strong id="gbri-${esc(g.id)}">${pct(shownBri)}</strong>
           </div>
           <div class="hue-actions">
             <label class="power-switch">
-              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
+              <input type="checkbox" ${anyOn ? "checked" : ""}${disAttr} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
               <span class="power-slider"></span>
             </label>
           </div>`;
@@ -4496,7 +4677,7 @@ function renderGroupMembersPicker() {
                 <label class="member-check-card ${sel ? "selected" : ""}">
                   <input type="checkbox" ${sel ? "checked" : ""} onchange="toggleGroupMember('${esc(l.id)}', this.checked)" />
                   <span class="member-check-meta">
-                    <span class="member-check-name">${esc(l.name)}${l.isPrivate ? ` <span class="badge badge-private">Private</span>` : ""}</span>
+                    <span class="member-check-name">${esc(l.name)}${l.isPrivate ? " " + _visBadgeHtml(l.visibility, { mini: false }) : ""}</span>
                     <span class="member-check-sub">${esc(l.parent)}</span>
                   </span>
                 </label>`;
@@ -4537,7 +4718,26 @@ document.getElementById("groupParentId")?.addEventListener("change", (e) => {
     }
   }
   _groupPrevParentId = (sel.value || "").trim();
+  _refreshGroupModalVisibilityUi();
   renderGroupMembersPicker();
+});
+
+function _refreshGroupModalVisibilityUi() {
+  const hiddenEl = document.getElementById("groupVisibility");
+  const ownVis = _normVis(hiddenEl?.value, false);
+  const parent = getSelectedParentGroupObj();
+  const { byId } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
+  const minVis = parent ? _maxVis(_normVis(parent.visibility, parent.private), getGroupAncestorVisibility(parent, byId)) : "public";
+  const inheritNote = minVis !== "public" && parent ? `Inherited minimum (${minVis}) from "${parent.name}".` : "";
+  _syncVisibilityPills("groupVisibilityPills", ownVis, minVis, document.getElementById("groupVisibilityHint"), inheritNote);
+}
+document.querySelectorAll("#groupVisibilityPills .pill[data-vis]").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    if (pill.disabled) return;
+    const hiddenEl = document.getElementById("groupVisibility");
+    if (hiddenEl) hiddenEl.value = pill.dataset.vis || "public";
+    _refreshGroupModalVisibilityUi();
+  });
 });
 
 window.toggleGroupMember = function (id, checked) {
@@ -4616,8 +4816,9 @@ window.openGroupEditor = function (groupId, defaultParentId = "") {
     { name: existing ? existing.name : "", kind: "group", autoType: existing ? existing.auto_type || "" : "" }
   );
   document.getElementById("groupAutoHint")?.classList.toggle("hidden", !(existing && existing.auto_type));
-  const grpPrivEl = document.getElementById("groupPrivate");
-  if (grpPrivEl) grpPrivEl.checked = !!(existing && existing.private);
+  const grpVisEl = document.getElementById("groupVisibility");
+  if (grpVisEl) grpVisEl.value = existing ? _normVis(existing.visibility, existing.private) : "public";
+  _refreshGroupModalVisibilityUi();
   groupDraftMembers = new Set(existing ? existing.members || [] : []);
   document.getElementById("btnDeleteGroup").classList.toggle("hidden", !existing);
 
@@ -4681,7 +4882,8 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     brightness: existing ? existing.brightness : 255,
     effect: existing ? existing.effect || null : null,
     transition: existing ? existing.transition || null : null,
-    private: !!document.getElementById("groupPrivate")?.checked,
+    private: _normVis(document.getElementById("groupVisibility")?.value, false) !== "public",
+    visibility: _normVis(document.getElementById("groupVisibility")?.value, false),
     auto_type: existing ? existing.auto_type || "" : "",
   };
   try {
@@ -4894,15 +5096,31 @@ document.getElementById("btnDeleteAllAutoGroups")?.addEventListener("click", asy
 
 window.homeToggleGroup = async function (groupId, power) {
   const desired = !!power;
-  const g = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  const isGuest = authRole === "guest";
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+  const g = byId.get(groupId);
+  const allLights = getAllHomeLights();
+  const allLightMap = new Map(allLights.map((l) => [l.id, l]));
+  if (isGuest && g && _isGroupPrivateEffective(g, byId, allLightMap)) {
+    toast("Private group — cannot be controlled in Guest Mode");
+    renderHomeGroups();
+    return;
+  }
   const guardedIds = [];
   if (g) {
     g.power = desired;
-    const memberSet = new Set(g.members || []);
-    const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
-    const groups = (appConfig && appConfig.groups) || [];
-    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
-    const affectedIds = new Set([groupId, ...getGroupDescendantIds(groupId, childrenByParent)]);
+    const memberSet = new Set(
+      (g.members || []).filter((mid) => !(isGuest && allLightMap.get(mid)?.isPrivate))
+    );
+    const lightBriById = new Map(allLights.map((l) => [l.id, l.brightness ?? 255]));
+    const affectedIds = new Set(
+      [groupId, ...getGroupDescendantIds(groupId, childrenByParent)].filter((aid) => {
+        if (!isGuest) return true;
+        const ag = byId.get(aid);
+        return !ag || !_isGroupPrivateEffective(ag, byId, allLightMap);
+      })
+    );
     for (const aid of affectedIds) guardedIds.push(`group:${aid}`);
     for (const mid of memberSet) guardedIds.push(mid);
     if (desired) {
@@ -4910,13 +5128,15 @@ window.homeToggleGroup = async function (groupId, power) {
       const seen = new Set([groupId]);
       while (cur && byId.has(cur) && !seen.has(cur)) {
         seen.add(cur);
-        guardedIds.push(`group:${cur}`);
-        cur = (byId.get(cur).parent_id || "").trim();
+        const cg = byId.get(cur);
+        if (!(isGuest && cg && _isGroupPrivateEffective(cg, byId, allLightMap))) {
+          guardedIds.push(`group:${cur}`);
+        }
+        cur = (cg.parent_id || "").trim();
       }
     }
     _setPendingPower(guardedIds, desired, 2800);
     const now = performance.now();
-    const allLightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
     const memberFades = new Map();
     for (const mid of memberSet) {
       const l = allLightMap.get(mid);
@@ -4987,10 +5207,13 @@ window.homeToggleGroup = async function (groupId, power) {
 const _grpBriTurnedOn = new Set();
 
 function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
+  const isGuest = authRole === "guest";
   const groups = (appConfig && appConfig.groups) || [];
   const { byId, childrenByParent } = buildGroupTreeMeta(groups);
   const grp = byId.get(groupId);
   if (!grp) return;
+  const allLightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  if (isGuest && _isGroupPrivateEffective(grp, byId, allLightMap)) return;
   grp.brightness = brightness;
   if (turnOn) {
     grp.power = true;
@@ -4998,7 +5221,11 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
   } else {
     _cancelPowerFade(`group:${groupId}`);
   }
-  const descIds = getGroupDescendantIds(groupId, childrenByParent);
+  const descIds = getGroupDescendantIds(groupId, childrenByParent).filter((did) => {
+    if (!isGuest) return true;
+    const dg = byId.get(did);
+    return !dg || !_isGroupPrivateEffective(dg, byId, allLightMap);
+  });
   const descSet = new Set(descIds);
   for (const did of descIds) {
     const dg = byId.get(did);
@@ -5035,7 +5262,9 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
       }
     });
   }
-  const memberSet = new Set(grp.members || []);
+  const memberSet = new Set(
+    (grp.members || []).filter((mid) => !(isGuest && allLightMap.get(mid)?.isPrivate))
+  );
   for (const mid of memberSet) {
     if (turnOn) _snapPowerFade(mid, true);
     else _cancelPowerFade(mid);
@@ -5096,8 +5325,14 @@ function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
 }
 
 window.homeBriGroup = function (groupId, brightness, isFinal = false) {
-  const grp = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId } = buildGroupTreeMeta(groups);
+  const grp = byId.get(groupId);
   const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  if (authRole === "guest" && grp && _isGroupPrivateEffective(grp, byId, lightMap)) {
+    renderHomeGroups();
+    return;
+  }
   const members = ((grp && grp.members) || []).map((id) => lightMap.get(id)).filter(Boolean);
   const wasOff = members.length ? !members.some((m) => m.power) : grp?.power === false;
   if (brightness === 0 && wasOff) {
@@ -5381,6 +5616,9 @@ let effModalWb = null;
 let effModalWbStrip = null; // { ctrlId, stripIdx, stripId, stripType, label }
 let effModalIcon = "";
 let effModalPrivate = false;
+let effModalVisibility = "public";
+let effModalMinVisibility = "public";
+let effModalInheritVisNote = "";
 let effModalDirty = { effect: false, transition: false, meta: false };
 let effModalGlobalOverridesCleared = false;
 let _effMetaDebounceTimer = null;
@@ -5475,7 +5713,8 @@ function _sendEffModalGroupMetaNow(targetSnap) {
   grp.name = nextName;
   grp.description = nextDesc;
   grp.icon = effModalIcon || "";
-  grp.private = !!effModalPrivate;
+  grp.visibility = _normVis(effModalVisibility, effModalPrivate);
+  grp.private = grp.visibility !== "public";
   if (effModalTarget && effModalTarget.kind === "group" && effModalTarget.groupId === grp.id) {
     effModalTarget.name = nextName;
     const titleEl = document.getElementById("effModalTitle");
@@ -5488,7 +5727,8 @@ function _sendEffModalGroupMetaNow(targetSnap) {
     name: nextName,
     description: nextDesc,
     icon: effModalIcon || "",
-    private: !!effModalPrivate,
+    visibility: grp.visibility,
+    private: grp.private,
   };
   liveDispatch(
     `effGroupMeta:${grp.id}`,
@@ -5513,6 +5753,7 @@ function _sendEffModalGroupMetaNow(targetSnap) {
             effect: cur.effect || null,
             transition: cur.transition || null,
             private: p.private,
+            visibility: p.visibility,
             auto_type: cur.auto_type || "",
           }),
         });
@@ -5562,38 +5803,42 @@ function _scheduleEffModalGroupMetaText() {
   }, 280);
 }
 
-async function _pushEffModalLightPrivate(nextPriv) {
+async function _pushEffModalLightVisibility(nextVis, prevVis) {
   const t = effModalTarget ? { ...effModalTarget } : null;
   if (!t || t.kind === "group" || t.kind === "global" || authRole === "guest") return;
+  const vis = _normVis(nextVis, false);
+  const body = { visibility: vis, private: vis !== "public" };
   _setEffModalStatus("Updating…");
   try {
     if (t.pluginId) {
       const mod = window.TetraPlugins?.get(t.pluginId);
       if (mod && typeof mod.patchLight === "function") {
-        await mod.patchLight(t, { private: nextPriv }, false);
+        await mod.patchLight(t, body, false);
       }
     } else if (t.kind === "zone") {
       await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ private: nextPriv }),
+        body: JSON.stringify(body),
       });
       await loadControllers();
     } else {
       await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ private: nextPriv }),
+        body: JSON.stringify(body),
       });
       await loadControllers();
     }
+    renderHomeGroups();
+    renderHomeStrips();
     _setEffModalStatus("Saved", 1400);
   } catch (err) {
     _setEffModalStatus("");
-    const cb = document.getElementById("effPrivateToggle");
-    if (cb) cb.checked = !nextPriv;
-    effModalPrivate = !nextPriv;
-    toast("Privacy update failed: " + err.message);
+    effModalVisibility = _normVis(prevVis, false);
+    effModalPrivate = effModalVisibility !== "public";
+    _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, document.getElementById("effPrivateHint"), effModalInheritVisNote);
+    toast("Visibility update failed: " + err.message);
   }
 }
 
@@ -5674,14 +5919,22 @@ document.getElementById("effGroupName")?.addEventListener("input", _scheduleEffM
 document.getElementById("effGroupDesc")?.addEventListener("input", _scheduleEffModalGroupMetaText);
 document.getElementById("effGroupName")?.addEventListener("change", () => _flushEffModalPendingMeta(true));
 document.getElementById("effGroupDesc")?.addEventListener("change", () => _flushEffModalPendingMeta(true));
-document.getElementById("effPrivateToggle")?.addEventListener("change", (e) => {
-  effModalPrivate = !!e.target.checked;
-  if (effModalTarget?.kind === "group") {
-    effModalDirty.meta = true;
-    _flushEffModalPendingMeta(false);
-  } else {
-    _pushEffModalLightPrivate(effModalPrivate);
-  }
+document.querySelectorAll("#effVisibilityPills .pill[data-vis]").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    if (pill.disabled || authRole === "guest") return;
+    const prevVis = effModalVisibility;
+    const nextVis = _normVis(pill.dataset.vis, false);
+    if (nextVis === prevVis) return;
+    effModalVisibility = nextVis;
+    effModalPrivate = nextVis !== "public";
+    _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, document.getElementById("effPrivateHint"), effModalInheritVisNote);
+    if (effModalTarget?.kind === "group") {
+      effModalDirty.meta = true;
+      _flushEffModalPendingMeta(false);
+    } else {
+      _pushEffModalLightVisibility(nextVis, prevVis);
+    }
+  });
 });
 document.getElementById("effDefaultOpenToggle")?.addEventListener("change", (e) => {
   _pushEffModalDefaultOpen(!!e.target.checked);
@@ -5999,6 +6252,7 @@ function _mountEffModalIconPicker(curIcon, fallbackSpec) {
 window.openLightEffectEditor = function (targetId) {
   const light = getAllHomeLights().find((l) => l.id === targetId);
   if (!light) return;
+  if (authRole === "guest" && light.isPrivate) return;
   _flushEffModalPendingMeta(true);
   _resetEffModalDirty();
   const grpOv = findGroupOverrideForLight(targetId);
@@ -6024,7 +6278,10 @@ window.openLightEffectEditor = function (targetId) {
     on_ms: light.transition?.on_ms ?? inhOn,
     off_ms: light.transition?.off_ms ?? inhOff,
   };
-  effModalPrivate = !!light.ownPrivate;
+  effModalVisibility = _normVis(light.ownVisibility, light.ownPrivate);
+  effModalMinVisibility = _normVis(light.parentVisibility, light.parentPrivate);
+  effModalInheritVisNote = effModalMinVisibility !== "public" ? `Inherited minimum (${effModalMinVisibility}) from parent node/GPIO.` : "";
+  effModalPrivate = effModalVisibility !== "public";
   document.getElementById("effModalTitle").textContent = light.name;
   document.getElementById("effModalSub").textContent = grpOv
     ? `${light.parent} · Inherits "${grpOv.name}" (${describeEffect(grpOv.effect)}) · Updates in real time`
@@ -6048,7 +6305,7 @@ window.openLightEffectEditor = function (targetId) {
       : `Inherits its effect automatically from the Global default (${describeEffect(_getGlobalEffectiveEffect())}).`;
   }
 
-  document.getElementById("effModalTabs")?.classList.toggle("hidden", authRole === "guest");
+  _syncEffModalTabsForRole(false);
   document.getElementById("effGroupMetaSection")?.classList.add("hidden");
   document.getElementById("effTransitionSection")?.classList.remove("hidden");
   document.getElementById("effGroupApplyRow")?.classList.add("hidden");
@@ -6124,21 +6381,9 @@ window.openLightEffectEditor = function (targetId) {
   }
 
   const privSec = document.getElementById("effPrivacySection");
-  const privCb = document.getElementById("effPrivateToggle");
   const privHint = document.getElementById("effPrivateHint");
   privSec?.classList.remove("hidden");
-  if (privCb) {
-    privCb.checked = !!light.ownPrivate;
-    privCb.disabled = !!light.parentPrivate;
-  }
-  if (privHint) {
-    if (light.parentPrivate) {
-      privHint.textContent = "Already hidden from Guests because its parent node/GPIO is Private.";
-      privHint.classList.remove("hidden");
-    } else {
-      privHint.classList.add("hidden");
-    }
-  }
+  _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, privHint, effModalInheritVisNote);
 
   setEffectModalTab("effect");
   syncEffectModalUi();
@@ -6150,6 +6395,8 @@ window.openGroupEffectEditor = function (groupId) {
   const { byId, childrenByParent, depths } = buildGroupTreeMeta(groups);
   const grp = byId.get(groupId);
   if (!grp) return;
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  if (authRole === "guest" && _isGroupPrivateEffective(grp, byId, lightMap)) return;
   _flushEffModalPendingMeta(true);
   _resetEffModalDirty();
   const inhEffGrp = findInheritedGroupEffect(grp, byId);
@@ -6167,7 +6414,10 @@ window.openGroupEffectEditor = function (groupId) {
   };
   effModalWb = null;
   effModalWbStrip = null;
-  effModalPrivate = !!grp.private;
+  effModalVisibility = _normVis(grp.visibility, grp.private);
+  effModalMinVisibility = getGroupAncestorVisibility(grp, byId);
+  effModalInheritVisNote = effModalMinVisibility !== "public" ? `Inherited minimum (${effModalMinVisibility}) from a parent group.` : "";
+  effModalPrivate = effModalVisibility !== "public";
 
   const memberCount = (grp.members || []).length;
   document.getElementById("effModalTitle").textContent = grp.name;
@@ -6191,7 +6441,7 @@ window.openGroupEffectEditor = function (groupId) {
       : `Inherits its effect automatically from the Global default (${describeEffect(_getGlobalEffectiveEffect())}).`;
   }
 
-  document.getElementById("effModalTabs")?.classList.toggle("hidden", authRole === "guest");
+  _syncEffModalTabsForRole(false);
   document.getElementById("effGroupMetaSection")?.classList.remove("hidden");
   document.getElementById("effTransitionSection")?.classList.remove("hidden");
   document.getElementById("effWbSection")?.classList.add("hidden");
@@ -6223,22 +6473,9 @@ window.openGroupEffectEditor = function (groupId) {
 
   document.getElementById("effDefaultOpenSection")?.classList.add("hidden");
   const privSec = document.getElementById("effPrivacySection");
-  const privCb = document.getElementById("effPrivateToggle");
   const privHint = document.getElementById("effPrivateHint");
-  const parentPriv = hasPrivateGroupAncestor(grp, byId);
   privSec?.classList.remove("hidden");
-  if (privCb) {
-    privCb.checked = !!grp.private;
-    privCb.disabled = parentPriv;
-  }
-  if (privHint) {
-    if (parentPriv) {
-      privHint.textContent = "Already hidden from Guests because a parent group is Private.";
-      privHint.classList.remove("hidden");
-    } else {
-      privHint.classList.add("hidden");
-    }
-  }
+  _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, privHint, effModalInheritVisNote);
 
   const delSec = document.getElementById("effGroupDeleteSection");
   if (delSec) delSec.classList.toggle("hidden", authRole === "guest");
@@ -6278,7 +6515,7 @@ window.openGlobalEffectEditor = function () {
   document.getElementById("effModalSub").textContent = "Used by any group or light set to Inherit from Global · Updates in real time";
   document.getElementById("effInheritPill")?.classList.add("hidden");
   document.getElementById("btnEffResetGlobal")?.classList.add("hidden");
-  document.getElementById("effModalTabs")?.classList.add("hidden");
+  _syncEffModalTabsForRole(true);
   document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
 
   const applyRow = document.getElementById("effGroupApplyRow");
@@ -6570,7 +6807,8 @@ function _lightTileSig(l) {
   const iconId = (appConfig && appConfig.light_icons && appConfig.light_icons[l.id]) || "";
   const inShow = _isLightInActiveShow(l);
   const showSig = inShow ? (activeShowPaused ? 2 : 1) : 0;
-  return `${l.kind}|${l.name}|${iconId}|${l.parentHint}|${l.online ? 1 : 0}|${l.isPrivate ? 1 : 0}|${l.ownPrivate ? 1 : 0}|${l.parentPrivate ? 1 : 0}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${showSig}|${effSig}|${trSig}`;
+  const visSig = `${_normVis(l.visibility, l.isPrivate)}|${_normVis(l.ownVisibility, l.ownPrivate)}|${_normVis(l.parentVisibility, l.parentPrivate)}|${authRole === "guest" ? 1 : 0}`;
+  return `${l.kind}|${l.name}|${iconId}|${l.parentHint}|${l.online ? 1 : 0}|${visSig}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${showSig}|${effSig}|${trSig}`;
 }
 
 function _matchesHomeLightsFilter(l, filter) {
@@ -6659,6 +6897,11 @@ function _markLightTilePowerUi(lightId, power, { instant = false } = {}) {
 window.homeTogglePluginLight = async function (pluginId, lightId, power) {
   const mod = window.TetraPlugins?.get(pluginId);
   const light = getAllHomeLights().find((l) => l.id === lightId);
+  if (authRole === "guest" && light?.isPrivate) {
+    renderHomeGroups();
+    renderHomeStrips();
+    return;
+  }
   if (mod && light && typeof mod.toggleLight === "function") {
     _setPendingPower([lightId], !!power, 2500);
     try {
@@ -6672,10 +6915,15 @@ window.homeTogglePluginLight = async function (pluginId, lightId, power) {
 };
 
 window.homeBriPluginLight = function (pluginId, lightId, brightness, isFinal = false) {
-  if (brightness > 0) _snapPowerFade(lightId, true);
-  else _cancelPowerFade(lightId);
   const mod = window.TetraPlugins?.get(pluginId);
   const light = getAllHomeLights().find((l) => l.id === lightId);
+  if (authRole === "guest" && light?.isPrivate) {
+    renderHomeGroups();
+    renderHomeStrips();
+    return;
+  }
+  if (brightness > 0) _snapPowerFade(lightId, true);
+  else _cancelPowerFade(lightId);
   if (mod && light && typeof mod.setLightBrightness === "function") {
     mod.setLightBrightness(light, brightness, !!isFinal);
   }
@@ -6696,6 +6944,14 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
   const c = item.config;
   const desired = !!turnOn;
   const lightId = zoneIdx >= 0 ? `zone:${ctrlId}:${stripIdx}:${zoneIdx}` : `strip:${ctrlId}:${stripIdx}`;
+  if (authRole === "guest") {
+    const lObj = getAllHomeLights().find((l) => l.id === lightId);
+    if (lObj?.isPrivate) {
+      renderHomeGroups();
+      renderHomeStrips();
+      return;
+    }
+  }
   _setPendingPower([lightId], desired, 2500);
 
   // Optimistic local state + instant Master Power Toggle reaction
@@ -6790,6 +7046,14 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
 window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal = false) {
   const lblId = zoneIdx >= 0 ? `hbri-${ctrlId}-${stripIdx}-${zoneIdx}` : `hbri-${ctrlId}-${stripIdx}`;
   const lightId = zoneIdx >= 0 ? `zone:${ctrlId}:${stripIdx}:${zoneIdx}` : `strip:${ctrlId}:${stripIdx}`;
+  if (authRole === "guest") {
+    const lObj = getAllHomeLights().find((l) => l.id === lightId);
+    if (lObj?.isPrivate) {
+      renderHomeGroups();
+      renderHomeStrips();
+      return;
+    }
+  }
   const item = controllersCache.find((x) => x.config.id === ctrlId);
   const c = item?.config;
   const st = c?.strips?.[stripIdx];
@@ -7046,7 +7310,7 @@ function renderNodesTree() {
             leavesHtml = `
               <span class="strip-leaf ${s.power === false ? "leaf-off" : ""}">
                 <span>${esc(label)}</span>
-                ${s.private ? `<span class="badge badge-private">Private</span>` : ""}
+                ${_visBadgeHtml(_normVis(s.visibility, s.private), { mini: false })}
                 <span class="strip-leaf-range">${s.count} LEDs (#0–${Math.max(0, s.count - 1)})</span>
                 <span class="strip-leaf-ch">Ch ${xStart}–${xEnd}</span>
                 <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, -1, '${esc(label)}')">Light</button>
@@ -7066,7 +7330,7 @@ function renderNodesTree() {
                   <span class="strip-leaf ${!z.power ? "leaf-off" : ""}">
                     <span class="strip-swatch" style="background:${zColor};"></span>
                     <span>${esc(z.name)}${z.reversed ? " ↺" : ""}</span>
-                    ${z.private ? `<span class="badge badge-private">Private</span>` : ""}
+                    ${_visBadgeHtml(_normVis(z.visibility, z.private), { mini: false })}
                     <span class="strip-leaf-range">${zCount} LEDs (#${st}–${Math.max(st, en - 1)})</span>
                     <span class="strip-leaf-ch">Ch ${zChStart}–${zChEnd}</span>
                     <button type="button" class="leaf-light-btn" title="Light up this strip for 5s (Green=Start, Red=End)" onclick="quickPreviewStrip('${c.id}', ${si}, ${zi}, '${esc(z.name)}')">Light</button>
@@ -7085,7 +7349,7 @@ function renderNodesTree() {
                 <div class="btn-row">
                   <span class="gpio-pill">GPIO ${s.pin}</span>
                   <strong>${s.count} LEDs</strong>
-                  ${s.private && zones.length > 0 ? `<span class="badge badge-private">PRIVATE</span>` : ""}
+                  ${zones.length > 0 ? _visBadgeHtml(_normVis(s.visibility, s.private), { mini: false }) : ""}
                   <span class="muted">${meta.short} · ${s.color_order}${swapTxt}${wbTxt}${s.reversed ? " · Rev" : ""}${chInfo}</span>
                 </div>
               </div>
@@ -7158,7 +7422,7 @@ function renderNodesTree() {
                 ${secBadge}
                 ${relayBadge}
                 ${sharedBadge}
-                ${c.private ? `<span class="badge badge-private" title="All lights on this node are hidden from Guest Mode">PRIVATE</span>` : ""}
+                ${_visBadgeHtml(_normVis(c.visibility, c.private), { mini: false, title: _normVis(c.visibility, c.private) === "invisible" ? "All lights on this node are hidden from Guest Mode" : "All lights on this node are read-only in Guest Mode" })}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
                 ${!c.enabled ? `<span class="badge badge-err">OFF</span>` : ""}
               </div>
@@ -7285,8 +7549,8 @@ window.openControllerEditor = function (id) {
   document.getElementById("ctrlEnabled").checked = c.enabled;
   const ctrlInterpEl = document.getElementById("ctrlFrameInterp");
   if (ctrlInterpEl) ctrlInterpEl.checked = c.frame_interp !== false;
-  const ctrlPrivEl = document.getElementById("ctrlPrivate");
-  if (ctrlPrivEl) ctrlPrivEl.checked = !!c.private;
+  const ctrlVisEl = document.getElementById("ctrlVisibility");
+  if (ctrlVisEl) ctrlVisEl.value = _normVis(c.visibility, c.private);
   const ctrlRelayEnEl = document.getElementById("ctrlRelayEnabled");
   if (ctrlRelayEnEl) ctrlRelayEnEl.checked = !!c.relay_enabled;
   const ctrlRelayPinEl = document.getElementById("ctrlRelayPin");
@@ -7326,6 +7590,7 @@ window.openControllerEditor = function (id) {
       fseq_start_channel: s.fseq_start_channel != null && +s.fseq_start_channel >= 1 ? Math.floor(+s.fseq_start_channel) : null,
       _custom_ddp_start: customDdp,
       private: !!s.private,
+      visibility: _normVis(s.visibility, s.private),
       white_balance: normalizeWhiteBalance(s.white_balance),
       zones: (s.zones || []).map((z) => ({
         name: z.name || "Strip",
@@ -7335,6 +7600,7 @@ window.openControllerEditor = function (id) {
         brightness: z.brightness ?? 255,
         reversed: !!z.reversed,
         private: !!z.private,
+        visibility: _normVis(z.visibility, z.private),
       })),
     };
   });
@@ -7587,9 +7853,13 @@ function renderStripsEditor() {
                     <input type="checkbox" ${z.reversed ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'reversed', this.checked, false, true)" />
                     <span>Reversed</span>
                   </label>
-                  <label class="checkbox-label" style="padding-top:18px;">
-                    <input type="checkbox" ${z.private ? "checked" : ""} onchange="updateStripZone(${i}, ${zi}, 'private', this.checked, false, false)" />
-                    <span>Private</span>
+                  <label style="min-width:110px;">
+                    <span>Visibility</span>
+                    <select onchange="updateStripZone(${i}, ${zi}, 'visibility', this.value, false, false)">
+                      <option value="public" ${_normVis(z.visibility, z.private) === "public" ? "selected" : ""}>Public</option>
+                      <option value="private" ${_normVis(z.visibility, z.private) === "private" ? "selected" : ""}>Private</option>
+                      <option value="invisible" ${_normVis(z.visibility, z.private) === "invisible" ? "selected" : ""}>Invisible</option>
+                    </select>
                   </label>
                 </div>
                 <div class="zone-sliders">
@@ -7681,9 +7951,13 @@ function renderStripsEditor() {
             <input type="checkbox" ${s.reversed ? "checked" : ""} onchange="updateStrip(${i}, 'reversed', this.checked)" />
             <span>Reversed</span>
           </label>
-          <label class="checkbox-label" style="padding-top:18px;">
-            <input type="checkbox" ${s.private ? "checked" : ""} onchange="updateStrip(${i}, 'private', this.checked)" />
-            <span>Private</span>
+          <label style="min-width:110px;">
+            <span>Visibility</span>
+            <select onchange="updateStrip(${i}, 'visibility', this.value)">
+              <option value="public" ${_normVis(s.visibility, s.private) === "public" ? "selected" : ""}>Public</option>
+              <option value="private" ${_normVis(s.visibility, s.private) === "private" ? "selected" : ""}>Private</option>
+              <option value="invisible" ${_normVis(s.visibility, s.private) === "invisible" ? "selected" : ""}>Invisible</option>
+            </select>
           </label>
         </div>
 
@@ -7955,6 +8229,14 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     } else {
       copy.fseq_start_channel = Math.max(1, Math.floor(+copy.fseq_start_channel));
     }
+    copy.visibility = _normVis(copy.visibility, copy.private);
+    copy.private = copy.visibility !== "public";
+    if (Array.isArray(copy.zones)) {
+      copy.zones = copy.zones.map((z) => {
+        const zv = _normVis(z.visibility, z.private);
+        return { ...z, visibility: zv, private: zv !== "public" };
+      });
+    }
     copy.start_channel = Math.max(0, Math.floor(+copy.start_channel || 0));
     return copy;
   });
@@ -7980,7 +8262,8 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     fseq_start_channel: +document.getElementById("ctrlStartCh").value || 1,
     max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
     frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
-    private: !!document.getElementById("ctrlPrivate")?.checked,
+    visibility: _normVis(document.getElementById("ctrlVisibility")?.value, false),
+    private: _normVis(document.getElementById("ctrlVisibility")?.value, false) !== "public",
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,
     relay_enabled,
     relay_pin,

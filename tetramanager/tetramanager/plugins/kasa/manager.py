@@ -472,6 +472,7 @@ def merge_kasa_devices(
                     effect=prev.effect.model_copy(deep=True) if prev.effect is not None else None,
                     transition=prev.transition.model_copy(deep=True) if prev.transition is not None else None,
                     private=bool(prev.private),
+                    visibility=prev.visibility,
                     show_behavior=prev.show_behavior,
                     animate_behavior=prev.animate_behavior,
                     supports_dimming=bool(raw.get("supports_dimming", prev.supports_dimming)),

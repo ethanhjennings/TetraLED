@@ -424,8 +424,8 @@ class AmbientRendererMixin:
         if not self._tile_colors_changed_enough(getattr(self, "_last_tile_colors_snap", None), colors):
             return
         self._last_tile_colors_snap = colors
-        priv_ids = self.get_private_member_ids(cfg)
-        guest_colors = {k: v for k, v in colors.items() if k not in priv_ids} if priv_ids else colors
+        inv_ids = self.get_invisible_member_ids(cfg)
+        guest_colors = {k: v for k, v in colors.items() if k not in inv_ids} if inv_ids else colors
         cb({"colors": colors}, {"colors": guest_colors})
 
     def set_studio_preview(

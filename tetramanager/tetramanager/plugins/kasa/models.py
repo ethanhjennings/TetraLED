@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from ...models import EffectOverride, TransitionConfig
+from ...models import EffectOverride, TransitionConfig, VisibilityLevel, VisibilitySyncMixin, normalize_visibility_fields
 
 
-class KasaDeviceConfig(BaseModel):
+class KasaDeviceConfig(VisibilitySyncMixin, BaseModel):
     """One TP-Link Kasa / Tapo LAN light, dimmer, smart plug, or wall switch.
 
     Controlled over LAN (XOR port 9999 or KLAP port 80) for Home, Groups, Scenes,
@@ -26,6 +26,7 @@ class KasaDeviceConfig(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    visibility: VisibilityLevel = "public"
     show_behavior: Literal["global", "turn_off", "dim", "keep"] = "global"
     animate_behavior: Literal["global", "static", "animate"] = "global"
     supports_dimming: bool = False
@@ -35,6 +36,11 @@ class KasaDeviceConfig(BaseModel):
     max_kelvin: int = Field(default=6500, ge=1500, le=9000)
     requires_auth: bool = False
     unsupported_reason: str = Field(default="")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_visibility(cls, data):
+        return normalize_visibility_fields(data)
 
 
 class KasaConfig(BaseModel):

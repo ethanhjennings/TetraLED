@@ -42,6 +42,7 @@ class KasaDevicePatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    visibility: Optional[Literal["public", "private", "invisible"]] = None
     show_behavior: Optional[Literal["global", "turn_off", "dim", "keep"]] = None
     animate_behavior: Optional[Literal["global", "static", "animate"]] = None
     live: bool = False
@@ -59,13 +60,13 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             cfg_safe["devices"] = [
                 plugin._device_dict_with_playback_overlay(d, strip_ip=True)
                 for d in k.devices
-                if not d.private
+                if d.visibility != "invisible"
             ]
             creds = {"username": "", "has_password": False, "has_credentials": False}
-            priv_ids = {d.id for d in k.devices if d.private}
+            inv_ids = {d.id for d in k.devices if d.visibility == "invisible"}
             st = dict(st)
             st["devices"] = {
-                did: v for did, v in (st.get("devices") or {}).items() if did not in priv_ids
+                did: v for did, v in (st.get("devices") or {}).items() if did not in inv_ids
             }
         else:
             cfg_safe["devices"] = [
@@ -159,6 +160,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -183,6 +185,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 show_behavior=req.show_behavior,
                 animate_behavior=req.animate_behavior,
                 defer_save=req.live,
@@ -196,7 +199,7 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             d_list = [
                 plugin._device_dict_with_playback_overlay(d, strip_ip=is_guest)
                 for d in saved.devices
-                if (not is_guest) or (not d.private)
+                if (not is_guest) or (d.visibility != "invisible")
             ]
             return {"ok": True, "devices": d_list}
         except KeyError as exc:

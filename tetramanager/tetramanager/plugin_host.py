@@ -153,6 +153,9 @@ class LightProviderPlugin(ABC):
     def get_private_member_ids(self) -> set[str]:
         return set()
 
+    def get_invisible_member_ids(self) -> set[str]:
+        return set()
+
     def get_auto_group_specs(self) -> List[Tuple[str, str, str, List[str]]]:
         """Return [(auto_type, stable_id, default_name, member_ids), ...]."""
         return []

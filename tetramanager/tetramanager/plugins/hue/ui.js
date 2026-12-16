@@ -472,6 +472,7 @@
           effect: prev ? prev.effect || null : null,
           transition: prev ? prev.transition || null : null,
           private: prev ? !!prev.private : false,
+          visibility: prev ? (prev.visibility || (prev.private ? "invisible" : "public")) : "public",
           in_entertainment: true,
           light_id: ch.light_id || (prev?.light_id || ""),
           room_name: ch.room_name || (prev?.room_name || ""),
@@ -518,6 +519,7 @@
             effect: prev ? prev.effect || null : null,
             transition: prev ? prev.transition || null : null,
             private: prev ? !!prev.private : false,
+            visibility: prev ? (prev.visibility || (prev.private ? "invisible" : "public")) : "public",
             show_behavior: prev ? prev.show_behavior || "global" : "global",
             in_entertainment: false,
             light_id: li.light_id,
@@ -654,7 +656,7 @@
           entChs.forEach((ch, idx) => {
             const sCh = ch.fseq_start_channel > 0 ? ch.fseq_start_channel : startBase + idx * chPerBulb;
             htmlParts.push(
-              `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`
+              `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${(ch.visibility === "invisible" || (ch.private && !ch.visibility)) ? `<span class="badge badge-invisible">Invisible</span>` : ch.visibility === "private" ? `<span class="badge badge-private">Private</span>` : ""}<span class="strip-leaf-range">Ch ${sCh}–${sCh + chPerBulb - 1}</span></span>`
             );
           });
         }
@@ -664,7 +666,7 @@
             const roomBit = ch.room_name ? `${esc(ch.room_name)} · ` : "";
             const capBit = ch.supports_color === false ? (ch.supports_ct === false ? "Dim" : "White") : "Color";
             htmlParts.push(
-              `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${ch.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${roomBit}${capBit} · CLIP v2</span></span>`
+              `<span class="strip-leaf ${!ch.power ? "leaf-off" : ""}"><span>${esc(ch.name)}</span>${(ch.visibility === "invisible" || (ch.private && !ch.visibility)) ? `<span class="badge badge-invisible">Invisible</span>` : ch.visibility === "private" ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${roomBit}${capBit} · CLIP v2</span></span>`
             );
           });
         }
@@ -731,7 +733,12 @@
             const modeBadge = isEnt
               ? `<span class="badge badge-ok" style="font-size:0.68rem;">50Hz Show</span>`
               : `<span class="badge badge-nonshow">Non-Show</span>`;
-            const privBadge = ch.private ? `<span class="badge badge-private">Private</span>` : "";
+            const curVis = ch.visibility || (ch.private ? "invisible" : "public");
+            const privBadge = curVis === "invisible"
+              ? `<span class="badge badge-invisible">Invisible</span>`
+              : curVis === "private"
+              ? `<span class="badge badge-private">Private</span>`
+              : "";
             const lid = `hue:${ch.channel_id}`;
             const curBeh = ch.show_behavior || "global";
             const showBehSelect = !isEnt
@@ -757,10 +764,11 @@
                   </div>
                   <div class="btn-row" style="align-items:center;">
                     ${showBehSelect}
-                    <label class="checkbox-row" style="font-size:0.76rem; margin-right:4px;" title="Hide this Hue bulb from Guest Mode">
-                      <input type="checkbox" ${ch.private ? "checked" : ""} onchange="window._hueNodeSetPrivate(${ch.channel_id}, this.checked)" />
-                      <span>Private</span>
-                    </label>
+                    <select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="Guest Mode visibility" onchange="window._hueNodeSetVisibility(${ch.channel_id}, this.value)">
+                      <option value="public" ${curVis === "public" ? "selected" : ""}>Public</option>
+                      <option value="private" ${curVis === "private" ? "selected" : ""}>Private</option>
+                      <option value="invisible" ${curVis === "invisible" ? "selected" : ""}>Invisible</option>
+                    </select>
                     <button type="button" class="btn btn-sm" onclick="window._hueNodeRename(${ch.channel_id}, this.dataset.cur)" data-cur="${esc(ch.name)}">Rename</button>
                     <button type="button" class="btn btn-sm" data-lid="${esc(lid)}" onclick="openLightEffectEditor(this.dataset.lid)">Effect &amp; Fade</button>
                     <label class="power-switch" title="Power on/off">
@@ -807,20 +815,22 @@
       host.toast("Hue toggle failed: " + e.message);
     }
   };
-  window._hueNodeSetPrivate = async (channelId, priv) => {
+  window._hueNodeSetVisibility = async (channelId, vis) => {
     try {
       await host.api(`/api/hue/channels/${channelId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ private: !!priv }),
+        body: JSON.stringify({ visibility: vis, private: vis !== "public" }),
       });
       await loadState();
       host.refreshHomeViews();
-      host.toast(priv ? "Hue bulb marked Private" : "Hue bulb visible to Guests");
+      const lbl = vis === "invisible" ? "Invisible (admin only)" : vis === "private" ? "Private (read-only for guests)" : "Public";
+      host.toast(`Hue bulb set to ${lbl}`);
     } catch (e) {
-      host.toast("Update privacy failed: " + e.message);
+      host.toast("Update visibility failed: " + e.message);
     }
   };
+  window._hueNodeSetPrivate = (channelId, priv) => window._hueNodeSetVisibility(channelId, priv ? "invisible" : "public");
   window._hueNodeSetShowBehavior = async (channelId, behavior) => {
     try {
       await host.api(`/api/hue/channels/${channelId}`, {
@@ -886,8 +896,10 @@
       syncFadeSettingUi();
     },
     setAllPowerLocal(desired, powerMap = null) {
+      const isGuest = host.getAuthRole && host.getAuthRole() === "guest";
       if (hueState?.config?.channels) {
         for (const ch of hueState.config.channels) {
+          if (isGuest && ch.private) continue;
           ch.power = powerMap ? !!powerMap[`hue:${ch.channel_id}`] : !!desired;
         }
       }
@@ -902,7 +914,8 @@
       const areaLabel = hueState.config.area_name || "Hue";
       for (const ch of chs) {
         const isEnt = ch.in_entertainment !== false;
-        const ownPrivate = !!ch.private;
+        const ownVisibility = ch.visibility || (ch.private ? "invisible" : "public");
+        const ownPrivate = ownVisibility !== "public";
         const roomLabel = ch.room_name ? `Hue · ${ch.room_name}` : "Hue · Extra";
         const parentLabel = isEnt ? `Hue · ${areaLabel}` : `${roomLabel} · Non-Show`;
         out.push({
@@ -921,6 +934,9 @@
           ownPrivate,
           parentPrivate: false,
           isPrivate: ownPrivate,
+          ownVisibility,
+          parentVisibility: "public",
+          visibility: ownVisibility,
           channelId: ch.channel_id,
           inEntertainment: isEnt,
           supportsDimming: ch.supports_dimming !== false,

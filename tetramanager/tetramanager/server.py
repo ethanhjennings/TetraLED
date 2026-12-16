@@ -34,6 +34,7 @@ from .models import (
     ShowItem,
     StripConfig,
     TransitionConfig,
+    VisibilityLevel,
     WhiteBalanceConfig,
 )
 from .routes_ai import create_ai_router
@@ -130,6 +131,7 @@ class StripStatePatch(BaseModel):
     transition: Optional[TransitionConfig] = None
     clear_transition: bool = False
     private: Optional[bool] = None
+    visibility: Optional[VisibilityLevel] = None
     white_balance: Optional[WhiteBalanceConfig] = None
     strip_id: Optional[str] = None
     live: bool = False
@@ -1259,11 +1261,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     # Status & global settings (with strict Guest Mode privacy filtering)
     # ------------------------------------------------------------------
     def _filter_controller_for_guest(ctrl: ControllerConfig) -> Optional[Dict[str, Any]]:
-        if ctrl.private:
+        if ctrl.visibility == "invisible":
             return None
         strips_out: List[Dict[str, Any]] = []
         for si, s in enumerate(ctrl.strips):
-            if s.private:
+            if s.visibility == "invisible":
                 continue
             sd = s.model_dump()
             sd["strip_idx"] = si
@@ -1271,7 +1273,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 zones_out = [
                     {**z.model_dump(), "zone_idx": zi}
                     for zi, z in enumerate(s.zones)
-                    if not z.private
+                    if z.visibility != "invisible"
                 ]
                 if not zones_out:
                     continue
@@ -1285,16 +1287,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return cd
 
     def _filter_group_for_guest(
-        grp: LightGroup, priv_ids: set[str], priv_gids: Optional[set[str]] = None
+        grp: LightGroup, inv_ids: set[str], inv_gids: Optional[set[str]] = None
     ) -> Optional[Dict[str, Any]]:
-        if grp.private or (priv_gids is not None and grp.id in priv_gids):
+        if grp.visibility == "invisible" or (inv_gids is not None and grp.id in inv_gids):
             return None
-        pub_members = [m for m in grp.members if m not in priv_ids]
-        if grp.members and not pub_members:
+        vis_members = [m for m in grp.members if m not in inv_ids]
+        if grp.members and not vis_members:
             return None
         gd = grp.model_dump()
-        gd["members"] = pub_members
-        if priv_gids is not None and gd.get("parent_id") in priv_gids:
+        gd["members"] = vis_members
+        if inv_gids is not None and gd.get("parent_id") in inv_gids:
             gd["parent_id"] = ""
         return gd
 
@@ -1311,6 +1313,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     def _redact_config_for_guest(cfg_obj: AppConfig) -> Dict[str, Any]:
         priv_ids = engine.get_private_member_ids(cfg_obj)
         priv_gids = engine.get_private_group_ids(cfg_obj, priv_ids)
+        inv_ids = engine.get_invisible_member_ids(cfg_obj)
+        inv_gids = engine.get_invisible_group_ids(cfg_obj, inv_ids)
         out = cfg_obj.model_dump()
         out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_guest(cfg_obj)
         out.pop("plugins_initialized", None)
@@ -1318,7 +1322,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
         ]
         out["groups"] = [
-            gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, priv_ids, priv_gids)) is not None
+            gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, inv_ids, inv_gids)) is not None
         ]
         out.pop("dismissed_auto_groups", None)
         out.pop("auto_groups_initialized", None)
@@ -1335,10 +1339,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         out["light_icons"] = {
             k: v
             for k, v in (cfg_obj.light_icons or {}).items()
-            if k not in priv_ids
+            if k not in inv_ids
         }
         out["default_open_lights"] = [
-            k for k in (cfg_obj.default_open_lights or []) if k not in priv_ids
+            k for k in (cfg_obj.default_open_lights or []) if k not in inv_ids
         ]
         return out
 
@@ -1763,6 +1767,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
@@ -1792,6 +1797,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 defer_save=req.live,
             )
             ctrl = (
@@ -1816,6 +1822,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
@@ -1846,6 +1853,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 white_balance=req.white_balance,
                 strip_id=req.strip_id,
                 guest_mode=is_guest,
@@ -2033,11 +2041,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         is_guest = getattr(request.state, "auth_role", "admin") == "guest"
         cfg = engine.get_config()
         if is_guest:
-            priv_ids = engine.get_private_member_ids(cfg)
-            priv_gids = engine.get_private_group_ids(cfg, priv_ids)
+            inv_ids = engine.get_invisible_member_ids(cfg)
+            inv_gids = engine.get_invisible_group_ids(cfg, inv_ids)
             return {
                 "groups": [
-                    gd for g in cfg.groups if (gd := _filter_group_for_guest(g, priv_ids, priv_gids)) is not None
+                    gd for g in cfg.groups if (gd := _filter_group_for_guest(g, inv_ids, inv_gids)) is not None
                 ]
             }
         return {"groups": [g.model_dump() for g in cfg.groups]}
@@ -2136,9 +2144,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             if is_guest:
                 cfg_now = engine.get_config()
-                priv_ids = engine.get_private_member_ids(cfg_now)
-                priv_gids = engine.get_private_group_ids(cfg_now, priv_ids)
-                gd = _filter_group_for_guest(saved, priv_ids, priv_gids)
+                inv_ids = engine.get_invisible_member_ids(cfg_now)
+                inv_gids = engine.get_invisible_group_ids(cfg_now, inv_ids)
+                gd = _filter_group_for_guest(saved, inv_ids, inv_gids)
                 return {"ok": True, "group": gd}
             return {"ok": True, "group": saved.model_dump()}
         except PermissionError as exc:
@@ -2698,6 +2706,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if is_guest and (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.white_balance is not None
@@ -2714,6 +2723,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 white_balance=req.white_balance,
                 strip_id=req.strip_id,
                 guest_mode=is_guest,
@@ -2729,7 +2739,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             zi = int(payload.get("zone_index", 0))
             req = StripStatePatch(**{k: v for k, v in payload.items() if k not in ("controller_id", "strip_index", "zone_index")})
             if is_guest:
-                if req.name is not None or req.private is not None or req.transition is not None or req.clear_transition:
+                if req.name is not None or req.private is not None or req.visibility is not None or req.transition is not None or req.clear_transition:
                     raise PermissionError("Guest Mode cannot rename lights, change privacy, or edit fade timing")
                 cfg = engine.get_config()
                 c = next((x for x in cfg.controllers if x.id == cid), None)
@@ -2752,6 +2762,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 transition=req.transition,
                 clear_transition=req.clear_transition,
                 private=req.private,
+                visibility=req.visibility,
                 defer_save=req.live,
             )
             ctrl = engine.update_zone_state(**_kw) if req.live else await asyncio.to_thread(engine.update_zone_state, **_kw)
@@ -2800,9 +2811,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "all"}, exclude=sender if req.live else None)
             if is_guest:
                 cfg_now = engine.get_config()
-                priv_ids = engine.get_private_member_ids(cfg_now)
-                priv_gids = engine.get_private_group_ids(cfg_now, priv_ids)
-                return {"ok": True, "group": _filter_group_for_guest(saved, priv_ids, priv_gids)}
+                inv_ids = engine.get_invisible_member_ids(cfg_now)
+                inv_gids = engine.get_invisible_group_ids(cfg_now, inv_ids)
+                return {"ok": True, "group": _filter_group_for_guest(saved, inv_ids, inv_gids)}
             return {"ok": True, "group": saved.model_dump()}
 
         if msg_type == "scene.activate":

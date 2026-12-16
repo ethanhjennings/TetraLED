@@ -36,6 +36,7 @@ from ...models import (
     SceneLightState,
     StripConfig,
     TransitionConfig,
+    apply_visibility_update,
 )
 from ...plugin_host import LightProviderPlugin, PluginMetadata, ShowLayoutLight
 from .models import HueChannelConfig, HueConfig
@@ -210,7 +211,11 @@ class HuePlugin(LightProviderPlugin):
         out["username"] = ""
         out["client_key"] = ""
         out["bridge_ip"] = ""
-        out["channels"] = [self._channel_dict_with_playback_overlay(ch) for ch in h.channels if not ch.private]
+        out["channels"] = [
+            self._channel_dict_with_playback_overlay(ch)
+            for ch in h.channels
+            if ch.visibility != "invisible"
+        ]
         return out
 
     # ------------------------------------------------------------------
@@ -276,6 +281,7 @@ class HuePlugin(LightProviderPlugin):
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        visibility: Optional[str] = None,
         show_behavior: Optional[str] = None,
         defer_save: bool = False,
     ) -> HueConfig:
@@ -295,8 +301,7 @@ class HuePlugin(LightProviderPlugin):
             if clear_transition or transition is not None:
                 ch.transition = self.engine._normalize_transition(transition, clear_transition)
                 needs_persist = True
-            if private is not None:
-                ch.private = bool(private)
+            if apply_visibility_update(ch, visibility, private):
                 needs_persist = True
             if show_behavior is not None and show_behavior in ("global", "turn_off", "dim", "keep"):
                 ch.show_behavior = show_behavior  # type: ignore[assignment]
@@ -356,6 +361,9 @@ class HuePlugin(LightProviderPlugin):
     # ------------------------------------------------------------------
     def get_private_member_ids(self) -> set[str]:
         return {f"hue:{ch.channel_id}" for ch in self.config.channels if ch.private}
+
+    def get_invisible_member_ids(self) -> set[str]:
+        return {f"hue:{ch.channel_id}" for ch in self.config.channels if ch.visibility == "invisible"}
 
     def get_power_sync_holdoff_ms(self, turning_on: bool) -> int:
         if not self.config.enabled or not self.config.bridge_ip or not self.config.channels:
@@ -1207,6 +1215,7 @@ class HuePlugin(LightProviderPlugin):
             if (
                 req.name is not None
                 or req.private is not None
+                or req.visibility is not None
                 or req.transition is not None
                 or req.clear_transition
                 or req.show_behavior is not None
@@ -1226,6 +1235,7 @@ class HuePlugin(LightProviderPlugin):
             transition=req.transition,
             clear_transition=req.clear_transition,
             private=req.private,
+            visibility=req.visibility,
             show_behavior=req.show_behavior,
             defer_save=req.live,
         )
@@ -1234,6 +1244,6 @@ class HuePlugin(LightProviderPlugin):
         ch_list = [
             self._channel_dict_with_playback_overlay(c)
             for c in saved.channels
-            if (not is_guest) or (not c.private)
+            if (not is_guest) or (c.visibility != "invisible")
         ]
         return {"ok": True, "channels": ch_list}

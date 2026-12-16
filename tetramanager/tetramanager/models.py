@@ -4,6 +4,69 @@ import uuid
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from pydantic import BaseModel, Field, model_validator
 
+VisibilityLevel = Literal["public", "private", "invisible"]
+_VALID_VISIBILITIES = ("public", "private", "invisible")
+
+
+def normalize_visibility_fields(data: Any) -> Any:
+    """Keep legacy `private: bool` and 3-tier `visibility` in sync on input dicts.
+
+    - Explicit valid `visibility` drives `private = (visibility != "public")`.
+    - Legacy dicts omitting `visibility` migrate `private=True` -> `"invisible"`
+      so previously hidden lights/groups never leak into Guest Mode.
+    """
+    if not isinstance(data, dict):
+        return data
+    raw_vis = data.get("visibility")
+    if isinstance(raw_vis, str) and raw_vis in _VALID_VISIBILITIES:
+        want_priv = raw_vis != "public"
+        if data.get("private") is not want_priv:
+            out = dict(data)
+            out["private"] = want_priv
+            return out
+        return data
+    want_vis: VisibilityLevel = "invisible" if bool(data.get("private")) else "public"
+    want_priv = want_vis != "public"
+    if data.get("visibility") != want_vis or data.get("private") is not want_priv:
+        out = dict(data)
+        out["visibility"] = want_vis
+        out["private"] = want_priv
+        return out
+    return data
+
+
+def apply_visibility_update(obj: Any, visibility: Optional[str], private: Optional[bool]) -> bool:
+    """Apply an admin visibility/private update to `obj`; return True if changed/specified."""
+    if visibility is not None:
+        vis = str(visibility).strip().lower()
+        if vis not in _VALID_VISIBILITIES:
+            raise ValueError(f"Invalid visibility '{visibility}' (expected public, private, or invisible)")
+        setattr(obj, "visibility", vis)
+        setattr(obj, "private", vis != "public")
+        return True
+    if private is not None:
+        priv = bool(private)
+        setattr(obj, "private", priv)
+        setattr(obj, "visibility", "invisible" if priv else "public")
+        return True
+    return False
+
+
+class VisibilitySyncMixin:
+    """Keep `private` and `visibility` synchronized on direct attribute assignment."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "private":
+            priv = bool(value)
+            cur_vis = self.__dict__.get("visibility", "public")
+            if priv and cur_vis == "public":
+                super().__setattr__("visibility", "invisible")
+            elif (not priv) and cur_vis != "public":
+                super().__setattr__("visibility", "public")
+        elif name == "visibility" and value in _VALID_VISIBILITIES:
+            super().__setattr__("private", value != "public")
+
 # DDP channels per pixel expected by TetraNode for each strip protocol
 # (FW1906 takes 5 DDP channels R,G,B,WW,CW and appends the 6th unused pad byte on the wire)
 STRIP_TYPE_DDP_CHANNELS = {
@@ -170,7 +233,7 @@ class TransitionConfig(BaseModel):
 MAX_GROUP_NESTING_DEPTH = 10
 
 
-class LightGroup(BaseModel):
+class LightGroup(VisibilitySyncMixin, BaseModel):
     """User-defined group of LED strips, zones, and/or Philips Hue bulbs."""
     id: str = Field(default="")
     name: str = Field(default="Group")
@@ -190,9 +253,15 @@ class LightGroup(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    visibility: VisibilityLevel = "public"
     # Non-empty for auto-generated light-type groups (e.g. "led_all", "strip_type:fw1906",
     # "hue_all", "hue_entertainment", "hue_extra", "kasa_all", "kasa_dimmer", "kasa_switch").
     auto_type: str = Field(default="")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_visibility(cls, data):
+        return normalize_visibility_fields(data)
 
 
 class SceneLightState(BaseModel):
@@ -226,7 +295,7 @@ class SceneItem(BaseModel):
     private: bool = False
 
 
-class StripZone(BaseModel):
+class StripZone(VisibilitySyncMixin, BaseModel):
     """Logical strip / pixel-range segment within a GPIO output (start inclusive, stop exclusive)."""
     name: str = Field(default="Strip")
     start_led: int = Field(default=0, ge=0, le=2048)
@@ -237,6 +306,12 @@ class StripZone(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    visibility: VisibilityLevel = "public"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_visibility(cls, data):
+        return normalize_visibility_fields(data)
 
 
 class WhiteBalanceConfig(BaseModel):
@@ -248,7 +323,7 @@ class WhiteBalanceConfig(BaseModel):
     cw: float = Field(default=1.0, ge=0.0, le=1.0)  # Cool White (5ch RGBCCT / WWA)
 
 
-class StripConfig(BaseModel):
+class StripConfig(VisibilitySyncMixin, BaseModel):
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:10])
     name: str = Field(default="")
     enabled: bool = True
@@ -273,6 +348,7 @@ class StripConfig(BaseModel):
     effect: Optional[EffectOverride] = None
     transition: Optional[TransitionConfig] = None
     private: bool = False
+    visibility: VisibilityLevel = "public"
 
     @model_validator(mode="before")
     @classmethod
@@ -293,7 +369,7 @@ class StripConfig(BaseModel):
                     data = dict(data)
                     changed = True
                 data["fseq_start_channel"] = None
-        return data
+        return normalize_visibility_fields(data)
 
     @model_validator(mode="after")
     def _normalize_zoned_parent_brightness(self):
@@ -329,7 +405,7 @@ class StripConfig(BaseModel):
         return native
 
 
-class ControllerConfig(BaseModel):
+class ControllerConfig(VisibilitySyncMixin, BaseModel):
     id: str  # MAC hex (12 chars) or manual ID
     name: str
     ip: str
@@ -351,6 +427,7 @@ class ControllerConfig(BaseModel):
     relay_boot_delay_ms: int = Field(default=250, ge=0, le=5000)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     private: bool = False
+    visibility: VisibilityLevel = "public"
     strips: List[StripConfig] = Field(
         default_factory=lambda: [StripConfig(pin=16, count=300, strip_type="ws281x", color_order="GRB")]
     )
@@ -368,7 +445,7 @@ class ControllerConfig(BaseModel):
                     strips = [dict(s) for s in strips]
                     strips[0]["zones"] = legacy_zones
                     data["strips"] = strips
-        return data
+        return normalize_visibility_fields(data)
 
     def total_leds(self) -> int:
         return sum(s.count for s in self.strips if s.enabled)

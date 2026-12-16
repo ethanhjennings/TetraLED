@@ -339,7 +339,7 @@
         const cap = d.supports_color ? "Color" : d.supports_dimming ? "Dimmer" : "Switch";
         const proto = (d.protocol || "xor").toUpperCase();
         parts.push(
-          `<span class="strip-leaf ${!d.power ? "leaf-off" : ""}" title="${esc(d.ip || "")}"><span>${esc(d.name)}</span>${d.private ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${esc(d.model || cap)} · ${cap} · ${proto}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" data-kasa-del="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kasaDel)">&times;</button></span>`
+          `<span class="strip-leaf ${!d.power ? "leaf-off" : ""}" title="${esc(d.ip || "")}"><span>${esc(d.name)}</span>${(d.visibility === "invisible" || (d.private && !d.visibility)) ? `<span class="badge badge-invisible">Invisible</span>` : d.visibility === "private" ? `<span class="badge badge-private">Private</span>` : ""}<span class="badge badge-nonshow">Non-Show</span><span class="strip-leaf-range">${esc(d.model || cap)} · ${cap} · ${proto}</span><button type="button" class="effect-clear-btn" title="Remove Kasa device" data-kasa-del="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kasaDel)">&times;</button></span>`
         );
       }
     }
@@ -388,7 +388,12 @@
             const online = devSt[d.id] ? !!devSt[d.id].online : true;
             const cap = d.supports_color ? "Color Bulb" : d.supports_dimming ? "Dimmer" : "Plug/Switch";
             const proto = (d.protocol || "xor").toUpperCase();
-            const privBadge = d.private ? `<span class="badge badge-private">Private</span>` : "";
+            const curVis = d.visibility || (d.private ? "invisible" : "public");
+            const privBadge = curVis === "invisible"
+              ? `<span class="badge badge-invisible">Invisible</span>`
+              : curVis === "private"
+              ? `<span class="badge badge-private">Private</span>`
+              : "";
             const lid = `kasa:${d.id}`;
             const curBeh = d.show_behavior || "global";
             const curAnim = d.animate_behavior || "global";
@@ -420,10 +425,11 @@
                       <option value="dim" ${curBeh === "dim" ? "selected" : ""}>Show: Dim</option>
                       <option value="keep" ${curBeh === "keep" ? "selected" : ""}>Show: Keep</option>
                     </select>
-                    <label class="checkbox-row" style="font-size:0.76rem; margin-right:4px;" title="Hide this Kasa device from Guest Mode">
-                      <input type="checkbox" ${d.private ? "checked" : ""} data-kid="${esc(d.id)}" onchange="window._kasaNodeSetPrivate(this.dataset.kid, this.checked)" />
-                      <span>Private</span>
-                    </label>
+                    <select class="btn btn-sm" style="width:auto; padding:3px 7px; font-size:0.74rem;" title="Guest Mode visibility" data-kid="${esc(d.id)}" onchange="window._kasaNodeSetVisibility(this.dataset.kid, this.value)">
+                      <option value="public" ${curVis === "public" ? "selected" : ""}>Public</option>
+                      <option value="private" ${curVis === "private" ? "selected" : ""}>Private</option>
+                      <option value="invisible" ${curVis === "invisible" ? "selected" : ""}>Invisible</option>
+                    </select>
                     <button type="button" class="btn btn-sm" data-kid="${esc(d.id)}" data-cur="${esc(d.name)}" onclick="window._kasaNodeRename(this.dataset.kid, this.dataset.cur)">Rename</button>
                     <button type="button" class="btn btn-sm" data-lid="${esc(lid)}" onclick="openLightEffectEditor(this.dataset.lid)">Effect &amp; Fade</button>
                     <button type="button" class="btn btn-sm btn-danger" data-kid="${esc(d.id)}" onclick="window._kasaPluginDelete(this.dataset.kid)">Remove</button>
@@ -471,20 +477,22 @@
       host.toast("Kasa toggle failed: " + e.message);
     }
   };
-  window._kasaNodeSetPrivate = async (deviceId, priv) => {
+  window._kasaNodeSetVisibility = async (deviceId, vis) => {
     try {
       await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ private: !!priv }),
+        body: JSON.stringify({ visibility: vis, private: vis !== "public" }),
       });
       await loadState();
       host.refreshHomeViews();
-      host.toast(priv ? "Kasa device marked Private" : "Kasa device visible to Guests");
+      const lbl = vis === "invisible" ? "Invisible (admin only)" : vis === "private" ? "Private (read-only for guests)" : "Public";
+      host.toast(`Kasa device set to ${lbl}`);
     } catch (e) {
-      host.toast("Update privacy failed: " + e.message);
+      host.toast("Update visibility failed: " + e.message);
     }
   };
+  window._kasaNodeSetPrivate = (deviceId, priv) => window._kasaNodeSetVisibility(deviceId, priv ? "invisible" : "public");
   window._kasaNodeSetAnimateBehavior = async (deviceId, behavior) => {
     try {
       await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
@@ -576,8 +584,10 @@
       renderNodesList(mountEl);
     },
     setAllPowerLocal(desired, powerMap = null) {
+      const isGuest = host.getAuthRole && host.getAuthRole() === "guest";
       if (kasaState?.config?.devices) {
         for (const kd of kasaState.config.devices) {
+          if (isGuest && kd.private) continue;
           kd.power = powerMap ? !!powerMap[`kasa:${kd.id}`] : !!desired;
         }
       }
@@ -588,7 +598,8 @@
       const devStatusMap = (kasaState.status && kasaState.status.devices) || {};
       for (const kd of kasaState.config.devices || []) {
         if (kd.unsupported_reason) continue;
-        const ownPrivate = !!kd.private;
+        const ownVisibility = kd.visibility || (kd.private ? "invisible" : "public");
+        const ownPrivate = ownVisibility !== "public";
         const st = devStatusMap[kd.id];
         const online = st ? !!st.online : true;
         const capLbl = kd.supports_color ? "Color Bulb" : kd.supports_dimming ? "Dimmer" : "Plug/Switch";
@@ -609,6 +620,9 @@
           ownPrivate,
           parentPrivate: false,
           isPrivate: ownPrivate,
+          ownVisibility,
+          parentVisibility: "public",
+          visibility: ownVisibility,
           kasaId: kd.id,
           supportsDimming: !!kd.supports_dimming,
           playbackStatus: kd.playback_status || "",

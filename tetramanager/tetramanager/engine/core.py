@@ -38,6 +38,7 @@ from ..models import (
     StripConfig,
     TransitionConfig,
     WhiteBalanceConfig,
+    apply_visibility_update,
 )
 from ..plugin_host import PluginHost, ShowLayoutLight, validate_lan_ip
 from ..security import SecurityManager, VALID_SEC_MODES, normalize_mac
@@ -1163,6 +1164,25 @@ class ShowEngine(
             priv.update(plugin.get_private_member_ids())
         return priv
 
+    def get_invisible_member_ids(self, cfg: AppConfig) -> set[str]:
+        """Return canonical IDs of every light hidden completely from Guest Mode (`visibility == 'invisible'`)."""
+        inv: set[str] = set()
+        for ctrl in cfg.controllers:
+            c_inv = ctrl.visibility == "invisible"
+            for si, s in enumerate(ctrl.strips):
+                s_inv = c_inv or s.visibility == "invisible"
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if s_inv or z.visibility == "invisible":
+                            inv.add(f"zone:{ctrl.id}:{si}:{zi}")
+                    if s_inv or all(z.visibility == "invisible" for z in s.zones):
+                        inv.add(f"strip:{ctrl.id}:{si}")
+                elif s_inv:
+                    inv.add(f"strip:{ctrl.id}:{si}")
+        for plugin in self.plugins.active_plugins:
+            inv.update(plugin.get_invisible_member_ids())
+        return inv
+
     @staticmethod
     def is_controller_fully_private(ctrl: ControllerConfig) -> bool:
         if ctrl.private:
@@ -1294,6 +1314,7 @@ class ShowEngine(
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        visibility: Optional[str] = None,
         defer_save: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
@@ -1318,8 +1339,7 @@ class ShowEngine(
                 zone.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 zone.transition = self._normalize_transition(transition, clear_transition)
-            if private is not None:
-                zone.private = bool(private)
+            apply_visibility_update(zone, visibility, private)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
         if defer_save or brightness is not None or clear_effect or effect is not None:
@@ -1341,6 +1361,7 @@ class ShowEngine(
         transition: Optional[TransitionConfig] = None,
         clear_transition: bool = False,
         private: Optional[bool] = None,
+        visibility: Optional[str] = None,
         white_balance: Optional[WhiteBalanceConfig] = None,
         strip_id: Optional[str] = None,
         guest_mode: bool = False,
@@ -1409,8 +1430,7 @@ class ShowEngine(
                 strip.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 strip.transition = self._normalize_transition(transition, clear_transition)
-            if private is not None:
-                strip.private = bool(private)
+            apply_visibility_update(strip, visibility, private)
             if white_balance is not None and not guest_mode:
                 strip.white_balance = white_balance.model_copy(deep=True)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
@@ -1795,6 +1815,31 @@ class ShowEngine(
             g.id
             for g in cfg.groups
             if g.private or (g.members and all(m in priv_ids for m in g.members))
+        }
+        hidden = set(base_hidden)
+        for g in cfg.groups:
+            if g.id in hidden:
+                continue
+            seen = {g.id}
+            cur = (g.parent_id or "").strip()
+            while cur and cur in by_id and cur not in seen:
+                if cur in base_hidden:
+                    hidden.add(g.id)
+                    break
+                seen.add(cur)
+                cur = (by_id[cur].parent_id or "").strip()
+        return hidden
+
+    def get_invisible_group_ids(
+        self, cfg: AppConfig, inv_member_ids: Optional[set[str]] = None
+    ) -> set[str]:
+        """Return group IDs completely hidden from Guest Mode (invisible flag, all-invisible members, or invisible ancestor)."""
+        inv_ids = self.get_invisible_member_ids(cfg) if inv_member_ids is None else inv_member_ids
+        by_id = {g.id: g for g in cfg.groups if g.id}
+        base_hidden = {
+            g.id
+            for g in cfg.groups
+            if g.visibility == "invisible" or (g.members and all(m in inv_ids for m in g.members))
         }
         hidden = set(base_hidden)
         for g in cfg.groups:
