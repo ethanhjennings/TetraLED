@@ -3561,15 +3561,24 @@ function renderHomeGroups() {
       ? `<button type="button" class="group-collapse-btn ${expanded ? "is-expanded" : ""}" title="${esc(expHint)}" aria-label="${esc(expHint)}" aria-expanded="${expanded ? "true" : "false"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${chevronHtml}</button>`
       : `<span class="group-collapse-spacer" aria-hidden="true"></span>`;
 
+    const isPrivateGroup = !!(g.private || parentPrivate || allMembersPrivate);
     const extraCls = [
       anyOn ? "is-on" : "is-off",
       inShow ? "is-in-show" : "",
       inShow && activeShowPaused ? "is-show-paused" : "",
-      g.private || parentPrivate || allMembersPrivate ? "is-private-tile" : "",
+      isPrivateGroup ? "is-private-tile" : "",
       isBranchHead ? "is-branch-head" : "",
       depth > 0 ? "is-sub-tile" : "",
     ].filter(Boolean).join(" ");
     const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
+    const privTitle = g.private
+      ? "Hidden from Guest Mode"
+      : parentPrivate
+      ? "Inherited from private parent group"
+      : "All lights in this group are private (hidden from Guest Mode)";
+    const privBadge = isPrivateGroup
+      ? `<span class="badge badge-private hue-pill-mini admin-only" title="${privTitle}">Private</span>`
+      : "";
     const showBadge = inShow ? _renderShowMiniPill() : "";
 
     const cardTitle = arranging
@@ -3609,6 +3618,7 @@ function renderHomeGroups() {
             <div class="hue-name-row">
               <span class="hue-name">${esc(g.name)}</span>
               ${arrangeCountHtml}
+              ${privBadge}
               ${showBadge}
             </div>
           </div>
