@@ -3022,6 +3022,19 @@ class ShowEngine(
                         self.config.master_power_memory = new_mem
                         cfg_stats["power_memory"] += 1
 
+                if self.config.light_icons:
+                    new_icons: Dict[str, str] = {}
+                    i_changed = False
+                    for k, v in self.config.light_icons.items():
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            i_changed = True
+                        if nk is not None:
+                            new_icons[nk] = v
+                    if i_changed:
+                        self.config.light_icons = new_icons
+                        cfg_stats["light_icons"] = 1
+
                 new_last_eff: Dict[str, EffectOverride] = {}
                 for k, v in self._last_active_eff.items():
                     nk = self._remap_target_ref(k, id_map)

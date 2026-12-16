@@ -6241,15 +6241,37 @@ window.openControllerTransferModal = function (id, initialMode = "replace") {
 
 document.getElementById("ctrlTransferMode")?.addEventListener("change", updateControllerTransferModalUi);
 
+let _ctrlTransferBusy = false;
 document.getElementById("controllerTransferForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
+  if (_ctrlTransferBusy) return;
   const srcId = document.getElementById("ctrlTransferSourceId").value;
   const mode = document.getElementById("ctrlTransferMode").value;
   const push = !!document.getElementById("ctrlTransferPush").checked;
   if (!srcId) return;
 
+  const submitBtn = document.getElementById("ctrlTransferSubmitBtn");
+  const origLabel = submitBtn ? submitBtn.textContent : "";
+  const busyLabel =
+    mode === "duplicate"
+      ? (push ? "Duplicating & pushing…" : "Duplicating…")
+      : mode === "replace"
+      ? (push ? "Replacing & pushing…" : "Replacing…")
+      : mode === "swap"
+      ? (push ? "Swapping & pushing…" : "Swapping…")
+      : (push ? "Updating & pushing…" : "Updating…");
+
+  const setBusy = (busy) => {
+    _ctrlTransferBusy = busy;
+    if (submitBtn) {
+      submitBtn.disabled = busy;
+      submitBtn.textContent = busy ? busyLabel : origLabel;
+    }
+  };
+
   try {
     if (mode === "duplicate") {
+      setBusy(true);
       const res = await api(`/api/controllers/${encodeURIComponent(srcId)}/duplicate?push=${push ? "true" : "false"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -6282,6 +6304,7 @@ document.getElementById("controllerTransferForm")?.addEventListener("submit", as
     if (mode === "update_ip" && !body.new_ip) {
       return toast("Enter a new IP address");
     }
+    setBusy(true);
     const res = await api(`/api/controllers/${encodeURIComponent(srcId)}/swap?push=${push ? "true" : "false"}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -6295,6 +6318,8 @@ document.getElementById("controllerTransferForm")?.addEventListener("submit", as
     toast(`${label}${pushNote}`);
   } catch (err) {
     toast("Operation failed: " + err.message);
+  } finally {
+    setBusy(false);
   }
 });
 

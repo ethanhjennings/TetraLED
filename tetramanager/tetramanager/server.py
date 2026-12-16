@@ -1529,47 +1529,79 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True, "controller": saved.model_dump(), "pushed": pushed, "push_error": push_error}
 
+    _inflight_controller_transfers: set[str] = set()
+
     @app.post("/api/controllers/{controller_id}/swap")
     async def swap_controller(
         controller_id: str,
         req: ControllerSwapRequest,
         push: bool = Query(default=True, description="Also push updated config(s) to affected ESP32(s)"),
     ):
-        try:
-            res = engine.swap_or_replace_controller(
-                controller_id,
-                mode=req.mode,
-                target_id=req.target_id,
-                new_ip=req.new_ip,
-                new_id=req.new_id,
-                swap_ids=bool(req.swap_ids),
+        lock_keys = {controller_id}
+        if req.mode in ("replace", "swap") and (req.target_id or "").strip():
+            lock_keys.add(req.target_id.strip())
+        if lock_keys & _inflight_controller_transfers:
+            raise HTTPException(
+                status_code=409,
+                detail="A swap/replace involving this node is already in progress. Please wait for it to finish.",
             )
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
+        _inflight_controller_transfers.update(lock_keys)
+        try:
+            try:
+                res = engine.swap_or_replace_controller(
+                    controller_id,
+                    mode=req.mode,
+                    target_id=req.target_id,
+                    new_ip=req.new_ip,
+                    new_id=req.new_id,
+                    swap_ids=bool(req.swap_ids),
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
 
-        pushed_ids: List[str] = []
-        push_errors: Dict[str, str] = {}
-        if push:
-            for ctrl_obj in (res["primary"], res["secondary"]):
-                if ctrl_obj is not None and ctrl_obj.ip:
+            prim = res["primary"]
+            sec = res["secondary"]
+            logger.info(
+                "Controller %s: src=%s target=%s swap_ids=%s -> primary=%s (%s@%s) secondary=%s",
+                res["mode"],
+                controller_id,
+                req.target_id,
+                bool(req.swap_ids),
+                prim.name,
+                prim.id,
+                prim.ip,
+                f"{sec.name} ({sec.id}@{sec.ip})" if sec is not None else "none",
+            )
+
+            pushed_ids: List[str] = []
+            push_errors: Dict[str, str] = {}
+            if push:
+                targets = [c for c in (prim, sec) if c is not None and c.ip]
+
+                async def _push_one(ctrl_obj: ControllerConfig) -> None:
                     try:
                         await engine.controllers.push_config(ctrl_obj)
                         pushed_ids.append(ctrl_obj.id)
                     except Exception as exc:
                         push_errors[ctrl_obj.id] = str(exc)
-        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-        return {
-            "ok": True,
-            "mode": res["mode"],
-            "controller": res["primary"].model_dump(),
-            "secondary": res["secondary"].model_dump() if res["secondary"] is not None else None,
-            "removed_id": res["removed_id"],
-            "remapped": res["remapped"],
-            "pushed_ids": pushed_ids,
-            "push_errors": push_errors,
-        }
+
+                if targets:
+                    await asyncio.gather(*(_push_one(c) for c in targets))
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            return {
+                "ok": True,
+                "mode": res["mode"],
+                "controller": prim.model_dump(),
+                "secondary": sec.model_dump() if sec is not None else None,
+                "removed_id": res["removed_id"],
+                "remapped": res["remapped"],
+                "pushed_ids": pushed_ids,
+                "push_errors": push_errors,
+            }
+        finally:
+            _inflight_controller_transfers.difference_update(lock_keys)
 
     @app.post("/api/controllers/{controller_id}/push")
     async def push_controller_config(controller_id: str):

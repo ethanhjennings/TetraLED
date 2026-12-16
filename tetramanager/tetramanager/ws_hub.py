@@ -103,7 +103,7 @@ class WebSocketHub:
     ) -> None:
         if not self._clients:
             return
-        dead: list[WsClient] = []
+        targets: list[tuple[WsClient, Any]] = []
         for c in list(self._clients):
             if c is exclude:
                 continue
@@ -113,11 +113,16 @@ class WebSocketHub:
                 payload = guest_data if guest_data is not None else admin_data
             else:
                 payload = admin_data
-            ok = await c.send_json_safe({"event": event, "data": payload})
-            if not ok:
-                dead.append(c)
-        for c in dead:
-            self._clients.discard(c)
+            targets.append((c, payload))
+        if not targets:
+            return
+        results = await asyncio.gather(
+            *(c.send_json_safe({"event": event, "data": payload}) for c, payload in targets),
+            return_exceptions=True,
+        )
+        for (c, _), ok in zip(targets, results):
+            if ok is not True:
+                self._clients.discard(c)
 
     async def broadcast_preview_rgb(self, time_ms: int, rgb_bytes: bytes, flags: int = 0) -> None:
         subs = [c for c in list(self._clients) if c.subscribed_preview and c.role == "admin"]
