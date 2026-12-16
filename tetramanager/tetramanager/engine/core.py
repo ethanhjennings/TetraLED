@@ -167,6 +167,11 @@ class ShowEngine(
         # Live strip/zone visual preview overrides (keyed by controller_id)
         self._preview_lock = threading.Lock()
         self._preview_overrides: Dict[str, Dict[str, Any]] = {}
+        # Non-destructive temporary white-balance calibration previews: ctrl_id -> {strip_id: WhiteBalanceConfig}
+        self._wb_preview_overrides: Dict[str, Dict[str, WhiteBalanceConfig]] = {}
+        # Media playback session ownership token (prevents stale workers from stopping a newer show!)
+        self._media_owner_lock = threading.Lock()
+        self._media_owner_token: int = 0
 
         # Browser Sequencer & 3D Spatial Mapper hooks
         self.sequencer = SequencerManager(
@@ -562,12 +567,210 @@ class ShowEngine(
             self.sync_plugin_static_snapshots()
         return removed
 
+    def _claim_media_owner(self) -> int:
+        """Atomically claim ownership of `self.media` for a new show/sequencer playback session."""
+        media_tok: Optional[int] = None
+        if hasattr(self.media, "claim_session"):
+            try:
+                media_tok = int(self.media.claim_session())
+            except Exception:
+                media_tok = None
+        with self._media_owner_lock:
+            self._media_owner_token = media_tok if media_tok is not None else (self._media_owner_token + 1)
+            return self._media_owner_token
+
+    def _is_media_owner(self, token: int) -> bool:
+        with self._media_owner_lock:
+            return int(token) == self._media_owner_token
+
+    def _play_media_if_owner(
+        self,
+        token: int,
+        filepath: str,
+        *,
+        is_video: bool,
+        volume: Optional[int] = None,
+        audio_delay_ms: Optional[int] = None,
+    ) -> bool:
+        if not self._is_media_owner(token):
+            return False
+        try:
+            return bool(
+                self.media.play(
+                    filepath,
+                    is_video=is_video,
+                    volume=volume,
+                    audio_delay_ms=audio_delay_ms,
+                    session_id=token,
+                )
+            )
+        except TypeError:
+            if not self._is_media_owner(token):
+                return False
+            return bool(
+                self.media.play(
+                    filepath,
+                    is_video=is_video,
+                    volume=volume,
+                    audio_delay_ms=audio_delay_ms,
+                )
+            )
+
+    def _stop_media_if_owner(self, token: int) -> bool:
+        """Stop `self.media` ONLY if `token` still owns playback (never kills a newer show!)."""
+        if not self._is_media_owner(token):
+            return False
+        try:
+            try:
+                self.media.stop(session_id=token)
+            except TypeError:
+                if self._is_media_owner(token):
+                    self.media.stop()
+        except Exception:
+            pass
+        return True
+
+    def _seek_media_if_owner(self, token: int, seconds: float) -> bool:
+        if not self._is_media_owner(token):
+            return False
+        try:
+            try:
+                self.media.seek(seconds, session_id=token)
+            except TypeError:
+                if self._is_media_owner(token):
+                    self.media.seek(seconds)
+        except Exception:
+            pass
+        return True
+
+    def _pause_media_if_owner(self, token: int, paused: bool) -> bool:
+        if not self._is_media_owner(token):
+            return False
+        try:
+            try:
+                self.media.pause(paused, session_id=token)
+            except TypeError:
+                if self._is_media_owner(token):
+                    self.media.pause(paused)
+        except Exception:
+            pass
+        return True
+
+    def set_strip_wb_preview(
+        self,
+        controller_id: str,
+        strip_id: str,
+        white_balance: WhiteBalanceConfig,
+    ) -> ControllerConfig:
+        """Apply a non-destructive live white-balance preview for one strip addressed by persistent `strip_id`."""
+        with self._cfg_lock:
+            target = next((c for c in self.config.controllers if c.id == controller_id), None)
+            if target is None:
+                raise KeyError(f"Controller '{controller_id}' not found")
+            if not any(s.id == strip_id for s in target.strips):
+                raise KeyError(f"Strip '{strip_id}' not found on controller '{controller_id}'")
+            saved = target.model_copy(deep=True)
+        with self._preview_lock:
+            self._wb_preview_overrides.setdefault(controller_id, {})[strip_id] = white_balance.model_copy(deep=True)
+        self._notify_interactive_control()
+        return saved
+
+    def clear_strip_wb_preview(self, controller_id: str) -> None:
+        """Discard temporary white-balance calibration previews for `controller_id` and restore live output."""
+        removed = False
+        with self._preview_lock:
+            if controller_id in self._wb_preview_overrides:
+                self._wb_preview_overrides.pop(controller_id, None)
+                removed = True
+        if removed:
+            self._notify_interactive_control()
+
+    def _apply_wb_preview_to_ctrl(self, ctrl: ControllerConfig) -> ControllerConfig:
+        with self._preview_lock:
+            ov_map = self._wb_preview_overrides.get(ctrl.id)
+            if not ov_map:
+                return ctrl
+            snap = dict(ov_map)
+        changed = False
+        new_strips: List[StripConfig] = []
+        for s in ctrl.strips:
+            wb_ov = snap.get(s.id)
+            if wb_ov is not None:
+                new_strips.append(s.model_copy(update={"white_balance": wb_ov}))
+                changed = True
+            else:
+                new_strips.append(s)
+        return ctrl.model_copy(update={"strips": new_strips}) if changed else ctrl
+
+    def _reconcile_playback_static_mode(
+        self,
+        *,
+        restore: bool = True,
+        force_notify: bool = False,
+    ) -> bool:
+        """Single authoritative state machine synchronizing static-light playback policy with engine mode.
+
+        Guarantees static lights enter/transfer/restore cleanly across EVERY mode transition:
+        Show -> Sequencer preview -> Idle, Show -> Live sequencer -> Idle, Bridge -> Show -> Idle,
+        Live sequencer -> Preview-only sequencer, or playback aborted by a rendering exception.
+        """
+        cfg = self.config
+        with self._state_lock:
+            mode = self._mode
+            seq_live = self._seq_live_output
+            was_active = self._playback_static_active
+            prev_source = self._playback_static_source
+            had_overrides = bool(self._playback_static_overrides)
+
+        bridge_active = (mode == "idle") and self.ddp_bridge.is_active()
+        want_source = ""
+        if mode == "show":
+            want_source = "show"
+        elif mode == "sequencer" and seq_live and cfg.show_static_lights_apply_sequencer:
+            want_source = "sequencer"
+        elif bridge_active and cfg.show_static_lights_apply_bridge:
+            want_source = "bridge"
+
+        if want_source:
+            entered = False
+            source_changed = False
+            with self._state_lock:
+                if not self._playback_static_active:
+                    self._playback_static_active = True
+                    self._playback_static_overrides.clear()
+                    entered = True
+                if self._playback_static_source != want_source:
+                    self._playback_static_source = want_source
+                    source_changed = True
+                if entered or source_changed or force_notify:
+                    self._playback_static_rev += 1
+            if entered or force_notify:
+                for plugin in self.plugins.active_plugins:
+                    plugin.on_playback_static_state_changed(active=True)
+                self.sync_plugin_static_snapshots()
+            return True
+
+        if was_active or had_overrides or prev_source:
+            with self._state_lock:
+                self._playback_static_active = False
+                self._playback_static_source = ""
+                self._playback_static_overrides.clear()
+                self._playback_static_rev += 1
+            for plugin in self.plugins.active_plugins:
+                plugin.on_playback_static_state_changed(active=False)
+            if restore:
+                self.sync_plugin_static_snapshots()
+                self._idle_wake.set()
+        return False
+
     def _enter_playback_static_mode(self, source: str = "show") -> None:
         """Apply playback static-light policy without mutating saved pre-show light states."""
         cfg = self.config
         if source == "sequencer" and not cfg.show_static_lights_apply_sequencer:
+            self._reconcile_playback_static_mode(restore=True)
             return
         if source == "bridge" and not cfg.show_static_lights_apply_bridge:
+            self._reconcile_playback_static_mode(restore=True)
             return
         changed = False
         with self._state_lock:
@@ -608,32 +811,7 @@ class ShowEngine(
 
     def _sync_playback_static_policy_live(self) -> None:
         """Re-evaluate static-light playback state live when settings change mid-playback."""
-        cfg = self.config
-        with self._state_lock:
-            mode = self._mode
-            seq_live = self._seq_live_output
-            was_active = self._playback_static_active
-        bridge_active = (mode == "idle") and self.ddp_bridge.is_active()
-        want_source = ""
-        if mode == "show":
-            want_source = "show"
-        elif mode == "sequencer" and seq_live and cfg.show_static_lights_apply_sequencer:
-            want_source = "sequencer"
-        elif bridge_active and cfg.show_static_lights_apply_bridge:
-            want_source = "bridge"
-
-        if want_source:
-            if not was_active:
-                self._enter_playback_static_mode(source=want_source)
-            else:
-                with self._state_lock:
-                    self._playback_static_source = want_source
-                    self._playback_static_rev += 1
-                for plugin in self.plugins.active_plugins:
-                    plugin.on_playback_static_state_changed(active=True)
-                self.sync_plugin_static_snapshots()
-        elif was_active:
-            self._exit_playback_static_mode(restore=True)
+        self._reconcile_playback_static_mode(restore=True, force_notify=True)
 
     def get_public_playback_override_count(self, guest_mode: bool = False) -> int:
         priv_ids = self.get_private_member_ids(self.config) if guest_mode else set()
@@ -683,6 +861,12 @@ class ShowEngine(
             if "node_frame_interp" in updates:
                 for c in self.config.controllers:
                     c.frame_interp = bool(self.config.node_frame_interp)
+            if "enable_dithering" in updates:
+                for c in self.config.controllers:
+                    c.temporal_dither = bool(self.config.enable_dithering)
+            if "enable_white_dithering" in updates:
+                for c in self.config.controllers:
+                    c.white_dither = bool(self.config.enable_white_dithering)
             if "hdmi_video_output" in updates:
                 self.media.video_output = self.config.hdmi_video_output
             if "hdmi_black_screen" in updates:
@@ -742,10 +926,13 @@ class ShowEngine(
                 if existing.id == ctrl.id:
                     if not allow_security_change:
                         ctrl.security_mode = existing.security_mode
-                    # Preserve per-strip and per-zone effect overrides when hardware config is saved
+                    # Preserve per-strip and per-zone effect overrides matched by persistent strip.id first
+                    old_by_id = {s.id: s for s in existing.strips if s.id}
                     for si, s_new in enumerate(ctrl.strips):
-                        if si < len(existing.strips):
+                        s_old = old_by_id.get(s_new.id)
+                        if s_old is None and si < len(existing.strips) and existing.strips[si].pin == s_new.pin:
                             s_old = existing.strips[si]
+                        if s_old is not None:
                             if s_new.effect is None and s_old.effect is not None:
                                 s_new.effect = s_old.effect
                             if s_new.transition is None and s_old.transition is not None:
@@ -767,6 +954,8 @@ class ShowEngine(
             self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = ctrl.model_copy(deep=True)
+        with self._preview_lock:
+            self._wb_preview_overrides.pop(ctrl.id, None)
         return saved
 
     def set_controller_security_mode(self, controller_id: str, mode: str) -> ControllerConfig:
@@ -976,6 +1165,7 @@ class ShowEngine(
         clear_transition: bool = False,
         private: Optional[bool] = None,
         white_balance: Optional[WhiteBalanceConfig] = None,
+        strip_id: Optional[str] = None,
         guest_mode: bool = False,
         defer_save: bool = False,
     ) -> ControllerConfig:
@@ -983,9 +1173,14 @@ class ShowEngine(
             target = next((c for c in self.config.controllers if c.id == controller_id), None)
             if target is None:
                 raise KeyError(f"Controller '{controller_id}' not found")
-            if strip_index < 0 or strip_index >= len(target.strips):
-                raise IndexError(f"Strip index {strip_index} out of range")
-            strip = target.strips[strip_index]
+            if strip_id:
+                strip = next((s for s in target.strips if s.id == strip_id), None)
+                if strip is None:
+                    raise KeyError(f"Strip '{strip_id}' not found on controller '{controller_id}'")
+            else:
+                if strip_index < 0 or strip_index >= len(target.strips):
+                    raise IndexError(f"Strip index {strip_index} out of range")
+                strip = target.strips[strip_index]
             if guest_mode:
                 if target.private or strip.private or (strip.zones and all(z.private for z in strip.zones)):
                     raise PermissionError("This light is private")
@@ -2287,6 +2482,7 @@ class ShowEngine(
             "volume": cfg.volume,
             "packets_sent": self.streamer.packets_sent,
             "frames_sent": self.streamer.frames_sent,
+            "controller_frames_sent": dict(getattr(self.streamer, "controller_frames_sent", {})),
             "sync_requests": self.time_sync.requests_handled,
             "sync_auth_requests": self.time_sync.auth_requests_handled,
             "sync_auth_errors": self.time_sync.auth_errors,
@@ -2321,4 +2517,11 @@ class ShowEngine(
                         self._run_idle_step()
             except Exception:
                 logger.exception("Unhandled error in ShowEngine loop; recovering")
+                with self._state_lock:
+                    if self._mode in ("show", "sequencer"):
+                        self._mode = "idle"
+                        self._active_show = None
+                        self._paused = False
+                        self._media_synced = False
+                self._reconcile_playback_static_mode(restore=True)
                 self._stop.wait(timeout=0.05)

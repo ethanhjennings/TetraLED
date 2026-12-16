@@ -3,6 +3,7 @@ capacity-aware lookahead, show startup prefill, pause-seeking, and hardware vali
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -272,7 +273,7 @@ def test_capacity_aware_lookahead_show_prefill_and_pause_seek():
             strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
         )
         eng.upsert_controller(small_ctrl)
-        eng.update_settings({"lookahead_ms": 250, "av_offset_ms": 0})
+        eng.update_settings({"lookahead_ms": 250, "av_offset_ms": 0, "global_brightness": 255, "gamma": 1.0})
 
         short_path = os.path.join(eng.fseq_dir, "short_200ms.fseq")
         write_fseq_v2_zlib(
@@ -1013,6 +1014,360 @@ def test_hue_unreachable_bulb_recovery_after_cooldown():
     assert "lid-offline-1" not in streamer._runtime_unreachable
 
 
+def test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits():
+    """Verify persistent strip IDs + non-destructive WB preview, safe CustomEffectStore migration,
+    Kasa Kelvin mapping, 256 Hz capacity-aware scheduling, and HIL 10% missing-frame failure."""
+    from fastapi.testclient import TestClient
+    from tetramanager.custom_effects import CustomEffectStore, build_starter_custom_effects
+    from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride, WarmWhiteConfig, WhiteBalanceConfig
+    from tetramanager.plugins.kasa.models import KasaDeviceConfig
+    from tetramanager.plugins.kasa.plugin import KasaPlugin
+    from tetramanager.server import create_app
+
+    # 1. White balance live preview addressed by persistent strip.id never modifies wrong GPIO or disk!
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            s16 = StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0)
+            s17 = StripConfig(pin=17, count=10, strip_type="ws281x", start_channel=30)
+            assert s16.id and s17.id and s16.id != s17.id
+            ctrl = ControllerConfig(id="wb_node", name="WBNode", ip="192.168.0.99", strips=[s16, s17])
+            eng.upsert_controller(ctrl)
+
+            # Preview GPIO 17 red=0.20 by persistent strip_id (even if UI deleted GPIO 16 in draft!)
+            r_pv = client.post(
+                "/api/controllers/wb_node/white-balance-preview",
+                json={"strip_id": s17.id, "white_balance": {"r": 0.2, "g": 1.0, "b": 1.0, "ww": 1.0, "cw": 1.0}},
+            )
+            assert r_pv.status_code == 200
+            # Live preview applies ONLY to GPIO 17; disk/saved config for BOTH GPIO 16 & 17 stays 1.0!
+            eff_ctrl = eng._apply_wb_preview_to_ctrl(eng.get_config().controllers[0])
+            assert eff_ctrl.strips[0].white_balance.r == 1.0
+            assert eff_ctrl.strips[1].white_balance.r == 0.2
+            assert eng.get_config().controllers[0].strips[0].white_balance.r == 1.0
+            assert eng.get_config().controllers[0].strips[1].white_balance.r == 1.0
+
+            # Cancel clears preview and restores GPIO 17 immediately
+            assert client.delete("/api/controllers/wb_node/white-balance-preview").status_code == 200
+            restored = eng._apply_wb_preview_to_ctrl(eng.get_config().controllers[0])
+            assert restored.strips[1].white_balance.r == 1.0
+
+            # Even a direct PATCH against index 0 carrying strip_id=s17.id modifies GPIO 17 (NEVER GPIO 16!)
+            r_pat = client.patch(
+                "/api/controllers/wb_node/strips/0",
+                json={"strip_id": s17.id, "white_balance": {"r": 0.4, "g": 1.0, "b": 1.0, "ww": 1.0, "cw": 1.0}},
+            )
+            assert r_pat.status_code == 200
+            saved_c = eng.get_config().controllers[0]
+            assert saved_c.strips[0].white_balance.r == 1.0
+            assert saved_c.strips[1].white_balance.r == 0.4
+
+    # 2. Effect library migration preserves incompatible user effects, creates .bak, never revives deleted v1 starters,
+    #    and backs up corrupt JSON without overwriting it!
+    with tempfile.TemporaryDirectory() as tmp:
+        data_dir = os.path.join(tmp, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        path = os.path.join(data_dir, "custom_effects.json")
+        starters = {e.id: e for e in build_starter_custom_effects()}
+        valid_user = CustomEffectDef(
+            id="user_keep_1", name="UserKeep", layers=[EffectLayerDef(id="l1", name="L1")]
+        ).model_dump()
+        bad_user = {"id": "user_broken_schema", "name": "OldEffect", "target_fps": "NOT_AN_INT_OR_BAD"}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "effects": [valid_user, bad_user, starters["studio_cyber_pulse"].model_dump()]}, f)
+
+        store = CustomEffectStore(tmp)
+        assert store.get_effect("user_keep_1") is not None
+        assert store.migration_backup_path and os.path.isfile(store.migration_backup_path)
+        rec = store.list_recovered_effects()
+        assert len(rec) == 1 and rec[0]["raw"]["id"] == "user_broken_schema"
+        # Deleted v1 starter (studio_aurora_ocean) MUST NOT be resurrected, while new v2 starter is seeded!
+        assert store.get_effect("studio_aurora_ocean") is None
+        assert store.get_effect("studio_rgb_bit_glitch") is not None
+        # Persisted JSON retains recovered_effects across reload
+        store2 = CustomEffectStore(tmp)
+        assert len(store2.list_recovered_effects()) == 1
+
+    with tempfile.TemporaryDirectory() as tmp2:
+        data_dir = os.path.join(tmp2, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        path = os.path.join(data_dir, "custom_effects.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{corrupt json !!!")
+        store_dmg = CustomEffectStore(tmp2)
+        assert store_dmg.damaged_backup_path and os.path.isfile(store_dmg.damaged_backup_path)
+        with open(path, "r", encoding="utf-8") as f:
+            assert f.read() == "{corrupt json !!!"  # Damaged file MUST NOT be silently overwritten!
+
+    # 3. Kasa Kelvin mapping matches exact requested Kelvin clamped to [min_kelvin, max_kelvin]
+    dev = KasaDeviceConfig(id="k1", ip="192.168.0.210", name="Lamp", power=True, supports_dimming=True, supports_ct=True, min_kelvin=2500, max_kelvin=6500)
+    for req_k, exp_k in ((2700, 2700), (4000, 4000), (6500, 6500), (10000, 6500), (1800, 2500)):
+        eff_ww = EffectOverride(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(brightness=255, kelvin=req_k))
+        t = KasaPlugin._compute_static_target(dev, eff_ww, native_gb=255)
+        assert t["on"] is True and t["kelvin"] == exp_k, f"Kasa {req_k}K -> got {t.get('kelvin')}, expected {exp_k}"
+
+    # 4. 256 Hz shader mode respects hardware wire-time limits & reports rate-limited controllers
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        long_ctrl = ControllerConfig(
+            id="long600",
+            name="Long600",
+            ip="192.168.0.77",
+            enabled=True,
+            strips=[StripConfig(pin=16, count=600, strip_type="ws281x", start_channel=0, power=True)],
+        )
+        eng.upsert_controller(long_ctrl)
+        eff256 = CustomEffectDef(
+            id="fast_256",
+            name="Fast256",
+            target_fps=256,
+            layers=[
+                EffectLayerDef(
+                    id="l1",
+                    name="L1",
+                    source_kind="shader",
+                    shader_code="def shade(ctx):\n    return (1.0, 0.5, 0.0)\n",
+                )
+            ],
+        )
+        eng.sequencer.custom_effects.upsert_effect(eff256)
+        eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "fast_256", "global_brightness": 255})
+        emitted = 0
+        base_us = 10_000_000
+        for tick in range(256):
+            g_us = base_us + (tick * 1_000_000) // 256
+            tgt = eng.scheduler.next_controller_ambient_target(
+                long_ctrl, target_fps=256, lookahead_ms=180, global_target_us=g_us
+            )
+            if tgt is not None:
+                emitted += 1
+        assert 50 <= emitted <= 56, f"600-LED WS281x @ 256 Hz emitted {emitted} fps (expected ~53.5 Hz, NOT 128 Hz!)"
+        lims = eng.scheduler.get_rate_limited_controllers()
+        assert "long600" in lims and lims["long600"]["limiting_factor"] == "wire_time"
+        eng.streamer.close()
+
+    # 5. HIL validation MUST FAIL when 10% of frames go missing silently (270/300 received, 0 explicit drops)!
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+    from hardware_tests.telemetry import NodeWindowSummary, WindowSummary
+    from hardware_tests.test_frame_delivery import evaluate_frame_delivery
+
+    n_10pct = NodeWindowSummary(
+        id="n1", name="Node1", ip="192.168.0.10", fw="1.6.4", samples=4,
+        total_leds=100, total_channels=300, wire_time_us=3300, max_wire_fps=303.0,
+        rmt_duration_us_avg=3100.0, rmt_errors_delta=0, rssi_avg=-50.0,
+        rtt_us_avg=1500.0, min_rtt_us=1200, skew_ppm_avg=0.5, skew_ppm_span=0.5,
+        synced_all=True, buf_cap=64, buf_depth_avg=10.0, buf_depth_max=12,
+        lead_ms_avg=100.0, rx_frames_delta=270, tx_frames_delta=270, effective_tx_fps=90.0,
+        dropped_late_delta=0, dropped_full_delta=0, frames_incomplete_delta=0,
+        frames_superseded_delta=0, net_loss_pct=0.0, playout_error_p99_us_max=400,
+        playout_error_us_last=100, free_heap_min=150000, min_free_heap_hw=140000,
+        wifi_reconnects_delta=0, reset_reason="POWERON", boot_partition="app0",
+        ota_state="VALID", reboots_detected=0, uptime_s_last=100,
+    )
+    ws_10pct = WindowSummary(
+        duration_sec=3.0, sample_count=4, target_fps=100.0, lookahead_ms=100,
+        pi_frames_delta=300, pi_effective_fps=100.0, hue_enabled=False,
+        hue_connected_all=True, hue_mode="disconnected", hue_packets_delta=0,
+        hue_effective_fps=0.0, hue_native_updates_delta=0, hue_last_error="",
+        mpv_available=False, media_backend="none", inter_node_frame_ts_spread_ms_max=0,
+        nodes={"n1": n_10pct}, expected_node_ids=["n1"], missing_nodes=[],
+    )
+    ev = evaluate_frame_delivery(ws_10pct, max_loss_pct=0.5, expected_fps=100.0)
+    assert ev["passed"] is False, f"10% missing frames (270/300) MUST fail HIL delivery: {ev}"
+    assert ev["nodes"]["n1"]["missing_frames"] == 30
+    assert ev["nodes"]["n1"]["effective_loss_pct"] == 10.0
+
+
+def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
+    """Verify static-light reconciliation across all mode transitions, stale media worker ownership
+    protection, and concurrent bake source_revision reporting."""
+    from fastapi.testclient import TestClient
+    from tetramanager.models import ShowItem, TimelineClip
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.server import create_app
+
+    # 1. Static lights across Show -> Sequencer(live=False) -> Idle, Show -> Live Seq -> Idle,
+    #    Bridge -> Show -> Idle, Live Seq -> Preview Seq, and playback crash recovery!
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        eng.enable_plugin("hue")
+        hue_plug = eng.plugins.get("hue")
+        hue_plug.update_config(
+            HueConfig(
+                enabled=True,
+                channels=[HueChannelConfig(channel_id=100, name="ExtraLamp", light_id="l100", in_entertainment=False, power=True, brightness=200)],
+            ).model_dump()
+        )
+        fseq_path = os.path.join(eng.fseq_dir, "st_test.fseq")
+        write_fseq_v2_zlib(fseq_path, 12, 40, lambda: (bytes(12) for _ in range(4)), frame_count=4, step_ms=25)
+        eng.upsert_show(ShowItem(id="sh_st", name="StShow", fseq_file="st_test.fseq"))
+        proj = eng.sequencer.save_project(
+            SequenceProject(
+                id="seq_st",
+                name="SeqSt",
+                duration_ms=1000.0,
+                fps=40,
+                tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all", name="All")],
+            )
+        )
+        eng.sequencer.set_active_project(proj)
+
+        # 1a. Show -> Sequencer preview (live_output=False) -> Idle: static mode MUST exit immediately!
+        eng.start_show("sh_st")
+        assert eng._playback_static_active is True and eng._playback_static_source == "show"
+        eng.sequencer_play(project_id=proj.id, live_output=False)
+        assert eng._playback_static_active is False, "Show -> Sequencer preview left static lights stuck in show mode!"
+        eng.sequencer_stop()
+        assert eng._playback_static_active is False
+        # Subsequent brightness edit MUST persist on saved channel (NOT be hijacked as a playback override!)
+        hue_plug.update_channel(100, brightness=80)
+        assert hue_plug.config.channels[0].brightness == 80
+        assert eng._playback_static_overrides == {}
+
+        # 1b. Show -> Live Sequencer -> Preview Sequencer -> Idle
+        eng.start_show("sh_st")
+        assert eng._playback_static_source == "show"
+        eng.sequencer_play(project_id=proj.id, live_output=True)
+        assert eng._playback_static_active is True and eng._playback_static_source == "sequencer"
+        eng.sequencer_set_live_output(False)
+        assert eng._playback_static_active is False, "Live Seq -> Preview Seq must immediately restore static lights!"
+        eng.sequencer_stop()
+        assert eng._playback_static_active is False
+
+        # 1c. Bridge -> Show -> Idle
+        eng._enter_playback_static_mode(source="bridge")
+        assert eng._playback_static_active is True and eng._playback_static_source == "bridge"
+        eng.start_show("sh_st")
+        assert eng._playback_static_source == "show"
+        eng.stop_show()
+        assert eng._playback_static_active is False
+
+        # 1d. Playback interrupted by an unexpected rendering exception -> _run_loop recovers & restores!
+        eng.start_show("sh_st")
+        assert eng._playback_static_active is True
+        orig_show_sess = eng._run_show_session
+
+        def _boom_show(_show, _seq):
+            eng._stop.set()
+            raise RuntimeError("boom during show")
+
+        eng._run_show_session = _boom_show  # type: ignore[assignment]
+        eng._stop.clear()
+        eng._run_loop()
+        eng._run_show_session = orig_show_sess  # type: ignore[assignment]
+        assert eng._mode == "idle" and eng._playback_static_active is False
+        eng.streamer.close()
+
+    # 2. Stale media launch worker from Show A MUST NOT stop Show B's newly launched media!
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        ctrl = ControllerConfig(
+            id="mo1", name="MediaOwnNode", ip="192.168.0.78", enabled=True, fseq_start_channel=1,
+            strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+        )
+        eng.upsert_controller(ctrl)
+        eng.update_settings({"lookahead_ms": 80, "av_offset_ms": 0})
+        for tag in ("a", "b"):
+            with open(os.path.join(eng.media_dir, f"m_{tag}.mp4"), "wb") as mf:
+                mf.write(b"dummy")
+            write_fseq_v2_zlib(
+                os.path.join(eng.fseq_dir, f"s_{tag}.fseq"),
+                12, 40, lambda: (bytes([10, 0, 0]) * 4 for _ in range(80)), frame_count=80, step_ms=25,
+            )
+            eng.upsert_show(ShowItem(id=f"sh_{tag}", name=f"Show{tag}", fseq_file=f"s_{tag}.fseq", media_file=f"m_{tag}.mp4", media_type="video"))
+
+        a_entered = threading.Event()
+        release_a = threading.Event()
+        b_started = threading.Event()
+        events: list[str] = []
+
+        def _fake_play(path, is_video=False, volume=None, audio_delay_ms=None):
+            bn = os.path.basename(path)
+            events.append(f"play:{bn}")
+            if bn == "m_a.mp4":
+                a_entered.set()
+                release_a.wait(timeout=2.0)
+            else:
+                b_started.set()
+            return True
+
+        def _fake_stop():
+            events.append("stop")
+
+        eng.media.play = _fake_play  # type: ignore[assignment]
+        eng.media.stop = _fake_stop  # type: ignore[assignment]
+        eng.media.get_position_sec = lambda: None  # type: ignore[assignment]
+        eng.media.is_running = lambda: True  # type: ignore[assignment]
+        eng.media.seek = lambda _s: None  # type: ignore[assignment]
+        eng.media.pause = lambda _p=True: None  # type: ignore[assignment]
+        eng.streamer.send_paced_frames = lambda *a, **kw: None  # type: ignore[assignment]
+
+        eng.start()
+        try:
+            eng.start_show("sh_a")
+            assert a_entered.wait(timeout=1.5), "Show A media worker never entered play()"
+            eng.start_show("sh_b")
+            assert b_started.wait(timeout=1.5), "Show B media worker never started"
+            stops_before_a_finishes = events.count("stop")
+            release_a.set()
+            time.sleep(0.15)
+            # Show A's late worker MUST NOT call stop() on Show B's media!
+            assert events.count("stop") == stops_before_a_finishes, (
+                f"Stale Show A media worker stopped Show B! events={events}"
+            )
+        finally:
+            release_a.set()
+            eng.stop()
+
+    # 3. Concurrent bake returns source_revision != pre_link_revision and concurrent_edit_detected=True
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.upsert_controller(
+                ControllerConfig(
+                    id="cb_n1",
+                    name="CBNode",
+                    ip="192.168.0.79",
+                    enabled=True,
+                    fseq_start_channel=1,
+                    strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+                )
+            )
+            proj = eng.sequencer.save_project(
+                SequenceProject(
+                    id="conc_bake",
+                    name="ConcBake",
+                    duration_ms=1000.0,
+                    fps=40,
+                    tracks=[TimelineTrack(id="t_cb", target_id="all", target_kind="all", name="All")],
+                )
+            )
+            orig_bake = eng.sequencer.bake_project_to_fseq
+
+            def _bake_with_concurrent_edit(p, cfg, output_filename=None, progress_cb=None, target_fps=None, **kw):
+                # Browser B saves a new clip while Browser A's bake is running!
+                latest = eng.sequencer.load_project(p.id)
+                latest.clips.append(TimelineClip(id="cb_clip", track_id=latest.tracks[0].id, start_ms=0, end_ms=500, effect_type="solid"))
+                eng.sequencer.save_project(latest, expected_revision=latest.revision)
+                return orig_bake(p, cfg, output_filename=output_filename, progress_cb=progress_cb, target_fps=target_fps)
+
+            eng.sequencer.bake_project_to_fseq = _bake_with_concurrent_edit  # type: ignore[assignment]
+            rb = client.post(
+                f"/api/sequencer/projects/{proj.id}/bake",
+                json={"filename": "conc.fseq", "create_show": True, "show_name": "Conc", "target_fps": 40},
+            )
+            assert rb.status_code == 200
+            body = rb.json()
+            assert body["source_revision"] == 1
+            assert body["pre_link_revision"] == 2
+            assert body["project_revision"] == 3
+            assert body["concurrent_edit_detected"] is True
+            # Verify Browser B's clip survived!
+            assert any(c.id == "cb_clip" for c in eng.sequencer.load_project(proj.id).clips)
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -1025,7 +1380,9 @@ def run_all() -> None:
     test_server_enforces_project_revisions_on_http_and_ws_and_ui_bake_guard()
     test_per_controller_fps_scheduling_and_hil_strict_validation()
     test_hue_unreachable_bulb_recovery_after_cooldown()
-    print("tests/test_reliability_and_hil.py OK (11 tests)")
+    test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits()
+    test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
+    print("tests/test_reliability_and_hil.py OK (13 tests)")
 
 
 if __name__ == "__main__":

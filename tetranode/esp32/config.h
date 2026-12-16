@@ -5,7 +5,7 @@
 #include <soc/soc_caps.h>
 #include "pixel_codec.h"
 
-#define TETRANODE_FW_VERSION "1.6.3"
+#define TETRANODE_FW_VERSION "1.6.4"
 
 // Maximum strips supported by this chip's hardware RMT TX channels (capped at 8)
 #if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && (SOC_RMT_TX_CANDIDATES_PER_GROUP < 8)
@@ -112,6 +112,8 @@ struct NodeConfig {
   uint16_t syncIntervalSec; // Steady-state clock sync interval (default 60s)
   uint8_t maxBrightness;    // Controller-side max brightness cap (0..255)
   bool frameInterp;         // Sub-frame linear interpolation when node HW FPS > global stream FPS
+  bool temporalDither;      // 2-phase temporal dithering during >=100 Hz interpolation (default OFF)
+  bool whiteDither;         // Allow temporal dithering on dedicated WW/CW channels (default OFF)
   uint8_t stripCount;
   StripConfig strips[MAX_STRIPS];
 
@@ -122,6 +124,8 @@ struct NodeConfig {
     syncIntervalSec = 60;
     maxBrightness = 255;
     frameInterp = true;
+    temporalDither = false;
+    whiteDither = false;
     stripCount = 1;
     for (int i = 0; i < MAX_STRIPS; i++) {
       strips[i].enabled = false;
@@ -222,6 +226,8 @@ class ConfigStore {
     prefs.putUShort("sync_s", cfg.syncIntervalSec);
     prefs.putUChar("max_bri", cfg.maxBrightness);
     prefs.putBool("interp", cfg.frameInterp);
+    prefs.putBool("tdither", cfg.temporalDither);
+    prefs.putBool("wdither", cfg.whiteDither);
     prefs.putUChar("scount", cfg.stripCount);
     prefs.putBytes("strips2", cfg.strips, sizeof(cfg.strips));
     prefs.end();
@@ -291,6 +297,8 @@ class ConfigStore {
     cfg.syncIntervalSec = prefs.getUShort("sync_s", 60);
     cfg.maxBrightness = prefs.getUChar("max_bri", 255);
     cfg.frameInterp = prefs.getBool("interp", true);
+    cfg.temporalDither = prefs.getBool("tdither", false);
+    cfg.whiteDither = prefs.getBool("wdither", false);
     cfg.stripCount = prefs.getUChar("scount", 1);
     if (cfg.stripCount > MAX_STRIPS) cfg.stripCount = MAX_STRIPS;
   }

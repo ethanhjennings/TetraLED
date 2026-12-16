@@ -130,7 +130,13 @@ class StripStatePatch(BaseModel):
     clear_transition: bool = False
     private: Optional[bool] = None
     white_balance: Optional[WhiteBalanceConfig] = None
+    strip_id: Optional[str] = None
     live: bool = False
+
+
+class StripWbPreviewRequest(BaseModel):
+    strip_id: str
+    white_balance: WhiteBalanceConfig
 
 
 class GroupStatePatch(BaseModel):
@@ -1136,11 +1142,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if live
             else await asyncio.to_thread(engine.update_settings, clean_payload, False)
         )
-        if "node_frame_interp" in clean_payload:
+        if any(k in clean_payload for k in ("node_frame_interp", "enable_dithering", "enable_white_dithering")):
             targets = [c for c in updated.controllers if c.ip]
             if targets:
                 await asyncio.gather(
-                    *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
+                    *(
+                        engine.controllers.push_render_options(
+                            c,
+                            frame_interp=updated.node_frame_interp if "node_frame_interp" in clean_payload else None,
+                            temporal_dither=updated.enable_dithering if "enable_dithering" in clean_payload else None,
+                            white_dither=updated.enable_white_dithering if "enable_white_dithering" in clean_payload else None,
+                        )
+                        for c in targets
+                    ),
                     return_exceptions=True,
                 )
         if any(
@@ -1255,6 +1269,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def clear_controller_preview(controller_id: str):
         engine.clear_strip_preview(controller_id)
         return {"ok": True, "active": False}
+
+    @app.post("/api/controllers/{controller_id}/white-balance-preview")
+    async def preview_strip_white_balance(controller_id: str, req: StripWbPreviewRequest):
+        try:
+            engine.set_strip_wb_preview(controller_id, req.strip_id, req.white_balance)
+            return {"ok": True}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.delete("/api/controllers/{controller_id}/white-balance-preview")
+    async def clear_strip_white_balance_preview(controller_id: str):
+        engine.clear_strip_wb_preview(controller_id)
+        return {"ok": True}
 
     @app.post("/api/controllers/ota-all")
     async def ota_all_controllers(file: UploadFile = File(...)):
@@ -1416,8 +1443,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if c is not None:
                 if c.private:
                     raise HTTPException(status_code=403, detail="This light is private")
-                if 0 <= strip_index < len(c.strips):
+                st_obj = None
+                if req.strip_id:
+                    st_obj = next((s for s in c.strips if s.id == req.strip_id), None)
+                elif 0 <= strip_index < len(c.strips):
                     st_obj = c.strips[strip_index]
+                if st_obj is not None:
                     if st_obj.private or (st_obj.zones and all(z.private for z in st_obj.zones)):
                         raise HTTPException(status_code=403, detail="This light is private")
         try:
@@ -1433,6 +1464,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 white_balance=req.white_balance,
+                strip_id=req.strip_id,
                 guest_mode=is_guest,
                 defer_save=req.live,
             )
@@ -2153,11 +2185,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if live
                 else await asyncio.to_thread(engine.update_settings, patch, False)
             )
-            if "node_frame_interp" in patch:
+            if any(k in patch for k in ("node_frame_interp", "enable_dithering", "enable_white_dithering")):
                 targets = [c for c in updated.controllers if c.ip]
                 if targets:
                     await asyncio.gather(
-                        *(engine.controllers.push_frame_interp(c, updated.node_frame_interp) for c in targets),
+                        *(
+                            engine.controllers.push_render_options(
+                                c,
+                                frame_interp=updated.node_frame_interp if "node_frame_interp" in patch else None,
+                                temporal_dither=updated.enable_dithering if "enable_dithering" in patch else None,
+                                white_dither=updated.enable_white_dithering if "enable_white_dithering" in patch else None,
+                            )
+                            for c in targets
+                        ),
                         return_exceptions=True,
                     )
             sc = (
@@ -2220,6 +2260,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 clear_transition=req.clear_transition,
                 private=req.private,
                 white_balance=req.white_balance,
+                strip_id=req.strip_id,
                 guest_mode=is_guest,
                 defer_save=req.live,
             )

@@ -57,11 +57,13 @@ class SequencerPlayerMixin:
             self._command_seq += 1
             pos_out = self._seq_pos_ms
             live_out = self._seq_live_output
+        self._claim_media_owner()
         self._seq_wake.set()
         if live_out:
             for plugin in self.plugins.show_plugins:
                 plugin.prepare_show()
-            self._enter_playback_static_mode(source="sequencer")
+        # Always reconcile static playback mode (restores immediately when transitioning Show -> Sequencer preview!)
+        self._reconcile_playback_static_mode(restore=True)
         return {
             "ok": True,
             "project_id": proj.id,
@@ -180,9 +182,10 @@ class SequencerPlayerMixin:
                     self._seq_pos_ms = 0.0
                 self._seq_sent_targets.clear()
                 self._command_seq += 1
+        self._claim_media_owner()
         self._seq_wake.set()
         self.media.stop()
-        self._exit_playback_static_mode(restore=True)
+        self._reconcile_playback_static_mode(restore=True)
 
     def sequencer_set_live_output(self: ShowEngine, enabled: bool) -> bool:
         with self._state_lock:
@@ -193,9 +196,7 @@ class SequencerPlayerMixin:
             if val:
                 for plugin in self.plugins.show_plugins:
                     plugin.prepare_show()
-                self._enter_playback_static_mode(source="sequencer")
-            else:
-                self._exit_playback_static_mode(restore=True, expected_source="sequencer")
+            self._reconcile_playback_static_mode(restore=True)
         return val
 
     def sequencer_scrub(
@@ -242,8 +243,10 @@ class SequencerPlayerMixin:
             with self._state_lock:
                 if self._command_seq == cmd_seq:
                     self._mode = "idle"
+            self._reconcile_playback_static_mode(restore=True)
             return
 
+        session_media_token = self._claim_media_owner()
         cfg0 = self.get_config()
         with self._state_lock:
             start_ms = float(self._seq_pos_ms)
@@ -260,20 +263,21 @@ class SequencerPlayerMixin:
         if has_media and media_path:
             try:
                 is_video = (proj0.media_type == "video") or (detect_media_type(media_path) == "video")
-                ok_media = self.media.play(
+                ok_media = self._play_media_if_owner(
+                    session_media_token,
                     media_path,
                     is_video=is_video,
                     volume=cfg0.volume,
                     audio_delay_ms=cfg0.media_audio_delay_ms,
                 )
-                if ok_media:
+                if ok_media and self._is_media_owner(session_media_token):
                     if start_ms > 50.0:
-                        self.media.seek(start_ms / 1000.0)
+                        self._seek_media_if_owner(session_media_token, start_ms / 1000.0)
                     with self._state_lock:
                         self._media_synced = True
                         if self._paused:
                             # User hit Pause while media was still launching!
-                            self.media.pause(True)
+                            self._pause_media_if_owner(session_media_token, True)
                 else:
                     has_media = False
             except Exception as exc:
@@ -422,16 +426,16 @@ class SequencerPlayerMixin:
                 elif sleep_s < -0.15:
                     next_frame_mono = time.monotonic()
         finally:
-            self.media.stop()
-            returned_idle = False
+            self._stop_media_if_owner(session_media_token)
             with self._state_lock:
                 self._media_synced = False
                 self._seq_session_project_id = ""
                 self._seq_session_media_file = None
                 self._seq_sent_targets.clear()
-                returned_idle = (self._mode == "idle")
-            if returned_idle:
-                self._exit_playback_static_mode(restore=True, expected_source="sequencer")
+                if self._command_seq == cmd_seq and self._mode == "sequencer":
+                    self._mode = "idle"
+                    self._paused = False
+            self._reconcile_playback_static_mode(restore=True)
 
     def _freeze_sequencer_frame(self: ShowEngine, raw_frame: bytes) -> None:
         """Freeze ESP32 TetraNodes and real-time show plugins onto `raw_frame` in <5 ms."""
@@ -452,13 +456,24 @@ class SequencerPlayerMixin:
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
 
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
         ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+        legacy_frames: List[Tuple[ControllerConfig, bytes]] = []
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
+                proc = apply_strip_postprocess(
+                    ctrl,
+                    mapped,
+                    min_lit=black_floor,
+                    global_brightness=global_brightness,
+                    gamma=gamma,
+                )
+                ctrl_frames.append((ctrl, proc))
+                if not self._ctrl_supports_imm_flush(ctrl, telem_map):
+                    legacy_frames.append((ctrl, proc))
 
-        # 1. Instant latch on ESP32s (immediate DDP) + instant flush on show plugins
+        # 1. Instant latch on ESP32s (immediate DDP; flushes queue on v1.6.1+) + instant flush on show plugins
         if ctrl_frames:
             with self._tx_lock:
                 if hasattr(self.streamer, "min_lit"):
@@ -466,8 +481,8 @@ class SequencerPlayerMixin:
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=now_ms,
-                    brightness=global_brightness,
-                    gamma=gamma,
+                    brightness=255,
+                    gamma=1.0,
                     pace_window_sec=0.0,
                     immediate=True,
                 )
@@ -481,15 +496,15 @@ class SequencerPlayerMixin:
                 flush_immediate=True,
             )
 
-        # 2. Overwrite any still-future queued ESP32 timestamps in-place with the frozen frame
-        if ctrl_frames and future_ts:
+        # 2. Legacy v1.6.0-only fallback: overwrite any still-future queued ESP32 timestamps in-place
+        if legacy_frames and future_ts:
             with self._tx_lock:
                 for ts in future_ts:
                     self.streamer.send_paced_frames(
-                        ctrl_frames,
+                        legacy_frames,
                         target_ms=ts,
-                        brightness=global_brightness,
-                        gamma=gamma,
+                        brightness=255,
+                        gamma=1.0,
                         pace_window_sec=0.0,
                         immediate=False,
                     )

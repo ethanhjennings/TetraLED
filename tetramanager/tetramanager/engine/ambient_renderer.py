@@ -947,7 +947,9 @@ class AmbientRendererMixin:
         if self._was_bridge_active:
             self._was_bridge_active = False
             self._idle_fade_start_mono = time.monotonic()
-            self._exit_playback_static_mode(restore=True, expected_source="bridge")
+            self._reconcile_playback_static_mode(restore=True)
+        elif self._playback_static_active:
+            self._reconcile_playback_static_mode(restore=True)
 
         active_previews = self._get_active_previews()
 
@@ -1143,17 +1145,15 @@ class AmbientRendererMixin:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             custom_ts_frames: List[Tuple[ControllerConfig, bytes, int]] = []
             for ctrl in normal_controllers:
-                # In 256 Hz mode, keep long strips (wire_time >= 3.4 ms) on even ticks (128 Hz) -> 0 RMT drops!
-                if fps == 256 and ctrl.estimated_wire_time_us() >= 3400 and ((current_tick & 1) == 1):
-                    continue
+                ctrl_render = self._apply_wb_preview_to_ctrl(ctrl)
                 ctrl_t_sec = t_sec
                 ctrl_t_ms = target_ms
                 ctrl_eff_fps = float(interactive_hz if interactive else fps)
-                # Respect per-controller wire time + buffer capacity + lookahead limits using an
-                # evenly-spaced per-controller timestamp grid (eliminating 3:2 pulldown judder!)
-                if (not send_immediate) and fps != 256:
+                # Respect per-controller wire time + buffer capacity + lookahead limits across ALL
+                # frame rates (including 256 Hz!) using an evenly-spaced per-controller timestamp grid.
+                if not send_immediate:
                     sched_tgt = self.scheduler.next_controller_ambient_target(
-                        ctrl,
+                        ctrl_render,
                         target_fps=fps,
                         lookahead_ms=lookahead_ms,
                         global_target_us=target_us,
@@ -1173,7 +1173,7 @@ class AmbientRendererMixin:
                     ctrl_fidx = f_idx
                 s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
-                    ctrl=ctrl,
+                    ctrl=ctrl_render,
                     t_sec=ctrl_t_sec,
                     global_brightness=global_brightness,
                     gamma=gamma,

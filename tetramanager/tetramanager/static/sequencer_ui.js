@@ -204,6 +204,68 @@
     );
   }
 
+  function _promptRevisionConflictChoice(projSnapshot, curRev, expRev) {
+    // Dedicated 4-option non-destructive conflict modal (Cancel / Escape NEVER force-overwrites!)
+    return new Promise((resolve) => {
+      if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") {
+        // Headless fallback if DOM is absent: never force-overwrite on dismiss!
+        resolve("cancel");
+        return;
+      }
+      let overlay = document.getElementById("seqConflictModal");
+      if (overlay) overlay.remove();
+      overlay = document.createElement("div");
+      overlay.id = "seqConflictModal";
+      overlay.className = "modal";
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      const safeName = String(projSnapshot.name || projSnapshot.id || "Project")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      overlay.innerHTML = `
+        <div class="modal-card" style="max-width:460px;">
+          <div class="modal-head">
+            <h3>Save Conflict Detected</h3>
+            <button type="button" class="icon-btn" data-choice="cancel" aria-label="Cancel">&times;</button>
+          </div>
+          <p class="muted" style="margin:0 0 14px;line-height:1.45;">
+            <strong>${safeName}</strong> was modified on another tab or device
+            (server rev <strong>${curRev}</strong> vs your rev <strong>${expRev}</strong>).
+            Choose how to resolve this conflict:
+          </p>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button type="button" class="btn btn-primary" data-choice="reload">Reload Server Version (Recommended)</button>
+            <button type="button" class="btn" data-choice="copy">Save Local Version as a Copy</button>
+            <button type="button" class="btn btn-danger" data-choice="overwrite">Overwrite Server Version</button>
+            <button type="button" class="btn" data-choice="cancel">Cancel &amp; Keep Editing</button>
+          </div>
+        </div>`;
+
+      const finish = (choice) => {
+        document.removeEventListener("keydown", onKey, true);
+        if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        resolve(choice);
+      };
+      const onKey = (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          finish("cancel");
+        }
+      };
+      overlay.addEventListener("click", (ev) => {
+        if (ev.target === overlay) {
+          finish("cancel");
+          return;
+        }
+        const btn = ev.target && ev.target.closest ? ev.target.closest("[data-choice]") : null;
+        if (btn) finish(btn.getAttribute("data-choice") || "cancel");
+      });
+      document.addEventListener("keydown", onKey, true);
+      document.body.appendChild(overlay);
+    });
+  }
+
   async function _handleRevisionConflict(projSnapshot, err) {
     if (_conflictPromptOpen || !projSnapshot) return;
     _conflictPromptOpen = true;
@@ -211,16 +273,32 @@
       const targetId = projSnapshot.id;
       const curRev = err?.detail?.current_revision ?? "?";
       const expRev = err?.detail?.expected_revision ?? projSnapshot.revision ?? "?";
-      const reloadLatest = window.confirm(
-        `Project "${projSnapshot.name || targetId}" was modified on another tab or device (server rev ${curRev} vs your rev ${expRev}).\n\n` +
-          `Click OK to reload the latest saved version (recommended), or Cancel to force-overwrite the server with your local edits.`
-      );
-      if (reloadLatest) {
+      const choice = await _promptRevisionConflictChoice(projSnapshot, curRev, expRev);
+      if (choice === "reload") {
         if (project && project.id === targetId) {
           await openProject(targetId);
           toast("Reloaded latest project revision from server");
         }
-      } else {
+      } else if (choice === "copy") {
+        const copyProj = JSON.parse(JSON.stringify(projSnapshot));
+        copyProj.id = "seq_" + Math.random().toString(16).slice(2, 12);
+        copyProj.name = `${projSnapshot.name || targetId} (Local Copy)`;
+        copyProj.linked_show_id = "";
+        copyProj.revision = 1;
+        const res = await api("/api/sequencer/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(copyProj),
+        });
+        const savedCopy = res && res.project ? res.project : copyProj;
+        try {
+          const listRes = await api("/api/sequencer/projects");
+          projectsList = listRes.projects || [];
+          renderProjectSelect();
+        } catch (_) {}
+        await openProject(savedCopy.id);
+        toast(`Saved local edits as "${savedCopy.name}"`);
+      } else if (choice === "overwrite") {
         const res = await api("/api/sequencer/projects?force=true", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -231,6 +309,9 @@
           _projectDirty = false;
         }
         toast("Overwrote server project with local edits");
+      } else {
+        // Explicit Cancel / Escape: keep editing locally without touching server!
+        toast("Conflict canceled — local edits kept in editor (not saved)");
       }
     } catch (e2) {
       toast("Conflict resolution failed: " + (e2?.message || e2));
@@ -2526,20 +2607,33 @@
       document.getElementById("seqBakeProgressWrap")?.classList.remove("hidden");
       try {
         await persistProjectHttp(bakingProject);
+        const bakeStartRev = bakingProject.revision;
         const res = await api(`/api/sequencer/projects/${encodeURIComponent(bakingProjectId)}/bake`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ filename, create_show, show_name, target_fps }),
         });
+        const concurrentChanged = !!(
+          res &&
+          (res.concurrent_edit_detected ||
+            (res.source_revision != null && res.source_revision !== bakeStartRev))
+        );
         if (project && project.id === bakingProjectId) {
-          if (res && res.project_revision) {
-            project.revision = res.project_revision;
-          }
           if (res && res.show && res.show.id) {
             project.linked_show_id = res.show.id;
           }
+          // ONLY fast-forward local revision if NO other editor modified the project mid-export!
+          // Otherwise keep our local revision stale so a subsequent save triggers conflict resolution
+          // instead of silently overwriting the other editor's changes.
+          if (!concurrentChanged && res && res.project_revision && project.revision === bakeStartRev) {
+            project.revision = res.project_revision;
+          }
         }
-        toast(`Baked ${res.file.filename} (${res.file.frames} frames @ ${res.file.fps} Hz, ${res.file.step_ms} ms/frame)!`);
+        if (concurrentChanged) {
+          toast(`Baked ${res.file.filename}, but another editor updated this project during export — reload before saving!`);
+        } else {
+          toast(`Baked ${res.file.filename} (${res.file.frames} frames @ ${res.file.fps} Hz, ${res.file.step_ms} ms/frame)!`);
+        }
         if (typeof loadConfig === "function") loadConfig();
         if (typeof loadFiles === "function") loadFiles();
       } catch (err) {

@@ -271,6 +271,8 @@ class NodeControlApi {
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
+    j += ",\"temporal_dither\":" + String(_cfg.temporalDither ? "true" : "false");
+    j += ",\"white_dither\":" + String(_cfg.whiteDither ? "true" : "false");
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"synced\":" + String(cs.synced ? "true" : "false");
     j += ",\"rtt_us\":" + String((long)cs.lastRttUs);
@@ -314,6 +316,8 @@ class NodeControlApi {
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
+    j += ",\"temporal_dither\":" + String(_cfg.temporalDither ? "true" : "false");
+    j += ",\"white_dither\":" + String(_cfg.whiteDither ? "true" : "false");
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"sec_mode\":\"" + String(secModeName(_sec.mode())) + "\"";
     j += ",\"sec_paired\":" + String(_sec.isPaired() ? "true" : "false");
@@ -628,6 +632,16 @@ class NodeControlApi {
         _cfg.frameInterp = bInterp;
         _ddp.setInterpEnabled(bInterp);
       }
+      bool bTdither = false;
+      if (MiniJson::getBool(body, "temporal_dither", bTdither)) {
+        _cfg.temporalDither = bTdither;
+        _ddp.setTemporalDither(bTdither);
+      }
+      bool bWdither = false;
+      if (MiniJson::getBool(body, "white_dither", bWdither)) {
+        _cfg.whiteDither = bWdither;
+        _ddp.setWhiteDither(bWdither);
+      }
 
       // Parse strips array if present
       int stripsKey = MiniJson::findKey(body, "strips");
@@ -688,6 +702,8 @@ class NodeControlApi {
       } else {
         _led.setMaxBrightness(_cfg.maxBrightness);
         _ddp.setInterpEnabled(_cfg.frameInterp);
+        _ddp.setTemporalDither(_cfg.temporalDither);
+        _ddp.setWhiteDither(_cfg.whiteDither);
         _sync.setSyncInterval(_cfg.syncIntervalSec);
       }
 

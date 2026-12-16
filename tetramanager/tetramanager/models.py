@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
@@ -166,6 +167,7 @@ class WhiteBalanceConfig(BaseModel):
 
 
 class StripConfig(BaseModel):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex[:10])
     name: str = Field(default="")
     enabled: bool = True
     power: bool = True
@@ -192,9 +194,15 @@ class StripConfig(BaseModel):
     @classmethod
     def _migrate_legacy_rgbw(cls, data):
         if isinstance(data, dict):
+            changed = False
             if "strip_type" not in data and data.get("rgbw"):
                 data = dict(data)
                 data["strip_type"] = "sk6812_rgbw"
+                changed = True
+            if not str(data.get("id") or "").strip():
+                if not changed:
+                    data = dict(data)
+                data["id"] = uuid.uuid4().hex[:10]
         return data
 
     @model_validator(mode="after")
@@ -241,6 +249,8 @@ class ControllerConfig(BaseModel):
     fseq_start_channel: int = Field(default=1, ge=1)
     max_brightness: int = Field(default=255, ge=0, le=255)
     frame_interp: bool = True
+    temporal_dither: bool = False
+    white_dither: bool = False
     sync_interval_s: int = Field(default=60, ge=5, le=600)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     private: bool = False
@@ -389,6 +399,8 @@ class ControllerTelemetry(BaseModel):
     rx_frames: int = 0
     tx_frames: int = 0
     frame_interp: bool = True
+    temporal_dither: bool = False
+    white_dither: bool = False
     interp_frames: int = 0
     interp_fps: int = 0
     max_interp_fps: int = 0
@@ -448,6 +460,7 @@ class AppConfig(BaseModel):
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
     enable_dithering: bool = False
+    enable_white_dithering: bool = False
     black_floor: float = Field(default=0.5, ge=0.0, le=1.0)
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)

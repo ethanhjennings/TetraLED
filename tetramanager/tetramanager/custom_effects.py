@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -611,6 +612,22 @@ def build_starter_custom_effects() -> List[CustomEffectDef]:
     ]
 
 
+CUSTOM_EFFECTS_SCHEMA_VERSION = 2
+
+# Starter presets that shipped in legacy v1 libraries (before `seeded_starters` existed).
+# Upgrading a legacy v1 file without `seeded_starters` treats absent v1 starters as
+# user-deleted so they are never revived, while still installing newly added v2 starters.
+LEGACY_V1_STARTER_IDS = frozenset(
+    {
+        "studio_aurora_ocean",
+        "studio_cyber_pulse",
+        "studio_ember_hearth",
+        "studio_video_ambilight",
+        "studio_breathing_test",
+    }
+)
+
+
 class CustomEffectStore:
     """Thread-safe atomic JSON store for Effect Studio `CustomEffectDef` presets."""
 
@@ -620,66 +637,150 @@ class CustomEffectStore:
         self._lock = threading.RLock()
         self._effects: Dict[str, CustomEffectDef] = {}
         self._seeded_starters: set[str] = set()
+        self._deleted_starters: set[str] = set()
+        self._recovered_effects: List[Dict[str, Any]] = []
+        self.damaged_backup_path: Optional[str] = None
+        self.migration_backup_path: Optional[str] = None
         self._rev: int = 0
         self._load()
 
+    def _backup_file(self, suffix: str) -> Optional[str]:
+        if not os.path.isfile(self.path):
+            return None
+        dst = f"{self.path}{suffix}"
+        try:
+            shutil.copy2(self.path, dst)
+            return dst
+        except Exception as exc:
+            logger.warning("Failed backing up %s -> %s: %s", self.path, dst, exc)
+            return None
+
     def _load(self) -> None:
+        file_exists = os.path.isfile(self.path)
         loaded = False
+        damaged = False
+        file_version = 0
         has_seeded_field = False
-        if os.path.isfile(self.path):
+        had_invalid_entries = False
+
+        if file_exists:
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-                items = raw.get("effects", raw) if isinstance(raw, dict) else raw
-                if isinstance(raw, dict) and isinstance(raw.get("seeded_starters"), list):
-                    self._seeded_starters = {str(x) for x in raw["seeded_starters"] if x}
-                    has_seeded_field = True
-                if isinstance(items, list):
-                    for item in items:
-                        try:
-                            eff = CustomEffectDef.model_validate(item)
-                            if eff.id:
-                                self._effects[eff.id] = eff
-                        except Exception as exc:
-                            logger.warning("Skipping invalid custom effect entry: %s", exc)
-                    loaded = True
+                if isinstance(raw, dict):
+                    file_version = int(raw.get("version") or 1)
+                    items = raw.get("effects")
+                    if items is None:
+                        raise ValueError("Missing 'effects' list in custom_effects.json")
+                    if isinstance(raw.get("seeded_starters"), list):
+                        self._seeded_starters = {str(x) for x in raw["seeded_starters"] if x}
+                        has_seeded_field = True
+                    if isinstance(raw.get("deleted_starters"), list):
+                        self._deleted_starters = {str(x) for x in raw["deleted_starters"] if x}
+                    if isinstance(raw.get("recovered_effects"), list):
+                        self._recovered_effects = [
+                            dict(r) for r in raw["recovered_effects"] if isinstance(r, dict)
+                        ]
+                elif isinstance(raw, list):
+                    file_version = 1
+                    items = raw
+                else:
+                    raise ValueError("Unsupported top-level JSON structure in custom_effects.json")
+
+                if not isinstance(items, list):
+                    raise ValueError("'effects' field is not a list")
+
+                for item in items:
+                    try:
+                        eff = CustomEffectDef.model_validate(item)
+                        if eff.id:
+                            self._effects[eff.id] = eff
+                        else:
+                            raise ValueError("Custom effect missing id")
+                    except Exception as exc:
+                        had_invalid_entries = True
+                        logger.warning("Preserving incompatible custom effect entry in recovered_effects: %s", exc)
+                        self._recovered_effects.append(
+                            {
+                                "recovered_at": time.time(),
+                                "error": str(exc),
+                                "raw": item if isinstance(item, (dict, list, str, int, float, bool)) else repr(item),
+                            }
+                        )
+                loaded = True
             except Exception as exc:
-                logger.warning("Failed loading custom_effects.json: %s", exc)
+                damaged = True
+                logger.warning("Damaged custom_effects.json detected (%s); preserving backup", exc)
+                self.damaged_backup_path = self._backup_file(f".corrupt.{int(time.time())}.bak")
 
         dirty = False
         starters = build_starter_custom_effects()
-        if not loaded:
-            # Seed curated starter presets on fresh installation
+        starter_ids = {e.id for e in starters}
+
+        if not file_exists:
+            # Fresh installation: seed all curated starter presets
             for eff in starters:
                 self._effects[eff.id] = eff
                 self._seeded_starters.add(eff.id)
             dirty = True
-        else:
+        elif damaged:
+            # Damaged library: load starters in memory for usability, NEVER overwrite damaged file automatically!
+            for eff in starters:
+                self._effects[eff.id] = eff
+                self._seeded_starters.add(eff.id)
+            dirty = False
+        elif loaded:
+            needs_migration = file_version < CUSTOM_EFFECTS_SCHEMA_VERSION or (not has_seeded_field)
+            if needs_migration:
+                self.migration_backup_path = self._backup_file(".bak")
+                dirty = True
             if not has_seeded_field:
+                # Legacy v1 file without `seeded_starters`: treat already-absent v1 starters as
+                # previously deleted so upgrades never revive them, while still allowing new v2 starters.
                 self._seeded_starters.update(self._effects.keys())
+                self._seeded_starters.update(LEGACY_V1_STARTER_IDS)
+                for old_id in LEGACY_V1_STARTER_IDS:
+                    if old_id not in self._effects:
+                        self._deleted_starters.add(old_id)
+                dirty = True
+            if had_invalid_entries:
+                if self.migration_backup_path is None:
+                    self.migration_backup_path = self._backup_file(".bak")
                 dirty = True
             # Auto-seed newly added built-in starters once on upgrades without reviving user-deleted ones
             for eff in starters:
-                if eff.id not in self._effects and eff.id not in self._seeded_starters:
+                if (
+                    eff.id not in self._effects
+                    and eff.id not in self._seeded_starters
+                    and eff.id not in self._deleted_starters
+                ):
                     self._effects[eff.id] = eff
                     self._seeded_starters.add(eff.id)
                     dirty = True
+            self._seeded_starters.update(self._deleted_starters & starter_ids)
 
         if dirty:
             self._save_locked()
 
     def _save_locked(self) -> None:
         tmp = self.path + ".tmp"
-        payload = {
-            "version": 1,
+        payload: Dict[str, Any] = {
+            "version": CUSTOM_EFFECTS_SCHEMA_VERSION,
             "seeded_starters": sorted(self._seeded_starters),
+            "deleted_starters": sorted(self._deleted_starters),
             "effects": [e.model_dump() for e in self._effects.values()],
         }
+        if self._recovered_effects:
+            payload["recovered_effects"] = list(self._recovered_effects)
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+
+    def list_recovered_effects(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._recovered_effects]
 
     def list_effects(self, include_private: bool = True) -> List[CustomEffectDef]:
         with self._lock:
@@ -719,6 +820,7 @@ class CustomEffectStore:
                 eff.layers = [EffectLayerDef(id=f"lay_{uuid.uuid4().hex[:6]}_0", name="Layer 1")]
             saved = eff.model_copy(deep=True)
             self._effects[saved.id] = saved
+            self._deleted_starters.discard(saved.id)
             self._rev += 1
             self._save_locked()
             return saved.model_copy(deep=True)
@@ -727,6 +829,10 @@ class CustomEffectStore:
         with self._lock:
             if effect_id in self._effects:
                 del self._effects[effect_id]
+                starter_ids = {e.id for e in build_starter_custom_effects()}
+                if effect_id in starter_ids:
+                    self._deleted_starters.add(effect_id)
+                    self._seeded_starters.add(effect_id)
                 self._rev += 1
                 self._save_locked()
                 return True

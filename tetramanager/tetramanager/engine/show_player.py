@@ -44,10 +44,11 @@ class ShowPlayerMixin:
             self._pending_seek = None
             self._mode = "show"
             self._command_seq += 1
+        self._claim_media_owner()
         self._seq_wake.set()
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
-        self._enter_playback_static_mode(source="show")
+        self._reconcile_playback_static_mode(restore=True)
         return target
 
     def stop_show(self: ShowEngine, restore_static_lights: bool = True) -> None:
@@ -60,9 +61,10 @@ class ShowPlayerMixin:
             self._show_duration_sec = 0.0
             self._media_synced = False
             self._command_seq += 1
+        self._claim_media_owner()
         self._seq_wake.set()
         self.media.stop()
-        self._exit_playback_static_mode(restore=restore_static_lights)
+        self._reconcile_playback_static_mode(restore=restore_static_lights)
 
     def set_paused(self: ShowEngine, paused: bool) -> None:
         with self._state_lock:
@@ -117,6 +119,7 @@ class ShowPlayerMixin:
         media_active = False
         media_launched = False
         media_launch_gen = 0
+        session_media_token = self._claim_media_owner()
         media_pending_seek: Optional[float] = None
         was_paused = False
         exited_naturally = False
@@ -170,11 +173,15 @@ class ShowPlayerMixin:
                         return
                     media_launched = True
                     launch_gen = media_launch_gen
+                    launch_owner = session_media_token
 
                 def _worker() -> None:
                     nonlocal media_active, last_media_poll, media_pending_seek
+                    if not self._is_media_owner(launch_owner):
+                        return
                     try:
-                        ok = self.media.play(
+                        ok = self._play_media_if_owner(
+                            launch_owner,
                             media_path,
                             is_video=media_is_video,
                             volume=vol,
@@ -199,27 +206,26 @@ class ShowPlayerMixin:
                         media_pending_seek = None
 
                     if not still_valid or not same_gen:
-                        try:
-                            self.media.stop()
-                        except Exception:
-                            pass
+                        # ONLY stop media if this launch worker still owns `self.media`!
+                        # If a newer show started while we were launching, NEVER stop the new show's media!
+                        self._stop_media_if_owner(launch_owner)
                         return
 
                     if queued_seek is not None:
-                        self.media.seek(queued_seek)
+                        self._seek_media_if_owner(launch_owner, queued_seek)
                     elif start_seek_sec is not None and start_seek_sec > 0.05:
-                        self.media.seek(start_seek_sec)
+                        self._seek_media_if_owner(launch_owner, start_seek_sec)
                     elif not (cur_paused or start_paused):
                         # If HDMI/VLC took >150 ms to initialize while LEDs kept streaming smoothly,
                         # seek media directly to the live show position before PLL fine-locks.
                         elapsed_pos = clock.current_position_sec(master_clock_us())
                         if elapsed_pos > 0.15:
-                            self.media.seek(elapsed_pos)
+                            self._seek_media_if_owner(launch_owner, elapsed_pos)
                     if cur_paused or start_paused:
-                        self.media.pause(True)
+                        self._pause_media_if_owner(launch_owner, True)
 
                     with media_lock:
-                        if launch_gen == media_launch_gen:
+                        if launch_gen == media_launch_gen and self._is_media_owner(launch_owner):
                             media_active = True
                             last_media_poll = 0.0
 
@@ -285,11 +291,21 @@ class ShowPlayerMixin:
                         _launch_media_if_needed(
                             volume, media_audio_delay_ms, start_seek_sec=seek_sec, start_paused=paused
                         )
-                    # Immediately latch seek frame AND overwrite any stale future queued timestamps
-                    # so previously buffered frames never overwrite a paused or live seek!
+                    # Immediately latch seek frame. Firmware >= 1.6.1 flushes its jitter buffer
+                    # natively on immediate DDP; only legacy < 1.6.1 nodes receive queued-slot
+                    # compatibility overwrites (using advancing future frames during live seeks!).
                     try:
                         preview_raw = reader.read_frame(seek_idx)
-                        self._invalidate_show_queue(preview_raw, now_us, flush_hue=True)
+                        self._invalidate_show_queue(
+                            preview_raw,
+                            now_us,
+                            flush_hue=True,
+                            is_live_seek=(not paused),
+                            reader=reader,
+                            seek_idx=seek_idx,
+                            frame_step_us=clock.frame_step_us,
+                            frame_count=frame_count,
+                        )
                     except Exception:
                         pass
 
@@ -341,7 +357,8 @@ class ShowPlayerMixin:
                         with self._state_lock:
                             self._show_sent_targets.clear()
                         if media_path:
-                            self.media.stop()
+                            self._stop_media_if_owner(session_media_token)
+                            session_media_token = self._claim_media_owner()
                         continue
                     # Show completed cleanly after all frames physically played
                     exited_naturally = True
@@ -383,7 +400,17 @@ class ShowPlayerMixin:
                     mapped = extract_controller_fseq_frame(ctrl, raw_frame)
                     if mapped:
                         ctrl_frames.append(
-                            (ctrl, apply_strip_postprocess(ctrl, mapped, scale_map=s_map, min_lit=black_floor))
+                            (
+                                ctrl,
+                                apply_strip_postprocess(
+                                    ctrl,
+                                    mapped,
+                                    scale_map=s_map,
+                                    min_lit=black_floor,
+                                    global_brightness=smooth_show_bri,
+                                    gamma=gamma,
+                                ),
+                            )
                         )
 
                 pace_win = self.scheduler.compute_pace_window_sec(step_sec)
@@ -393,8 +420,8 @@ class ShowPlayerMixin:
                     self.streamer.send_paced_frames(
                         ctrl_frames,
                         target_ms=frame_target_ms,
-                        brightness=smooth_show_bri,
-                        gamma=gamma,
+                        brightness=255,
+                        gamma=1.0,
                         pace_window_sec=pace_win,
                     )
                 with self._state_lock:
@@ -444,12 +471,11 @@ class ShowPlayerMixin:
             with self._state_lock:
                 self._show_sent_targets.clear()
             reader.close()
-            self.media.stop()
+            self._stop_media_if_owner(session_media_token)
             if gc_was_enabled:
                 gc.enable()
                 gc.collect()
 
-            returned_to_idle = False
             with self._state_lock:
                 if self._command_seq == start_cmd_seq and self._mode == "show":
                     self._mode = "idle"
@@ -458,9 +484,7 @@ class ShowPlayerMixin:
                     self._show_pos_sec = 0.0
                     self._media_synced = False
                     self._idle_fade_start_mono = time.monotonic()
-                    returned_to_idle = True
-            if returned_to_idle:
-                self._exit_playback_static_mode(restore=True)
+            self._reconcile_playback_static_mode(restore=True)
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _invalidate_show_queue(
@@ -469,11 +493,18 @@ class ShowPlayerMixin:
         now_us: int,
         flush_hue: bool = True,
         clear_targets: bool = False,
+        is_live_seek: bool = False,
+        reader: Optional[FseqReader] = None,
+        seek_idx: int = 0,
+        frame_step_us: int = 0,
+        frame_count: int = 0,
     ) -> None:
-        """Immediately latch `raw_frame` and overwrite all still-future queued ESP32 timestamps.
+        """Immediately latch `raw_frame` and flush queued ESP32 lookahead frames cleanly.
 
-        Guarantees paused seeks, pauses, live seeks, and show stops are never overwritten by
-        previously buffered lookahead frames on either v1.6.0 or v1.6.1+ TetraNode firmware.
+        - TetraNode firmware >= 1.6.1 automatically flushes all queued jitter-buffer slots on
+          immediate DDP, so NO compatibility retransmits are sent (eliminating live-seek oscillation!).
+        - Legacy firmware < 1.6.1 receives in-place overwrites for still-future queued timestamps,
+          using advancing future frames during live seeks and the frozen frame during pause/stop.
         """
         now_ms = (int(now_us) // 1000) & 0xFFFFFFFF
         with self._state_lock:
@@ -493,13 +524,24 @@ class ShowPlayerMixin:
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
 
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
         ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+        legacy_ctrls: List[Tuple[ControllerConfig, bytes]] = []
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
+                processed = apply_strip_postprocess(
+                    ctrl,
+                    mapped,
+                    min_lit=black_floor,
+                    global_brightness=global_brightness,
+                    gamma=gamma,
+                )
+                ctrl_frames.append((ctrl, processed))
+                if not self._ctrl_supports_imm_flush(ctrl, telem_map):
+                    legacy_ctrls.append((ctrl, processed))
 
-        # 1. Immediate DDP frame (latches instantly AND clears firmware jitter buffer on v1.6.1+)
+        # 1. Immediate DDP frame (latches instantly AND flushes firmware jitter buffer on v1.6.1+)
         if ctrl_frames:
             with self._tx_lock:
                 if hasattr(self.streamer, "min_lit"):
@@ -507,8 +549,8 @@ class ShowPlayerMixin:
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=now_ms,
-                    brightness=global_brightness,
-                    gamma=gamma,
+                    brightness=255,
+                    gamma=1.0,
                     pace_window_sec=0.0,
                     immediate=True,
                 )
@@ -522,18 +564,47 @@ class ShowPlayerMixin:
                 flush_immediate=flush_hue,
             )
 
-        # 2. Overwrite every still-future queued timestamp in-place for full v1.6.0 compatibility
-        if ctrl_frames and future_ts:
+        # 2. Legacy v1.6.0-only fallback: overwrite still-future queued timestamps in-place.
+        #    During a live seek, send each timestamp's actual future frame (not frame `seek_idx`!)
+        #    so legacy nodes advance smoothly without backward oscillation.
+        if legacy_ctrls and future_ts:
             with self._tx_lock:
                 for ts in future_ts:
-                    self.streamer.send_paced_frames(
-                        ctrl_frames,
-                        target_ms=ts,
-                        brightness=global_brightness,
-                        gamma=gamma,
-                        pace_window_sec=0.0,
-                        immediate=False,
-                    )
+                    if is_live_seek and reader is not None and frame_step_us > 0 and frame_count > 0:
+                        delta_ms = ((int(ts) - int(now_ms) + 0x80000000) & 0xFFFFFFFF) - 0x80000000
+                        offset_frames = max(0, int(round((delta_ms * 1000.0) / float(frame_step_us))))
+                        fut_idx = min(frame_count - 1, max(0, int(seek_idx) + offset_frames))
+                        try:
+                            fut_raw = reader.read_frame(fut_idx)
+                        except Exception:
+                            fut_raw = raw_frame
+                        ts_frames: List[Tuple[ControllerConfig, bytes]] = []
+                        for ctrl, _ in legacy_ctrls:
+                            m_f = extract_controller_fseq_frame(ctrl, fut_raw)
+                            if m_f:
+                                ts_frames.append(
+                                    (
+                                        ctrl,
+                                        apply_strip_postprocess(
+                                            ctrl,
+                                            m_f,
+                                            min_lit=black_floor,
+                                            global_brightness=global_brightness,
+                                            gamma=gamma,
+                                        ),
+                                    )
+                                )
+                    else:
+                        ts_frames = legacy_ctrls
+                    if ts_frames:
+                        self.streamer.send_paced_frames(
+                            ts_frames,
+                            target_ms=ts,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=0.0,
+                            immediate=False,
+                        )
 
     def _send_fseq_frame(
         self: ShowEngine,
@@ -562,7 +633,18 @@ class ShowPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
+                ctrl_frames.append(
+                    (
+                        ctrl,
+                        apply_strip_postprocess(
+                            ctrl,
+                            mapped,
+                            min_lit=black_floor,
+                            global_brightness=global_brightness,
+                            gamma=gamma,
+                        ),
+                    )
+                )
 
         if ctrl_frames:
             with self._tx_lock:
@@ -571,8 +653,8 @@ class ShowPlayerMixin:
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=target_ms,
-                    brightness=global_brightness,
-                    gamma=gamma,
+                    brightness=255,
+                    gamma=1.0,
                     pace_window_sec=0.0 if immediate else pace_window_sec,
                     immediate=immediate,
                 )
@@ -620,7 +702,18 @@ class ShowPlayerMixin:
         for ctrl in controllers:
             mapped = extract_controller_fseq_frame(ctrl, raw_frame)
             if mapped:
-                ctrl_frames.append((ctrl, apply_strip_postprocess(ctrl, mapped, min_lit=black_floor)))
+                ctrl_frames.append(
+                    (
+                        ctrl,
+                        apply_strip_postprocess(
+                            ctrl,
+                            mapped,
+                            min_lit=black_floor,
+                            global_brightness=global_brightness,
+                            gamma=gamma,
+                        ),
+                    )
+                )
 
         if ctrl_frames:
             with self._tx_lock:
@@ -629,8 +722,8 @@ class ShowPlayerMixin:
                 self.streamer.send_paced_frames(
                     ctrl_frames,
                     target_ms=target_ms,
-                    brightness=global_brightness,
-                    gamma=gamma,
+                    brightness=255,
+                    gamma=1.0,
                     pace_window_sec=0.004,
                 )
 

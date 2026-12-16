@@ -254,34 +254,142 @@ static void testImmediatePushClearsStaleQueuedFrames() {
   }
 }
 
-static void testInterpolationOrderedDithering() {
-  DdpReceiver rx;
-  assert(rx.begin(12));
-  rx.setInterpEnabled(true);
+static std::vector<uint8_t> makeImmDdpPacket(
+    uint32_t offset,
+    const uint8_t* payload,
+    uint16_t dataLen,
+    bool push) {
+  std::vector<uint8_t> pkt(10 + dataLen, 0);
+  pkt[0] = DDP_FLAG1_VER1 | (push ? DDP_FLAG1_PUSH : 0);
+  pkt[1] = 0;
+  pkt[2] = 1;
+  pkt[3] = 1;
+  pkt[4] = (uint8_t)((offset >> 24) & 0xFF);
+  pkt[5] = (uint8_t)((offset >> 16) & 0xFF);
+  pkt[6] = (uint8_t)((offset >> 8) & 0xFF);
+  pkt[7] = (uint8_t)(offset & 0xFF);
+  pkt[8] = (uint8_t)((dataLen >> 8) & 0xFF);
+  pkt[9] = (uint8_t)(dataLen & 0xFF);
+  if (dataLen > 0 && payload) {
+    memcpy(pkt.data() + 10, payload, dataLen);
+  }
+  return pkt;
+}
 
-  // Frame A at t=100ms: pixel 0 = (0, 0, 255); Frame B at t=150ms (20 Hz): pixel 0 = (1, 0, 255)
-  std::vector<uint8_t> fA(12, 0);
-  std::vector<uint8_t> fB(12, 0);
+static void testImmediateFragmentCoverageAndPartialUpdates() {
+  DdpReceiver rx;
+  assert(rx.begin(3600));
+  rx.setInterpEnabled(false);
+
+  // 1. Send complete 3-packet immediate frame filled with 0x10
+  std::vector<uint8_t> f1(3600, 0x10);
+  for (size_t off = 0; off < 3600; off += 1440) {
+    size_t len = (off + 1440 <= 3600) ? 1440 : (3600 - off);
+    bool push = (off + len >= 3600);
+    auto p = makeImmDdpPacket((uint32_t)off, f1.data() + off, (uint16_t)len, push);
+    rx.processPacket(p.data(), p.size(), 100, true);
+  }
+  std::vector<uint8_t> out(3600, 0);
+  int32_t waitUs = 0, errUs = 0;
+  uint32_t outTs = 0;
+  bool hasTs = false, isInterp = false;
+  assert(rx.popDueFrame(100000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(!hasTs && out[0] == 0x10 && out[1800] == 0x10 && out[3599] == 0x10);
+  assert(rx.getStats().framesIncomplete == 0);
+
+  // 2. Drop middle packet [1440..2880) of Frame 2 (0x20) -> MUST REJECT & count incomplete (NO 20/10/20 tear!)
+  std::vector<uint8_t> f2(3600, 0x20);
+  auto p1 = makeImmDdpPacket(0, f2.data(), 1440, false);
+  auto p3 = makeImmDdpPacket(2880, f2.data() + 2880, 720, true);
+  rx.processPacket(p1.data(), p1.size(), 110, true);
+  rx.processPacket(p3.data(), p3.size(), 110, true);
+  assert(!rx.popDueFrame(110000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(rx.getStats().framesIncomplete == 1);
+
+  // 3. Drop first packet [0..1440) of Frame 3 -> MUST REJECT & count incomplete!
+  auto q2 = makeImmDdpPacket(1440, f2.data() + 1440, 1440, false);
+  auto q3 = makeImmDdpPacket(2880, f2.data() + 2880, 720, true);
+  rx.processPacket(q2.data(), q2.size(), 120, true);
+  rx.processPacket(q3.data(), q3.size(), 120, true);
+  assert(!rx.popDueFrame(120000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(rx.getStats().framesIncomplete == 2);
+
+  // 4. Legitimate single-packet partial immediate update [30..60) = 0x55 -> MUST succeed & preserve other bytes!
+  std::vector<uint8_t> part(30, 0x55);
+  auto pp = makeImmDdpPacket(30, part.data(), 30, true);
+  rx.processPacket(pp.data(), pp.size(), 130, true);
+  assert(rx.popDueFrame(130000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(out[0] == 0x10 && out[30] == 0x55 && out[59] == 0x55 && out[60] == 0x10 && out[1800] == 0x10);
+  assert(rx.getStats().framesIncomplete == 2);
+}
+
+static void testInterpolationOrderedDithering() {
+  // 1. Default temporalDither=false: 0 -> 1 interpolation at >=100 Hz MUST be strictly monotonic (NO 0->1->0->1 flicker!)
+  {
+    DdpReceiver rxNoDith;
+    assert(rxNoDith.begin(15));
+    rxNoDith.setInterpEnabled(true);
+    assert(!rxNoDith.temporalDither() && !rxNoDith.whiteDither());
+
+    std::vector<uint8_t> fA(15, 0), fB(15, 0);
+    fA[2] = 255;
+    fB[0] = 1;
+    fB[2] = 255;
+    sendFullFrame(rxNoDith, 100, fA, 50);
+    sendFullFrame(rxNoDith, 150, fB, 50);
+
+    std::vector<uint8_t> out(15, 0);
+    int32_t waitUs = 0, errUs = 0;
+    uint32_t outTs = 0;
+    bool hasTs = false, isInterp = false;
+    assert(rxNoDith.popDueFrame(100000, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+    assert(out[0] == 0);
+
+    uint8_t prev0 = 0;
+    int seenOne = 0;
+    for (int64_t tUs = 101000; tUs < 149000; tUs += 1000) {
+      if (rxNoDith.popDueFrame(tUs, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
+        rxNoDith.recordTxResult(true, outTs, hasTs, errUs, isInterp);
+        assert(out[0] >= prev0);  // Strictly monotonic: NEVER drops 1 -> 0 when temporalDither=false!
+        prev0 = out[0];
+        if (out[0] == 1) seenOne++;
+      }
+    }
+    assert(seenOne >= 2);
+  }
+
+  // 2. temporalDither=true, whiteDither=false on 5-ch RGBCCT strip:
+  //    RGB ch0 dithers smoothly while dedicated WW ch3 stays strictly monotonic (zero white shimmer)!
+  DdpReceiver rx;
+  assert(rx.begin(15));  // 3 RGBCCT pixels (5 ch/LED)
+  rx.setInterpEnabled(true);
+  rx.setTemporalDither(true);
+  rx.setWhiteDither(false);
+  rx.markWhiteChannelRange(0, 3, 5, false);
+
+  std::vector<uint8_t> fA(15, 0);
+  std::vector<uint8_t> fB(15, 0);
   fA[2] = 255;
-  fB[0] = 1;
+  fB[0] = 1;  // RGB red: 0 -> 1 (should dither!)
   fB[2] = 255;
+  fB[3] = 1;  // WW channel: 0 -> 1 (whiteDither=false -> strictly monotonic!)
   sendFullFrame(rx, 100, fA, 50);
   sendFullFrame(rx, 150, fB, 50);
 
-  std::vector<uint8_t> out(12, 0);
+  std::vector<uint8_t> out(15, 0);
   int32_t waitUs = 0, errUs = 0;
   uint32_t outTs = 0;
   bool hasTs = false, isInterp = false;
 
-  // Pop real Frame A at t=100ms
   assert(rx.popDueFrame(100000, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
-  assert(hasTs && !isInterp && out[0] == 0 && out[1] == 0 && out[2] == 255);
+  assert(hasTs && !isInterp && out[0] == 0 && out[1] == 0 && out[2] == 255 && out[3] == 0);
 
-  // Step through interpolated sub-frames between 100ms and 150ms:
-  // ch 0 transitions smoothly 0 -> 1 via dithered pulses; ch 1 (0->0) stays strictly 0; ch 2 (255->255) stays 255!
   int interpCount = 0;
   int onesSeen = 0;
   int zerosSeen = 0;
+  int rgbOscillations = 0;
+  uint8_t prevRgb0 = 0;
+  uint8_t prevWw = 0;
   for (int64_t tUs = 101000; tUs < 149000; tUs += 1000) {
     if (rx.popDueFrame(tUs, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
       rx.recordTxResult(true, outTs, hasTs, errUs, isInterp);
@@ -289,18 +397,23 @@ static void testInterpolationOrderedDithering() {
       assert(out[1] == 0);    // 0 -> 0 MUST never sparkle!
       assert(out[2] == 255);  // 255 -> 255 MUST never droop!
       assert(out[0] <= 1);
+      assert(out[3] >= prevWw);  // WW channel MUST stay strictly monotonic when whiteDither=false!
+      if (out[0] < prevRgb0) rgbOscillations++;
+      prevRgb0 = out[0];
+      prevWw = out[3];
       if (out[0] == 1) onesSeen++;
       else zerosSeen++;
       interpCount++;
     }
   }
-  assert(interpCount >= 8 && onesSeen >= 2 && zerosSeen >= 2);
+  assert(interpCount >= 8 && onesSeen >= 2 && zerosSeen >= 2 && rgbOscillations >= 1);
 }
 
 int main() {
   testFragmentRejectionAndReassembly();
   testHighFpsOverflowNoStarvationAndSafeLookahead();
   testImmediatePushClearsStaleQueuedFrames();
+  testImmediateFragmentCoverageAndPartialUpdates();
   testInterpolationOrderedDithering();
   std::printf("tetranode/tests/test_ddp_receiver.cpp OK (ALL C++ assertions passed)\n");
   return 0;

@@ -383,6 +383,7 @@ def create_sequencer_router(
             proj = engine.sequencer.load_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        source_rev = int(proj.revision)
         cfg = engine.get_config()
 
         def _prog(done: int, total: int) -> None:
@@ -397,6 +398,8 @@ def create_sequencer_router(
         )
         show_out = None
         updated_rev = None
+        pre_link_rev = source_rev
+        concurrent_edit = False
         if req.create_show:
             # Refresh latest cfg & project after long bake so concurrent edits are NEVER overwritten!
             latest_cfg = engine.get_config()
@@ -405,6 +408,9 @@ def create_sequencer_router(
                 latest_proj = engine.sequencer.load_project(project_id)
             except KeyError:
                 latest_proj = proj
+            if latest_proj is not None:
+                pre_link_rev = int(latest_proj.revision)
+                concurrent_edit = pre_link_rev != source_rev
             show_id = (latest_proj.linked_show_id if latest_proj else proj.linked_show_id) or f"show_{proj.id}"
             existing_show = next((s for s in latest_cfg.shows if s.id == show_id), None)
             show_obj = ShowItem(
@@ -423,7 +429,23 @@ def create_sequencer_router(
             updated_rev = linked_proj.revision if linked_proj is not None else None
             show_out = saved_show.model_dump()
             await ws_hub.broadcast_event("state_changed", {"scope": "config"})
-        return {"ok": True, "file": info, "show": show_out, "project_revision": updated_rev}
+        else:
+            try:
+                latest_now = engine.sequencer.load_project(project_id)
+                pre_link_rev = int(latest_now.revision)
+                concurrent_edit = pre_link_rev != source_rev
+                updated_rev = pre_link_rev
+            except KeyError:
+                pass
+        return {
+            "ok": True,
+            "file": info,
+            "show": show_out,
+            "source_revision": source_rev,
+            "pre_link_revision": pre_link_rev,
+            "project_revision": updated_rev,
+            "concurrent_edit_detected": concurrent_edit,
+        }
 
     # ------------------------------------------------------------------
     # xLights Sequence (.xsq/.zip) & Model (rgbeffects/.xmodel) Importer

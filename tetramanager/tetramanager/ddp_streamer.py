@@ -77,6 +77,7 @@ class DdpStreamer:
         self._lut: bytes = bytes(range(256))
         self.packets_sent: int = 0
         self.frames_sent: int = 0
+        self.controller_frames_sent: Dict[str, int] = {}
 
     def _next_ctrl_counter(self, controller_id: str) -> int:
         c = self._ctrl_counters.get(controller_id, 0) + 1
@@ -185,6 +186,8 @@ class DdpStreamer:
             offset = end
 
         self.packets_sent += sent
+        if sent > 0 and controller_id:
+            self.controller_frames_sent[controller_id] = self.controller_frames_sent.get(controller_id, 0) + 1
         return sent
 
     def send_paced_frames(

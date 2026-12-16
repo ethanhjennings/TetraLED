@@ -176,6 +176,9 @@ class NodeWindowSummary:
     ota_state: str
     reboots_detected: int
     uptime_s_last: int
+    pi_tx_frames_delta: Optional[int] = None
+    missing_frames_delta: int = 0
+    total_loss_pct: float = 0.0
 
 
 @dataclass
@@ -275,8 +278,16 @@ def collect_window(
         incomp = delta("frames_incomplete")
         sup = delta("frames_superseded")
         net_drops = drop_late + drop_full + incomp
-        denom = max(1, rx_d + net_drops)
-        net_loss_pct = (net_drops / denom) * 100.0
+        first_ctrl_tx = first_pi.get("controller_frames_sent")
+        last_ctrl_tx = last_pi.get("controller_frames_sent")
+        pi_tx_ctrl_d: Optional[int] = None
+        if isinstance(first_ctrl_tx, dict) and isinstance(last_ctrl_tx, dict) and nid in last_ctrl_tx:
+            pi_tx_ctrl_d = max(0, int(last_ctrl_tx.get(nid, 0)) - int(first_ctrl_tx.get(nid, 0)))
+        expected_tx = pi_tx_ctrl_d if pi_tx_ctrl_d is not None else pi_frames_delta
+        missing_d = max(0, expected_tx - (rx_d + net_drops)) if expected_tx > 0 else 0
+        denom = max(1, expected_tx if expected_tx > 0 else (rx_d + net_drops))
+        net_loss_pct = (net_drops / max(1, rx_d + net_drops)) * 100.0
+        total_loss_pct = ((net_drops + missing_d) / denom) * 100.0
 
         skews = [float(x.get("skew_ppm", 0.0)) for x in series]
         uptimes = [int(x.get("uptime_s", 0)) for x in series]
@@ -325,6 +336,9 @@ def collect_window(
             ota_state=str(s1.get("ota_state", "")),
             reboots_detected=reboots,
             uptime_s_last=uptimes[-1],
+            pi_tx_frames_delta=pi_tx_ctrl_d,
+            missing_frames_delta=missing_d,
+            total_loss_pct=round(total_loss_pct, 3),
         )
 
     missing_nodes: List[str] = []

@@ -309,8 +309,11 @@ function fmtBytes(n) {
 }
 
 window.closeModal = function (id) {
-  if (id === "controllerModal" && editorPreview.active) {
-    stopEditorPreview(false);
+  if (id === "controllerModal") {
+    if (editorPreview.active) {
+      stopEditorPreview(false);
+    }
+    clearStripWhiteBalancePreview();
   }
   document.getElementById(id).classList.add("hidden");
 };
@@ -907,6 +910,8 @@ function syncControlsFromConfig() {
   if (interpEl) interpEl.checked = appConfig.node_frame_interp !== false;
   const ditherEl = document.getElementById("enableDitheringToggle");
   if (ditherEl) ditherEl.checked = !!appConfig.enable_dithering;
+  const whiteDitherEl = document.getElementById("enableWhiteDitheringToggle");
+  if (whiteDitherEl) whiteDitherEl.checked = !!appConfig.enable_white_dithering;
   const pOn = appConfig.power_on_ms ?? 420;
   const pOff = appConfig.power_off_ms ?? 550;
   setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
@@ -1356,6 +1361,10 @@ document.getElementById("nodeFrameInterpToggle")?.addEventListener("change", (e)
 
 document.getElementById("enableDitheringToggle")?.addEventListener("change", (e) => {
   scheduleSettingsPatch({ enable_dithering: e.target.checked });
+});
+
+document.getElementById("enableWhiteDitheringToggle")?.addEventListener("change", (e) => {
+  scheduleSettingsPatch({ enable_white_dithering: e.target.checked });
 });
 
 const _pushSolidColor = (e, isLive) => {
@@ -3802,6 +3811,7 @@ window.openControllerEditor = function (id) {
   if (ctrlPrivEl) ctrlPrivEl.checked = !!c.private;
 
   editingStrips = (c.strips || []).map((s) => ({
+    id: s.id || ("st_" + Math.random().toString(16).slice(2, 10)),
     name: s.name || "",
     enabled: s.enabled !== false,
     power: s.power !== false,
@@ -3827,8 +3837,10 @@ window.openControllerEditor = function (id) {
     })),
   }));
   if (!editingStrips.length) {
-    editingStrips.push({ name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, white_balance: normalizeWhiteBalance(null), zones: [] });
+    editingStrips.push({ id: "st_" + Math.random().toString(16).slice(2, 10), name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, private: false, white_balance: normalizeWhiteBalance(null), zones: [] });
   }
+  editorWbPreviewCtrlId = c.id || "";
+  editorWbPreviewDirty = false;
   editorPreview = { active: false, ctrlId: c.id || "", stripIdx: -1, zoneIdx: -1 };
   updatePreviewBanner();
   renderStripsEditor();
@@ -4180,23 +4192,42 @@ window.updateStrip = function (idx, field, val, rerender = false) {
   }
 };
 
+let editorWbPreviewCtrlId = "";
+let editorWbPreviewDirty = false;
+
+async function clearStripWhiteBalancePreview() {
+  const ctrlId = editorWbPreviewCtrlId || document.getElementById("ctrlId")?.value || "";
+  const wasDirty = editorWbPreviewDirty;
+  editorWbPreviewDirty = false;
+  if (!ctrlId || !wasDirty) return;
+  try {
+    await api(`/api/controllers/${encodeURIComponent(ctrlId)}/white-balance-preview`, {
+      method: "DELETE",
+    });
+  } catch (_) {}
+}
+
 function pushLiveStripWhiteBalance(stripIdx, isLive) {
   const ctrlId = document.getElementById("ctrlId")?.value || "";
   if (!ctrlId) return;
+  const strip = editingStrips[stripIdx];
+  if (!strip || !strip.id) return;
   const existing = controllersCache.find((x) => x.config.id === ctrlId);
-  if (!existing || stripIdx < 0 || stripIdx >= (existing.config.strips || []).length) return;
-  const wb = normalizeWhiteBalance(editingStrips[stripIdx]?.white_balance);
+  if (!existing || !(existing.config.strips || []).some((s) => s.id === strip.id)) return;
+  const stripId = strip.id;
+  const wb = normalizeWhiteBalance(strip.white_balance);
+  editorWbPreviewCtrlId = ctrlId;
+  editorWbPreviewDirty = true;
   liveDispatch(
-    `wb:${ctrlId}:${stripIdx}`,
+    `wb:${ctrlId}:${stripId}`,
     wb,
-    async (wbVal, liveFlag) => {
+    async (wbVal) => {
       try {
-        const res = await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
-          method: "PATCH",
+        await api(`/api/controllers/${encodeURIComponent(ctrlId)}/white-balance-preview`, {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ white_balance: wbVal, live: liveFlag }),
+          body: JSON.stringify({ strip_id: stripId, white_balance: wbVal }),
         });
-        if (res?.controller && existing) existing.config = res.controller;
       } catch (_) {}
     },
     { final: !isLive, intervalMs: 25 }
@@ -4321,6 +4352,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
   const used = new Set(editingStrips.map((s) => s.pin));
   const nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
   editingStrips.push({
+    id: "st_" + Math.random().toString(16).slice(2, 10),
     name: "",
     enabled: true,
     power: true,

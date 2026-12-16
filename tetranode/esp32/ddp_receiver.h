@@ -52,10 +52,15 @@ class DdpReceiver {
         _immStaging(nullptr),
         _immFrame(nullptr),
         _immPending(false),
+        _immHasNonPush(false),
+        _immHadFullFrame(false),
+        _isWhiteCh(nullptr),
         _lastFrame(nullptr),
         _lastFrameTargetMs(0),
         _lastFrameValid(false),
         _interpEnabled(true),
+        _temporalDither(false),
+        _whiteDither(false),
         _interpTargetBMs(0),
         _interpSubIdx(0),
         _interpFrames(0),
@@ -104,6 +109,38 @@ class DdpReceiver {
 
   bool interpEnabled() const { return _interpEnabled; }
 
+  void setTemporalDither(bool enabled) { _temporalDither = enabled; }
+  bool temporalDither() const { return _temporalDither; }
+
+  void setWhiteDither(bool enabled) { _whiteDither = enabled; }
+  bool whiteDither() const { return _whiteDither; }
+
+  void clearWhiteChannelMask() {
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    if (_isWhiteCh && _frameBytes > 0) {
+      memset(_isWhiteCh, 0, _frameBytes);
+    }
+    if (_mutex) xSemaphoreGive(_mutex);
+  }
+
+  void markWhiteChannelRange(size_t startCh, size_t countLeds, uint8_t bpp, bool isWwa = false) {
+    if (!_isWhiteCh || countLeds == 0 || bpp < 3) return;
+    if (_mutex) xSemaphoreTake(_mutex, portMAX_DELAY);
+    for (size_t p = 0; p < countLeds; p++) {
+      size_t base = startCh + p * (size_t)bpp;
+      if (isWwa) {
+        if (base < _frameBytes) _isWhiteCh[base] = 1;
+        if (base + 1 < _frameBytes) _isWhiteCh[base + 1] = 1;
+      } else if (bpp == 4) {
+        if (base + 3 < _frameBytes) _isWhiteCh[base + 3] = 1;
+      } else if (bpp >= 5) {
+        if (base + 3 < _frameBytes) _isWhiteCh[base + 3] = 1;
+        if (base + 4 < _frameBytes) _isWhiteCh[base + 4] = 1;
+      }
+    }
+    if (_mutex) xSemaphoreGive(_mutex);
+  }
+
   static inline uint32_t calcMinSubPeriodUs(uint32_t wireTimeUs) {
     // Wire transmission time + 850 us headroom (~17x measured 50 us RMT overhead), capped at 300 Hz
     uint32_t p = wireTimeUs + 850U;
@@ -136,9 +173,10 @@ class DdpReceiver {
     _stagingPool = static_cast<uint8_t*>(calloc(REASSEMBLY_SLOTS, _frameBytes));
     _immStaging = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _immFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
+    _isWhiteCh = static_cast<uint8_t*>(calloc(1, _frameBytes));
     _lastFrame = static_cast<uint8_t*>(calloc(1, _frameBytes));
 
-    bool ok = (_slotPool && _slots && _stagingPool && _immStaging && _immFrame && _lastFrame);
+    bool ok = (_slotPool && _slots && _stagingPool && _immStaging && _immFrame && _isWhiteCh && _lastFrame);
     if (ok) {
       for (size_t i = 0; i < _slotCount; i++) {
         _slots[i].occupied = false;
@@ -153,7 +191,15 @@ class DdpReceiver {
         _reasm[i].targetMs = 0;
         _reasm[i].buf = _stagingPool + (i * _frameBytes);
       }
+      _immReasm.valid = false;
+      _immReasm.pushSeen = false;
+      _immReasm.overflowed = false;
+      _immReasm.rangeCount = 0;
+      _immReasm.targetMs = 0;
+      _immReasm.buf = _immStaging;
       _immPending = false;
+      _immHasNonPush = false;
+      _immHadFullFrame = false;
       _lastFrameValid = false;
       _interpSubIdx = 0;
       _interpFps = 0;
@@ -286,33 +332,89 @@ class DdpReceiver {
       }
       xSemaphoreGive(_mutex);
     } else {
-      // Legacy immediate DDP (backwards compatible with vanilla xLights)
+      // Immediate DDP with multi-packet coverage tracking (rejects incomplete multi-packet
+      // full frames while preserving compatibility with legitimate single-packet partial updates!)
+      if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
+
+      // If a previous multi-packet immediate frame lost its PUSH packet and a new frame starts at offset 0,
+      // count it as incomplete and reset the staging coverage tracker cleanly.
+      if (_immHasNonPush && offset == 0 && _immReasm.rangeCount > 0 && _immReasm.ranges[0].start == 0) {
+        _framesIncomplete++;
+        _immReasm.rangeCount = 0;
+        _immReasm.overflowed = false;
+        _immHasNonPush = false;
+      }
+
+      size_t copyLen = 0;
       if (offset < _frameBytes && dataLen > 0) {
-        size_t copyLen = dataLen;
+        copyLen = dataLen;
         if (offset + copyLen > _frameBytes) copyLen = _frameBytes - offset;
         memcpy(_immStaging + offset, payload, copyLen);
+        addStagingRange(_immReasm, (uint32_t)offset, (uint32_t)(offset + copyLen));
       }
-      if (isPush) {
-        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
-          memcpy(_immFrame, _immStaging, _frameBytes);
-          _immPending = true;
-          // Flush any previously queued future timestamped frames & in-flight reassembly slots
-          // so immediate pause/seek/stop output is never overwritten by stale buffered frames.
-          for (size_t i = 0; i < _slotCount; i++) {
-            _slots[i].occupied = false;
-          }
-          for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
-            _reasm[i].valid = false;
-            _reasm[i].pushSeen = false;
-            _reasm[i].rangeCount = 0;
-            _reasm[i].overflowed = false;
-          }
-          _lastFrameValid = false;
-          _interpFps = 0;
-          xSemaphoreGive(_mutex);
+
+      if (!isPush) {
+        _immHasNonPush = true;
+        xSemaphoreGive(_mutex);
+        return;
+      }
+
+      bool completeFull = isStagingComplete(_immReasm);
+      bool commit = false;
+      bool isPartialSingle = false;
+
+      if (_immHasNonPush) {
+        // Multi-packet immediate transmission MUST cover [0.._expectedFrameBytes) with zero gaps!
+        if (completeFull) {
+          commit = true;
+        } else {
+          _framesIncomplete++;
         }
+      } else if (completeFull) {
+        // Single-packet full immediate frame
+        commit = true;
+      } else if (copyLen > 0) {
+        // Single packet with PUSH covering only a sub-range: reject if it looks like the orphaned
+        // tail packet of a dropped multi-packet full frame (>1440B frame ending at _expectedFrameBytes);
+        // otherwise honor legitimate single-packet partial DDP update cleanly.
+        bool orphanedTail =
+            (_immHadFullFrame && _expectedFrameBytes > 1440 && offset > 0 && (offset + copyLen) >= _expectedFrameBytes);
+        if (orphanedTail) {
+          _framesIncomplete++;
+        } else {
+          commit = true;
+          isPartialSingle = true;
+        }
+      }
+
+      if (commit) {
+        if (isPartialSingle) {
+          memcpy(_immFrame + offset, _immStaging + offset, copyLen);
+        } else {
+          memcpy(_immFrame, _immStaging, _frameBytes);
+          _immHadFullFrame = true;
+        }
+        _immPending = true;
+        // Flush any previously queued future timestamped frames & in-flight reassembly slots
+        // so immediate pause/seek/stop output is never overwritten by stale buffered frames.
+        for (size_t i = 0; i < _slotCount; i++) {
+          _slots[i].occupied = false;
+        }
+        for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+          _reasm[i].valid = false;
+          _reasm[i].pushSeen = false;
+          _reasm[i].rangeCount = 0;
+          _reasm[i].overflowed = false;
+        }
+        _lastFrameValid = false;
+        _interpFps = 0;
         _rxFrames++;
       }
+
+      _immReasm.rangeCount = 0;
+      _immReasm.overflowed = false;
+      _immHasNonPush = false;
+      xSemaphoreGive(_mutex);
     }
   }
 
@@ -501,16 +603,25 @@ class DdpReceiver {
                     const uint8_t* b = nextData;
                     int64_t effFps = (1000000LL * (int64_t)subdiv + (dtUs >> 1)) / dtUs;
                     if (effFps > 1000LL) effFps = 1000LL;
-                    // Chroma-locked 2-phase temporal dither (0.25 / 0.75 = 64 / 192) when
-                    // effective FPS >= 100 Hz; clean nearest-integer rounding (128) below 100 Hz.
-                    // Identical bias across all channels & pixels preserves exact hue & monotonicity!
-                    uint32_t bias = (effFps >= 100LL)
+                    // Temporal dithering is strictly gated by `_temporalDither` (and `_whiteDither`
+                    // on dedicated WW/CW channels) so disabling dithering in TetraManager guarantees
+                    // deterministic nearest-integer rounding (bias 128) with zero 0<->1 flicker!
+                    uint32_t bias = (_temporalDither && effFps >= 100LL)
                         ? (((_interpFrames & 1U) == 0U) ? 64U : 192U)
                         : 128U;
-                    for (size_t i = 0; i < copyLen; i++) {
-                      uint32_t acc = (uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256;
-                      uint32_t v = (acc + bias) >> 8;
-                      outBuf[i] = (v > 255U) ? 255U : (uint8_t)v;
+                    if (bias == 128U || _whiteDither || !_isWhiteCh) {
+                      for (size_t i = 0; i < copyLen; i++) {
+                        uint32_t acc = (uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256;
+                        uint32_t v = (acc + bias) >> 8;
+                        outBuf[i] = (v > 255U) ? 255U : (uint8_t)v;
+                      }
+                    } else {
+                      for (size_t i = 0; i < copyLen; i++) {
+                        uint32_t acc = (uint32_t)a[i] * invAlpha + (uint32_t)b[i] * alpha256;
+                        uint32_t chBias = _isWhiteCh[i] ? 128U : bias;
+                        uint32_t v = (acc + chBias) >> 8;
+                        outBuf[i] = (v > 255U) ? 255U : (uint8_t)v;
+                      }
                     }
 
                     _interpSubIdx = dueK;
@@ -659,11 +770,17 @@ class DdpReceiver {
   ReassemblySlot _reasm[REASSEMBLY_SLOTS];
   uint8_t* _immStaging;
   uint8_t* _immFrame;
+  ReassemblySlot _immReasm;
   bool _immPending;
+  bool _immHasNonPush;
+  bool _immHadFullFrame;
+  uint8_t* _isWhiteCh;
   uint8_t* _lastFrame;
   uint32_t _lastFrameTargetMs;
   bool _lastFrameValid;
   volatile bool _interpEnabled;
+  volatile bool _temporalDither;
+  volatile bool _whiteDither;
   uint32_t _interpTargetBMs;
   int32_t _interpSubIdx;
   volatile uint32_t _interpFrames;
@@ -719,7 +836,13 @@ class DdpReceiver {
     }
     free(_immStaging);  _immStaging = nullptr;
     free(_immFrame);   _immFrame = nullptr;
+    free(_isWhiteCh);  _isWhiteCh = nullptr;
     free(_lastFrame);  _lastFrame = nullptr;
+    _immReasm.buf = nullptr;
+    _immReasm.rangeCount = 0;
+    _immReasm.overflowed = false;
+    _immHasNonPush = false;
+    _immHadFullFrame = false;
     _lastFrameValid = false;
     _slotCount = 0;
   }

@@ -17,6 +17,7 @@ from ...effects import (
     render_solid_controller,
     render_sync_strobe_controller,
 )
+from ...effects import resolve_warm_white_kelvin
 from ...models import (
     AppConfig,
     ControllerConfig,
@@ -454,7 +455,8 @@ class KasaPlugin(LightProviderPlugin):
                 return {"on": False}
             out: Dict[str, Any] = {"on": True, "brightness": max(1, min(100, int(round(eff_bri * 100.0))))}
             if dev.supports_ct:
-                out["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
+                kelvin = resolve_warm_white_kelvin(eff.warm_white)
+                out["kelvin"] = max(dev.min_kelvin, min(dev.max_kelvin, int(kelvin)))
             return out
 
         sc = eff.solid_color or [255, 190, 100]

@@ -130,6 +130,7 @@ def evaluate_frame_delivery(
                     f"Pi effective TX rate {summary.pi_effective_fps:.1f} Hz outside ±15% of requested {expected_fps:.1f} Hz"
                 )
 
+    node_metrics: Dict[str, Dict[str, Any]] = {}
     for n in summary.nodes.values():
         # Compute this node's sustainable effective FPS (bounded by RMT wire time and buf_cap)
         node_cap_fps = summary.target_fps if summary.target_fps > 0 else 0.0
@@ -144,19 +145,58 @@ def evaluate_frame_delivery(
             if (summary.target_fps > 0 and node_cap_fps > 0)
             else 1.0
         )
-        expected_rx = float(summary.pi_frames_delta) * node_eff_ratio
+        # Prefer exact per-controller Pi TX count when reported; otherwise scale fleet delta by
+        # this controller's intentional scheduler rate-limit ratio.
+        expected_rx = (
+            float(n.pi_tx_frames_delta)
+            if n.pi_tx_frames_delta is not None
+            else (float(summary.pi_frames_delta) * node_eff_ratio)
+        )
+        explicit_drops = n.dropped_late_delta + n.dropped_full_delta + n.frames_incomplete_delta
+        missing_frames = max(0.0, expected_rx - float(n.rx_frames_delta + explicit_drops)) if expected_rx > 0.0 else 0.0
+        denom_total = max(expected_rx, float(n.rx_frames_delta + explicit_drops), 1.0)
+        missing_loss_pct = (missing_frames / denom_total) * 100.0
+        effective_loss_pct = max(
+            float(n.net_loss_pct),
+            ((float(explicit_drops) + missing_frames) / denom_total) * 100.0,
+        )
+        rx_pct = (float(n.rx_frames_delta) / expected_rx * 100.0) if expected_rx > 0.0 else 100.0
+        tx_pct = (float(n.tx_frames_delta) / float(max(1, n.rx_frames_delta)) * 100.0) if n.rx_frames_delta > 0 else 0.0
+        node_metrics[n.id] = {
+            "name": n.name,
+            "expected_tx": int(round(expected_rx)),
+            "rx_frames": n.rx_frames_delta,
+            "tx_frames": n.tx_frames_delta,
+            "missing_frames": int(round(missing_frames)),
+            "explicit_drops": explicit_drops,
+            "incomplete_frames": n.frames_incomplete_delta,
+            "late_frames": n.dropped_late_delta,
+            "full_drops": n.dropped_full_delta,
+            "superseded_frames": n.frames_superseded_delta,
+            "reception_pct": round(rx_pct, 2),
+            "display_pct": round(tx_pct, 2),
+            "effective_loss_pct": round(effective_loss_pct, 3),
+        }
 
-        if n.rx_frames_delta == 0 and summary.pi_frames_delta > 10:
-            failures.append(f"{n.name}: received 0 frames while Pi sent {summary.pi_frames_delta}")
+        if n.rx_frames_delta == 0 and expected_rx > 10.0:
+            failures.append(f"{n.name}: received 0 frames while Pi sent {int(round(expected_rx))}")
             continue
 
-        # 1. Verify actual node reception rate vs Pi transmitted frames (catches silent packet loss!)
+        # 1. Verify actual node reception rate & unaccounted missing-frame loss vs Pi transmitted frames!
+        #    Catches silent Wi-Fi drops (e.g. 270/300 received = 10% missing) that never increment drop counters.
         if expected_rx > 10.0:
             rx_ratio = float(n.rx_frames_delta) / expected_rx
             if rx_ratio < 0.85:
                 failures.append(
                     f"{n.name}: received only {n.rx_frames_delta}/{int(round(expected_rx))} expected frames "
                     f"({rx_ratio * 100.0:.1f}% reception)"
+                )
+            elif effective_loss_pct > max_loss_pct:
+                failures.append(
+                    f"{n.name}: effective frame loss {effective_loss_pct:.2f}% > {max_loss_pct:.2f}% "
+                    f"(rx={n.rx_frames_delta}/{int(round(expected_rx))}, missing={int(round(missing_frames))} "
+                    f"[{missing_loss_pct:.2f}%], late={n.dropped_late_delta}, full={n.dropped_full_delta}, "
+                    f"incomplete={n.frames_incomplete_delta})"
                 )
 
         # 2. Verify actual physical RMT display count (catches stalled RMT / 0 displayed frames!)
@@ -177,14 +217,14 @@ def evaluate_frame_delivery(
         if n.rmt_errors_delta > 0:
             failures.append(f"{n.name}: {n.rmt_errors_delta} RMT hardware transmit error(s)")
 
-        if n.net_loss_pct > max_loss_pct:
+        if expected_rx <= 10.0 and n.net_loss_pct > max_loss_pct:
             failures.append(
                 f"{n.name}: network loss {n.net_loss_pct:.2f}% > {max_loss_pct:.2f}% "
                 f"(late={n.dropped_late_delta}, full={n.dropped_full_delta}, incomplete={n.frames_incomplete_delta})"
             )
-        elif n.dropped_late_delta > 0 or n.frames_incomplete_delta > 0:
+        elif (n.dropped_late_delta > 0 or n.frames_incomplete_delta > 0) and effective_loss_pct <= max_loss_pct:
             warnings.append(
-                f"{n.name}: minor drops (late={n.dropped_late_delta}, incomplete={n.frames_incomplete_delta}, loss={n.net_loss_pct:.3f}%)"
+                f"{n.name}: minor drops (late={n.dropped_late_delta}, incomplete={n.frames_incomplete_delta}, loss={effective_loss_pct:.3f}%)"
             )
         if n.frames_superseded_delta > 0:
             if n.max_wire_fps > 0 and summary.target_fps > n.max_wire_fps:
@@ -200,6 +240,7 @@ def evaluate_frame_delivery(
         "passed": len(failures) == 0,
         "target_fps": summary.target_fps,
         "pi_effective_fps": summary.pi_effective_fps,
+        "nodes": node_metrics,
         "failures": failures,
         "warnings": warnings,
     }

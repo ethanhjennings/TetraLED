@@ -526,12 +526,157 @@ def test_e2e_deterministic_jitter_reordering_and_packet_loss():
         eng.streamer.close()
 
 
+def test_e2e_live_seek_no_oscillation_and_ambient_show_brightness_unity():
+    """Verify live seeking advances monotonically without backward frame jumps (both FW >= 1.6.1
+    and legacy FW 1.6.0), and verify Solid, Custom Effect, and FSEQ Show produce identical RGB
+    bytes under global_brightness=200, strip.brightness=128, gamma=2.2."""
+    from tetramanager.models import ControllerTelemetry, CustomEffectDef, EffectLayerDef, ShowItem
+
+    # 1. Live seek @ 40 FPS to frame 120 through real compiled C++ DdpReceiver:
+    #    MUST output monotonic 120 -> 121 -> 122 -> ... with ZERO backward jumps to 120!
+    for fw_ver in ("1.6.4", "1.6.0"):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = ShowEngine(base_dir=tmp)
+            captured: List[Tuple[int, bytes]] = []
+            _attach_udp_capture(eng, captured)
+
+            ctrl = ControllerConfig(
+                id="ls1",
+                name="LiveSeekNode",
+                ip="192.168.0.95",
+                enabled=True,
+                fseq_start_channel=1,
+                strips=[StripConfig(pin=16, count=4, strip_type="ws281x", color_order="GRB", start_channel=0, power=True)],
+            )
+            eng.upsert_controller(ctrl)
+            eng.controllers._telemetry["ls1"] = ControllerTelemetry(id="ls1", online=True, fw=fw_ver)
+            eng.update_settings({"lookahead_ms": 250, "av_offset_ms": 0, "global_brightness": 255, "gamma": 1.0})
+
+            fseq_path = os.path.join(eng.fseq_dir, "live_seek.fseq")
+            write_fseq_v2_zlib(
+                fseq_path,
+                12,
+                40,
+                lambda: (bytes([min(255, i), 0, 0]) * 4 for i in range(200)),
+                frame_count=200,
+                step_ms=25,
+            )
+            eng.upsert_show(ShowItem(id="sh_ls", name="LiveSeekShow", fseq_file="live_seek.fseq"))
+
+            t0_us = master_clock_us()
+            eng.start()
+            try:
+                eng.start_show("sh_ls", loop=False)
+                time.sleep(0.18)  # Let lookahead buffer fill with frames ~0..15
+                seek_start_us = master_clock_us()
+                eng.seek_show(3.0)  # Live seek while PLAYING to 3.0s = frame 120!
+                time.sleep(0.32)
+                eng.stop_show()
+            finally:
+                eng.stop()
+
+            res = run_cpp_node_sim(
+                frame_bytes=12,
+                packets=captured,
+                tick_start_us=t0_us,
+                tick_end_us=master_clock_us() + 300_000,
+                tick_step_us=1_000,
+                wire_time_us=300,
+                interp_enabled=False,
+            )
+            post_seek_vals = [f.ddp_px0[0] for f in res.frames if f.now_us >= seek_start_us and f.ddp_px0[0] >= 118]
+            assert len(post_seek_vals) >= 4, f"FW {fw_ver}: too few post-seek frames displayed: {post_seek_vals}"
+            for a, b in zip(post_seek_vals, post_seek_vals[1:]):
+                assert b >= a, f"FW {fw_ver}: live seek oscillated backward ({a} -> {b}) in {post_seek_vals}"
+
+    # 2. Brightness & gamma pipeline unity across Solid, Custom Effect, and FSEQ Show playback:
+    #    Red (255, 0, 0) at global_brightness=200, strip.brightness=128, gamma=2.2 -> IDENTICAL #640000!
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        captured2: List[Tuple[int, bytes]] = []
+        _attach_udp_capture(eng, captured2)
+
+        ctrl = ControllerConfig(
+            id="gam1",
+            name="GammaNode",
+            ip="192.168.0.96",
+            enabled=True,
+            fseq_start_channel=1,
+            strips=[
+                StripConfig(
+                    pin=16, count=4, strip_type="ws281x", color_order="GRB", start_channel=0, power=True, brightness=128
+                )
+            ],
+        )
+        eng.upsert_controller(ctrl)
+        eng.update_settings({"global_brightness": 200, "gamma": 2.2, "power_on_ms": 0, "power_off_ms": 0, "black_floor": 0.5})
+        eng._fader.sync_slider("global_bri", 200.0)
+        eng._fader.sync_power("pwr:strip:gam1:0", True)
+        eng._fader.sync_slider("bri:strip:gam1:0", 128.0)
+
+        # 2a. Solid mode
+        eng.update_settings({"idle_mode": "solid", "solid_color": [255, 0, 0]})
+        captured2.clear()
+        eng._run_idle_step()
+        res_solid = run_cpp_node_sim(
+            frame_bytes=12,
+            packets=captured2,
+            tick_start_us=captured2[0][0],
+            tick_end_us=captured2[-1][0] + 400_000,
+        )
+        solid_r = res_solid.frames[-1].ddp_px0[0]
+
+        # 2b. Custom Effect mode (pure red shader)
+        eff = CustomEffectDef(
+            id="unity_red",
+            name="UnityRed",
+            target_fps=60,
+            layers=[
+                EffectLayerDef(
+                    id="l1",
+                    name="Red",
+                    source_kind="shader",
+                    shader_code="def shade(ctx):\n    return (1.0, 0.0, 0.0)\n",
+                )
+            ],
+        )
+        eng.sequencer.custom_effects.upsert_effect(eff)
+        eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "unity_red"})
+        captured2.clear()
+        eng._run_idle_step()
+        res_ce = run_cpp_node_sim(
+            frame_bytes=12,
+            packets=captured2,
+            tick_start_us=captured2[0][0],
+            tick_end_us=captured2[-1][0] + 400_000,
+        )
+        ce_r = res_ce.frames[-1].ddp_px0[0]
+
+        # 2c. FSEQ Show playback mode
+        captured2.clear()
+        raw_red_fseq = bytes([255, 0, 0]) * 4
+        eng._send_fseq_frame(raw_red_fseq, master_clock_us() + 40_000, immediate=True)
+        res_fseq = run_cpp_node_sim(
+            frame_bytes=12,
+            packets=captured2,
+            tick_start_us=captured2[0][0],
+            tick_end_us=captured2[-1][0] + 200_000,
+        )
+        fseq_r = res_fseq.frames[-1].ddp_px0[0]
+
+        assert solid_r == 100 and ce_r == 100 and fseq_r == 100, (
+            f"Brightness/gamma mismatch! solid={solid_r}, custom_effect={ce_r}, fseq={fseq_r} (expected all 100 / 0x64)"
+        )
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_e2e_color_order_solid_sequencer_and_custom_effect()
     test_e2e_instant_off_0ms_physically_extinguishes_single_strip()
     test_e2e_paused_show_seek_never_overwritten_by_stale_queued_frames()
     test_e2e_deterministic_jitter_reordering_and_packet_loss()
-    print("tests/test_e2e_wire_sim.py OK (4 tests)")
+    test_e2e_live_seek_no_oscillation_and_ambient_show_brightness_unity()
+    print("tests/test_e2e_wire_sim.py OK (5 tests)")
 
 
 if __name__ == "__main__":

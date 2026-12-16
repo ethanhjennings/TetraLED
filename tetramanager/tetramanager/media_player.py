@@ -165,6 +165,21 @@ class MpvMediaPlayer:
         self._volume = 85
         self._audio_delay_ms = max(-2000, min(2000, int(audio_delay_ms)))
         self._req_id = 0
+        self._session_counter = 0
+        self._active_session_id = 0
+
+    def claim_session(self) -> int:
+        """Atomically claim ownership of a new media playback session (invalidating older workers)."""
+        with self._lock:
+            self._session_counter += 1
+            self._active_session_id = self._session_counter
+            return self._active_session_id
+
+    def is_session_owner(self, session_id: Optional[int]) -> bool:
+        if session_id is None:
+            return True
+        with self._lock:
+            return int(session_id) == self._active_session_id
 
     def _refresh_backends(self) -> None:
         if not self._mpv_bin:
@@ -306,8 +321,15 @@ class MpvMediaPlayer:
         is_video: bool,
         volume: Optional[int] = None,
         audio_delay_ms: Optional[int] = None,
+        session_id: Optional[int] = None,
     ) -> bool:
-        self.stop()
+        if session_id is not None:
+            if not self.is_session_owner(session_id):
+                return False
+            self._stop_unlocked_or_owned(session_id=session_id)
+        else:
+            session_id = self.claim_session()
+            self._stop_unlocked_or_owned(session_id=session_id)
         if volume is not None:
             self._volume = max(0, min(100, int(volume)))
         if audio_delay_ms is not None:
@@ -328,9 +350,13 @@ class MpvMediaPlayer:
         env = _build_media_env()
         _ensure_hdmi_audio_sink(env)
 
-        if backend == "vlc":
-            return self._play_vlc(filepath, is_video)
-        return self._play_mpv(filepath, is_video, env)
+        if not self.is_session_owner(session_id):
+            return False
+
+        ok = self._play_vlc(filepath, is_video) if backend == "vlc" else self._play_mpv(filepath, is_video, env)
+        if ok and not self.is_session_owner(session_id):
+            return False
+        return ok
 
     def _play_vlc(self, filepath: str, is_video: bool) -> bool:
         if not self._ensure_vlc_worker(show_black=(self.black_screen or is_video)):
@@ -420,13 +446,17 @@ class MpvMediaPlayer:
 
         return self._proc.poll() is None
 
-    def pause(self, paused: bool = True) -> None:
+    def pause(self, paused: bool = True, session_id: Optional[int] = None) -> None:
+        if not self.is_session_owner(session_id):
+            return
         if self._active_backend == "mpv":
             self._send_mpv_cmd(["set_property", "pause", bool(paused)])
         elif self._active_backend == "vlc":
             self._send_vlc_cmd({"cmd": "pause", "value": bool(paused)})
 
-    def seek(self, seconds: float) -> None:
+    def seek(self, seconds: float, session_id: Optional[int] = None) -> None:
+        if not self.is_session_owner(session_id):
+            return
         pos = max(0.0, float(seconds))
         if self._active_backend == "mpv":
             self._send_mpv_cmd(["seek", pos, "absolute"])
@@ -438,8 +468,23 @@ class MpvMediaPlayer:
             return self._playing and self._proc is not None and self._proc.poll() is None
         return self._proc is not None and self._proc.poll() is None
 
-    def stop(self) -> None:
-        """Stop active media playback while keeping the HDMI black screen up if enabled."""
+    def stop(self, session_id: Optional[int] = None) -> None:
+        """Stop active media playback while keeping the HDMI black screen up if enabled.
+
+        When `session_id` is supplied, only stops playback if that session still owns the player
+        (preventing slow superseded background workers from killing a newly started show!).
+        """
+        if session_id is not None:
+            if not self.is_session_owner(session_id):
+                return
+        else:
+            # Explicit global stop invalidates any in-flight launch workers
+            self.claim_session()
+        self._stop_unlocked_or_owned(session_id=session_id)
+
+    def _stop_unlocked_or_owned(self, session_id: Optional[int] = None) -> None:
+        if session_id is not None and not self.is_session_owner(session_id):
+            return
         self._playing = False
         if self._active_backend == "vlc":
             if self._proc is not None and self._proc.poll() is None:
@@ -447,6 +492,8 @@ class MpvMediaPlayer:
             return
 
         with self._lock:
+            if session_id is not None and int(session_id) != self._active_session_id:
+                return
             if self._proc is not None:
                 try:
                     self._send_mpv_cmd_unlocked(["quit"])

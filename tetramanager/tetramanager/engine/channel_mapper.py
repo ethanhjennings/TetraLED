@@ -34,6 +34,45 @@ def _float_scale_lut_cached(scale_q: int, min_lit_q: int = 50) -> bytes:
     return bytes(0 if v == 0 else round_pwm_u8(v * sc, min_lit=ml) for v in range(256))
 
 
+@functools.lru_cache(maxsize=2048)
+def _gamma_float_scale_lut_cached(scale_q: int, gam_q: int = 100, min_lit_q: int = 50) -> bytes:
+    if scale_q <= 0:
+        return _ZERO_LUT
+    if scale_q >= 65536 and gam_q <= 100:
+        return _IDENTITY_LUT
+    sc = scale_q / 65536.0
+    gam = gam_q / 100.0
+    ml = min_lit_q / 100.0
+    if gam <= 1.005:
+        return bytes(0 if v == 0 else round_pwm_u8(v * sc, min_lit=ml) for v in range(256))
+    return bytes(
+        0 if v == 0 else round_pwm_u8(((v / 255.0) ** gam) * sc * 255.0, min_lit=ml)
+        for v in range(256)
+    )
+
+
+def get_gamma_float_scale_lut(
+    scale_f: float,
+    gamma: float = 1.0,
+    min_lit: float = MIN_LIT_PWM,
+) -> bytes:
+    """Return a cached 256-byte single-stage LUT applying gamma FIRST, then linear `scale_f`.
+
+    Matches Ambient Solid and Custom Effects identically so FSEQ / Sequencer / Bridge playback
+    never raises strip/zone brightness to the power of `gamma`.
+    """
+    if scale_f <= 0.0:
+        return _ZERO_LUT
+    gam_q = max(100, min(300, int(round(float(gamma) * 100.0))))
+    if scale_f >= 0.99999 and gam_q <= 100:
+        return _IDENTITY_LUT
+    q = int(round(max(0.0, min(1.0, float(scale_f))) * 65536.0))
+    if q <= 0:
+        return _ZERO_LUT
+    ml_q = max(0, min(100, int(round(float(min_lit) * 100.0))))
+    return _gamma_float_scale_lut_cached(min(65536, q), gam_q, ml_q)
+
+
 def get_float_scale_lut(scale_f: float, min_lit: float = MIN_LIT_PWM) -> bytes:
     """Return a cached 256-byte floating-point linear scaling LUT for `scale_f` in [0.0, 1.0].
 
@@ -302,15 +341,26 @@ def apply_strip_postprocess(
     skip_brightness: bool = False,
     skip_white_balance: bool = False,
     min_lit: float = MIN_LIT_PWM,
+    global_brightness: int = 255,
+    gamma: float = 1.0,
 ) -> bytes:
     """Apply per-GPIO-output power/brightness, white balance, shared-GPIO reversal, and per-output
     logical strips (zones). When `scale_map` is provided, uses the smoothed incandescent
     fade scales (0..255) per strip/zone instead of raw binary power/brightness.
+    When `global_brightness < 255` or `gamma > 1.01`, applies gamma FIRST then linear
+    `global_brightness × strip/zone brightness × white_balance` in a single C-speed LUT pass
+    so Show, Sequencer, Bridge, Solid, and Custom Effect outputs match identically.
     When `skip_brightness=True`, brightness/masking was already applied in float before
     single-stage quantization; when `skip_white_balance=True`, per-GPIO white balance was
     already applied in float."""
     if not frame_data:
         return frame_data
+
+    gb_f = max(0.0, min(1.0, float(global_brightness) / 255.0))
+    gam_f = max(1.0, min(3.0, float(gamma)))
+    has_global_color = (not skip_brightness) and (gb_f < 0.9999 or gam_f > 1.01)
+    if (not skip_brightness) and gb_f <= 0.0:
+        return bytes(len(frame_data))
 
     shared = ctrl.shared_pins()
     any_wb = (not skip_white_balance) and any(
@@ -325,12 +375,12 @@ def apply_strip_postprocess(
             for s in ctrl.strips
         )
     elif scale_map is not None:
-        needs_work = any_wb or any(v < 255 for v in scale_map.values()) or any(
+        needs_work = has_global_color or any_wb or any(v < 255 for v in scale_map.values()) or any(
             s.enabled and s.count > 0 and (bool(s.zones) or (s.reversed and s.pin in shared))
             for s in ctrl.strips
         )
     else:
-        needs_work = any_wb or ctrl.brightness < 255 or any(
+        needs_work = has_global_color or any_wb or ctrl.brightness < 255 or any(
             s.enabled
             and s.count > 0
             and ((not s.power) or s.brightness < 255 or bool(s.zones) or (s.reversed and s.pin in shared))
@@ -389,7 +439,7 @@ def apply_strip_postprocess(
                     continue
 
                 # 2. Apply logical strips (zones) on this GPIO output if any are defined
-                #    Combine zone × strip × controller brightness × white-balance into ONE float multiplier!
+                #    Combine gamma + global × zone × strip × controller brightness × white-balance in ONE LUT!
                 apply_wb = (not skip_white_balance) and (not s.is_white_balance_identity())
                 wb_factors = s.white_balance_factors() if apply_wb else None
                 if s.zones:
@@ -404,7 +454,8 @@ def apply_strip_postprocess(
                             z_scale_f = max(0.0, min(1.0, float(scale_map.get(f"zone:{ctrl.id}:{si}:{zi}", 0.0)) / 255.0))
                         else:
                             z_scale_f = (float(zone.brightness) / 255.0) * parent_scale_f if zone.power else 0.0
-                        if z_scale_f <= 0.0:
+                        z_tot_f = z_scale_f * gb_f
+                        if z_tot_f <= 0.0:
                             continue
                         z_start = max(0, min(s.count, zone.start_led))
                         z_stop = max(z_start, min(s.count, zone.stop_led))
@@ -413,12 +464,16 @@ def apply_strip_postprocess(
                         if wb_factors is not None:
                             ch_luts = [
                                 None
-                                if (z_scale_f * wb_factors[ch]) >= 0.9999
-                                else get_float_scale_lut(z_scale_f * wb_factors[ch], min_lit=min_lit)
+                                if ((z_tot_f * wb_factors[ch]) >= 0.9999 and gam_f <= 1.01)
+                                else get_gamma_float_scale_lut(z_tot_f * wb_factors[ch], gamma=gam_f, min_lit=min_lit)
                                 for ch in range(bpp)
                             ]
                         else:
-                            z_lut = get_float_scale_lut(z_scale_f, min_lit=min_lit) if z_scale_f < 0.9999 else None
+                            z_lut = (
+                                get_gamma_float_scale_lut(z_tot_f, gamma=gam_f, min_lit=min_lit)
+                                if (z_tot_f < 0.9999 or gam_f > 1.01)
+                                else None
+                            )
                             ch_luts = [z_lut] * bpp
                         z_len = z_stop - z_start
                         for k in range(z_len):
@@ -437,24 +492,25 @@ def apply_strip_postprocess(
                                     masked[dst_off + ch] = val
                     out[start:end] = masked
                 else:
-                    # 3. Apply output-level × node-level brightness × white balance in ONE float pass
+                    # 3. Apply gamma + global × output × node brightness × white balance in ONE C-speed LUT pass
                     if scale_map is not None:
                         eff_scale_f = max(0.0, min(1.0, float(scale_map.get(f"strip:{ctrl.id}:{si}", 0.0)) / 255.0))
                     else:
                         eff_scale_f = (float(s.brightness) * float(ctrl.brightness)) / (255.0 * 255.0)
-                    if eff_scale_f <= 0.0:
+                    tot_scale_f = eff_scale_f * gb_f
+                    if tot_scale_f <= 0.0:
                         out[start:end] = bytes(end - start)
                     elif wb_factors is not None:
                         for ch in range(bpp):
-                            ch_f = eff_scale_f * wb_factors[ch]
+                            ch_f = tot_scale_f * wb_factors[ch]
                             if ch_f <= 0.0:
                                 sl = out[start + ch : end : bpp]
                                 out[start + ch : end : bpp] = bytes(len(sl))
-                            elif ch_f < 0.9999:
-                                lut_c = get_float_scale_lut(ch_f, min_lit=min_lit)
+                            elif ch_f < 0.9999 or gam_f > 1.01:
+                                lut_c = get_gamma_float_scale_lut(ch_f, gamma=gam_f, min_lit=min_lit)
                                 out[start + ch : end : bpp] = bytes(out[start + ch : end : bpp]).translate(lut_c)
-                    elif eff_scale_f < 0.9999:
-                        lut = get_float_scale_lut(eff_scale_f, min_lit=min_lit)
+                    elif tot_scale_f < 0.9999 or gam_f > 1.01:
+                        lut = get_gamma_float_scale_lut(tot_scale_f, gamma=gam_f, min_lit=min_lit)
                         out[start:end] = bytes(out[start:end]).translate(lut)
 
         cursor = start + span

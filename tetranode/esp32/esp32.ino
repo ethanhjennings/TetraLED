@@ -79,17 +79,35 @@ static void computeNodeIdentity() {
   g_macHex = String(hex);
 }
 
+static void syncDdpWhiteMaskFromConfig() {
+  g_ddp.clearWhiteChannelMask();
+  uint32_t cursor = 0;
+  for (int i = 0; i < g_cfg.stripCount && i < MAX_STRIPS; i++) {
+    const StripConfig& sc = g_cfg.strips[i];
+    if (!sc.enabled || sc.count == 0) continue;
+    uint8_t bpp = stripDdpChannels(sc.stripType);
+    uint32_t start = (sc.startChannel == 0xFFFF) ? cursor : sc.startChannel;
+    g_ddp.markWhiteChannelRange(start, sc.count, bpp, sc.stripType == STRIP_WS2812_WWA);
+    cursor = start + (uint32_t)sc.count * bpp;
+  }
+}
+
 static void applyConfigLive() {
   if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
   g_ledDriver.begin(g_cfg);
   g_ddp.reconfigure(g_cfg.totalChannels());
   g_ddp.setInterpEnabled(g_cfg.frameInterp);
+  g_ddp.setTemporalDither(g_cfg.temporalDither);
+  g_ddp.setWhiteDither(g_cfg.whiteDither);
+  syncDdpWhiteMaskFromConfig();
   g_ddp.setWireTimeUs(g_ledDriver.maxWireTimeUs());
   g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
   if (g_ledMutex) xSemaphoreGive(g_ledMutex);
-  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels, interp=%s (max %u Hz)\n",
+  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels, interp=%s tdither=%s wdither=%s (max %u Hz)\n",
                 g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
                 g_cfg.frameInterp ? "ON" : "OFF",
+                g_cfg.temporalDither ? "ON" : "OFF",
+                g_cfg.whiteDither ? "ON" : "OFF",
                 (unsigned)g_ddp.getStats().maxInterpFps);
 }
 
@@ -543,6 +561,9 @@ void setup() {
   g_ledDriver.begin(g_cfg);
   g_ddpReady = g_ddp.begin(g_cfg.totalChannels(), &g_sec);
   g_ddp.setInterpEnabled(g_cfg.frameInterp);
+  g_ddp.setTemporalDither(g_cfg.temporalDither);
+  g_ddp.setWhiteDither(g_cfg.whiteDither);
+  syncDdpWhiteMaskFromConfig();
   g_ddp.setWireTimeUs(g_ledDriver.maxWireTimeUs());
   g_clockSync.begin(g_nodeId, g_cfg.syncIntervalSec, &g_sec);
 

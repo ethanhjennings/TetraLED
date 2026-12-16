@@ -286,6 +286,8 @@ class ControllerManager:
                 rx_frames=int(payload.get("rx_frames", 0)),
                 tx_frames=int(payload.get("tx_frames", 0)),
                 frame_interp=bool(payload.get("frame_interp", True)),
+                temporal_dither=bool(payload.get("temporal_dither", False)),
+                white_dither=bool(payload.get("white_dither", False)),
                 interp_frames=int(payload.get("interp_frames", 0)),
                 interp_fps=int(payload.get("interp_fps", 0)),
                 max_interp_fps=int(payload.get("max_interp_fps", 0)),
@@ -347,6 +349,8 @@ class ControllerManager:
                     fseq_start_channel=next_start,
                     max_brightness=int(payload.get("max_brightness", 255)),
                     frame_interp=bool(payload.get("frame_interp", True)),
+                    temporal_dither=bool(payload.get("temporal_dither", False)),
+                    white_dither=bool(payload.get("white_dither", False)),
                     sync_interval_s=int(payload.get("sync_interval_s", 60)),
                     security_mode=effective_sec_mode,
                     strips=strips,
@@ -516,16 +520,38 @@ class ControllerManager:
             "sync_interval_s": ctrl.sync_interval_s,
             "max_brightness": ctrl.max_brightness,
             "frame_interp": bool(ctrl.frame_interp),
+            "temporal_dither": bool(ctrl.temporal_dither),
+            "white_dither": bool(ctrl.white_dither),
             "strips": ctrl.hardware_strips(),
         }
         return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
 
     async def push_frame_interp(self, ctrl: ControllerConfig, enabled: bool) -> dict:
         """Glitch-free toggle of on-node frame interpolation (omits strips so RMT does not reset)."""
+        return await self.push_render_options(ctrl, frame_interp=bool(enabled))
+
+    async def push_render_options(
+        self,
+        ctrl: ControllerConfig,
+        *,
+        frame_interp: Optional[bool] = None,
+        temporal_dither: Optional[bool] = None,
+        white_dither: Optional[bool] = None,
+    ) -> dict:
+        """Glitch-free live update of node interpolation & dithering flags (no RMT reset)."""
+        body: Dict[str, Any] = {}
+        if frame_interp is not None:
+            body["frame_interp"] = bool(frame_interp)
+        if temporal_dither is not None:
+            body["temporal_dither"] = bool(temporal_dither)
+        if white_dither is not None:
+            body["white_dither"] = bool(white_dither)
+        if not body:
+            return {"ok": True}
         return await self._signed_post(
             ctrl.ip,
             "/api/config",
-            {"frame_interp": bool(enabled)},
+            body,
             node_id=ctrl.id,
             timeout=3.5,
         )

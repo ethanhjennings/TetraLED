@@ -106,9 +106,11 @@ int main() {
     iss >> cmd;
     if (cmd == "INIT") {
       size_t fb = 0;
-      int st = 0, co = 0, sw = 0, interp = 0;
+      int st = 0, co = 0, sw = 0, interp = 0, tdither = 0, wdither = 0;
       uint32_t wt = 0;
       iss >> fb >> st >> co >> sw >> wt >> interp;
+      if (!(iss >> tdither)) tdither = 0;
+      if (!(iss >> wdither)) wdither = 0;
       frameBytes = fb;
       stripType = (uint8_t)st;
       colorOrder = (uint8_t)co;
@@ -119,6 +121,12 @@ int main() {
         return 1;
       }
       rx.setInterpEnabled(interp != 0);
+      rx.setTemporalDither(tdither != 0);
+      rx.setWhiteDither(wdither != 0);
+      uint8_t ddpBpp = (uint8_t)stripDdpChannels(stripType);
+      if (ddpBpp >= 3) {
+        rx.markWhiteChannelRange(0, frameBytes / ddpBpp, ddpBpp, stripType == STRIP_WS2812_WWA);
+      }
       outBuf.assign(frameBytes, 0);
       wirePx.assign(stripWireBytes(stripType), 0);
       std::cout << "OK cap=" << rx.getStats().bufCapacity << "\n";
