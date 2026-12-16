@@ -629,21 +629,37 @@
     setLightBrightness(light, brightness, isFinal) {
       const deviceId = light.kasaId;
       const lblId = `pbri-${light.id}`;
+      const kd = kasaState?.config?.devices?.find((x) => x.id === deviceId);
+      const wasOff = kd ? !kd.power : !light.power;
+      if (brightness === 0 && wasOff) {
+        const lbl0 = document.getElementById(lblId);
+        if (lbl0) lbl0.textContent = host.pct(0);
+        return;
+      }
+      const turnOn = brightness > 0 && wasOff;
       const lbl = document.getElementById(lblId);
       if (lbl) lbl.textContent = host.pct(brightness);
-      if (kasaState?.config?.devices) {
-        const kd = kasaState.config.devices.find((x) => x.id === deviceId);
-        if (kd) kd.brightness = brightness;
+      if (kd) {
+        kd.brightness = brightness;
+        if (turnOn) kd.power = true;
+      }
+      if (turnOn) {
+        host.markLightTilePowerUi(light.id, true);
+        host.renderHomeGroups();
+        host.syncMasterPowerToggle(true);
       }
       host.liveDispatch(
         lblId,
-        brightness,
-        async (bri, isLive) => {
+        { brightness, power: turnOn },
+        async (payload, isLive) => {
           try {
+            const body = { brightness: payload.brightness };
+            if (payload.power) body.power = true;
+            if (isLive) body.live = true;
             await host.api(`/api/kasa/devices/${encodeURIComponent(deviceId)}`, {
               method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+              body: JSON.stringify(body),
             });
             if (!isLive) {
               await loadState();
@@ -653,7 +669,11 @@
             host.toast("Kasa brightness failed: " + e.message);
           }
         },
-        { final: !!isFinal, intervalMs: 80 }
+        {
+          final: !!isFinal,
+          intervalMs: 80,
+          merge: (a, b) => ({ brightness: b.brightness, power: !!(a.power || b.power) }),
+        }
       );
     },
     async patchLight(light, body, isLive) {

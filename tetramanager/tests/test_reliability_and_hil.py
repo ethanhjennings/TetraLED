@@ -2583,6 +2583,54 @@ def test_group_description_and_atomic_parallel_toggle_sync():
         eng.streamer.close()
 
 
+def test_hue_unreachable_bulb_does_not_veto_slider_multicast():
+    """Verify unreachable/unplugged Hue bulbs with stale power-ON durations never split or slow down
+    live color/brightness Home/Room multicasts during slider drags."""
+    from tetramanager.plugins.hue.streamer import plan_hue_grouped_sync
+
+    t_on = {"on": True, "brightness": 100.0, "xy": (0.62, 0.31)}
+    t_prev = {"on": True, "brightness": 100.0, "xy": (0.45, 0.38)}
+    t_off = {"on": False}
+    lr_on = ["l0", "l1", "l2", "l3", "l4", "l5", "e104", "e105", "e106"]
+    lr_off = ["e107", "e108", "e109"]
+    bed = ["b100", "b101", "b102", "b103"]
+    all_t = {k: t_on for k in lr_on}
+    all_t.update({k: t_off for k in lr_off + bed})
+    unreach = frozenset({"e105", "e106", "b103"})
+    prev_t = {k: t_prev for k in lr_on if k not in unreach}
+    # Stale 500 ms power-ON duration on the two unreachable ON bulbs + stale unreachable OFF bulb in changed_lids
+    durs = {k: (500 if k in ("e105", "e106") else 55) for k in lr_on}
+    durs["b103"] = 800
+    groups = [
+        ("home", frozenset(all_t), "Home"),
+        ("lr", frozenset(lr_on + lr_off), "Room:Living Room"),
+        ("lounge", frozenset({"l0", "l1", "l2", "l3"}), "Zone:Lounge"),
+    ]
+    g_ops, indiv = plan_hue_grouped_sync(
+        all_t,
+        set(lr_on) | {"b103"},
+        durs,
+        groups,
+        unreachable_lids=unreach,
+        prev_targets_by_lid=prev_t,
+    )
+    assert len(g_ops) == 1 and g_ops[0][0] == "home"
+    assert g_ops[0][3] == 55, f"Expected connected 55ms slider duration, got {g_ops[0][3]}ms"
+    assert set(indiv) == {"b103"}  # only the unreachable OFF bulb remains for 60s-cooldown deferral
+
+    # Verify a CONNECTED bulb with an incompatible duration still splits safely
+    durs_conn_diff = {k: (500 if k == "l4" else 55) for k in lr_on}
+    g_ops2, indiv2 = plan_hue_grouped_sync(
+        all_t,
+        set(lr_on),
+        durs_conn_diff,
+        groups,
+        unreachable_lids=unreach,
+        prev_targets_by_lid=prev_t,
+    )
+    assert g_ops2[0][0] == "lounge" and "l4" in indiv2
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2605,7 +2653,8 @@ def run_all() -> None:
     test_color_fx_builtin_modes_palettes_spaces_and_scenes()
     test_esp32_browser_flasher_firmware_api()
     test_group_description_and_atomic_parallel_toggle_sync()
-    print("tests/test_reliability_and_hil.py OK (21 tests)")
+    test_hue_unreachable_bulb_does_not_veto_slider_multicast()
+    print("tests/test_reliability_and_hil.py OK (22 tests)")
 
 
 if __name__ == "__main__":

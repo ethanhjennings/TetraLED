@@ -856,14 +856,22 @@ async function loadConfig() {
   renderShows();
 }
 
-function syncControlsFromConfig() {
+function syncGlobalBriSliderDisplay() {
   if (!appConfig) return;
+  const lights = getAllHomeLights();
+  const masterOn = !lights.length || !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
+  const shown = masterOn ? (appConfig.global_brightness ?? 255) : 0;
   setSliderIfIdle(
     document.getElementById("globalBriSlider"),
-    appConfig.global_brightness,
+    shown,
     document.getElementById("globalBriPct"),
-    pct(appConfig.global_brightness)
+    pct(shown)
   );
+}
+
+function syncControlsFromConfig() {
+  if (!appConfig) return;
+  syncGlobalBriSliderDisplay();
 
   setSliderIfIdle(
     document.getElementById("lookaheadSlider"),
@@ -1253,7 +1261,41 @@ function bindSlider(id, valId, formatter, buildPatch, mirrorId = null, mirrorVal
   el.addEventListener("change", () => apply(false));
 }
 
-bindSlider("globalBriSlider", "globalBriPct", (v) => pct(v), (v) => ({ global_brightness: +v }));
+let _masterBriTurningOn = false;
+(() => {
+  const el = document.getElementById("globalBriSlider");
+  if (!el) return;
+  const apply = (isLive) => {
+    const val = Math.max(0, Math.min(255, Math.round(+el.value || 0)));
+    const vEl = document.getElementById("globalBriPct");
+    if (vEl) vEl.textContent = pct(val);
+    const lights = getAllHomeLights();
+    const wasMasterOff = lights.length > 0 && !activeShowId && !lights.some((l) => isLightEffectivelyOn(l));
+    if (val === 0 && wasMasterOff) return;
+    if (val > 0 && wasMasterOff && !_masterBriTurningOn) {
+      _masterBriTurningOn = true;
+      if (appConfig) appConfig.global_brightness = val;
+      (async () => {
+        try {
+          await api("/api/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(isLive ? { global_brightness: val, live: true } : { global_brightness: val }),
+          });
+          await setMasterPower(true, { restoreLast: true });
+        } catch (e) {
+          toast("Save failed: " + e.message);
+        } finally {
+          _masterBriTurningOn = false;
+        }
+      })();
+      return;
+    }
+    scheduleSettingsPatch({ global_brightness: val }, isLive);
+  };
+  el.addEventListener("input", () => apply(true));
+  el.addEventListener("change", () => apply(false));
+})();
 bindSlider("lookaheadSlider", "lookaheadVal", (v) => v, (v) => ({ lookahead_ms: +v }));
 bindSlider("bridgeTimeoutSlider", "bridgeTimeoutVal", (v) => v, (v) => ({ bridge_idle_timeout_sec: +v }));
 bindSlider("avOffsetSlider", "avOffsetVal", (v) => v, (v) => ({ av_offset_ms: +v }));
@@ -1530,6 +1572,7 @@ function syncMasterPowerToggle(force = false) {
   const lights = getAllHomeLights();
   const anyOn = !!activeShowId || lights.some((l) => isLightEffectivelyOn(l));
   if (el.checked !== anyOn) el.checked = anyOn;
+  syncGlobalBriSliderDisplay();
   if (wrap) {
     if (anyOn) {
       wrap.title = "Master Power: ON — click to turn all visible lights OFF (remembers current lights)";
@@ -1541,8 +1584,19 @@ function syncMasterPowerToggle(force = false) {
   }
 }
 
+function _setTileSliderVisual(tile, shownBri, explicitLbl = null) {
+  if (!tile) return;
+  const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+  if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
+    rng.value = shownBri;
+    const lbl = explicitLbl || tile.querySelector(".strip-tile-bri strong");
+    if (lbl) lbl.textContent = pct(shownBri);
+  }
+}
+
 function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
   const desired = !!targetPower;
+  const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
   const stripsGrid = document.getElementById("homeStripsGrid");
   if (stripsGrid) {
     stripsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
@@ -1552,6 +1606,7 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
       if (cb && cb.checked !== on) cb.checked = on;
       tile.classList.toggle("is-on", on);
       tile.classList.toggle("is-off", !on);
+      _setTileSliderVisual(tile, on ? (lightBriById.get(lid) ?? 255) : 0);
     });
   }
   const groupsGrid = document.getElementById("homeGroupsGrid");
@@ -1559,9 +1614,9 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
     const groupsById = new Map(((appConfig && appConfig.groups) || []).map((g) => [g.id, g]));
     groupsGrid.querySelectorAll(".strip-tile").forEach((tile) => {
       const gid = tile.dataset.groupId || "";
+      const g = groupsById.get(gid);
       let on = desired;
       if (powerMap) {
-        const g = groupsById.get(gid);
         const members = (g && g.members) || [];
         on = members.length ? members.some((m) => !!powerMap[m]) : !!powerMap[`group:${gid}`];
       }
@@ -1569,8 +1624,16 @@ function animateVisibleSwitchesInPlace(targetPower, powerMap = null) {
       if (cb && cb.checked !== on) cb.checked = on;
       tile.classList.toggle("is-on", on);
       tile.classList.toggle("is-off", !on);
+      _setTileSliderVisual(tile, on ? (g?.brightness ?? 255) : 0, document.getElementById(`gbri-${gid}`));
     });
   }
+  const gbShown = desired ? (appConfig?.global_brightness ?? 255) : 0;
+  setSliderIfIdle(
+    document.getElementById("globalBriSlider"),
+    gbShown,
+    document.getElementById("globalBriPct"),
+    pct(gbShown)
+  );
   const nodesEl = document.getElementById("nodesList");
   if (nodesEl && !powerMap) {
     nodesEl.querySelectorAll('.node-card .power-switch input[type="checkbox"]').forEach((cb) => {
@@ -2639,10 +2702,11 @@ function renderHomeGroups() {
       tile.classList.toggle("is-on", it.anyOn);
       tile.classList.toggle("is-off", !it.anyOn);
       const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-      if (rng && !isSliderBusy(rng) && +rng.value !== it.bri) {
-        rng.value = it.bri;
+      const shownBri = it.anyOn ? it.bri : 0;
+      if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
+        rng.value = shownBri;
         const lbl = document.getElementById(`gbri-${it.g.id}`);
-        if (lbl) lbl.textContent = pct(it.bri);
+        if (lbl) lbl.textContent = pct(shownBri);
       }
     });
     return;
@@ -2680,6 +2744,7 @@ function renderHomeGroups() {
       depth > 0 ? "is-sub-tile" : "",
       infoHidden ? "is-info-hidden" : "",
     ].filter(Boolean).join(" ");
+    const shownBri = anyOn ? bri : 0;
     if (infoHidden) {
       return `
       <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
@@ -2689,8 +2754,8 @@ function renderHomeGroups() {
             ${collapseBtn}
           </div>
           <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
-            <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
+            <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+            <strong id="gbri-${esc(g.id)}">${pct(shownBri)}</strong>
           </div>
           <div class="group-compact-actions">
             ${infoBtn}
@@ -2730,8 +2795,8 @@ function renderHomeGroups() {
           </div>
         </div>
         <div class="strip-tile-bri">
-          <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
-          <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
+          <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+          <strong id="gbri-${esc(g.id)}">${pct(shownBri)}</strong>
         </div>
         <div class="tile-effect-row">
           <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
@@ -3185,6 +3250,7 @@ window.homeToggleGroup = async function (groupId, power) {
   if (g) {
     g.power = desired;
     const memberSet = new Set(g.members || []);
+    const lightBriById = new Map(getAllHomeLights().map((l) => [l.id, l.brightness ?? 255]));
     const grid = document.getElementById("homeStripsGrid");
     if (grid) {
       Array.from(grid.children).forEach((tile) => {
@@ -3193,6 +3259,7 @@ window.homeToggleGroup = async function (groupId, power) {
           if (cb && cb.checked !== desired) cb.checked = desired;
           tile.classList.toggle("is-on", desired);
           tile.classList.toggle("is-off", !desired);
+          _setTileSliderVisual(tile, desired ? (lightBriById.get(tile.dataset.lightId) ?? 255) : 0);
         }
       });
     }
@@ -3211,6 +3278,12 @@ window.homeToggleGroup = async function (groupId, power) {
           if (cb && cb.checked !== desired) cb.checked = desired;
           tile.classList.toggle("is-on", desired);
           tile.classList.toggle("is-off", !desired);
+          const ag = byId.get(tile.dataset.groupId);
+          _setTileSliderVisual(
+            tile,
+            desired ? (ag?.brightness ?? 255) : 0,
+            document.getElementById(`gbri-${tile.dataset.groupId}`)
+          );
         }
       });
     }
@@ -3234,41 +3307,62 @@ window.homeToggleGroup = async function (groupId, power) {
   }
 };
 
-function _applyGroupBrightnessOptimistic(groupId, brightness) {
+const _grpBriTurnedOn = new Set();
+
+function _applyGroupBrightnessOptimistic(groupId, brightness, turnOn = false) {
   const groups = (appConfig && appConfig.groups) || [];
   const { byId, childrenByParent } = buildGroupTreeMeta(groups);
   const grp = byId.get(groupId);
   if (!grp) return;
   grp.brightness = brightness;
+  if (turnOn) grp.power = true;
   const descIds = getGroupDescendantIds(groupId, childrenByParent);
-  if (descIds.length) {
-    const descSet = new Set(descIds);
-    for (const did of descIds) {
-      const dg = byId.get(did);
-      if (dg) dg.brightness = brightness;
+  const descSet = new Set(descIds);
+  for (const did of descIds) {
+    const dg = byId.get(did);
+    if (dg) {
+      dg.brightness = brightness;
+      if (turnOn) dg.power = true;
     }
-    const gGrid = document.getElementById("homeGroupsGrid");
-    if (gGrid) {
-      gGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
-        if (descSet.has(tile.dataset.groupId)) {
-          const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-          if (rng && !isSliderBusy(rng)) rng.value = brightness;
-          const lbl = document.getElementById(`gbri-${tile.dataset.groupId}`);
-          if (lbl) lbl.textContent = pct(brightness);
-        }
-      });
-    }
+  }
+  const gGrid = document.getElementById("homeGroupsGrid");
+  if (gGrid) {
+    gGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
+      const tid = tile.dataset.groupId;
+      if (turnOn && (tid === groupId || descSet.has(tid))) {
+        const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+        if (cb && !cb.checked) cb.checked = true;
+        tile.classList.add("is-on");
+        tile.classList.remove("is-off");
+      }
+      if (descSet.has(tid)) {
+        const dg = byId.get(tid);
+        const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+        const show = turnOn || !dg || dg.power !== false ? brightness : 0;
+        if (rng && !isSliderBusy(rng)) rng.value = show;
+        const lbl = document.getElementById(`gbri-${tid}`);
+        if (lbl) lbl.textContent = pct(show);
+      }
+    });
   }
   const grid = document.getElementById("homeStripsGrid");
   for (const mid of grp.members || []) {
     if (mid.startsWith("strip:") || mid.startsWith("zone:")) {
       const parts = mid.split(":");
       const item = controllersCache.find((x) => x.config.id === parts[1]);
-      const st = item?.config?.strips?.[+parts[2]];
+      const c = item?.config;
+      const st = c?.strips?.[+parts[2]];
       if (st) {
+        if (turnOn && c) {
+          c.enabled = true;
+          st.power = true;
+        }
         if (parts[0] === "zone") {
           const zn = st.zones?.[+parts[3]];
-          if (zn) zn.brightness = brightness;
+          if (zn) {
+            zn.brightness = brightness;
+            if (turnOn) zn.power = true;
+          }
         } else {
           st.brightness = brightness;
         }
@@ -3277,8 +3371,15 @@ function _applyGroupBrightnessOptimistic(groupId, brightness) {
     if (grid) {
       for (const tile of grid.children) {
         if (tile.dataset && tile.dataset.lightId === mid) {
+          if (turnOn) {
+            const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+            if (cb && !cb.checked) cb.checked = true;
+            tile.classList.add("is-on");
+            tile.classList.remove("is-off");
+          }
+          const isOnNow = turnOn || tile.classList.contains("is-on");
           const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-          if (rng && !isSliderBusy(rng)) {
+          if (rng && !isSliderBusy(rng) && isOnNow) {
             rng.value = brightness;
             const lbl = tile.querySelector(".strip-tile-bri strong");
             if (lbl) lbl.textContent = pct(brightness);
@@ -3288,27 +3389,59 @@ function _applyGroupBrightnessOptimistic(groupId, brightness) {
       }
     }
   }
+  if (turnOn) {
+    const masterEl = document.getElementById("masterPowerToggle");
+    if (masterEl && !masterEl.checked) masterEl.checked = true;
+    setSliderIfIdle(
+      document.getElementById("globalBriSlider"),
+      appConfig?.global_brightness ?? 255,
+      document.getElementById("globalBriPct"),
+      pct(appConfig?.global_brightness ?? 255)
+    );
+  }
 }
 
 window.homeBriGroup = function (groupId, brightness, isFinal = false) {
+  const grp = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+  const members = ((grp && grp.members) || []).map((id) => lightMap.get(id)).filter(Boolean);
+  const wasOff = members.length ? !members.some((m) => m.power) : grp?.power === false;
+  if (brightness === 0 && wasOff) {
+    const lbl0 = document.getElementById(`gbri-${groupId}`);
+    if (lbl0) lbl0.textContent = pct(0);
+    return;
+  }
+  const turnOn = brightness > 0 && wasOff && !_grpBriTurnedOn.has(groupId);
+  if (turnOn) _grpBriTurnedOn.add(groupId);
   const lbl = document.getElementById(`gbri-${groupId}`);
   if (lbl) lbl.textContent = pct(brightness);
-  _applyGroupBrightnessOptimistic(groupId, brightness);
+  _applyGroupBrightnessOptimistic(groupId, brightness, turnOn);
   liveDispatch(
     `grpBri:${groupId}`,
-    brightness,
-    async (bri, isLive) => {
+    { brightness, power: turnOn },
+    async (payload, isLive) => {
       try {
+        const body = { brightness: payload.brightness };
+        if (payload.power) body.power = true;
+        if (isLive) body.live = true;
         await api(`/api/groups/${encodeURIComponent(groupId)}/state`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+          body: JSON.stringify(body),
         });
+        if (!isLive && _grpBriTurnedOn.delete(groupId)) {
+          await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
+          syncMasterPowerToggle(true);
+        }
       } catch (err) {
+        _grpBriTurnedOn.delete(groupId);
         toast("Group brightness failed: " + err.message);
       }
     },
-    { final: !!isFinal }
+    {
+      final: !!isFinal,
+      merge: (a, b) => ({ brightness: b.brightness, power: !!(a.power || b.power) }),
+    }
   );
 };
 
@@ -3985,10 +4118,11 @@ function renderHomeStrips() {
       tile.classList.toggle("is-on", !!l.power);
       tile.classList.toggle("is-off", !l.power);
       const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
-      if (rng && !isSliderBusy(rng) && +rng.value !== (l.brightness ?? 255)) {
-        rng.value = l.brightness ?? 255;
+      const shownBri = l.power ? (l.brightness ?? 255) : 0;
+      if (rng && !isSliderBusy(rng) && +rng.value !== shownBri) {
+        rng.value = shownBri;
         const lbl = tile.querySelector(".strip-tile-bri strong");
-        if (lbl) lbl.textContent = pct(l.brightness ?? 255);
+        if (lbl) lbl.textContent = pct(shownBri);
       }
     });
     syncMasterPowerToggle();
@@ -4018,12 +4152,13 @@ function renderHomeStrips() {
         : l.playbackStatus === "dimmed"
         ? `<span class="badge" style="font-size:0.64rem; padding:1px 6px; opacity:0.86;" title="Dimmed for playback — adjust anytime temporarily; restores on stop">Show: Dim</span>`
         : "";
+    const shownBri = l.power ? (l.brightness ?? 255) : 0;
     if (l.pluginId) {
       const briRow =
         l.supportsDimming !== false
           ? `<div class="strip-tile-bri">
-              <input type="range" min="0" max="255" value="${l.brightness}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
-              <strong id="pbri-${esc(l.id)}">${pct(l.brightness)}</strong>
+              <input type="range" min="0" max="255" value="${shownBri}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}" oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+              <strong id="pbri-${esc(l.id)}">${pct(shownBri)}</strong>
             </div>`
           : "";
       return `
@@ -4065,8 +4200,8 @@ function renderHomeStrips() {
           </label>
         </div>
         <div class="strip-tile-bri">
-          <input type="range" min="0" max="255" value="${l.brightness}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
-          <strong id="${briId}">${pct(l.brightness)}</strong>
+          <input type="range" min="0" max="255" value="${shownBri}" oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
+          <strong id="${briId}">${pct(shownBri)}</strong>
         </div>
         ${effRow}
       </div>`;
@@ -4081,10 +4216,15 @@ function renderHomeStrips() {
 function _markLightTilePowerUi(lightId, power) {
   const grid = document.getElementById("homeStripsGrid");
   if (!grid) return;
+  const on = !!power;
   for (const tile of grid.children) {
     if (tile.dataset && tile.dataset.lightId === lightId) {
-      tile.classList.toggle("is-on", !!power);
-      tile.classList.toggle("is-off", !power);
+      const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+      if (cb && cb.checked !== on) cb.checked = on;
+      tile.classList.toggle("is-on", on);
+      tile.classList.toggle("is-off", !on);
+      const savedBri = on ? (getAllHomeLights().find((l) => l.id === lightId)?.brightness ?? 255) : 0;
+      _setTileSliderVisual(tile, savedBri);
       break;
     }
   }
@@ -4202,36 +4342,90 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
 
 window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal = false) {
   const lblId = zoneIdx >= 0 ? `hbri-${ctrlId}-${stripIdx}-${zoneIdx}` : `hbri-${ctrlId}-${stripIdx}`;
+  const lightId = zoneIdx >= 0 ? `zone:${ctrlId}:${stripIdx}:${zoneIdx}` : `strip:${ctrlId}:${stripIdx}`;
+  const item = controllersCache.find((x) => x.config.id === ctrlId);
+  const c = item?.config;
+  const st = c?.strips?.[stripIdx];
+  const zn = zoneIdx >= 0 ? st?.zones?.[zoneIdx] : null;
+  const cWasOn = !!(c && c.enabled);
+  const sWasOn = !!(st && st.power);
+  const zWasOn = zoneIdx < 0 || !!(zn && zn.power);
+  const wasOff = !(cWasOn && sWasOn && zWasOn);
+  if (brightness === 0 && wasOff) {
+    const lbl0 = document.getElementById(lblId);
+    if (lbl0) lbl0.textContent = pct(0);
+    return;
+  }
+  const turnOn = brightness > 0 && wasOff;
   const lbl = document.getElementById(lblId);
   if (lbl) lbl.textContent = pct(brightness);
-  const item = controllersCache.find((x) => x.config.id === ctrlId);
-  const st = item?.config?.strips?.[stripIdx];
   if (st) {
+    if (turnOn && c) {
+      c.enabled = true;
+      st.power = true;
+    }
     if (zoneIdx >= 0) {
-      const zn = st.zones?.[zoneIdx];
-      if (zn) zn.brightness = brightness;
+      if (zn) {
+        zn.brightness = brightness;
+        if (turnOn) zn.power = true;
+      }
     } else {
       st.brightness = brightness;
     }
   }
+  if (turnOn) {
+    _markLightTilePowerUi(lightId, true);
+    renderHomeGroups();
+    syncMasterPowerToggle(true);
+  }
   liveDispatch(
     lblId,
-    brightness,
-    async (bri, isLive) => {
+    {
+      brightness,
+      power: turnOn,
+      needStripOn: turnOn && zoneIdx >= 0 && !sWasOn,
+      needCtrlOn: turnOn && !cWasOn,
+    },
+    async (payload, isLive) => {
       try {
         const url = zoneIdx >= 0
           ? `/api/controllers/${ctrlId}/strips/${stripIdx}/zones/${zoneIdx}`
           : `/api/controllers/${ctrlId}/strips/${stripIdx}`;
+        const body = { brightness: payload.brightness };
+        if (payload.power) body.power = true;
+        if (isLive) body.live = true;
         await api(url, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isLive ? { brightness: bri, live: true } : { brightness: bri }),
+          body: JSON.stringify(body),
         });
+        if (payload.needStripOn) {
+          await api(`/api/controllers/${ctrlId}/strips/${stripIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ power: true }),
+          });
+        }
+        if (payload.needCtrlOn) {
+          await api(`/api/controllers/${ctrlId}/power`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: true }),
+          });
+        }
       } catch (e) {
         toast("Brightness failed: " + e.message);
       }
     },
-    { final: !!isFinal }
+    {
+      final: !!isFinal,
+      merge: (a, b) => ({
+        brightness: b.brightness,
+        power: !!(a.power || b.power),
+        needStripOn: !!(a.needStripOn || b.needStripOn),
+        needCtrlOn: !!(a.needCtrlOn || b.needCtrlOn),
+      }),
+    }
   );
 };
 

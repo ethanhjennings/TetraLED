@@ -952,16 +952,23 @@ def plan_hue_grouped_sync(
     group_ops: List[Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str]] = []
 
     def _durs_compatible(lids: frozenset[str], default_dur: int = 100) -> bool:
-        durs = [durations_by_lid.get(m, default_dur) for m in lids]
+        # Ignore known-unreachable/unplugged bulbs so a stale deferred power-ON duration
+        # (e.g. 500 ms) never vetoes a snappy 55 ms room/home multicast across connected bulbs!
+        eval_lids = (lids - unreach) or lids
+        durs = [durations_by_lid.get(m, default_dur) for m in eval_lids]
         if not durs:
             return True
         if (max(durs) - min(durs)) > 120:
             return False
         if off_dyn:
-            dyn_flags = {m in off_dyn for m in lids}
+            dyn_flags = {m in off_dyn for m in eval_lids}
             if len(dyn_flags) > 1:
                 return False
         return True
+
+    def _group_dur(lids: frozenset[str], default_dur: int) -> int:
+        eval_lids = (lids - unreach) or lids
+        return max((durations_by_lid.get(m, default_dur) for m in eval_lids), default=default_dur)
 
     # Unified largest-first disjoint selection: exact -> delta ON-subset -> preserved-ON -> CT-only -> majority-ON
     for gid, members, label in sorted_groups:
@@ -981,7 +988,7 @@ def plan_hue_grouped_sync(
         if all(all_targets[m] == first_target for m in it):
             if not _durs_compatible(frozenset(hit), 100):
                 continue
-            dur = max((durations_by_lid.get(m, 100) for m in hit), default=100)
+            dur = _group_dur(frozenset(hit), 100)
             group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
             remaining -= hit
             touched_lids |= members
@@ -997,11 +1004,12 @@ def plan_hue_grouped_sync(
                 continue
             on_hit = on_members & remaining
             conn_on = on_members - unreach
+            conn_off = off_members - unreach
             if (
                 len(on_hit) < 2
                 or len(conn_on & remaining) < 2
-                or not off_members.isdisjoint(changed_lids)
-                or any(bool(prev_targets_by_lid.get(m, {}).get("on", False)) for m in off_members)
+                or not conn_off.isdisjoint(changed_lids)
+                or any(bool(prev_targets_by_lid.get(m, {}).get("on", False)) for m in conn_off)
                 or not all(
                     m in prev_targets_by_lid and bool(prev_targets_by_lid[m].get("on", False))
                     for m in conn_on
@@ -1014,7 +1022,7 @@ def plan_hue_grouped_sync(
             first_on = all_targets[next(on_it)]
             # 1D-A: All ON members share the exact same target (e.g. Global/Room brightness or color drag)
             if all(all_targets[m] == first_on for m in on_it):
-                dur = max((durations_by_lid.get(m, 60) for m in on_hit), default=60)
+                dur = _group_dur(frozenset(on_hit), 60)
                 group_ops.append((gid, frozenset(on_hit), first_on, dur, False, label))
                 remaining -= on_hit
                 touched_lids |= members
@@ -1029,7 +1037,7 @@ def plan_hue_grouped_sync(
                 and all(_same_chromaticity(all_targets[m], first_on) for m in on_members)
                 and any(not _same_chromaticity(all_targets[m], prev_targets_by_lid[m]) for m in conn_on)
             ):
-                dur = max((durations_by_lid.get(m, 60) for m in on_hit), default=60)
+                dur = _group_dur(frozenset(on_hit), 60)
                 group_ops.append((gid, frozenset(on_hit), first_on, dur, False, label))
                 remaining -= on_hit
                 touched_lids |= members
@@ -1070,7 +1078,7 @@ def plan_hue_grouped_sync(
                     and abs(float(all_targets[m].get("brightness", 100.0)) - mode_on_bri) <= 45.0
                     for m in conn_outliers_on
                 ):
-                    dur = max((durations_by_lid.get(m, 60) for m in mode_on_hit), default=60)
+                    dur = _group_dur(frozenset(mode_on_hit), 60)
                     covered_set = frozenset(mode_on_hit | (outliers_on & unreach & remaining))
                     group_ops.append((gid, covered_set, mode_on_target, dur, False, label))
                     remaining -= covered_set
@@ -1087,7 +1095,7 @@ def plan_hue_grouped_sync(
         ):
             if not _durs_compatible(frozenset(hit), 340):
                 continue
-            dur = max((durations_by_lid.get(m, 340) for m in hit), default=340)
+            dur = _group_dur(frozenset(hit), 340)
             group_ops.append((gid, frozenset(hit), None, dur, True, label))
             remaining -= hit
             touched_lids |= members
@@ -1108,7 +1116,7 @@ def plan_hue_grouped_sync(
             and any(not _same_chromaticity(all_targets[m], prev_targets_by_lid[m]) for m in conn_members)
             and _durs_compatible(frozenset(hit), 60)
         ):
-            dur = max((durations_by_lid.get(m, 60) for m in hit), default=60)
+            dur = _group_dur(frozenset(hit), 60)
             group_ops.append((gid, frozenset(hit), first_target, dur, False, label))
             remaining -= hit
             touched_lids |= members
@@ -1150,7 +1158,7 @@ def plan_hue_grouped_sync(
                 and abs(float(all_targets[m].get("brightness", 100.0)) - mode_bri) <= 45.0
                 for m in conn_outliers
             ):
-                dur = max((durations_by_lid.get(m, 340) for m in mode_hit), default=340)
+                dur = _group_dur(frozenset(mode_hit), 340)
                 # Offline outliers in this room/home already received the groupcast broadcast — don't
                 # stall the Hue worker thread with redundant individual 207 PUTs to unplugged bulbs!
                 covered_set = frozenset(mode_hit | (outliers & unreach & remaining))
@@ -2606,8 +2614,15 @@ class HueEntertainmentStreamer:
                 force_all=force_all,
             )
 
+            now_sync = time.monotonic()
+            with self._topo_lock:
+                sync_unreach = self._bridge_unreachable | {
+                    ulid for ulid, exp in self._runtime_unreachable.items() if now_sync < exp
+                }
             for ch_id, lid in extra_ch_lid.items():
                 if lid not in changed_lids:
+                    continue
+                if lid in sync_unreach and not force_all and ch_id not in forced_set:
                     continue
                 prev_ext = self._last_applied_extra.get(ch_id)
                 if prev_ext is None or bool(prev_ext.get("on", False)) != bool(extra_targets[ch_id].get("on", False)):
@@ -3577,12 +3592,22 @@ class HueEntertainmentStreamer:
                     extra_static_ids = {k for k in extra_changed if k not in extra_anim_chs} - extra_power_ids
                     extra_anim_ids = {k for k in extra_changed if k in extra_anim_chs} - extra_power_ids
 
+                    with self._topo_lock:
+                        cur_unreach_lids = self._bridge_unreachable | {
+                            ulid for ulid, exp in self._runtime_unreachable.items() if now_mono < exp
+                        }
+                    extra_unreach_chs = {
+                        ch.channel_id for ch in extra_chs if ch.light_id and ch.light_id in cur_unreach_lids
+                    }
+                    conn_extra_power_ids = extra_power_ids - extra_unreach_chs
+                    stale_unreach_power_ids = extra_power_ids & extra_unreach_chs
+
                     ent_power_changed = any(
                         bool((self._last_applied_native.get(k) or {}).get("on", False)) != bool(native_targets[k].get("on", False))
                         for k in ent_changed
                         if k in self._last_applied_native
                     )
-                    any_power_changed = ent_power_changed or bool(extra_power_ids) or force_all or bool(force_chs)
+                    any_power_changed = ent_power_changed or bool(conn_extra_power_ids) or force_all or bool(force_chs)
 
                     total_static_changed = len(ent_changed) + len(extra_static_ids)
                     # Measured on Hue Bridge BSB002: single-cluster light PUTs sustain ~16 Hz (60 ms)
@@ -3602,19 +3627,19 @@ class HueEntertainmentStreamer:
                         and recent_submit_age < 0.35
                     )
 
-                    extra_to_send: set[int] = set(extra_power_ids)
+                    extra_to_send: set[int] = set(conn_extra_power_ids)
                     extra_dur = slider_dur
                     if boot_resync_due or force_all or (extra_chs and not self.extra_connected and extra_targets):
                         extra_to_send = set(extra_targets.keys())
                     else:
                         if force_chs:
                             extra_to_send |= {cid for cid in force_chs if cid in extra_targets}
-                        if extra_static_ids and (
+                        if (extra_static_ids or stale_unreach_power_ids) and (
                             any_power_changed
                             or came_from_dtls
                             or (now_mono - self._last_native_sync_mono) >= slider_cooldown
                         ):
-                            extra_to_send |= extra_static_ids
+                            extra_to_send |= extra_static_ids | stale_unreach_power_ids
                         if extra_anim_ids:
                             anim_interval = max(0.45, 0.14 * max(1, len(extra_anim_chs)))
                             if (now_mono - self._last_extra_anim_mono) >= anim_interval:
