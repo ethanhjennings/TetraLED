@@ -146,8 +146,13 @@
             <button id="btnAllStripsOn" type="button" class="btn btn-sm">All On</button>
             <button id="btnAllStripsOff" type="button" class="btn btn-sm">All Off</button>
             <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Expand All</button>
+            <button id="btnArrangeGroups" type="button" class="btn btn-sm btn-subtle admin-only hidden" title="Drag or use arrows to reorder and nest groups">Arrange</button>
             <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
           </div>
+        </div>
+        <div id="groupArrangeBanner" class="group-arrange-banner hidden">
+          <span>Drag <strong>&#8942;&#8942;</strong> to reorder or drop onto a group to nest inside it, or use the arrow buttons. Individual lights are hidden while arranging.</span>
+          <button type="button" id="btnArrangeGroupsDone" class="btn btn-sm btn-primary">Done</button>
         </div>
         <div id="homeGroupsGrid" class="hue-groups-grid"></div>
       </div>

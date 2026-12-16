@@ -1810,6 +1810,66 @@ class ShowEngine(
                 cur = (by_id[cur].parent_id or "").strip()
         return hidden
 
+    def _expand_group_ancestors_unlocked(
+        self,
+        by_id: Dict[str, LightGroup],
+        start_parent_id: str,
+        group_id: str,
+        outside: List[str],
+    ) -> List[str]:
+        """Add `outside` member IDs to `start_parent_id` and its ancestors so subset invariant holds."""
+        expanded: List[str] = []
+        anc_cur = start_parent_id
+        anc_seen = {group_id}
+        while anc_cur and anc_cur in by_id and anc_cur not in anc_seen:
+            anc_seen.add(anc_cur)
+            anc = by_id[anc_cur]
+            anc_set = set(anc.members)
+            added_any = False
+            for m in outside:
+                if m not in anc_set:
+                    anc.members.append(m)
+                    anc_set.add(m)
+                    added_any = True
+            if added_any:
+                expanded.append(anc.id)
+                if anc.auto_type:
+                    if anc.auto_type not in self.config.dismissed_auto_groups:
+                        self.config.dismissed_auto_groups.append(anc.auto_type)
+                    anc.auto_type = ""
+            anc_cur = (anc.parent_id or "").strip()
+        return expanded
+
+    @staticmethod
+    def _flatten_groups_preorder(groups: List[LightGroup]) -> List[LightGroup]:
+        """Return `groups` in DFS pre-order while preserving exact sibling order at every level."""
+        by_id = {g.id: g for g in groups if g.id}
+        kids: Dict[str, List[LightGroup]] = {}
+        roots: List[LightGroup] = []
+        for g in groups:
+            pid = (g.parent_id or "").strip()
+            if pid and pid in by_id and pid != g.id:
+                kids.setdefault(pid, []).append(g)
+            else:
+                roots.append(g)
+        out: List[LightGroup] = []
+        seen: set[str] = set()
+
+        def _walk(node: LightGroup) -> None:
+            if node.id in seen:
+                return
+            seen.add(node.id)
+            out.append(node)
+            for ch in kids.get(node.id, ()):
+                _walk(ch)
+
+        for r in roots:
+            _walk(r)
+        for g in groups:
+            if g.id not in seen:
+                out.append(g)
+        return out
+
     def upsert_group_detailed(
         self, group: LightGroup, expand_ancestors: bool = False
     ) -> Tuple[LightGroup, List[Dict[str, Any]]]:
@@ -1850,23 +1910,7 @@ class ShowEngine(
                 outside = [m for m in group.members if m not in parent_set]
                 if outside:
                     if expand_ancestors:
-                        anc_cur = group.parent_id
-                        anc_seen = {group.id}
-                        while anc_cur and anc_cur in by_id and anc_cur not in anc_seen:
-                            anc_seen.add(anc_cur)
-                            anc = by_id[anc_cur]
-                            anc_set = set(anc.members)
-                            added_any = False
-                            for m in outside:
-                                if m not in anc_set:
-                                    anc.members.append(m)
-                                    anc_set.add(m)
-                                    added_any = True
-                            if added_any and anc.auto_type:
-                                if anc.auto_type not in self.config.dismissed_auto_groups:
-                                    self.config.dismissed_auto_groups.append(anc.auto_type)
-                                anc.auto_type = ""
-                            anc_cur = (anc.parent_id or "").strip()
+                        self._expand_group_ancestors_unlocked(by_id, group.parent_id, group.id, outside)
                     else:
                         raise ValueError(
                             f"Sub-group lights must be a subset of '{parent.name}' ({len(outside)} light(s) not in parent)"
@@ -1900,6 +1944,71 @@ class ShowEngine(
     def upsert_group(self, group: LightGroup) -> LightGroup:
         saved, _ = self.upsert_group_detailed(group)
         return saved
+
+    def move_group(
+        self,
+        group_id: str,
+        parent_id: str = "",
+        target_index: int = -1,
+        expand_ancestors: bool = False,
+    ) -> Tuple[List[LightGroup], List[str]]:
+        """Atomically reorder and/or reparent a group (and its nested subtree)."""
+        gid = (group_id or "").strip()
+        pid = (parent_id or "").strip()
+        if not gid:
+            raise ValueError("Group ID is required")
+        with self._cfg_lock:
+            by_id = {g.id: g for g in self.config.groups if g.id}
+            grp = by_id.get(gid)
+            if grp is None:
+                raise ValueError("Group not found")
+            old_parent_id = (grp.parent_id or "").strip()
+            old_order = [g.id for g in self.config.groups]
+            expanded: List[str] = []
+
+            if pid:
+                if pid == gid:
+                    raise ValueError("A group cannot be its own parent")
+                parent = by_id.get(pid)
+                if parent is None:
+                    raise ValueError("Selected parent group does not exist")
+                desc_set = set(self._group_descendant_ids_unlocked(self.config.groups, gid))
+                if pid in desc_set:
+                    raise ValueError("Cannot move a group inside one of its own sub-groups")
+                depths = compute_group_depths(self.config.groups)
+                parent_depth = depths.get(parent.id, 0)
+                sub_h = self._group_subtree_height_unlocked(self.config.groups, gid)
+                if parent_depth + 1 + sub_h >= MAX_GROUP_NESTING_DEPTH:
+                    raise ValueError(f"Maximum group nesting depth is {MAX_GROUP_NESTING_DEPTH} levels")
+                parent_set = set(parent.members)
+                outside = [m for m in grp.members if m not in parent_set]
+                if outside:
+                    if expand_ancestors:
+                        expanded = self._expand_group_ancestors_unlocked(by_id, pid, gid, outside)
+                    else:
+                        raise ValueError(
+                            f"Sub-group lights must be a subset of '{parent.name}' ({len(outside)} light(s) not in parent)"
+                        )
+
+            grp.parent_id = pid
+            if grp.auto_type and pid != old_parent_id:
+                if grp.auto_type not in self.config.dismissed_auto_groups:
+                    self.config.dismissed_auto_groups.append(grp.auto_type)
+                grp.auto_type = ""
+
+            remaining = [g for g in self.config.groups if g.id != gid]
+            sib_positions = [i for i, g in enumerate(remaining) if (g.parent_id or "").strip() == pid]
+            if target_index < 0 or target_index >= len(sib_positions):
+                ins = (sib_positions[-1] + 1) if sib_positions else len(remaining)
+            else:
+                ins = sib_positions[int(target_index)]
+            remaining.insert(ins, grp)
+            reordered = self._flatten_groups_preorder(remaining)
+            new_order = [g.id for g in reordered]
+            self.config.groups = reordered
+            if pid != old_parent_id or new_order != old_order or expanded:
+                self._save_config_obj(self.config)
+            return [g.model_copy(deep=True) for g in self.config.groups], expanded
 
     def update_light_icon(self, light_id: str, icon: str) -> Dict[str, str]:
         """Set or clear a custom icon identifier for an individual light (admin-only)."""

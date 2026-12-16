@@ -167,6 +167,13 @@ class LightDefaultOpenRequest(BaseModel):
     default_open: bool = False
 
 
+class GroupMoveRequest(BaseModel):
+    group_id: str
+    parent_id: str = ""
+    target_index: int = -1
+    expand_ancestors: bool = False
+
+
 class SceneCaptureRequest(BaseModel):
     id: str = ""
     name: str
@@ -2045,6 +2052,24 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True, "group": saved.model_dump(), "pruned_descendants": pruned}
+
+    @app.post("/api/groups/move")
+    async def api_move_group(req: GroupMoveRequest):
+        try:
+            groups, expanded = engine.move_group(
+                req.group_id,
+                parent_id=req.parent_id,
+                target_index=req.target_index,
+                expand_ancestors=req.expand_ancestors,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {
+            "ok": True,
+            "groups": [g.model_dump() for g in groups],
+            "expanded_ancestors": expanded,
+        }
 
     @app.post("/api/lights/icon")
     async def api_set_light_icon(req: LightIconRequest):

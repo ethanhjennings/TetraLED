@@ -1597,6 +1597,97 @@ def test_kasa_maybe_upgrade_iot_dimmer() -> None:
     asyncio.run(_run())
 
 
+def test_group_move_reorder_reparent_and_expand_ancestors() -> None:
+    """Verify atomic group move/reorder, subtree depth checks, ancestor expansion, and guest denial."""
+    from fastapi.testclient import TestClient
+    from tetramanager.models import LightGroup, MAX_GROUP_NESTING_DEPTH
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        eng.upsert_group(LightGroup(id="root_a", name="Root A", members=["s1", "s2", "s3"]))
+        eng.upsert_group(LightGroup(id="child_1", name="Child 1", parent_id="root_a", members=["s1", "s2"]))
+        eng.upsert_group(LightGroup(id="grand_1", name="Grand 1", parent_id="child_1", members=["s1"]))
+        eng.upsert_group(LightGroup(id="child_2", name="Child 2", parent_id="root_a", members=["s3"]))
+        eng.upsert_group(LightGroup(id="root_b", name="Root B", members=["s4"]))
+
+        # 1. Reorder child_2 above child_1 (keeping grand_1 under child_1 in pre-order)
+        groups, exp = eng.move_group("child_2", parent_id="root_a", target_index=0)
+        assert exp == []
+        assert [g.id for g in groups] == ["root_a", "child_2", "child_1", "grand_1", "root_b"]
+
+        # 2. Moving child_1 inside child_2 fails without expand_ancestors (missing s1, s2)
+        try:
+            eng.move_group("child_1", parent_id="child_2", expand_ancestors=False)
+            assert False, "Expected ValueError when parent is missing lights"
+        except ValueError as exc:
+            assert "subset" in str(exc)
+
+        # 3. Moving root_b inside grand_1 with expand_ancestors=True expands grand_1 -> child_1 -> root_a
+        groups, exp = eng.move_group("root_b", parent_id="grand_1", target_index=-1, expand_ancestors=True)
+        assert set(exp) == {"grand_1", "child_1", "root_a"}
+        by_id = {g.id: g for g in groups}
+        assert by_id["root_b"].parent_id == "grand_1"
+        assert "s4" in by_id["grand_1"].members
+        assert "s4" in by_id["child_1"].members
+        assert "s4" in by_id["root_a"].members
+
+        # 4. Cycle & self-parent guards
+        for bad_pid in ("child_1", "grand_1", "root_b"):
+            try:
+                eng.move_group("child_1", parent_id=bad_pid)
+                assert False, f"Expected ValueError moving child_1 under {bad_pid}"
+            except ValueError:
+                pass
+
+        # 5. Promote child_1 (with grand_1 -> root_b subtree) to top-level index 0, verify persisted reload
+        groups, _ = eng.move_group("child_1", parent_id="", target_index=0)
+        assert [g.id for g in groups] == ["child_1", "grand_1", "root_b", "root_a", "child_2"]
+        eng2 = ShowEngine(base_dir=tmp)
+        assert [g.id for g in eng2.get_config().groups] == ["child_1", "grand_1", "root_b", "root_a", "child_2"]
+
+        # 6. Depth limit guard (chain of MAX_GROUP_NESTING_DEPTH - 1 nodes cannot receive a 2-high subtree)
+        prev = "root_a"
+        for i in range(MAX_GROUP_NESTING_DEPTH - 2):
+            gid = f"d_{i}"
+            eng.upsert_group(LightGroup(id=gid, name=gid, parent_id=prev, members=[]))
+            prev = gid
+        try:
+            eng.move_group("child_1", parent_id=prev, expand_ancestors=True)
+            assert False, "Expected ValueError exceeding MAX_GROUP_NESTING_DEPTH"
+        except ValueError as exc:
+            assert "Maximum group nesting depth" in str(exc)
+
+        # 7. HTTP endpoint: admin succeeds, guest is rejected (403)
+        eng.security.set_ui_password("adminpass123")
+        eng.security.set_guest_mode_enabled(True)
+        tok = eng.security.get_api_token()
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            r_ok = client.post(
+                "/api/groups/move",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"group_id": "child_1", "parent_id": "", "target_index": 1},
+            )
+            assert r_ok.status_code == 200 and r_ok.json()["ok"] is True
+            assert [g["id"] for g in r_ok.json()["groups"] if not g["parent_id"]] == ["root_a", "child_1"]
+
+            r_bad = client.post(
+                "/api/groups/move",
+                headers={"Authorization": f"Bearer {tok}"},
+                json={"group_id": "child_1", "parent_id": "child_2", "expand_ancestors": False},
+            )
+            assert r_bad.status_code == 400
+
+            r_guest_login = client.post("/api/auth/guest")
+            assert r_guest_login.status_code == 200
+            r_guest = client.post(
+                "/api/groups/move",
+                json={"group_id": "child_1", "parent_id": "", "target_index": 0},
+            )
+            assert r_guest.status_code in (401, 403)
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -2895,6 +2986,7 @@ def run_all() -> None:
     test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
     test_kasa_maybe_upgrade_iot_dimmer()
+    test_group_move_reorder_reparent_and_expand_ancestors()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
