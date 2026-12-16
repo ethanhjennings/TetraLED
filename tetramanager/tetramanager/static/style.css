@@ -95,6 +95,52 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
 }
 .ws-pill.live .ws-dot { box-shadow: 0 0 7px currentColor; }
 
+.show-running-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: #e9d5ff;
+  background: rgba(168, 85, 247, 0.18);
+  border: 1px solid rgba(192, 132, 252, 0.58);
+  max-width: 240px;
+}
+.show-running-pill #showRunningPillText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.show-running-pill.is-paused {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.52);
+}
+.show-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: showDotPulse 1.5s ease-in-out infinite;
+}
+.show-running-pill.is-paused .show-pill-dot,
+.hue-show-pill.is-paused .show-pill-dot {
+  animation: none;
+  opacity: 0.78;
+}
+@keyframes showDotPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+@keyframes showBorderPulse {
+  0%, 100% { border-color: rgba(56, 228, 255, 0.58); }
+  50% { border-color: rgba(192, 132, 252, 0.68); }
+}
+
 .master-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .bri-control {
   display: flex;
@@ -407,6 +453,23 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   border-color: var(--border);
   background: var(--panel);
 }
+.strip-tile.hue-card.is-on.is-in-show {
+  border-color: rgba(56, 228, 255, 0.58);
+  animation: showBorderPulse 3.2s ease-in-out infinite;
+}
+.strip-tile.hue-card.is-on.is-in-show[data-show-fallback="1"] {
+  border-color: rgba(192, 132, 252, 0.62);
+}
+.strip-tile.hue-card.is-on.is-in-show.is-show-paused {
+  animation: none;
+  border-color: rgba(251, 191, 36, 0.52);
+}
+@media (prefers-reduced-motion: reduce) {
+  .show-pill-dot,
+  .strip-tile.hue-card.is-on.is-in-show {
+    animation: none;
+  }
+}
 .strip-tile.hue-card.hue-light-row {
   padding: 7px 11px;
   border-radius: 12px;
@@ -703,6 +766,25 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   border-radius: 999px;
   line-height: 1.45;
   flex-shrink: 0;
+}
+.hue-show-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 700;
+  color: #e9d5ff;
+  background: rgba(168, 85, 247, 0.22);
+  border: 1px solid rgba(192, 132, 252, 0.55);
+  padding: 0px 6px;
+}
+.hue-show-pill .show-pill-dot {
+  width: 5px;
+  height: 5px;
+}
+.hue-show-pill.is-paused {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.20);
+  border-color: rgba(251, 191, 36, 0.50);
 }
 
 .group-tree-branch {

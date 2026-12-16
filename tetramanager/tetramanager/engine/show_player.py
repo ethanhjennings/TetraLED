@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from ..ddp_streamer import build_brightness_gamma_lut
 from ..fseq import FseqReader
@@ -556,6 +556,7 @@ class ShowPlayerMixin:
             self._show_fps = reader.header.fps
             self._show_pos_sec = 0.0
             self._show_sent_targets.clear()
+        self.reset_tile_colors_snapshot()
 
         # Defer media launch by `init_lookahead_us` so frames 0..N prefill ESP32 jitter buffers
         # BEFORE t=0 and frame 0 latches in lockstep with media t=0.000s (zero skipped intro frames!).
@@ -577,6 +578,7 @@ class ShowPlayerMixin:
         last_sent_raw_frame: Optional[bytes] = None
         last_sent_gb: int = 255
         last_sent_gamma: float = 1.0
+        last_show_frames: Dict[str, Tuple[ControllerConfig, bytes]] = {}
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -902,6 +904,15 @@ class ShowPlayerMixin:
                 last_sent_raw_frame = raw_frame
                 last_sent_gb = smooth_show_bri
                 last_sent_gamma = gamma
+                if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
+                    has_subs = getattr(self, "_tile_colors_has_subs", None)
+                    if has_subs is None or has_subs():
+                        for pair in ctrl_frames:
+                            last_show_frames[pair[0].id] = pair
+                        if len(last_show_frames) > len(controllers):
+                            active_ids = {c.id for c in controllers}
+                            last_show_frames = {cid: p for cid, p in last_show_frames.items() if cid in active_ids}
+                        self._maybe_emit_tile_colors(cfg, list(last_show_frames.values()), gamma, time.monotonic())
 
                 # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame).
                 poll_interval = clock.poll_interval_sec()
@@ -968,6 +979,7 @@ class ShowPlayerMixin:
                 self.sync_plugin_static_snapshots()
             else:
                 self._reconcile_playback_static_mode(restore=True)
+            self.reset_tile_colors_snapshot()
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _invalidate_show_queue(
@@ -1088,6 +1100,8 @@ class ShowPlayerMixin:
                             pace_window_sec=0.0,
                             immediate=False,
                         )
+        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
+            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())
 
     def _send_fseq_frame(
         self: ShowEngine,
@@ -1150,6 +1164,8 @@ class ShowPlayerMixin:
                 gamma=gamma,
                 flush_immediate=flush_hue,
             )
+        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
+            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())
 
     def _on_bridge_frame(self: ShowEngine, raw_frame: bytes, _source_ip: str) -> None:
         """Forward a live xLights DDP frame to all ESP32 TetraNodes and show-capable plugins."""
@@ -1217,3 +1233,5 @@ class ShowPlayerMixin:
                 global_brightness=global_brightness,
                 gamma=gamma,
             )
+        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
+            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())
