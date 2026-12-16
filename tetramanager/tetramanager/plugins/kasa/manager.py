@@ -1031,8 +1031,14 @@ class KasaManager:
                         continue
                     tgt = targets[did]
                     prev = last_snap.get(did)
-                    prev_on = bool(prev.get("on", False)) if prev is not None else None
                     new_on = bool(tgt.get("on", False))
+                    if prev is None:
+                        prev_on: Optional[bool] = None
+                    elif (did in forced_active_ids) and prev == tgt:
+                        # Forced power resync (e.g. show turn_off when state was stale) still uses toggle fade!
+                        prev_on = not new_on
+                    else:
+                        prev_on = bool(prev.get("on", False))
 
                     on_ms, off_ms = tr_map.get(did, (420, 550))
                     if not new_on:

@@ -1534,6 +1534,165 @@ def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
                 kasa_plg._ws_hub = orig_hub
 
 
+def test_show_start_and_stop_use_toggle_fade_settings() -> None:
+    """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
+    from tetramanager.plugins.hue.models import HueChannelConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        eng.upsert_controller(
+            ControllerConfig(
+                id="sf1",
+                name="ShowFadeNode",
+                ip="192.168.0.91",
+                enabled=True,
+                fseq_start_channel=1,
+                strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
+            )
+        )
+        eng.update_settings(
+            {
+                "idle_mode": "solid",
+                "solid_color": [255, 0, 0],
+                "global_brightness": 255,
+                "gamma": 1.0,
+                "power_on_ms": 200,
+                "power_off_ms": 220,
+                "hue_turn_on_lead_ms": 0,
+                "lookahead_ms": 60,
+            }
+        )
+
+        # Create a 5s pure-blue FSEQ show (distinct from red idle!)
+        fseq_path = os.path.join(eng.fseq_dir, "blue_fade_test.fseq")
+        write_fseq_v2_zlib(
+            fseq_path,
+            12,
+            40,
+            lambda: (bytes([0, 0, 255]) * 4 for _ in range(200)),
+            frame_count=200,
+            step_ms=25,
+        )
+        eng.upsert_show(ShowItem(id="sh_blue", name="BlueFade", fseq_file="blue_fade_test.fseq"))
+
+        # Enable Hue plugin with 1 Entertainment + 1 Extra bulb to verify unified pre-show native fade-out
+        eng.plugins.enable("hue")
+        hue_plug = eng.plugins.get_active("hue")
+        assert hue_plug is not None
+        hue_plug.streamer.stop()
+        hue_plug.update_config(
+            {
+                "enabled": True,
+                "bridge_ip": "192.168.0.245",
+                "area_id": "area_fade",
+                "native_static_idle": True,
+                "channels": [
+                    HueChannelConfig(channel_id=0, name="EntBulb", in_entertainment=True, power=True, brightness=255).model_dump(),
+                    HueChannelConfig(channel_id=100, name="ExtraBulb", in_entertainment=False, power=True, brightness=255, light_id="ext_1").model_dump(),
+                ],
+            }
+        )
+        hue_batches: List[tuple] = []
+        orig_submit = hue_plug.streamer.submit_native_batch
+
+        def _cap_hue_batch(**kw):
+            hue_batches.append((kw.get("ent_targets"), kw.get("extra_targets"), kw.get("ent_transitions")))
+            return orig_submit(**kw)
+
+        hue_plug.streamer.submit_native_batch = _cap_hue_batch  # type: ignore[assignment]
+
+        captured_rgb: List[Tuple[float, int, int, int]] = []
+        orig_send = eng.streamer.send_paced_frames
+
+        def _cap_send(frames, target_ms, brightness=255, gamma=1.0, pace_window_sec=0.0, immediate=False):
+            t_m = time.monotonic()
+            for _c, payload in frames:
+                if len(payload) >= 3:
+                    captured_rgb.append((t_m, payload[0], payload[1], payload[2]))
+
+        eng.streamer.send_paced_frames = _cap_send  # type: ignore[assignment]
+        eng.start()
+        try:
+            # Let idle render solid red at full brightness
+            time.sleep(0.12)
+            assert any(r >= 240 and b == 0 for _, r, _, b in captured_rgb), "Idle red never rendered"
+
+            # 1. Start show -> idle red MUST smoothly fade out (~220ms) BEFORE blue show frames start,
+            #    AND Hue Entertainment + Extra bulbs MUST both get {"on": False} with off_ms=220!
+            captured_rgb.clear()
+            hue_batches.clear()
+            t_start = time.monotonic()
+            eng.start_show("sh_blue", loop=False)
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if any(b >= 240 and r == 0 for _, r, _, b in captured_rgb):
+                    break
+                time.sleep(0.01)
+
+            first_blue_idx = next((i for i, (_, r, _, b) in enumerate(captured_rgb) if b >= 240 and r == 0), None)
+            assert first_blue_idx is not None, f"Blue FSEQ frames never started: {captured_rgb[:20]}"
+            pre_blue = captured_rgb[:first_blue_idx]
+            pre_reds = [r for _, r, _, b in pre_blue if b == 0]
+            assert any(1 <= r <= 200 for r in pre_reds), f"Expected smooth red fade-out before show! pre_reds={pre_reds}"
+            assert pre_reds[-1] == 0, f"Expected clean black latch before FSEQ frame 0, got {pre_reds[-5:]}"
+            elapsed_to_blue = captured_rgb[first_blue_idx][0] - t_start
+            assert elapsed_to_blue >= 0.16, f"Pre-show fade-out finished too fast ({elapsed_to_blue:.3f}s for 220ms)"
+
+            # Verify unified Hue pre-show fade-out included Entertainment channel 0 as off with off_ms=220
+            assert any(
+                (ent_t or {}).get(0) == {"on": False}
+                and (ext_t or {}).get(100) == {"on": False}
+                and (ent_tr or {}).get(0) == (200, 220)
+                for ent_t, ext_t, ent_tr in hue_batches
+            ), f"Hue pre-show unified off fade missing: {hue_batches}"
+
+            # 2. Manual stop mid-show -> blue show frame MUST fade out (~220ms), THEN idle red MUST
+            #    fade back up smoothly using power_on_ms (~200ms, NOT hardcoded 2s linear ramp)!
+            time.sleep(0.08)
+            captured_rgb.clear()
+            t_stop = time.monotonic()
+            eng.stop_show()
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if any(r >= 245 and b == 0 for _, r, _, b in captured_rgb):
+                    break
+                time.sleep(0.01)
+
+            first_full_red_idx = next((i for i, (_, r, _, b) in enumerate(captured_rgb) if r >= 245 and b == 0), None)
+            assert first_full_red_idx is not None, f"Idle red never faded back up after stop: {captured_rgb[-20:]}"
+            # Smooth blue fade-out during stop
+            stop_blues = [b for _, r, _, b in captured_rgb[:first_full_red_idx] if r == 0 and b > 0]
+            assert any(1 <= b <= 200 for b in stop_blues), f"Expected smooth blue fade-out on Stop! stop_blues={stop_blues}"
+            # Smooth red fade-in returning to idle
+            return_reds = [r for _, r, _, b in captured_rgb[:first_full_red_idx] if b == 0 and r > 0]
+            assert any(1 <= r <= 200 for r in return_reds), f"Expected smooth red fade-in after Stop! return_reds={return_reds}"
+            total_stop_to_full_idle = captured_rgb[first_full_red_idx][0] - t_stop
+            # Should complete in ~420ms (220ms off + 200ms on), nowhere near the old 2.0s hardcoded ramp!
+            assert 0.30 <= total_stop_to_full_idle <= 1.15, (
+                f"Stop fade-out + idle fade-in timing unexpected: {total_stop_to_full_idle:.3f}s"
+            )
+
+            # 3. Instant preset (power_off_ms=0, power_on_ms=0) -> ZERO fade delay on start!
+            eng.update_settings({"power_on_ms": 0, "power_off_ms": 0})
+            captured_rgb.clear()
+            t_inst = time.monotonic()
+            eng.start_show("sh_blue", loop=False)
+            assert eng._show_fade_out_active is False
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if any(b >= 240 and r == 0 for _, r, _, b in captured_rgb):
+                    break
+                time.sleep(0.005)
+            first_inst_blue = next((t for t, r, _, b in captured_rgb if b >= 240 and r == 0), None)
+            assert first_inst_blue is not None and (first_inst_blue - t_inst) < 0.25
+            eng.stop_show()
+        finally:
+            eng.streamer.send_paced_frames = orig_send  # type: ignore[assignment]
+            eng.stop()
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -1549,7 +1708,8 @@ def run_all() -> None:
     test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits()
     test_static_lights_mode_transitions_media_ownership_and_concurrent_bake()
     test_kasa_manual_switch_polling_force_resync_and_show_policies()
-    print("tests/test_reliability_and_hil.py OK (14 tests)")
+    test_show_start_and_stop_use_toggle_fade_settings()
+    print("tests/test_reliability_and_hil.py OK (15 tests)")
 
 
 if __name__ == "__main__":

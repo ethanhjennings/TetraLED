@@ -157,6 +157,10 @@ class ShowEngine(
         self._active_scene_id: str = ""
         self._was_bridge_active: bool = False
         self._idle_fade_start_mono: float = 0.0
+        self._show_fade_out_active: bool = False
+        self._pending_show_fade_out: bool = False
+        self._show_stop_fade_active: bool = False
+        self._show_session_active: bool = False
         self._fader = IncandescentFader()
         self._last_idle_fade_mono: float = 0.0
         self._last_active_eff: Dict[str, EffectOverride] = {}
@@ -756,11 +760,13 @@ class ShowEngine(
                 self._playback_static_source = ""
                 self._playback_static_overrides.clear()
                 self._playback_static_rev += 1
-            for plugin in self.plugins.active_plugins:
-                plugin.on_playback_static_state_changed(active=False)
-            if restore:
-                self.sync_plugin_static_snapshots()
-                self._idle_wake.set()
+                defer_restore = bool(self._show_stop_fade_active)
+            if not defer_restore:
+                for plugin in self.plugins.active_plugins:
+                    plugin.on_playback_static_state_changed(active=False)
+                if restore:
+                    self.sync_plugin_static_snapshots()
+                    self._idle_wake.set()
         return False
 
     def _enter_playback_static_mode(self, source: str = "show") -> None:

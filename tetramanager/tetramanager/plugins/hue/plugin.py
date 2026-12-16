@@ -545,6 +545,7 @@ class HuePlugin(LightProviderPlugin):
         eng = self.engine
         with eng._state_lock:
             in_show = eng._mode in ("show", "sequencer")
+            show_fade_out = bool(getattr(eng, "_show_fade_out_active", False))
             is_idle_fading = (not in_show) and (eng._idle_fade_start_mono > 0.0)
         with eng._cfg_lock:
             cfg = eng.config
@@ -594,7 +595,15 @@ class HuePlugin(LightProviderPlugin):
 
         ent_targets: Optional[Dict[int, Dict[str, Any]]] = None
         ent_transitions: Dict[int, Tuple[int, int]] = {}
-        if (not in_show) and (not is_idle_fading) and hue_cfg.native_static_idle and hue_cfg.area_id and ent_channels:
+        if show_fade_out and hue_cfg.area_id and ent_channels and self.streamer.mode != "entertainment":
+            # Pre-show idle fade-out: fade Entertainment + Extra Hue bulbs off together via unified
+            # grouped_light multicast using each bulb's exact toggle `off_ms` before DTLS starts!
+            ent_targets = {ch.channel_id: {"on": False} for ch in ent_channels}
+            for ch in ent_channels:
+                ent_transitions[ch.channel_id] = eng._resolve_transition(
+                    ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+                )
+        elif (not in_show) and (not is_idle_fading) and hue_cfg.native_static_idle and hue_cfg.area_id and ent_channels:
             ent_effs = [
                 eng._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
                 for ch in ent_channels

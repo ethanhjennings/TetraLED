@@ -9,12 +9,15 @@ import threading
 import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
+from ..ddp_streamer import build_brightness_gamma_lut
 from ..fseq import FseqReader
 from ..media_player import detect_media_type
 from ..models import ControllerConfig, ShowItem
 from ..time_sync import master_clock_us
 from .channel_mapper import apply_strip_postprocess, extract_controller_fseq_frame
+from .frame_scheduler import estimate_controller_wire_time_us
 from .playback_clock import ShowPlaybackClock
+from .transition_engine import IncandescentFader
 
 if TYPE_CHECKING:
     from .core import ShowEngine
@@ -38,21 +41,44 @@ class ShowPlayerMixin:
             raise FileNotFoundError(f"FSEQ file not found: {target.fseq_file}")
 
         with self._state_lock:
+            prev_mode = self._mode
+
+        max_led_off_ms, max_hue_off_ms, hue_native_fade, lit_led_tids = (
+            self._compute_show_fade_out_plan()
+            if prev_mode == "idle"
+            else (0, 0, False, [])
+        )
+        need_pre_fade = (prev_mode == "idle") and (max_led_off_ms > 0 or max_hue_off_ms > 0)
+
+        with self._state_lock:
             self._active_show = target.model_copy(deep=True)
             self._loop_show = loop
             self._paused = False
             self._pending_seek = None
             self._mode = "show"
+            self._show_fade_out_active = need_pre_fade
+            self._pending_show_fade_out = need_pre_fade
+            self._show_stop_fade_active = False
             self._command_seq += 1
         self._claim_media_owner()
         self._seq_wake.set()
-        for plugin in self.plugins.show_plugins:
-            plugin.prepare_show()
+        if need_pre_fade:
+            # Arm Hue onset holdoff on lit LEDs so LEDs and Hue fade off in lockstep!
+            if hue_native_fade and lit_led_tids:
+                hold_off_ms = 0
+                for plugin in self.plugins.active_plugins:
+                    hold_off_ms = max(hold_off_ms, int(plugin.get_power_sync_holdoff_ms(False)))
+                if hold_off_ms > 0:
+                    self._arm_led_sync_plan(([], lit_led_tids, 0, hold_off_ms))
+        else:
+            for plugin in self.plugins.show_plugins:
+                plugin.prepare_show()
         self._reconcile_playback_static_mode(restore=True)
         return target
 
     def stop_show(self: ShowEngine, restore_static_lights: bool = True) -> None:
         with self._state_lock:
+            in_live_session = bool(self._show_session_active and self._mode == "show")
             self._mode = "idle"
             self._active_show = None
             self._calib_driver = None
@@ -60,6 +86,10 @@ class ShowPlayerMixin:
             self._show_pos_sec = 0.0
             self._show_duration_sec = 0.0
             self._media_synced = False
+            self._show_fade_out_active = False
+            self._pending_show_fade_out = False
+            # If a live show session is running, defer static-light restore until the show fade-out finishes
+            self._show_stop_fade_active = bool(in_live_session and restore_static_lights)
             self._command_seq += 1
         self._claim_media_owner()
         self._seq_wake.set()
@@ -82,9 +112,425 @@ class ShowPlayerMixin:
         self._seq_wake.set()
         self.media.seek(seconds)
 
+    def _run_pre_show_idle_fade_out(self: ShowEngine, start_cmd_seq: int) -> bool:
+        """Smoothly fade lit idle room lights to black using exact toggle `off_ms` before FSEQ frame 0.
+
+        Returns True when fade-out completed (or was skipped by pause/seek) and show should start;
+        returns False if the show was cancelled/stopped before starting.
+        """
+        max_led_off_ms, max_hue_off_ms, hue_native_fade, lit_led_tids = self._compute_show_fade_out_plan()
+        if max_led_off_ms <= 0 and max_hue_off_ms <= 0:
+            return True
+
+        with self._cfg_lock:
+            cfg = self.config
+            all_controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            global_eff = self._global_effect_from_cfg(cfg)
+            group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            global_brightness = int(cfg.global_brightness)
+            gamma = float(cfg.gamma)
+            black_floor = float(cfg.black_floor)
+            fps = self._compute_idle_fps(cfg, group_map=group_map, global_eff=global_eff)
+
+        if global_brightness <= 0:
+            return True
+
+        # Ensure every lit strip/zone starts from its live level (1.0 if never stepped yet)
+        for tid in lit_led_tids:
+            with self._fader._lock:
+                if f"pwr:{tid}" not in self._fader._power:
+                    self._fader._power[f"pwr:{tid}"] = 1.0
+                    self._fader._power_dir[f"pwr:{tid}"] = 1
+
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        max_wire_us = max(
+            (estimate_controller_wire_time_us(c, telem_map.get(c.id)) for c in all_controllers),
+            default=2000,
+        )
+        safe_hz = max(60, min(115, int(1_000_000 / (max_wire_us + 2500))))
+        frame_gap_s = 1.0 / float(safe_hz)
+
+        wire_lut = (
+            build_brightness_gamma_lut(global_brightness, gamma, min_lit=black_floor)
+            if (global_brightness < 255 or gamma > 1.01)
+            else None
+        )
+        hue_p = self.plugins.get_active("hue")
+        hue_dtls_fade = (
+            (not hue_native_fade)
+            and max_hue_off_ms > 0
+            and hue_p is not None
+            and getattr(hue_p.streamer, "mode", "") == "entertainment"
+        )
+
+        start_mono = time.monotonic()
+        last_mono = start_mono
+        hue_deadline_mono = start_mono + (max_hue_off_ms / 1000.0) if max_hue_off_ms > 0 else start_mono
+        hard_deadline = start_mono + min(10.5, max(max_led_off_ms, max_hue_off_ms) / 1000.0 + 0.45)
+
+        while not self._stop.is_set():
+            with self._state_lock:
+                if self._command_seq != start_cmd_seq or self._mode != "show":
+                    return False
+                if self._paused or self._pending_seek is not None:
+                    break
+
+            now_mono = time.monotonic()
+            dt_sec = min(0.15, max(0.001, now_mono - last_mono))
+            last_mono = now_mono
+
+            any_fading = False
+            any_lit = False
+            frames: List[Tuple[ControllerConfig, bytes]] = []
+            now_us = master_clock_us()
+            t_sec = now_us / 1_000_000.0
+            target_ms = (now_us // 1000) & 0xFFFFFFFF
+            f_idx = self._idle_shimmer_frame
+            self._idle_shimmer_frame = (f_idx + 1) & 0xFFFF
+            current_tick = int(t_sec * fps)
+
+            for ctrl in all_controllers:
+                scale_map: Dict[str, float] = {}
+                render_eff_map: Dict[str, Any] = {}
+                for si, s in enumerate(ctrl.strips):
+                    if not s.enabled or s.count <= 0:
+                        continue
+                    if s.zones:
+                        for zi, z in enumerate(s.zones):
+                            tid = f"zone:{ctrl.id}:{si}:{zi}"
+                            target_bri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
+                            lit, fading = self._step_single_target_fade(
+                                tid=tid,
+                                raw_power=False,
+                                target_bri=target_bri,
+                                own_effect=z.effect,
+                                own_transition=z.transition,
+                                dt_sec=dt_sec,
+                                group_map=group_map,
+                                global_eff=global_eff,
+                                group_tr_map=group_tr_map,
+                                global_on_ms=global_on_ms,
+                                global_off_ms=global_off_ms,
+                                now_mono=now_mono,
+                                scale_map=scale_map,
+                                render_eff_map=render_eff_map,
+                            )
+                            any_lit = any_lit or lit
+                            any_fading = any_fading or fading
+                    else:
+                        tid = f"strip:{ctrl.id}:{si}"
+                        target_bri = (s.brightness * ctrl.brightness) / 255.0
+                        lit, fading = self._step_single_target_fade(
+                            tid=tid,
+                            raw_power=False,
+                            target_bri=target_bri,
+                            own_effect=s.effect,
+                            own_transition=s.transition,
+                            dt_sec=dt_sec,
+                            group_map=group_map,
+                            global_eff=global_eff,
+                            group_tr_map=group_tr_map,
+                            global_on_ms=global_on_ms,
+                            global_off_ms=global_off_ms,
+                            now_mono=now_mono,
+                            scale_map=scale_map,
+                            render_eff_map=render_eff_map,
+                        )
+                        any_lit = any_lit or lit
+                        any_fading = any_fading or fading
+
+                ctrl_render = self._apply_wb_preview_to_ctrl(ctrl)
+                data = self._render_controller_idle_frame(
+                    ctrl=ctrl_render,
+                    t_sec=t_sec,
+                    global_brightness=global_brightness,
+                    gamma=gamma,
+                    wire_lut=wire_lut,
+                    shimmer_frame=f_idx,
+                    current_tick=current_tick,
+                    fps=fps,
+                    group_map=group_map,
+                    global_eff=global_eff,
+                    scale_map=scale_map,
+                    render_eff_map=render_eff_map,
+                    ctrl_eff_fps=float(safe_hz),
+                )
+                if data:
+                    frames.append((ctrl, data))
+
+            if frames:
+                with self._tx_lock:
+                    if hasattr(self.streamer, "min_lit"):
+                        self.streamer.min_lit = black_floor
+                    self.streamer.send_paced_frames(
+                        frames,
+                        target_ms=target_ms,
+                        brightness=255,
+                        gamma=1.0,
+                        pace_window_sec=0.0,
+                        immediate=True,
+                    )
+
+            if hue_dtls_fade and hue_p is not None:
+                frac = max(0.0, 1.0 - (now_mono - start_mono) / max(0.001, max_hue_off_ms / 1000.0))
+                faded_gb = int(round(global_brightness * (frac ** IncandescentFader.OPTICAL_GAMMA)))
+                hue_p.on_idle_tick(
+                    cfg=cfg,
+                    t_sec=t_sec,
+                    target_us=now_us,
+                    fps=fps,
+                    interactive=True,
+                    global_eff=global_eff,
+                    group_map=group_map,
+                    group_tr_map=group_tr_map,
+                    global_brightness=faded_gb,
+                    raw_global_brightness=faded_gb,
+                    gamma=gamma,
+                    is_fading=True,
+                    global_on_ms=global_on_ms,
+                    global_off_ms=global_off_ms,
+                )
+
+            if ((not any_fading and not any_lit) and now_mono >= hue_deadline_mono) or now_mono >= hard_deadline:
+                break
+
+            rem = frame_gap_s - (time.monotonic() - now_mono)
+            if rem > 0.0005:
+                self._seq_wake.wait(timeout=rem)
+                self._seq_wake.clear()
+
+        # Send 2 clean zero frames so ESP32 nodes latch pure black before FSEQ frame 0
+        if all_controllers:
+            zero_frames = [(c, bytes(c.total_channels())) for c in all_controllers if c.total_channels() > 0]
+            if zero_frames:
+                now_ms = (master_clock_us() // 1000) & 0xFFFFFFFF
+                with self._tx_lock:
+                    for _ in range(2):
+                        self.streamer.send_paced_frames(
+                            zero_frames,
+                            target_ms=now_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=0.0,
+                            immediate=True,
+                        )
+
+        # Restore fader power tracker to configured power state so FSEQ frame 0 plays at exact authored gain
+        for ctrl in all_controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        self._fader.sync_power(
+                            f"pwr:zone:{ctrl.id}:{si}:{zi}",
+                            bool(ctrl.enabled and s.power and z.power),
+                        )
+                else:
+                    self._fader.sync_power(
+                        f"pwr:strip:{ctrl.id}:{si}",
+                        bool(ctrl.enabled and s.power),
+                    )
+        return True
+
+    def _run_show_stop_fade_out(
+        self: ShowEngine,
+        last_raw_frame: bytes,
+        base_gb: int,
+        gamma: float,
+    ) -> None:
+        """Smoothly fade the last active show frame to black on manual Stop using exact toggle `off_ms`."""
+        with self._cfg_lock:
+            cfg = self.config
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            black_floor = float(cfg.black_floor)
+
+        # Pre-extract per-controller raw bytes and per-strip/zone off_ms + target_bri
+        ctrl_plans: List[Tuple[ControllerConfig, bytes, List[Tuple[str, float, float]]]] = []
+        max_off_ms = 0
+        for ctrl in controllers:
+            mapped = extract_controller_fseq_frame(ctrl, last_raw_frame)
+            if not mapped:
+                continue
+            entries: List[Tuple[str, float, float]] = []
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        tid = f"zone:{ctrl.id}:{si}:{zi}"
+                        if not (ctrl.enabled and s.power and z.power):
+                            entries.append((tid, 0.0, 0.0))
+                            continue
+                        _, off_ms = self._resolve_transition(
+                            z.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                        )
+                        tbri = (z.brightness * s.brightness * ctrl.brightness) / (255.0 * 255.0)
+                        entries.append((tid, tbri, off_ms / 1000.0))
+                        if off_ms > max_off_ms:
+                            max_off_ms = off_ms
+                else:
+                    tid = f"strip:{ctrl.id}:{si}"
+                    if not (ctrl.enabled and s.power):
+                        entries.append((tid, 0.0, 0.0))
+                        continue
+                    _, off_ms = self._resolve_transition(
+                        s.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                    )
+                    tbri = (s.brightness * ctrl.brightness) / 255.0
+                    entries.append((tid, tbri, off_ms / 1000.0))
+                    if off_ms > max_off_ms:
+                        max_off_ms = off_ms
+            ctrl_plans.append((ctrl, mapped, entries))
+
+        hue_off_ms = global_off_ms
+        hue_p = self.plugins.get_active("hue")
+        if hue_p is not None and getattr(hue_p.config, "enabled", False):
+            ent_chs = hue_p.config.entertainment_channels()
+            if ent_chs:
+                hue_off_ms = max(
+                    self._resolve_transition(
+                        ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+                    )[1]
+                    for ch in ent_chs
+                )
+                if hue_off_ms > max_off_ms:
+                    max_off_ms = hue_off_ms
+
+        if max_off_ms <= 0 or (not ctrl_plans and not self.plugins.show_plugins):
+            self._invalidate_show_queue(
+                bytes(len(last_raw_frame)),
+                master_clock_us(),
+                flush_hue=True,
+                clear_targets=True,
+            )
+            return
+
+        # Immediately flush queued future lookahead slots by latching `last_raw_frame`
+        self._invalidate_show_queue(
+            last_raw_frame,
+            master_clock_us(),
+            flush_hue=True,
+            clear_targets=True,
+        )
+
+        telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        max_wire_us = max(
+            (estimate_controller_wire_time_us(c, telem_map.get(c.id)) for c, _, _ in ctrl_plans),
+            default=2000,
+        )
+        safe_hz = max(60, min(115, int(1_000_000 / (max_wire_us + 2500))))
+        frame_gap_s = 1.0 / float(safe_hz)
+        max_off_sec = max_off_ms / 1000.0
+        hue_off_sec = max(0.001, hue_off_ms / 1000.0)
+        start_mono = time.monotonic()
+
+        while not self._stop.is_set():
+            with self._state_lock:
+                # Abort immediately if user starts another show or enters sequencer!
+                if self._mode != "idle":
+                    return
+            now_mono = time.monotonic()
+            elapsed = now_mono - start_mono
+            now_us = master_clock_us()
+            now_ms = (now_us // 1000) & 0xFFFFFFFF
+
+            ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
+            for ctrl, mapped, entries in ctrl_plans:
+                s_map: Dict[str, float] = {}
+                for tid, tbri, off_s in entries:
+                    if tbri <= 0.0 or off_s <= 0.001 or elapsed >= off_s:
+                        s_map[tid] = 0.0
+                    else:
+                        frac = max(0.0, 1.0 - elapsed / off_s)
+                        s_map[tid] = tbri * (frac ** IncandescentFader.OPTICAL_GAMMA)
+                ctrl_frames.append(
+                    (
+                        ctrl,
+                        apply_strip_postprocess(
+                            ctrl,
+                            mapped,
+                            scale_map=s_map,
+                            min_lit=black_floor,
+                            global_brightness=base_gb,
+                            gamma=gamma,
+                        ),
+                    )
+                )
+
+            if ctrl_frames:
+                with self._tx_lock:
+                    if hasattr(self.streamer, "min_lit"):
+                        self.streamer.min_lit = black_floor
+                    self.streamer.send_paced_frames(
+                        ctrl_frames,
+                        target_ms=now_ms,
+                        brightness=255,
+                        gamma=1.0,
+                        pace_window_sec=0.0,
+                        immediate=True,
+                    )
+
+            hue_frac = max(0.0, 1.0 - elapsed / hue_off_sec) if hue_off_ms > 0 else 0.0
+            hue_gb = int(round(base_gb * (hue_frac ** IncandescentFader.OPTICAL_GAMMA)))
+            for plugin in self.plugins.show_plugins:
+                plugin.on_fseq_frame(
+                    raw_frame=last_raw_frame,
+                    target_us=int(now_us),
+                    global_brightness=hue_gb,
+                    gamma=gamma,
+                    flush_immediate=True,
+                )
+
+            if elapsed >= max_off_sec:
+                break
+
+            rem = frame_gap_s - (time.monotonic() - now_mono)
+            if rem > 0.0005:
+                self._seq_wake.wait(timeout=rem)
+                self._seq_wake.clear()
+
+        # Latch clean final black frame on ESP32 & Hue
+        self._invalidate_show_queue(
+            bytes(len(last_raw_frame)),
+            master_clock_us(),
+            flush_hue=True,
+            clear_targets=True,
+        )
+
     def _run_show_session(self: ShowEngine, show: ShowItem, start_cmd_seq: int) -> None:
         fseq_path = os.path.join(self.fseq_dir, show.fseq_file)
         logger.info("Starting show '%s' (%s)", show.name, show.fseq_file)
+        with self._state_lock:
+            self._show_session_active = True
+            do_pre_fade = bool(self._pending_show_fade_out)
+            self._pending_show_fade_out = False
+
+        if do_pre_fade:
+            ok_to_start = self._run_pre_show_idle_fade_out(start_cmd_seq)
+            with self._state_lock:
+                self._show_fade_out_active = False
+            if not ok_to_start:
+                with self._state_lock:
+                    was_deferred_stop = bool(self._show_stop_fade_active)
+                    self._show_session_active = False
+                    self._show_stop_fade_active = False
+                    returning_idle = (self._mode == "idle") and (not self._stop.is_set())
+                if returning_idle:
+                    self._prepare_idle_fade_in()
+                    if was_deferred_stop:
+                        for plugin in self.plugins.active_plugins:
+                            plugin.on_playback_static_state_changed(active=False)
+                    self._reconcile_playback_static_mode(restore=True, force_notify=True)
+                    self.sync_plugin_static_snapshots()
+                return
+
         for plugin in self.plugins.show_plugins:
             plugin.prepare_show()
 
@@ -92,6 +538,10 @@ class ShowPlayerMixin:
             reader = FseqReader(fseq_path)
         except Exception as exc:
             logger.error("Failed to open FSEQ '%s': %s", fseq_path, exc)
+            with self._state_lock:
+                self._show_session_active = False
+                self._show_fade_out_active = False
+                self._show_stop_fade_active = False
             self.stop_show()
             return
 
@@ -123,6 +573,9 @@ class ShowPlayerMixin:
         media_pending_seek: Optional[float] = None
         was_paused = False
         exited_naturally = False
+        last_sent_raw_frame: Optional[bytes] = None
+        last_sent_gb: int = 255
+        last_sent_gamma: float = 1.0
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -385,8 +838,19 @@ class ShowPlayerMixin:
                 )
                 ctrl_frames: List[Tuple[ControllerConfig, bytes]] = []
                 is_boundary_frame = (send_idx == 0) or (send_idx >= frame_count - 1)
+                with self._cfg_lock:
+                    cfg = self.config
+                    group_tr_map = self._build_group_transition_map(cfg.groups)
+                    global_on_ms = int(cfg.power_on_ms)
+                    global_off_ms = int(cfg.power_off_ms)
                 for ctrl in controllers:
-                    s_map, _, should_send, _ = self._step_controller_fades(ctrl, step_sec)
+                    s_map, _, should_send, _ = self._step_controller_fades(
+                        ctrl,
+                        step_sec,
+                        group_tr_map=group_tr_map,
+                        global_on_ms=global_on_ms,
+                        global_off_ms=global_off_ms,
+                    )
                     if not should_send:
                         continue
                     if (
@@ -434,6 +898,9 @@ class ShowPlayerMixin:
                         gamma=gamma,
                     )
                 clock.mark_frame_sent(send_idx)
+                last_sent_raw_frame = raw_frame
+                last_sent_gb = smooth_show_bri
+                last_sent_gamma = gamma
 
                 # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame).
                 poll_interval = clock.poll_interval_sec()
@@ -455,11 +922,15 @@ class ShowPlayerMixin:
             with media_lock:
                 media_launch_gen += 1
                 media_active = False
+            self._stop_media_if_owner(session_media_token)
             if not exited_naturally:
                 try:
                     with self._state_lock:
                         has_queued = bool(self._show_sent_targets)
-                    if has_queued:
+                        returning_to_idle = (self._mode == "idle") and (not self._stop.is_set())
+                    if returning_to_idle and last_sent_raw_frame is not None and any(last_sent_raw_frame):
+                        self._run_show_stop_fade_out(last_sent_raw_frame, last_sent_gb, last_sent_gamma)
+                    elif has_queued:
                         self._invalidate_show_queue(
                             bytes(reader.header.channel_count),
                             master_clock_us(),
@@ -469,9 +940,12 @@ class ShowPlayerMixin:
                 except Exception:
                     pass
             with self._state_lock:
+                was_deferred_stop = bool(self._show_stop_fade_active)
                 self._show_sent_targets.clear()
+                self._show_fade_out_active = False
+                self._show_stop_fade_active = False
+                self._show_session_active = False
             reader.close()
-            self._stop_media_if_owner(session_media_token)
             if gc_was_enabled:
                 gc.enable()
                 gc.collect()
@@ -483,8 +957,16 @@ class ShowPlayerMixin:
                     self._paused = False
                     self._show_pos_sec = 0.0
                     self._media_synced = False
-                    self._idle_fade_start_mono = time.monotonic()
-            self._reconcile_playback_static_mode(restore=True)
+                returning_idle = (self._mode == "idle") and (not self._stop.is_set())
+            if returning_idle:
+                self._prepare_idle_fade_in()
+                if was_deferred_stop:
+                    for plugin in self.plugins.active_plugins:
+                        plugin.on_playback_static_state_changed(active=False)
+                self._reconcile_playback_static_mode(restore=True, force_notify=True)
+                self.sync_plugin_static_snapshots()
+            else:
+                self._reconcile_playback_static_mode(restore=True)
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _invalidate_show_queue(

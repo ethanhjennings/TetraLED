@@ -366,6 +366,135 @@ class TransitionEngineMixin:
                     max_hold_s = max(max_hold_s, d_off)
         return max_hold_s
 
+    def _compute_show_fade_out_plan(
+        self: ShowEngine,
+    ) -> Tuple[int, int, bool, List[str]]:
+        """Compute pre-show idle fade-out timings using each light's exact toggle `off_ms`.
+
+        Returns `(max_led_off_ms, max_hue_off_ms, hue_native_fade, lit_led_tids)`.
+        """
+        with self._cfg_lock:
+            cfg = self.config
+            if cfg.global_brightness <= 0:
+                return (0, 0, False, [])
+            global_eff = self._global_effect_from_cfg(cfg)
+            group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            controllers = [c for c in cfg.controllers if c.enabled and c.ip]
+
+        max_led_off_ms = 0
+        lit_led_tids: List[str] = []
+        for ctrl in controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0 or not s.power:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        if not z.power or z.brightness <= 0 or s.brightness <= 0 or ctrl.brightness <= 0:
+                            continue
+                        tid = f"zone:{ctrl.id}:{si}:{zi}"
+                        eff = self._resolve_effect(z.effect, tid, group_map, global_eff)
+                        if eff.mode == "off":
+                            continue
+                        _, off_ms = self._resolve_transition(
+                            z.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                        )
+                        lit_led_tids.append(tid)
+                        if off_ms > max_led_off_ms:
+                            max_led_off_ms = off_ms
+                else:
+                    if s.brightness <= 0 or ctrl.brightness <= 0:
+                        continue
+                    tid = f"strip:{ctrl.id}:{si}"
+                    eff = self._resolve_effect(s.effect, tid, group_map, global_eff)
+                    if eff.mode == "off":
+                        continue
+                    _, off_ms = self._resolve_transition(
+                        s.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                    )
+                    lit_led_tids.append(tid)
+                    if off_ms > max_led_off_ms:
+                        max_led_off_ms = off_ms
+
+        max_hue_off_ms = 0
+        hue_native_fade = False
+        hue_p = self.plugins.get_active("hue")
+        if hue_p is not None and getattr(hue_p.config, "enabled", False):
+            ent_chs = hue_p.config.entertainment_channels()
+            for ch in ent_chs:
+                if not ch.power or ch.brightness <= 0:
+                    continue
+                tid = f"hue:{ch.channel_id}"
+                eff = self._resolve_effect(ch.effect, tid, group_map, global_eff)
+                if eff.mode == "off":
+                    continue
+                _, off_ms = self._resolve_transition(
+                    ch.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                )
+                if off_ms > max_hue_off_ms:
+                    max_hue_off_ms = off_ms
+            if max_hue_off_ms > 0 and getattr(hue_p.streamer, "mode", "") != "entertainment":
+                hue_native_fade = True
+
+        return (max_led_off_ms, max_hue_off_ms, hue_native_fade, lit_led_tids)
+
+    def _prepare_idle_fade_in(self: ShowEngine) -> None:
+        """Seed `IncandescentFader` at 0.0 so idle return uses exact toggle `on_ms` & Hue sync holdoff."""
+        with self._cfg_lock:
+            cfg = self.config
+            global_eff = self._global_effect_from_cfg(cfg)
+            group_map = self._build_group_effect_map(cfg.groups)
+            group_tr_map = self._build_group_transition_map(cfg.groups)
+            global_on_ms = int(cfg.power_on_ms)
+            global_off_ms = int(cfg.power_off_ms)
+            controllers = [c for c in cfg.controllers if c.ip]
+
+        turning_on_tids: List[str] = []
+        any_on_ms = False
+        for ctrl in controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        tid = f"zone:{ctrl.id}:{si}:{zi}"
+                        self._fader.sync_power(f"pwr:{tid}", False)
+                        eff = self._resolve_effect(z.effect, tid, group_map, global_eff)
+                        if ctrl.enabled and s.power and z.power and eff.mode != "off" and cfg.global_brightness > 0:
+                            on_ms, _ = self._resolve_transition(
+                                z.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                            )
+                            if on_ms > 0:
+                                any_on_ms = True
+                                turning_on_tids.append(tid)
+                else:
+                    tid = f"strip:{ctrl.id}:{si}"
+                    self._fader.sync_power(f"pwr:{tid}", False)
+                    eff = self._resolve_effect(s.effect, tid, group_map, global_eff)
+                    if ctrl.enabled and s.power and eff.mode != "off" and cfg.global_brightness > 0:
+                        on_ms, _ = self._resolve_transition(
+                            s.transition, tid, group_tr_map, global_on_ms, global_off_ms
+                        )
+                        if on_ms > 0:
+                            any_on_ms = True
+                            turning_on_tids.append(tid)
+
+        if any_on_ms and turning_on_tids:
+            hold_on_ms = 0
+            for plugin in self.plugins.active_plugins:
+                h_ms = int(plugin.get_power_sync_holdoff_ms(True))
+                if h_ms > 0 and any(plugin.get_member_power_states(guest_mode=False).values()):
+                    hold_on_ms = max(hold_on_ms, h_ms)
+            if hold_on_ms > 0:
+                self._arm_led_sync_plan((turning_on_tids, [], hold_on_ms, 0))
+
+        self._idle_fade_start_mono = 0.0
+        self._last_idle_fade_mono = 0.0
+        self._flush_idle_queue_once = True
+        self._idle_wake.set()
+
     def _step_single_target_fade(
         self: ShowEngine,
         tid: str,
