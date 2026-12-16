@@ -119,152 +119,31 @@
         <div id="homeScenesList" class="scenes-grid"></div>
       </div>
 
-      <!-- Compact Global Mode Bar -->
-      <div class="card mode-bar-card">
-        <div class="mode-bar-top">
-          <div class="mode-pills" id="idleModePills">
-            <button class="pill active" data-mode="warm_white_shimmer">White</button>
-            <button class="pill" data-mode="solid">Solid</button>
-            <button class="pill" data-mode="gradient">Gradient</button>
-            <button class="pill" data-mode="palette">Palette</button>
-            <button class="pill" data-mode="breathe">Breathe</button>
-            <button class="pill" data-mode="shimmer">Shimmer</button>
-            <button class="pill" data-mode="twinkle">Twinkle</button>
-            <button class="pill" data-mode="meteor">Meteor</button>
-            <button class="pill" data-mode="fire">Fire</button>
-            <button class="pill" data-mode="marquee">Marquee</button>
-            <button class="pill" data-mode="rainbow">Rainbow</button>
-            <button class="pill" data-mode="chase_strobe">Chase + Strobe</button>
-            <button class="pill" data-mode="fast_chase">Fast Chase</button>
-            <button class="pill" data-mode="sync_strobe">Sync Strobe</button>
-            <button class="pill" data-mode="custom_effect">Studio FX</button>
-          </div>
-          <div id="customOverridesBar" class="overrides-bar hidden">
-            <span id="customOverridesText" class="badge badge-warn">0 custom</span>
-            <button id="btnResetOverrides" type="button" class="btn btn-sm btn-subtle">Reset All to Global</button>
-          </div>
+      <!-- Sandboxed AI Vibe Generator (visible in Guest Mode when enabled; strictly Ollama / Flash-Lite) -->
+      <div id="guestAiCard" class="card hidden" style="margin-bottom:16px; padding:12px 14px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="badge" style="background:rgba(214,107,255,0.18); color:#e29cff; border-color:rgba(214,107,255,0.4);">AI Vibe</span>
+          <input id="guestAiPromptInput" type="text" placeholder="Describe a room lighting vibe (e.g. ocean aurora with slow gold sparkles)..." style="flex:1; min-width:200px;" />
+          <button type="button" id="btnGuestAiGen" class="btn btn-primary btn-sm">Generate</button>
         </div>
-
-        <div id="warmWhiteControls" class="inline-sliders">
-          <label style="grid-column:1 / -1;">
-            <span style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-              <span>Color Temp <strong id="wwWarmthVal">2950 K</strong></span>
-              <span class="kelvin-presets">
-                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(1800)">1800K</button>
-                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(2700)">2700K</button>
-                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(4000)">4000K</button>
-                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(6500)">6500K</button>
-                <button type="button" class="btn btn-sm btn-subtle" onclick="applyHomeKelvinPreset(9000)">9000K</button>
-              </span>
-            </span>
-            <input id="wwWarmthSlider" class="kelvin-slider" type="range" min="1500" max="10000" step="50" value="2950" />
-          </label>
-        </div>
-
-        <div id="testEffectControls" class="inline-sliders hidden">
-          <label>
-            <span>Speed <strong id="testSpeedVal">1.00x</strong></span>
-            <input id="testSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
-          </label>
-          <label class="admin-only">
-            <span>Framerate <strong id="ambientFpsVal">40</strong> Hz</span>
-            <input id="ambientFpsSlider" type="range" min="10" max="200" step="5" value="40" />
-          </label>
-        </div>
-
-        <div id="shimmerControls" class="hidden" style="margin-top:12px;">
-          <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center;">
-            <span class="muted" style="font-size:0.82rem; margin-right:4px;">Presets:</span>
-            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('subtle')">Subtle</button>
-            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('fairy')">Fairy Lights</button>
-            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('prism')">Prism Wave</button>
-            <button type="button" class="btn btn-sm" onclick="applyShimmerPreset('extreme')">Extreme</button>
-            <label style="display:inline-flex; align-items:center; gap:6px; margin-left:auto;">
-              <span class="muted" style="font-size:0.82rem;">Palette</span>
-              <select id="smPaletteSelect" style="width:auto; padding:4px 8px;">
-                <option value="warm_gold">Warm Gold</option>
-                <option value="cool_ice">Cool Ice</option>
-                <option value="prism_rainbow">Prism Rainbow</option>
-                <option value="aurora">Aurora</option>
-                <option value="sunset_fire">Sunset Fire</option>
-                <option value="custom">Custom Color</option>
-              </select>
-            </label>
-            <label id="smCustomColorWrap" class="color-inline hidden" style="margin-left:4px;">
-              <input id="smColorPicker" type="color" value="#ffb96e" />
-            </label>
-          </div>
-          <div class="inline-sliders">
-            <label>
-              <span>Depth <strong id="smIntVal">45%</strong></span>
-              <input id="smIntSlider" type="range" min="5" max="100" step="1" value="45" />
-            </label>
-            <label>
-              <span>Speed <strong id="smSpdVal">1.20x</strong></span>
-              <input id="smSpdSlider" type="range" min="10" max="1200" step="10" value="120" />
-            </label>
-            <label>
-              <span>Sparkles <strong id="smSpkVal">30%</strong></span>
-              <input id="smSpkSlider" type="range" min="0" max="100" step="1" value="30" />
-            </label>
-            <label>
-              <span>Sharpness <strong id="smShpVal">2.0</strong></span>
-              <input id="smShpSlider" type="range" min="5" max="100" step="1" value="20" />
-            </label>
-            <label>
-              <span>Color Spread <strong id="smSprVal">35%</strong></span>
-              <input id="smSprSlider" type="range" min="0" max="100" step="1" value="35" />
-            </label>
-            <label>
-              <span>Wave Flow <strong id="smFlwVal">30%</strong></span>
-              <input id="smFlwSlider" type="range" min="0" max="100" step="1" value="30" />
-            </label>
-            <label>
-              <span>Chaos Burst <strong id="smBstVal">0%</strong></span>
-              <input id="smBstSlider" type="range" min="0" max="100" step="1" value="0" />
-            </label>
-          </div>
-        </div>
-
-        <div id="solidControls" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
-          <input id="solidColorPicker" type="color" value="#ffbe64" class="hidden" />
-          <div id="homeSolidColorPickerMount"></div>
-        </div>
-
-        <div id="colorFxControls" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border);">
-          <div id="homeColorFxMount"></div>
-        </div>
-
-        <div id="customEffectControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-          <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-            <select id="homeCustomEffectSelect" style="flex:1; min-width:190px; padding:6px 10px;"></select>
-            <button type="button" id="btnHomeTapBpm" class="btn btn-sm" title="Tap repeatedly to sync shaders to music tempo">BPM: <strong id="homeBpmVal">120</strong></button>
-            <button type="button" id="btnHomeLiveMic" class="btn btn-sm" title="Stream browser microphone spectrum (30 Hz) to audio-reactive shaders">Mic Off</button>
-            <button type="button" id="btnHomeOpenStudio" class="btn btn-sm admin-only" title="Edit this effect in Effect Studio">Edit in Studio</button>
-          </div>
-          <div id="homeCustomEffectSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
-        </div>
-
-        <!-- Sandboxed AI Vibe Generator (visible in Guest Mode when enabled; strictly Ollama / Flash-Lite, NEVER Antigravity!) -->
-        <div id="guestAiCard" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            <span class="badge" style="background:rgba(214,107,255,0.18); color:#e29cff; border-color:rgba(214,107,255,0.4);">AI Vibe</span>
-            <input id="guestAiPromptInput" type="text" placeholder="Describe a room lighting vibe (e.g. ocean aurora with slow gold sparkles)..." style="flex:1; min-width:200px;" />
-            <button type="button" id="btnGuestAiGen" class="btn btn-primary btn-sm">Generate</button>
-          </div>
-          <div id="guestAiStatus" class="muted" style="font-size:0.76rem; margin-top:5px;"></div>
-        </div>
+        <div id="guestAiStatus" class="muted" style="font-size:0.76rem; margin-top:5px;"></div>
       </div>
 
       <!-- Light Groups (First-class Hue-style Home View) -->
       <div id="homeGroupsSection">
         <div class="section-head" style="margin-top:4px; gap:8px; flex-wrap:wrap;">
-          <h2>Groups</h2>
+          <div class="btn-row" style="align-items:center; gap:10px; flex-wrap:wrap;">
+            <h2 style="margin:0;">Groups</h2>
+            <div id="customOverridesBar" class="overrides-bar hidden" style="margin:0;">
+              <span id="customOverridesText" class="badge badge-warn">0 custom</span>
+              <button id="btnResetOverrides" type="button" class="btn btn-sm btn-subtle">Reset to Global</button>
+            </div>
+          </div>
           <div class="btn-row" style="flex-wrap:wrap;">
+            <button id="btnGlobalEffect" type="button" class="btn btn-sm" title="Edit the default Global effect">Global Effect</button>
             <button id="btnToggleHomeLightsView" type="button" class="btn btn-sm" title="View all individual lights">All Lights</button>
             <button id="btnAllStripsOn" type="button" class="btn btn-sm">All On</button>
             <button id="btnAllStripsOff" type="button" class="btn btn-sm">All Off</button>
-            <button id="btnToggleAllGroupsInfo" type="button" class="btn btn-sm btn-subtle hidden" title="Show or hide extra info on all group tiles">Show Info</button>
             <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Expand All</button>
             <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
           </div>
@@ -1411,12 +1290,7 @@
             </label>
           </div>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" id="btnSeqDeleteProj" class="btn btn-danger hidden" style="margin-right:auto;">Delete Project</button>
           <button type="button" class="btn" onclick="closeModal('seqProjectModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Project</button>
@@ -1473,12 +1347,7 @@
             <span>Alternate reverse spatial direction (ping-pong mirror)</span>
           </label>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('seqDuplicateModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Create Copies</button>
         </div>
@@ -1519,12 +1388,7 @@
             <input id="bakeShowName" placeholder="My Show" />
           </label>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('seqBakeModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Bake &amp; Export</button>
         </div>
@@ -1634,12 +1498,7 @@
           <div id="stripsEditor" class="strips-editor"></div>
         </div>
 
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save &amp; Push to TetraNode</button>
         </div>
@@ -1706,12 +1565,7 @@
           <span>Push updated config to ESP32 immediately (when IP is set)</span>
         </label>
 
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerTransferModal')">Cancel</button>
           <button type="submit" id="ctrlTransferSubmitBtn" class="btn btn-primary">Apply</button>
         </div>
@@ -1764,12 +1618,7 @@
             <span>Private (hide from Guest Mode)</span>
           </label>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('showModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Show</button>
         </div>
@@ -1805,12 +1654,7 @@
             </label>
           </div>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('fileEditModal')">Close</button>
           <button type="submit" class="btn btn-primary">Save</button>
         </div>
@@ -1856,12 +1700,7 @@
           </div>
           <div id="sceneHint" class="muted">Captures global mode plus every light's &amp; group's power, brightness, and custom effect.</div>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" id="btnDeleteScene" class="btn btn-danger hidden" style="margin-right:auto;">Delete</button>
           <button type="button" class="btn" onclick="closeModal('sceneModal')">Cancel</button>
           <button type="submit" id="btnSubmitScene" class="btn btn-primary">Save Scene</button>
@@ -1936,190 +1775,244 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL: PER-LIGHT / GROUP EFFECT EDITOR ==================== -->
+  <!-- ==================== MODAL: UNIFIED LIGHT / GROUP / GLOBAL EFFECTS & SETTINGS ==================== -->
   <div id="effectModal" class="modal hidden">
     <div class="modal-card modal-md" style="max-width:680px;">
       <div class="card-head">
         <div>
-          <h2 id="effModalTitle">Light Effect</h2>
+          <h2 id="effModalTitle">Light Settings</h2>
           <div id="effModalSub" class="muted" style="margin-top:2px;"></div>
         </div>
-        <button class="btn-icon" onclick="closeModal('effectModal')">&times;</button>
+        <button type="button" class="btn-icon" onclick="closeModal('effectModal')">&times;</button>
       </div>
 
-      <div class="mode-pills" id="effModePills">
-        <button type="button" class="pill active" data-mode="global" id="effInheritPill">Follow Global</button>
-        <button type="button" class="pill" data-mode="warm_white_shimmer">White</button>
-        <button type="button" class="pill" data-mode="solid">Solid</button>
-        <button type="button" class="pill" data-mode="gradient">Gradient</button>
-        <button type="button" class="pill" data-mode="palette">Palette</button>
-        <button type="button" class="pill" data-mode="breathe">Breathe</button>
-        <button type="button" class="pill" data-mode="shimmer">Shimmer</button>
-        <button type="button" class="pill" data-mode="twinkle">Twinkle</button>
-        <button type="button" class="pill" data-mode="meteor">Meteor</button>
-        <button type="button" class="pill" data-mode="fire">Fire</button>
-        <button type="button" class="pill" data-mode="marquee">Marquee</button>
-        <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
-        <button type="button" class="pill" data-mode="chase_strobe">Chase + Strobe</button>
-        <button type="button" class="pill" data-mode="fast_chase">Fast Chase</button>
-        <button type="button" class="pill" data-mode="sync_strobe">Sync Strobe</button>
-        <button type="button" class="pill" data-mode="custom_effect">Studio FX</button>
+      <div id="effModalTabs" class="eff-modal-tabs admin-only">
+        <button type="button" class="pill active" data-eff-tab="effect">Effect</button>
+        <button type="button" class="pill" data-eff-tab="settings">Settings</button>
       </div>
 
-      <label id="effGroupApplyRow" class="checkbox-row hidden" style="margin-top:10px;">
+      <div id="effTabEffect">
+        <div class="mode-pills" id="effModePills">
+          <button type="button" class="pill active" data-mode="global" id="effInheritPill">Inherit from Global</button>
+          <button type="button" class="pill" data-mode="warm_white_shimmer">White</button>
+          <button type="button" class="pill" data-mode="solid">Solid</button>
+          <button type="button" class="pill" data-mode="gradient">Gradient</button>
+          <button type="button" class="pill" data-mode="palette">Palette</button>
+          <button type="button" class="pill" data-mode="breathe">Breathe</button>
+          <button type="button" class="pill" data-mode="shimmer">Shimmer</button>
+          <button type="button" class="pill" data-mode="twinkle">Twinkle</button>
+          <button type="button" class="pill" data-mode="meteor">Meteor</button>
+          <button type="button" class="pill" data-mode="fire">Fire</button>
+          <button type="button" class="pill" data-mode="marquee">Marquee</button>
+          <button type="button" class="pill" data-mode="rainbow">Rainbow</button>
+          <button type="button" class="pill" data-mode="chase_strobe">Chase + Strobe</button>
+          <button type="button" class="pill" data-mode="fast_chase">Fast Chase</button>
+          <button type="button" class="pill" data-mode="sync_strobe">Sync Strobe</button>
+          <button type="button" class="pill" data-mode="custom_effect">Studio FX</button>
+        </div>
+
+        <!-- Per-target Effect Parameter Panels -->
+        <div id="effGlobalNote" class="muted" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          Inherits its effect automatically from its parent group (or the Global default).
+        </div>
+
+        <div id="effWarmWhiteControls" class="inline-sliders hidden">
+          <label style="grid-column:1 / -1;">
+            <span style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span>Color Temp <strong id="effWwWarmthVal">2950 K</strong></span>
+              <span class="kelvin-presets">
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(1800)">1800K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(2700)">2700K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(4000)">4000K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(6500)">6500K</button>
+                <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(9000)">9000K</button>
+              </span>
+            </span>
+            <input id="effWwWarmthSlider" class="kelvin-slider" type="range" min="1500" max="10000" step="50" value="2950" />
+          </label>
+          <label>
+            <span>Base Level <strong id="effWwBriVal">255</strong></span>
+            <input id="effWwBriSlider" type="range" min="0" max="255" value="255" />
+          </label>
+        </div>
+
+        <div id="effShimmerControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center;">
+            <span class="muted" style="font-size:0.82rem; margin-right:4px;">Presets:</span>
+            <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('subtle')">Subtle</button>
+            <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('fairy')">Fairy Lights</button>
+            <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('prism')">Prism Wave</button>
+            <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('extreme')">Extreme</button>
+            <label style="display:inline-flex; flex-direction:row; align-items:center; gap:6px; margin-left:auto;">
+              <span class="muted" style="font-size:0.82rem;">Palette</span>
+              <select id="effSmPaletteSelect" style="width:auto; padding:4px 8px;">
+                <option value="warm_gold">Warm Gold</option>
+                <option value="cool_ice">Cool Ice</option>
+                <option value="prism_rainbow">Prism Rainbow</option>
+                <option value="aurora">Aurora</option>
+                <option value="sunset_fire">Sunset Fire</option>
+                <option value="custom">Custom Color</option>
+              </select>
+            </label>
+            <label id="effSmCustomColorWrap" class="color-inline hidden" style="margin-left:4px;">
+              <input id="effSmColorPicker" type="color" value="#ffb96e" />
+            </label>
+          </div>
+          <div class="inline-sliders" style="margin-top:6px; padding-top:8px;">
+            <label>
+              <span>Depth <strong id="effSmIntVal">45%</strong></span>
+              <input id="effSmIntSlider" type="range" min="5" max="100" step="1" value="45" />
+            </label>
+            <label>
+              <span>Speed <strong id="effSmSpdVal">1.20x</strong></span>
+              <input id="effSmSpdSlider" type="range" min="10" max="1200" step="10" value="120" />
+            </label>
+            <label>
+              <span>Sparkles <strong id="effSmSpkVal">30%</strong></span>
+              <input id="effSmSpkSlider" type="range" min="0" max="100" step="1" value="30" />
+            </label>
+            <label>
+              <span>Sharpness <strong id="effSmShpVal">2.0</strong></span>
+              <input id="effSmShpSlider" type="range" min="5" max="100" step="1" value="20" />
+            </label>
+            <label>
+              <span>Color Spread <strong id="effSmSprVal">35%</strong></span>
+              <input id="effSmSprSlider" type="range" min="0" max="100" step="1" value="35" />
+            </label>
+            <label>
+              <span>Wave Flow <strong id="effSmFlwVal">30%</strong></span>
+              <input id="effSmFlwSlider" type="range" min="0" max="100" step="1" value="30" />
+            </label>
+            <label>
+              <span>Chaos Burst <strong id="effSmBstVal">0%</strong></span>
+              <input id="effSmBstSlider" type="range" min="0" max="100" step="1" value="0" />
+            </label>
+          </div>
+        </div>
+
+        <div id="effTestControls" class="inline-sliders hidden">
+          <label>
+            <span>Speed <strong id="effTestSpeedVal">1.00x</strong></span>
+            <input id="effTestSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
+          </label>
+          <label>
+            <span>Framerate <strong id="effTestFpsVal">40 Hz</strong></span>
+            <input id="effTestFpsSlider" type="range" min="10" max="200" step="5" value="40" />
+          </label>
+        </div>
+
+        <div id="effSolidControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <input id="effSolidColorPicker" type="color" value="#ffbe64" class="hidden" />
+          <div id="effSolidColorPickerMount"></div>
+        </div>
+
+        <div id="effColorFxControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div id="effColorFxMount"></div>
+        </div>
+
+        <div id="effCustomControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div style="display:flex; align-items:flex-end; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <label style="flex:1; min-width:180px;">
+              <span>Studio / Custom Effect</span>
+              <select id="effCustomEffectSelect" style="width:100%; margin-top:4px;"></select>
+            </label>
+            <button type="button" id="btnHomeTapBpm" class="btn btn-sm" title="Tap repeatedly to sync shaders to music tempo">BPM: <strong id="homeBpmVal">120</strong></button>
+            <button type="button" id="btnHomeLiveMic" class="btn btn-sm" title="Stream browser microphone spectrum to audio-reactive shaders">Mic Off</button>
+            <button type="button" id="btnEffOpenStudio" class="btn btn-sm admin-only" title="Open this effect in Effect Studio">Edit in Studio</button>
+          </div>
+          <div id="effCustomSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
+        </div>
+      </div>
+
+      <div id="effTabSettings" class="hidden admin-only">
+        <!-- Group Info & Structure (shown for groups only) -->
+        <div id="effGroupMetaSection" class="eff-settings-section hidden">
+          <div class="form-grid" style="gap:10px;">
+            <label>
+              <span>Group Name</span>
+              <input id="effGroupName" type="text" maxlength="80" placeholder="Living Room..." />
+            </label>
+            <label>
+              <span>Description <small class="muted">(optional · shown under group name)</small></span>
+              <input id="effGroupDesc" type="text" maxlength="280" placeholder="e.g. Main floor ambient lights" />
+            </label>
+          </div>
+          <div id="effGroupMembersSummary" class="muted" style="font-size:0.78rem; margin-top:8px;"></div>
+          <div class="btn-row" style="margin-top:8px; flex-wrap:wrap;">
+            <button type="button" id="btnEffEditGroupMembers" class="btn btn-sm">Edit Members &amp; Parent&hellip;</button>
+            <button type="button" id="btnEffAddSubGroup" class="btn btn-sm btn-subtle">+ Add Sub-Group</button>
+          </div>
+        </div>
+
+        <!-- On/Off Fade Speed Override -->
+        <div id="effTransitionSection" class="eff-settings-section">
+          <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <strong style="font-size:0.88rem;">On / Off Fade Speed</strong>
+            <div class="mode-pills" id="effTrModePills" style="margin:0;">
+              <button type="button" class="pill active" data-tr-mode="inherit" id="effTrInheritPill" style="padding:4px 10px; font-size:0.78rem;">Inherit from Global</button>
+              <button type="button" class="pill" data-tr-mode="custom" style="padding:4px 10px; font-size:0.78rem;">Custom Fade</button>
+            </div>
+          </div>
+          <div id="effTrInheritNote" class="muted" style="font-size:0.8rem;">
+            Inherits 650 ms on / 800 ms off from Global settings.
+          </div>
+          <div id="effTrCustomControls" class="hidden">
+            <div class="btn-row" style="gap:4px; margin-bottom:8px; flex-wrap:wrap;">
+              <span class="muted" style="font-size:0.78rem; margin-right:2px;">Presets:</span>
+              <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(0, 0)">Instant</button>
+              <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(220, 320)">Snappy</button>
+              <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(650, 800)">Match</button>
+              <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(1200, 1800)">Cinema</button>
+              <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(3000, 3500)">Slow</button>
+            </div>
+            <div class="inline-sliders" style="margin-top:0; padding-top:4px; border-top:none;">
+              <label>
+                <span>Turn-On Fade <strong id="effTrOnVal">650 ms</strong></span>
+                <input id="effTrOnSlider" type="range" min="0" max="5000" step="10" value="650" />
+              </label>
+              <label>
+                <span>Turn-Off Fade <strong id="effTrOffVal">800 ms</strong></span>
+                <input id="effTrOffSlider" type="range" min="0" max="5000" step="10" value="800" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- White Balance Override (LED strips & parent GPIO for zones) -->
+        <div id="effWbSection" class="eff-settings-section hidden">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+            <strong style="font-size:0.88rem;">White Balance Override</strong>
+            <button type="button" id="btnEffWbReset" class="btn btn-sm btn-subtle">Reset 100%</button>
+          </div>
+          <div id="effWbZoneNote" class="muted hidden" style="font-size:0.76rem; margin-bottom:6px;"></div>
+          <div id="effWbSliders" class="inline-sliders" style="margin-top:0; padding-top:4px; border-top:none;"></div>
+        </div>
+
+        <!-- Icon Picker (for both lights & groups) -->
+        <div id="effIconSection" class="eff-settings-section icon-picker-wrap">
+          <span class="icon-picker-label">Icon <small class="muted">(Auto picks from name)</small></span>
+          <div id="effIconPicker" class="icon-picker-grid is-compact"></div>
+        </div>
+
+        <!-- Privacy Toggle -->
+        <div id="effPrivacySection" class="eff-settings-section">
+          <label class="checkbox-row" style="margin:0;">
+            <input id="effPrivateToggle" type="checkbox" />
+            <span>Private <small class="muted">(hide from Guest Mode)</small></span>
+          </label>
+          <div id="effPrivateHint" class="muted hidden" style="font-size:0.74rem; margin-top:4px;"></div>
+        </div>
+      </div>
+
+      <label id="effGroupApplyRow" class="checkbox-row hidden" style="margin-top:14px; padding-top:10px; border-top:1px solid var(--border); font-size:0.82rem;">
         <input id="effGroupApplyMembers" type="checkbox" checked />
-        <span>Apply to all lights in group (clears individual light overrides)</span>
+        <span id="effGroupApplyLabel">Also update sub-groups &amp; individual lights <small class="muted">(clears their overrides)</small></span>
       </label>
 
-      <!-- Per-target Effect Parameter Panels -->
-      <div id="effGlobalNote" class="muted" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        Inherits its effect automatically from the room mode bar (or parent group).
-      </div>
-
-      <div id="effWarmWhiteControls" class="inline-sliders hidden">
-        <label style="grid-column:1 / -1;">
-          <span style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <span>Color Temp <strong id="effWwWarmthVal">2950 K</strong></span>
-            <span class="kelvin-presets">
-              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(1800)">1800K</button>
-              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(2700)">2700K</button>
-              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(4000)">4000K</button>
-              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(6500)">6500K</button>
-              <button type="button" class="btn btn-sm btn-subtle" onclick="applyModalKelvinPreset(9000)">9000K</button>
-            </span>
-          </span>
-          <input id="effWwWarmthSlider" class="kelvin-slider" type="range" min="1500" max="10000" step="50" value="2950" />
-        </label>
-        <label>
-          <span>Base Level <strong id="effWwBriVal">255</strong></span>
-          <input id="effWwBriSlider" type="range" min="0" max="255" value="255" />
-        </label>
-      </div>
-
-      <div id="effShimmerControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center;">
-          <span class="muted" style="font-size:0.82rem; margin-right:4px;">Presets:</span>
-          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('subtle')">Subtle</button>
-          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('fairy')">Fairy Lights</button>
-          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('prism')">Prism Wave</button>
-          <button type="button" class="btn btn-sm" onclick="applyModalShimmerPreset('extreme')">Extreme</button>
-          <label style="display:inline-flex; flex-direction:row; align-items:center; gap:6px; margin-left:auto;">
-            <span class="muted" style="font-size:0.82rem;">Palette</span>
-            <select id="effSmPaletteSelect" style="width:auto; padding:4px 8px;">
-              <option value="warm_gold">Warm Gold</option>
-              <option value="cool_ice">Cool Ice</option>
-              <option value="prism_rainbow">Prism Rainbow</option>
-              <option value="aurora">Aurora</option>
-              <option value="sunset_fire">Sunset Fire</option>
-              <option value="custom">Custom Color</option>
-            </select>
-          </label>
-          <label id="effSmCustomColorWrap" class="color-inline hidden" style="margin-left:4px;">
-            <input id="effSmColorPicker" type="color" value="#ffb96e" />
-          </label>
-        </div>
-        <div class="inline-sliders" style="margin-top:6px; padding-top:8px;">
-          <label>
-            <span>Depth <strong id="effSmIntVal">45%</strong></span>
-            <input id="effSmIntSlider" type="range" min="5" max="100" step="1" value="45" />
-          </label>
-          <label>
-            <span>Speed <strong id="effSmSpdVal">1.20x</strong></span>
-            <input id="effSmSpdSlider" type="range" min="10" max="1200" step="10" value="120" />
-          </label>
-          <label>
-            <span>Sparkles <strong id="effSmSpkVal">30%</strong></span>
-            <input id="effSmSpkSlider" type="range" min="0" max="100" step="1" value="30" />
-          </label>
-          <label>
-            <span>Sharpness <strong id="effSmShpVal">2.0</strong></span>
-            <input id="effSmShpSlider" type="range" min="5" max="100" step="1" value="20" />
-          </label>
-          <label>
-            <span>Color Spread <strong id="effSmSprVal">35%</strong></span>
-            <input id="effSmSprSlider" type="range" min="0" max="100" step="1" value="35" />
-          </label>
-          <label>
-            <span>Wave Flow <strong id="effSmFlwVal">30%</strong></span>
-            <input id="effSmFlwSlider" type="range" min="0" max="100" step="1" value="30" />
-          </label>
-          <label>
-            <span>Chaos Burst <strong id="effSmBstVal">0%</strong></span>
-            <input id="effSmBstSlider" type="range" min="0" max="100" step="1" value="0" />
-          </label>
-        </div>
-      </div>
-
-      <div id="effTestControls" class="inline-sliders hidden">
-        <label>
-          <span>Speed <strong id="effTestSpeedVal">1.00x</strong></span>
-          <input id="effTestSpeedSlider" type="range" min="25" max="300" step="5" value="100" />
-        </label>
-        <label>
-          <span>Framerate <strong id="effTestFpsVal">40 Hz</strong></span>
-          <input id="effTestFpsSlider" type="range" min="10" max="200" step="5" value="40" />
-        </label>
-      </div>
-
-      <div id="effSolidControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <input id="effSolidColorPicker" type="color" value="#ffbe64" class="hidden" />
-        <div id="effSolidColorPickerMount"></div>
-      </div>
-
-      <div id="effColorFxControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <div id="effColorFxMount"></div>
-      </div>
-
-      <div id="effCustomControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
-        <label style="display:block; margin-bottom:8px;">
-          <span>Studio / Custom Effect</span>
-          <select id="effCustomEffectSelect" style="width:100%; margin-top:4px;"></select>
-        </label>
-        <div id="effCustomSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
-      </div>
-
-      <!-- Per-light / Per-group On/Off Fade Speed Override (Admin only) -->
-      <div id="effTransitionSection" class="admin-only" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
-        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
-          <strong style="font-size:0.88rem;">On / Off Fade Speed</strong>
-          <div class="mode-pills" id="effTrModePills" style="margin:0;">
-            <button type="button" class="pill active" data-tr-mode="inherit" id="effTrInheritPill" style="padding:4px 10px; font-size:0.78rem;">Follow Global</button>
-            <button type="button" class="pill" data-tr-mode="custom" style="padding:4px 10px; font-size:0.78rem;">Custom Fade</button>
-          </div>
-        </div>
-        <div id="effTrInheritNote" class="muted" style="font-size:0.8rem;">
-          Inherits 650 ms on / 800 ms off from Global settings.
-        </div>
-        <div id="effTrCustomControls" class="hidden">
-          <div class="btn-row" style="gap:4px; margin-bottom:8px; flex-wrap:wrap;">
-            <span class="muted" style="font-size:0.78rem; margin-right:2px;">Presets:</span>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(0, 0)">Instant</button>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(220, 320)">Snappy</button>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(650, 800)">Match</button>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(1200, 1800)">Cinema</button>
-            <button type="button" class="btn btn-sm" onclick="applyModalFadePreset(3000, 3500)">Slow</button>
-          </div>
-          <div class="inline-sliders" style="margin-top:0; padding-top:4px; border-top:none;">
-            <label>
-              <span>Turn-On Fade <strong id="effTrOnVal">650 ms</strong></span>
-              <input id="effTrOnSlider" type="range" min="0" max="5000" step="10" value="650" />
-            </label>
-            <label>
-              <span>Turn-Off Fade <strong id="effTrOffVal">800 ms</strong></span>
-              <input id="effTrOffSlider" type="range" min="0" max="5000" step="10" value="800" />
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
-        <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Follow Global</button>
-        <button type="button" class="btn btn-primary" onclick="closeModal('effectModal')">Done</button>
+      <div class="modal-footer" style="margin-top:12px;">
+        <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Inherit from Global</button>
+        <button type="button" class="btn" onclick="closeModal('effectModal')">Cancel</button>
+        <button type="button" id="btnEffSave" class="btn btn-primary">Save Settings</button>
       </div>
     </div>
   </div>
@@ -2153,12 +2046,7 @@
             <input id="nodeSecOldPass" type="password" placeholder="Enter old password or reset via USB 'security reset'" />
           </label>
         </div>
-        <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
-      </div>
-
-      <div class="modal-footer">
+        <div class="modal-footer">
           <button type="button" id="btnNodeSecReset" class="btn btn-danger" style="margin-right:auto;">Unpair &amp; Reset to Open</button>
           <button type="button" class="btn" onclick="closeModal('nodeSecModal')">Cancel</button>
           <button type="submit" id="btnNodeSecApply" class="btn btn-primary">Pair &amp; Apply Security</button>
@@ -2435,11 +2323,6 @@
         </form>
 
         <pre id="usbLogOut" class="usb-log hidden" style="margin-top:10px;"></pre>
-      </div>
-
-      <div id="effLightIconWrap" class="icon-picker-wrap admin-only hidden" style="margin-top:12px;">
-        <span class="icon-picker-label">Light Icon <small class="muted">(saves immediately)</small></span>
-        <div id="effLightIconPicker" class="icon-picker-grid is-compact"></div>
       </div>
 
       <div class="modal-footer">

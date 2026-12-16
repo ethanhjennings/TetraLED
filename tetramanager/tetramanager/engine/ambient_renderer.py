@@ -378,6 +378,31 @@ class AmbientRendererMixin:
                 cursor = s_base + s.count * bpp
         return out
 
+    @staticmethod
+    def _tile_colors_changed_enough(
+        prev: Optional[Dict[str, List[str]]],
+        curr: Dict[str, List[str]],
+        threshold: int = 8,
+    ) -> bool:
+        if prev is None or prev.keys() != curr.keys():
+            return True
+        for k, vals in curr.items():
+            pvals = prev[k]
+            if len(pvals) != len(vals):
+                return True
+            for a, b in zip(pvals, vals):
+                if a == b:
+                    continue
+                if len(a) != 7 or len(b) != 7:
+                    return True
+                if (
+                    abs(int(a[1:3], 16) - int(b[1:3], 16)) >= threshold
+                    or abs(int(a[3:5], 16) - int(b[3:5], 16)) >= threshold
+                    or abs(int(a[5:7], 16) - int(b[5:7], 16)) >= threshold
+                ):
+                    return True
+        return False
+
     def _maybe_emit_tile_colors(
         self: ShowEngine,
         cfg: AppConfig,
@@ -391,11 +416,12 @@ class AmbientRendererMixin:
         has_subs = getattr(self, "_tile_colors_has_subs", None)
         if has_subs is not None and not has_subs():
             return
-        if (now_mono - float(getattr(self, "_last_tile_colors_mono", 0.0))) < 0.10:
+        # 4 Hz cap + perceptual delta threshold (>= 8/255) keeps mobile GPU/JS work tiny
+        if (now_mono - float(getattr(self, "_last_tile_colors_mono", 0.0))) < 0.25:
             return
         colors = self._sample_tile_colors(rendered_pairs, gamma)
         self._last_tile_colors_mono = now_mono
-        if colors == getattr(self, "_last_tile_colors_snap", None):
+        if not self._tile_colors_changed_enough(getattr(self, "_last_tile_colors_snap", None), colors):
             return
         self._last_tile_colors_snap = colors
         priv_ids = self.get_private_member_ids(cfg)

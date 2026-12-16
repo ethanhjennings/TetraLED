@@ -60,7 +60,7 @@ class WebSocketHub:
         self._last_preview_push: float = 0.0
         self._preview_min_interval: float = 1.0 / 60.0  # Smooth 60 FPS 3D viewport streaming
         self._last_tile_colors_push: float = 0.0
-        self._tile_colors_min_interval: float = 0.10  # 10 Hz live Hue-style card color accents
+        self._tile_colors_min_interval: float = 0.25  # 4 Hz live Hue-style card color accents
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -159,15 +159,20 @@ class WebSocketHub:
     async def broadcast_tile_colors(self, admin_data: Any, guest_data: Any) -> None:
         if not self._clients:
             return
-        dead: list[WsClient] = []
+        targets: list[tuple[WsClient, Any]] = []
         for c in list(self._clients):
             if not c.subscribed_tile_colors:
                 continue
-            payload = guest_data if c.role == "guest" else admin_data
-            if not await c.send_json_safe({"event": "tile_colors", "data": payload}):
-                dead.append(c)
-        for c in dead:
-            self._clients.discard(c)
+            targets.append((c, guest_data if c.role == "guest" else admin_data))
+        if not targets:
+            return
+        results = await asyncio.gather(
+            *(c.send_json_safe({"event": "tile_colors", "data": payload}) for c, payload in targets),
+            return_exceptions=True,
+        )
+        for (c, _), ok in zip(targets, results):
+            if ok is not True:
+                self._clients.discard(c)
 
     def push_tile_colors_from_thread(self, admin_data: Any, guest_data: Any) -> None:
         if not self._loop or not self._clients or not self.has_tile_color_subscribers():

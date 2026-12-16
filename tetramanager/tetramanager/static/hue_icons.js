@@ -73,6 +73,30 @@
       label: "Table Lamp",
       svg: '<path d="M7 4h10l3 8H4l3-8Z"/><path d="M12 12v8"/><path d="M8 20h8"/>',
     },
+    square_lamp: {
+      label: "Square Lamp",
+      svg: '<rect x="5" y="4" width="14" height="12" rx="1.5"/><path d="M12 16v4"/><path d="M8 20h8"/>',
+    },
+    tesseract: {
+      label: "Tesseract / Cube",
+      svg: '<rect x="3.5" y="3.5" width="17" height="17" rx="1.5"/><rect x="8" y="8" width="8" height="8" rx="0.8"/><path d="M3.5 3.5 8 8"/><path d="M20.5 3.5 16 8"/><path d="M3.5 20.5 8 16"/><path d="M20.5 20.5 16 16"/>',
+    },
+    lantern: {
+      label: "Lantern",
+      svg: '<path d="M9 6a3 3 0 0 1 6 0"/><path d="M6 7h12"/><rect x="7" y="7" width="10" height="11" rx="2"/><path d="M6 18h12"/><path d="M8 21h8"/><path d="M12 10.5c1 1.2 1 2.8 0 3.5-1-.7-1-2.3 0-3.5Z"/>',
+    },
+    globe: {
+      label: "Globe / Orb",
+      svg: '<circle cx="12" cy="11" r="6.5"/><path d="M8.5 17.5h7"/><path d="M9.5 20.5h5"/>',
+    },
+    bar_light: {
+      label: "Light Bar",
+      svg: '<rect x="2.5" y="9" width="19" height="6" rx="3"/><path d="M6 12h12"/>',
+    },
+    candle: {
+      label: "Candle",
+      svg: '<path d="M12 3c1.5 2 1.5 4 0 5-1.5-1-1.5-3 0-5Z"/><rect x="8.5" y="10" width="7" height="10" rx="1"/><path d="M6.5 20h11"/>',
+    },
     floor_lamp: {
       label: "Floor Lamp",
       svg: '<path d="M8 3h8l2 5H6l2-5Z"/><path d="M12 8v13"/><path d="M9 21h6"/>',
@@ -96,6 +120,14 @@
     tree: {
       label: "Christmas Tree",
       svg: '<path d="M12 3 6.5 11H10l-4.5 7H18.5L14 11h3.5L12 3Z"/><path d="M12 18v3"/><path d="M9.5 21h5"/>',
+    },
+    string_lights: {
+      label: "Christmas String Lights",
+      svg: '<path d="M2 7c3.5 5 6.5 5 10 0 3.5 5 6.5 5 10 0"/><path d="M7 9.8v1.7"/><path d="M7 11.5c1.5 1.3 1.5 3.3 0 4.5-1.5-1.2-1.5-3.2 0-4.5Z"/><path d="M12 7v2"/><path d="M12 9c1.5 1.3 1.5 3.3 0 4.5-1.5-1.2-1.5-3.2 0-4.5Z"/><path d="M17 9.8v1.7"/><path d="M17 11.5c1.5 1.3 1.5 3.3 0 4.5-1.5-1.2-1.5-3.2 0-4.5Z"/>',
+    },
+    wreath: {
+      label: "Wreath",
+      svg: '<circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3.5"/><path d="M9.5 18.5 12 16l2.5 2.5"/><path d="M12 16v5"/>',
     },
     sparkles: {
       label: "Accent / Decor",
@@ -127,6 +159,23 @@
   const STATIC_MODES = new Set(["off", "solid", "warm_white_shimmer"]);
 
   const KEYWORD_RULES = [
+    [/tesseract/, "tesseract"],
+    [/square\s*lamp|cube|periodic/, "square_lamp"],
+    [/lantern/, "lantern"],
+    [/candle/, "candle"],
+    [/globe|orb/, "globe"],
+    [/light\s*bar|bar\s*light/, "bar_light"],
+    [/string|fairy|garland|christmas\s*light|xmas\s*light|icicle/, "string_lights"],
+    [/wreath/, "wreath"],
+    [/lava/, "lava"],
+    [/floor\s*lamp|torchiere/, "floor_lamp"],
+    [/\bfan\b/, "fan"],
+    [/pendant|chandelier/, "pendant"],
+    [/sconce/, "sconce"],
+    [/tree|christmas|xmas/, "tree"],
+    [/sign|star|neon/, "star"],
+    [/switch/, "switch"],
+    [/plug|outlet|kasa/, "plug"],
     [/living|lounge|family|couch|sofa/, "sofa"],
     [/bed|dresser|nightstand|master/, "bed"],
     [/kitchen|dining|bar|counter|pantry/, "utensils"],
@@ -137,22 +186,13 @@
     [/garage/, "garage"],
     [/porch|patio|yard|deck|outdoor|garden/, "trees"],
     [/mud|door|hall|entry|foyer/, "door"],
-    [/\bfan\b/, "fan"],
     [/ceiling/, "ceiling"],
-    [/pendant|chandelier/, "pendant"],
-    [/sconce/, "sconce"],
     [/column|spot|pillar/, "spotlight"],
-    [/tree|christmas|xmas/, "tree"],
-    [/wreath|mason|prop|garland|decor|icicle/, "sparkles"],
-    [/lava/, "lava"],
-    [/floor\s*lamp|torchiere/, "floor_lamp"],
-    [/lantern|lamp/, "lamp"],
+    [/mason|prop|decor/, "sparkles"],
+    [/lamp/, "lamp"],
     [/edison|bulb|\bhue\b/, "bulb"],
     [/wall|strip|shelf|trim|cove|under/, "strip"],
-    [/sign|star|neon/, "star"],
     [/music|show|party|stage/, "music"],
-    [/switch/, "switch"],
-    [/plug|outlet|kasa/, "plug"],
     [/home|house|all/, "home"],
   ];
 
@@ -363,26 +403,27 @@
       : [];
     if (!list.length) return null;
     const bf = clamp(briFrac == null ? 1 : briFrac, 0, 1);
-    const alpha = +(0.20 + 0.34 * bf).toFixed(3);
-    const borderAlpha = +(0.30 + 0.38 * bf).toFixed(3);
+    // Slightly lower alpha replaces a separate composited scrim pseudo-element for smooth mobile rendering.
+    const alpha = +(0.17 + 0.27 * bf).toFixed(2);
+    const borderAlpha = +(0.26 + 0.34 * bf).toFixed(2);
     let glow;
     if (list.length === 1) {
       const [r, g, b] = list[0];
-      const alphaTail = +(alpha * 0.56).toFixed(3);
-      glow = `linear-gradient(115deg, rgba(${r},${g},${b},${alpha}) 0%, rgba(${r},${g},${b},${alphaTail}) 100%)`;
+      const alphaTail = +(alpha * 0.52).toFixed(2);
+      glow = `linear-gradient(110deg,rgba(${r},${g},${b},${alpha}) 0%,rgba(${r},${g},${b},${alphaTail}) 100%)`;
     } else {
       const n = list.length;
       const parts = list.map((c, i) => {
-        const pos = ((i / (n - 1)) * 100).toFixed(0);
+        const pos = Math.round((i / (n - 1)) * 100);
         return `rgba(${c[0]},${c[1]},${c[2]},${alpha}) ${pos}%`;
       });
-      glow = `linear-gradient(105deg, ${parts.join(", ")})`;
+      glow = `linear-gradient(105deg,${parts.join(",")})`;
     }
     const accent = liftForAccent(list[0]);
-    const accentRgb = `${accent[0]}, ${accent[1]}, ${accent[2]}`;
+    const accentRgb = `${accent[0]},${accent[1]},${accent[2]}`;
     return {
       glow,
-      border: `rgba(${accentRgb}, ${borderAlpha})`,
+      border: `rgba(${accentRgb},${borderAlpha})`,
       accent: `rgb(${accentRgb})`,
       accentRgb,
     };
