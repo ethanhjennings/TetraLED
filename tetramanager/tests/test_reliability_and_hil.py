@@ -2712,6 +2712,23 @@ def test_group_and_light_icons_and_tile_colors_stream():
             r_clr2 = client.post("/api/lights/icon", json={"light_id": "hue:1", "icon": ""})
             assert r_clr2.status_code == 200 and "hue:1" not in r_clr2.json()["light_icons"]
 
+            # 2b. Default-open lights validation, dedup, persistence, clear, and update_settings exclusion
+            assert client.post("/api/lights/default-open", json={"light_id": "bad:id", "default_open": True}).status_code == 400
+            assert client.post("/api/lights/default-open", json={"light_id": "strip:" + "x" * 130, "default_open": True}).status_code == 400
+            r_do1 = client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": True})
+            assert r_do1.status_code == 200 and r_do1.json()["default_open_lights"] == ["zone:aabbccddeeff:0:0"]
+            r_do_dup = client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": True})
+            assert r_do_dup.status_code == 200 and r_do_dup.json()["default_open_lights"] == ["zone:aabbccddeeff:0:0"]
+            r_do2 = client.post("/api/lights/default-open", json={"light_id": "strip:aabbccddeeff:1", "default_open": True})
+            assert r_do2.status_code == 200 and "strip:aabbccddeeff:1" in r_do2.json()["default_open_lights"]
+            r_do_patch = client.patch("/api/settings", json={"default_open_lights": ["hue:99"]})
+            assert r_do_patch.status_code == 200
+            assert "hue:99" not in eng.config.default_open_lights
+            r_do_tmp = client.post("/api/lights/default-open", json={"light_id": "kasa:dev1", "default_open": True})
+            assert r_do_tmp.status_code == 200 and "kasa:dev1" in r_do_tmp.json()["default_open_lights"]
+            r_do_clr = client.post("/api/lights/default-open", json={"light_id": "kasa:dev1", "default_open": False})
+            assert r_do_clr.status_code == 200 and "kasa:dev1" not in r_do_clr.json()["default_open_lights"]
+
             # 3. _sample_tile_colors + _maybe_emit_tile_colors (auto-packed, RGB+RGBCCT, gamma lift, dedup, privacy)
             # 6 RGB LEDs (18 bytes) + 2 RGBCCT LEDs (10 bytes) = 28 bytes
             # Left zone (0..2): dim red (64,0,0) -> gamma 2.0 inverse lifts 64/255 (~0.251) -> ~128 (0x80)
@@ -2773,13 +2790,18 @@ def test_group_and_light_icons_and_tile_colors_stream():
             eng.security.set_ui_password("supersecret", enable=True)
             eng.security.set_guest_mode_enabled(True)
             assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 401
+            assert client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": False}).status_code == 401
             assert client.post("/api/auth/guest").status_code == 200
             assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 403
+            assert client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": False}).status_code == 403
             g_cfg = client.get("/api/config").json()
             assert g_cfg["light_icons"].get("zone:aabbccddeeff:0:0") == "floor_lamp"
             assert "strip:aabbccddeeff:1" not in g_cfg["light_icons"]
+            assert "zone:aabbccddeeff:0:0" in g_cfg["default_open_lights"]
+            assert "strip:aabbccddeeff:1" not in g_cfg["default_open_lights"]
             assert client.post("/api/auth/login", json={"password": "supersecret"}).status_code == 200
             assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 200
+            assert client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": False}).status_code == 200
             assert LightGroup(name="x", icon="sofa").icon == "sofa"
             eng.streamer.close()
 

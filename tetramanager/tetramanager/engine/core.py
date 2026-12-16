@@ -871,6 +871,7 @@ class ShowEngine(
                     "plugin_configs",
                     "master_power_memory",
                     "light_icons",
+                    "default_open_lights",
                 ):
                     if key in ("warm_white", "shimmer", "color_fx") and isinstance(val, dict):
                         merged[key].update(val)
@@ -1896,6 +1897,24 @@ class ShowEngine(
             self.config.light_icons = icons
             self._save_config_obj(self.config)
             return dict(icons)
+
+    def update_light_default_open(self, light_id: str, default_open: bool) -> List[str]:
+        """Set or clear whether an individual light forces its parent groups open on UI load (admin-only)."""
+        lid = (light_id or "").strip()
+        if not lid or len(lid) > 128 or not lid.startswith(("strip:", "zone:", "hue:", "kasa:")):
+            raise ValueError("Invalid light_id")
+        with self._cfg_lock:
+            items = [x for x in (self.config.default_open_lights or []) if isinstance(x, str) and x]
+            if default_open:
+                if lid not in items:
+                    if len(items) >= 512:
+                        raise ValueError("Maximum default-open lights reached")
+                    items.append(lid)
+            else:
+                items = [x for x in items if x != lid]
+            self.config.default_open_lights = items
+            self._save_config_obj(self.config)
+            return list(items)
 
     def delete_group(self, group_id: str, cascade: bool = False) -> bool:
         with self._cfg_lock:
@@ -3034,6 +3053,19 @@ class ShowEngine(
                     if i_changed:
                         self.config.light_icons = new_icons
                         cfg_stats["light_icons"] = 1
+
+                if self.config.default_open_lights:
+                    new_open: List[str] = []
+                    o_changed = False
+                    for k in self.config.default_open_lights:
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            o_changed = True
+                        if nk is not None and nk not in new_open:
+                            new_open.append(nk)
+                    if o_changed or len(new_open) != len(self.config.default_open_lights):
+                        self.config.default_open_lights = new_open
+                        cfg_stats["default_open_lights"] = 1
 
                 new_last_eff: Dict[str, EffectOverride] = {}
                 for k, v in self._last_active_eff.items():

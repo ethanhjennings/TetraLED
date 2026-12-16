@@ -1995,6 +1995,15 @@
           <div id="effIconPicker" class="icon-picker-grid is-compact"></div>
         </div>
 
+        <!-- Default Open in UI (lights only) -->
+        <div id="effDefaultOpenSection" class="eff-settings-section hidden">
+          <label class="checkbox-row" style="margin:0;">
+            <input id="effDefaultOpenToggle" type="checkbox" />
+            <span>Open by default <small class="muted">(auto-expand parent groups when UI loads)</small></span>
+          </label>
+          <div id="effDefaultOpenHint" class="muted hidden" style="font-size:0.74rem; margin-top:4px;"></div>
+        </div>
+
         <!-- Privacy Toggle -->
         <div id="effPrivacySection" class="eff-settings-section">
           <label class="checkbox-row" style="margin:0;">
@@ -2012,8 +2021,8 @@
 
       <div class="modal-footer" style="margin-top:12px;">
         <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Inherit from Global</button>
-        <button type="button" class="btn" onclick="closeModal('effectModal')">Cancel</button>
-        <button type="button" id="btnEffSave" class="btn btn-primary">Save Settings</button>
+        <span id="effModalStatus" class="muted" style="font-size:0.76rem; margin-right:6px;"></span>
+        <button type="button" id="btnEffSave" class="btn btn-primary">Done</button>
       </div>
     </div>
   </div>

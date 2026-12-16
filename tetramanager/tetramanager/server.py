@@ -162,6 +162,11 @@ class LightIconRequest(BaseModel):
     icon: str = ""
 
 
+class LightDefaultOpenRequest(BaseModel):
+    light_id: str
+    default_open: bool = False
+
+
 class SceneCaptureRequest(BaseModel):
     id: str = ""
     name: str
@@ -1325,6 +1330,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             for k, v in (cfg_obj.light_icons or {}).items()
             if k not in priv_ids
         }
+        out["default_open_lights"] = [
+            k for k in (cfg_obj.default_open_lights or []) if k not in priv_ids
+        ]
         return out
 
     def _dump_config_for_role(cfg_obj: AppConfig, is_guest: bool) -> Dict[str, Any]:
@@ -2046,6 +2054,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "config"})
         return {"ok": True, "light_icons": icons}
+
+    @app.post("/api/lights/default-open")
+    async def api_set_light_default_open(req: LightDefaultOpenRequest):
+        try:
+            items = engine.update_light_default_open(req.light_id, req.default_open)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+        return {"ok": True, "default_open_lights": items}
 
     @app.get("/api/groups/auto/status")
     async def api_auto_groups_status():

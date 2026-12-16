@@ -326,12 +326,14 @@ window.closeModal = function (id) {
     clearStripWhiteBalancePreview();
   }
   if (id === "effectModal") {
-    if (typeof _clearEffModalWbPreview === "function") _clearEffModalWbPreview();
+    if (typeof _flushEffModalPendingMeta === "function") _flushEffModalPendingMeta(true);
     effModalTarget = null;
     effModalDraft = null;
     effModalTransition = null;
     effModalWb = null;
     effModalWbStrip = null;
+    effModalGlobalOverridesCleared = false;
+    if (typeof _setEffModalStatus === "function") _setEffModalStatus("");
   }
   if (id === "usbSetupModal") {
     if (window.TetraFlasher && window.TetraFlasher.isBusy()) {
@@ -896,6 +898,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
 // ---------------- Config & Settings ----------------
 async function loadConfig() {
   appConfig = await api("/api/config");
+  if (!_appliedDefaultOpenLights && appConfig && Array.isArray(appConfig.groups)) {
+    _appliedDefaultOpenLights = true;
+    _expandParentsForLights(appConfig.default_open_lights, appConfig.groups);
+  }
   syncControlsFromConfig();
   renderHomeScenes();
   renderHomeGroups();
@@ -2619,6 +2625,7 @@ function loadIdSetFromStorage(key) {
 }
 
 let expandedGroupIds = loadIdSetFromStorage(EXPANDED_GROUPS_KEY);
+let _appliedDefaultOpenLights = false;
 let homeShowingAllLights = false;
 let homeLightsFilter = "all";
 let liveTileColors = {};
@@ -2655,6 +2662,32 @@ function saveExpandedGroups() {
   try {
     localStorage.setItem(EXPANDED_GROUPS_KEY, JSON.stringify(Array.from(expandedGroupIds)));
   } catch (_) {}
+}
+
+function _expandParentsForLights(lightIds, groups) {
+  const want = new Set((lightIds || []).filter((x) => typeof x === "string" && x));
+  if (!want.size || !Array.isArray(groups) || !groups.length) return false;
+  const byId = new Map(groups.filter((g) => g && g.id).map((g) => [g.id, g]));
+  let changed = false;
+  const addChain = (gid) => {
+    const seen = new Set();
+    let cur = gid;
+    while (cur && byId.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      if (!expandedGroupIds.has(cur)) {
+        expandedGroupIds.add(cur);
+        changed = true;
+      }
+      cur = (byId.get(cur).parent_id || "").trim();
+    }
+  };
+  for (const g of groups) {
+    if (!g || !Array.isArray(g.members)) continue;
+    if (g.members.some((mid) => want.has(mid))) {
+      addChain(g.id);
+    }
+  }
+  return changed;
 }
 
 function _isStripsViewActive() {
@@ -4314,37 +4347,57 @@ let effModalWb = null;
 let effModalWbStrip = null; // { ctrlId, stripIdx, stripId, stripType, label }
 let effModalIcon = "";
 let effModalPrivate = false;
-let effModalDirty = { effect: false, transition: false, wb: false, icon: false, meta: false };
-let effModalWbPreviewCtrl = "";
-let effModalSaving = false;
+let effModalDirty = { effect: false, transition: false, meta: false };
+let effModalGlobalOverridesCleared = false;
+let _effMetaDebounceTimer = null;
+let _effModalStatusTimer = null;
 
-async function _clearEffModalWbPreview() {
-  const ctrlId = effModalWbPreviewCtrl;
-  effModalWbPreviewCtrl = "";
-  if (!ctrlId) return;
-  try {
-    await api(`/api/controllers/${encodeURIComponent(ctrlId)}/white-balance-preview`, { method: "DELETE" });
-  } catch (_) {}
+function _setEffModalStatus(text, autoClearMs = 0) {
+  const el = document.getElementById("effModalStatus");
+  if (_effModalStatusTimer) {
+    clearTimeout(_effModalStatusTimer);
+    _effModalStatusTimer = null;
+  }
+  if (!el) return;
+  el.textContent = text || "";
+  if (text && autoClearMs > 0) {
+    _effModalStatusTimer = setTimeout(() => {
+      _effModalStatusTimer = null;
+      if (el.textContent === text) el.textContent = "";
+    }, autoClearMs);
+  }
 }
 
-function _pushEffModalWbPreview() {
-  if (!effModalWbStrip || !effModalWb || !effModalWbStrip.ctrlId || !effModalWbStrip.stripId) return;
-  const { ctrlId, stripId } = effModalWbStrip;
-  effModalWbPreviewCtrl = ctrlId;
+function _pushEffModalWb(immediate = false) {
+  if (!effModalWbStrip || !effModalWb || !effModalWbStrip.ctrlId || authRole === "guest") return;
+  const { ctrlId, stripIdx } = effModalWbStrip;
   const wb = normalizeWhiteBalance(effModalWb);
+  const ctrlItem = controllersCache.find((x) => x.config.id === ctrlId);
+  const stObj = ctrlItem?.config?.strips?.[stripIdx];
+  if (stObj) stObj.white_balance = { ...wb };
   liveDispatch(
-    `effWbPrev:${ctrlId}:${stripId}`,
+    `effModalWb:${ctrlId}:${stripIdx}`,
     wb,
-    async (payload) => {
+    async (payload, isLive) => {
+      _setEffModalStatus("Updating…");
       try {
-        await api(`/api/controllers/${encodeURIComponent(ctrlId)}/white-balance-preview`, {
-          method: "POST",
+        await api(`/api/controllers/${encodeURIComponent(ctrlId)}/strips/${stripIdx}`, {
+          method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ strip_id: stripId, white_balance: payload }),
+          body: JSON.stringify(isLive ? { white_balance: payload, live: true } : { white_balance: payload }),
         });
-      } catch (_) {}
+        if (!isLive) {
+          await loadControllers();
+          _setEffModalStatus("Saved", 1400);
+        }
+      } catch (err) {
+        if (!isLive) {
+          _setEffModalStatus("");
+          toast("White balance update failed: " + err.message);
+        }
+      }
     },
-    { final: false }
+    { final: immediate }
   );
 }
 
@@ -4363,18 +4416,211 @@ function _renderEffWbSliders() {
     .join("");
   wrap.querySelectorAll("input[data-wb-key]").forEach((inp) => {
     const key = inp.dataset.wbKey;
-    const onInput = () => {
+    const handle = (isFinal) => {
       if (!effModalWb) return;
       const pctVal = Math.max(0, Math.min(100, Math.round(+inp.value)));
       effModalWb[key] = Math.round(pctVal) / 100;
-      effModalDirty.wb = true;
       const lbl = document.getElementById(`effWbVal-${key}`);
       if (lbl) lbl.textContent = `${pctVal}%`;
-      _pushEffModalWbPreview();
+      _pushEffModalWb(isFinal);
     };
-    inp.addEventListener("input", onInput);
-    inp.addEventListener("change", onInput);
+    inp.addEventListener("input", () => handle(false));
+    inp.addEventListener("change", () => handle(true));
   });
+}
+
+function _sendEffModalGroupMetaNow(targetSnap) {
+  if (!targetSnap || targetSnap.kind !== "group" || authRole === "guest") return;
+  const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === targetSnap.groupId);
+  if (!grp) return;
+  const nameInput = document.getElementById("effGroupName");
+  const descInput = document.getElementById("effGroupDesc");
+  const rawName = (nameInput ? nameInput.value : grp.name || "").trim();
+  const nextName = rawName || grp.name || "Group";
+  const nextDesc = (descInput ? descInput.value : grp.description || "").trim();
+  grp.name = nextName;
+  grp.description = nextDesc;
+  grp.icon = effModalIcon || "";
+  grp.private = !!effModalPrivate;
+  if (effModalTarget && effModalTarget.kind === "group" && effModalTarget.groupId === grp.id) {
+    effModalTarget.name = nextName;
+    const titleEl = document.getElementById("effModalTitle");
+    if (titleEl && rawName) titleEl.textContent = nextName;
+  }
+  effModalDirty.meta = false;
+  renderHomeGroups();
+  const payload = {
+    groupId: grp.id,
+    name: nextName,
+    description: nextDesc,
+    icon: effModalIcon || "",
+    private: !!effModalPrivate,
+  };
+  liveDispatch(
+    `effGroupMeta:${grp.id}`,
+    payload,
+    async (p) => {
+      _setEffModalStatus("Updating…");
+      try {
+        const cur = ((appConfig && appConfig.groups) || []).find((g) => g.id === p.groupId);
+        if (!cur) return;
+        await api("/api/groups", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: cur.id,
+            name: p.name,
+            description: p.description,
+            icon: p.icon,
+            parent_id: cur.parent_id || "",
+            members: cur.members || [],
+            power: cur.power,
+            brightness: cur.brightness,
+            effect: cur.effect || null,
+            transition: cur.transition || null,
+            private: p.private,
+            auto_type: cur.auto_type || "",
+          }),
+        });
+        await loadConfig();
+        _setEffModalStatus("Saved", 1400);
+      } catch (err) {
+        _setEffModalStatus("");
+        toast("Group update failed: " + err.message);
+      }
+    },
+    { final: true }
+  );
+}
+
+function _flushEffModalPendingMeta(onlyIfDirty = false) {
+  const hadTimer = !!_effMetaDebounceTimer;
+  if (_effMetaDebounceTimer) {
+    clearTimeout(_effMetaDebounceTimer);
+    _effMetaDebounceTimer = null;
+  }
+  if (!effModalTarget || effModalTarget.kind !== "group") return;
+  if (onlyIfDirty && !hadTimer && !effModalDirty.meta) return;
+  _sendEffModalGroupMetaNow({ ...effModalTarget });
+}
+
+function _scheduleEffModalGroupMetaText() {
+  if (!effModalTarget || effModalTarget.kind !== "group" || authRole === "guest") return;
+  effModalDirty.meta = true;
+  const rawName = (document.getElementById("effGroupName")?.value || "").trim();
+  if (rawName) {
+    const titleEl = document.getElementById("effModalTitle");
+    if (titleEl) titleEl.textContent = rawName;
+    effModalTarget.name = rawName;
+    const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === effModalTarget.groupId);
+    if (grp) {
+      grp.name = rawName;
+      grp.description = (document.getElementById("effGroupDesc")?.value || "").trim();
+      renderHomeGroups();
+    }
+  }
+  if (_effMetaDebounceTimer) clearTimeout(_effMetaDebounceTimer);
+  _effMetaDebounceTimer = setTimeout(() => {
+    _effMetaDebounceTimer = null;
+    if (!effModalTarget || effModalTarget.kind !== "group") return;
+    if (!(document.getElementById("effGroupName")?.value || "").trim()) return;
+    _sendEffModalGroupMetaNow({ ...effModalTarget });
+  }, 280);
+}
+
+async function _pushEffModalLightPrivate(nextPriv) {
+  const t = effModalTarget ? { ...effModalTarget } : null;
+  if (!t || t.kind === "group" || t.kind === "global" || authRole === "guest") return;
+  _setEffModalStatus("Updating…");
+  try {
+    if (t.pluginId) {
+      const mod = window.TetraPlugins?.get(t.pluginId);
+      if (mod && typeof mod.patchLight === "function") {
+        await mod.patchLight(t, { private: nextPriv }, false);
+      }
+    } else if (t.kind === "zone") {
+      await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private: nextPriv }),
+      });
+      await loadControllers();
+    } else {
+      await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private: nextPriv }),
+      });
+      await loadControllers();
+    }
+    _setEffModalStatus("Saved", 1400);
+  } catch (err) {
+    _setEffModalStatus("");
+    const cb = document.getElementById("effPrivateToggle");
+    if (cb) cb.checked = !nextPriv;
+    effModalPrivate = !nextPriv;
+    toast("Privacy update failed: " + err.message);
+  }
+}
+
+async function _pushEffModalLightIcon(chosen) {
+  const t = effModalTarget ? { ...effModalTarget } : null;
+  if (!t || t.kind === "group" || t.kind === "global" || authRole === "guest" || !t.id) return;
+  if (appConfig) {
+    const nextIcons = { ...(appConfig.light_icons || {}) };
+    if (chosen) nextIcons[t.id] = chosen;
+    else delete nextIcons[t.id];
+    appConfig.light_icons = nextIcons;
+    renderHomeGroups();
+    renderHomeStrips();
+  }
+  _setEffModalStatus("Updating…");
+  try {
+    const res = await api("/api/lights/icon", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ light_id: t.id, icon: chosen || "" }),
+    });
+    if (res && res.light_icons && appConfig) appConfig.light_icons = res.light_icons;
+    _setEffModalStatus("Saved", 1400);
+  } catch (err) {
+    _setEffModalStatus("");
+    toast("Icon update failed: " + err.message);
+    loadConfig();
+  }
+}
+
+async function _pushEffModalDefaultOpen(nextVal) {
+  const t = effModalTarget ? { ...effModalTarget } : null;
+  if (!t || t.kind === "group" || t.kind === "global" || authRole === "guest" || !t.id) return;
+  if (appConfig) {
+    const cur = Array.isArray(appConfig.default_open_lights) ? [...appConfig.default_open_lights] : [];
+    const idx = cur.indexOf(t.id);
+    if (nextVal && idx === -1) cur.push(t.id);
+    else if (!nextVal && idx !== -1) cur.splice(idx, 1);
+    appConfig.default_open_lights = cur;
+    if (nextVal && _expandParentsForLights([t.id], appConfig.groups)) {
+      renderHomeGroups();
+    }
+  }
+  _setEffModalStatus("Updating…");
+  try {
+    const res = await api("/api/lights/default-open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ light_id: t.id, default_open: !!nextVal }),
+    });
+    if (res && Array.isArray(res.default_open_lights) && appConfig) {
+      appConfig.default_open_lights = res.default_open_lights;
+    }
+    _setEffModalStatus("Saved", 1400);
+  } catch (err) {
+    _setEffModalStatus("");
+    const cb = document.getElementById("effDefaultOpenToggle");
+    if (cb) cb.checked = !nextVal;
+    toast("Update failed: " + err.message);
+    loadConfig();
+  }
 }
 
 function setEffectModalTab(tab) {
@@ -4390,18 +4636,42 @@ document.querySelectorAll("#effModalTabs .pill").forEach((pill) => {
   pill.addEventListener("click", () => setEffectModalTab(pill.dataset.effTab || "effect"));
 });
 
-document.getElementById("effGroupName")?.addEventListener("input", () => { effModalDirty.meta = true; });
-document.getElementById("effGroupDesc")?.addEventListener("input", () => { effModalDirty.meta = true; });
+document.getElementById("effGroupName")?.addEventListener("input", _scheduleEffModalGroupMetaText);
+document.getElementById("effGroupDesc")?.addEventListener("input", _scheduleEffModalGroupMetaText);
+document.getElementById("effGroupName")?.addEventListener("change", () => _flushEffModalPendingMeta(true));
+document.getElementById("effGroupDesc")?.addEventListener("change", () => _flushEffModalPendingMeta(true));
 document.getElementById("effPrivateToggle")?.addEventListener("change", (e) => {
   effModalPrivate = !!e.target.checked;
-  effModalDirty.meta = true;
+  if (effModalTarget?.kind === "group") {
+    effModalDirty.meta = true;
+    _flushEffModalPendingMeta(false);
+  } else {
+    _pushEffModalLightPrivate(effModalPrivate);
+  }
+});
+document.getElementById("effDefaultOpenToggle")?.addEventListener("change", (e) => {
+  _pushEffModalDefaultOpen(!!e.target.checked);
+});
+document.getElementById("effGroupApplyMembers")?.addEventListener("change", (e) => {
+  const checked = !!e.target.checked;
+  if (!checked) {
+    effModalGlobalOverridesCleared = false;
+    return;
+  }
+  if (!effModalTarget) return;
+  if (effModalTarget.kind === "group") {
+    if (effModalDirty.effect && effModalDirty.transition) pushEffectModalLive(true, "both");
+    else if (effModalDirty.effect) pushEffectModalLive(true, "effect");
+    else if (effModalDirty.transition) pushEffectModalLive(true, "transition");
+  } else if (effModalTarget.kind === "global" && effModalDirty.effect && !effModalGlobalOverridesCleared) {
+    pushEffectModalLive(true, "effect");
+  }
 });
 document.getElementById("btnEffWbReset")?.addEventListener("click", () => {
   if (!effModalWb) return;
   effModalWb = { r: 1, g: 1, b: 1, ww: 1, cw: 1 };
-  effModalDirty.wb = true;
   _renderEffWbSliders();
-  _pushEffModalWbPreview();
+  _pushEffModalWb(true);
 });
 document.getElementById("btnEffEditGroupMembers")?.addEventListener("click", () => {
   const gid = effModalTarget && effModalTarget.kind === "group" ? effModalTarget.groupId : "";
@@ -4416,15 +4686,249 @@ document.getElementById("btnEffAddSubGroup")?.addEventListener("click", () => {
   window.openGroupEditor(null, gid);
 });
 
-// Stage changes inside #effectModal until the user clicks "Save Settings" (Cancel discards safely).
-function pushEffectModalLive(_immediate = false, scope = "effect") {
+function _applyMemberEffectClearOptimistic(memberIds, clearEff, clearTr) {
+  const set = new Set(memberIds || []);
+  if (!set.size) return;
+  for (const item of controllersCache) {
+    const c = item?.config;
+    if (!c) continue;
+    (c.strips || []).forEach((s, sIdx) => {
+      const sid = s.strip_idx ?? sIdx;
+      if (set.has(`strip:${c.id}:${sid}`)) {
+        if (clearEff) s.effect = null;
+        if (clearTr) s.transition = null;
+      }
+      (s.zones || []).forEach((z, zIdx) => {
+        const zid = z.zone_idx ?? zIdx;
+        if (set.has(`zone:${c.id}:${sid}:${zid}`)) {
+          if (clearEff) z.effect = null;
+          if (clearTr) z.transition = null;
+        }
+      });
+    });
+  }
+}
+
+function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, applyMembers) {
+  if (!target) return;
+  const touchEff = scope === "effect" || scope === "both";
+  const touchTr = (scope === "transition" || scope === "both") && !!trDraft && authRole !== "guest";
+  const effObj = isClear ? null : draft;
+  const trObj = touchTr && trDraft.custom
+    ? { on_ms: Math.round(trDraft.on_ms), off_ms: Math.round(trDraft.off_ms) }
+    : null;
+
+  if (target.kind === "global") {
+    if (appConfig && touchEff && effObj) {
+      appConfig.idle_mode = effObj.mode || "warm_white_shimmer";
+      appConfig.solid_color = [...(effObj.solid_color || appConfig.solid_color || [255, 190, 100])];
+      if (effObj.warm_white) appConfig.warm_white = { ...(appConfig.warm_white || {}), ...effObj.warm_white };
+      if (effObj.shimmer) appConfig.shimmer = { ...(appConfig.shimmer || {}), ...effObj.shimmer };
+      if (effObj.color_fx) appConfig.color_fx = JSON.parse(JSON.stringify(effObj.color_fx));
+      if (effObj.test_speed !== undefined) appConfig.test_speed = effObj.test_speed;
+      appConfig.custom_effect_id = effObj.custom_effect_id || "";
+      appConfig.custom_effect_params = { ...(effObj.custom_effect_params || {}) };
+      if (applyMembers) {
+        for (const g of appConfig.groups || []) g.effect = null;
+        for (const item of controllersCache) {
+          for (const s of item?.config?.strips || []) {
+            s.effect = null;
+            for (const z of s.zones || []) z.effect = null;
+          }
+        }
+      }
+    }
+    refreshStaticHueCardColors();
+    return;
+  }
+
+  if (target.kind === "group") {
+    const groups = (appConfig && appConfig.groups) || [];
+    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+    const grp = byId.get(target.groupId);
+    if (grp) {
+      if (touchEff) grp.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+      if (touchTr) grp.transition = trObj;
+      if (applyMembers) {
+        for (const did of getGroupDescendantIds(grp.id, childrenByParent)) {
+          const dg = byId.get(did);
+          if (!dg) continue;
+          if (touchEff) dg.effect = null;
+          if (touchTr) dg.transition = null;
+        }
+        _applyMemberEffectClearOptimistic(grp.members, touchEff, touchTr);
+      }
+    }
+    if (touchEff) refreshStaticHueCardColors();
+    return;
+  }
+
+  if (target.kind === "strip" || target.kind === "zone") {
+    const item = controllersCache.find((x) => x.config.id === target.ctrlId);
+    const st = item?.config?.strips?.[target.stripIdx];
+    if (st) {
+      const dst = target.kind === "zone" ? st.zones?.[target.zoneIdx] : st;
+      if (dst) {
+        if (touchEff) dst.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+        if (touchTr) dst.transition = trObj;
+      }
+    }
+    if (touchEff) refreshStaticHueCardColors();
+    return;
+  }
+
+  if (touchEff && target.id && effObj && window.TetraIcons) {
+    document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(target.id)}"]`).forEach((tile) => {
+      const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+      const bri = rng ? +rng.value : 255;
+      const st = _computeCardColorState(effObj, true, bri, liveTileColors[target.id] || null, tile.classList.contains("is-in-show"));
+      _applyCardVarsToEl(tile, st.vars, true, st.isAnimated);
+    });
+  }
+}
+
+function pushEffectModalLive(immediate = false, scope = "effect") {
   if (!effModalTarget || !effModalDraft) return;
   if (scope === "effect" || scope === "both") effModalDirty.effect = true;
   if (scope === "transition" || scope === "both") effModalDirty.transition = true;
+
+  const target = { ...effModalTarget };
+  const draft = JSON.parse(JSON.stringify(effModalDraft));
+  const trDraft = effModalTransition ? { ...effModalTransition } : null;
+  const isClear = !draft.mode || draft.mode === "global";
+  const applyMembers = !!(document.getElementById("effGroupApplyMembers")?.checked);
+  _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, applyMembers);
+
+  const key = `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId || "global"}`;
+  liveDispatch(
+    key,
+    { target, draft, trDraft, isClear, scope, applyMembers },
+    async (item, isLive) => {
+      _setEffModalStatus("Updating…");
+      try {
+        activeSceneId = "";
+        const t = item.target;
+        const d = item.draft;
+        const tr = item.trDraft;
+        const clr = item.isClear;
+
+        if (t.kind === "global") {
+          const patch = {
+            idle_mode: d.mode || "warm_white_shimmer",
+            solid_color: d.solid_color,
+            warm_white: d.warm_white,
+            shimmer: d.shimmer,
+            color_fx: d.color_fx,
+            test_speed: d.test_speed,
+            custom_effect_id: d.custom_effect_id || "",
+            custom_effect_params: d.custom_effect_params || {},
+          };
+          if (isLive) patch.live = true;
+          const res = await api("/api/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patch),
+          });
+          if (res && res.idle_mode !== undefined) appConfig = res;
+          if (item.applyMembers && !effModalGlobalOverridesCleared) {
+            effModalGlobalOverridesCleared = true;
+            const r2 = await api("/api/effects/reset-overrides", { method: "POST" });
+            if (r2 && r2.config) appConfig = r2.config;
+          }
+          if (!isLive) {
+            if (item.applyMembers) {
+              await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
+            } else {
+              await loadConfig();
+            }
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
+          return;
+        }
+
+        const baseBody = {};
+        if (item.scope === "effect" || item.scope === "both") {
+          baseBody.effect = clr ? null : d;
+          baseBody.clear_effect = clr;
+        }
+        if ((item.scope === "transition" || item.scope === "both") && tr && authRole !== "guest") {
+          if (tr.custom) {
+            baseBody.transition = { on_ms: Math.round(tr.on_ms), off_ms: Math.round(tr.off_ms) };
+            baseBody.clear_transition = false;
+          } else {
+            baseBody.transition = null;
+            baseBody.clear_transition = true;
+          }
+        }
+        if (isLive) baseBody.live = true;
+
+        if (t.kind === "group") {
+          await api(`/api/groups/${encodeURIComponent(t.groupId)}/state`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...baseBody, apply_to_members: !!item.applyMembers }),
+          });
+          if (!isLive) {
+            if (item.applyMembers) {
+              await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
+            } else {
+              await loadConfig();
+            }
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
+        } else if (t.pluginId) {
+          const mod = window.TetraPlugins?.get(t.pluginId);
+          if (mod && typeof mod.patchLight === "function") {
+            await mod.patchLight(t, baseBody, isLive);
+          }
+          if (!isLive) {
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
+        } else if (t.kind === "zone") {
+          await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) {
+            await loadControllers();
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
+        } else {
+          await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (!isLive) {
+            await loadControllers();
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
+        }
+      } catch (err) {
+        if (!isLive) {
+          _setEffModalStatus("");
+          toast("Update failed: " + err.message);
+        }
+      }
+    },
+    { final: immediate }
+  );
 }
 
 function _resetEffModalDirty() {
-  effModalDirty = { effect: false, transition: false, wb: false, icon: false, meta: false };
+  effModalDirty = { effect: false, transition: false, meta: false };
+  effModalGlobalOverridesCleared = false;
+  if (_effMetaDebounceTimer) {
+    clearTimeout(_effMetaDebounceTimer);
+    _effMetaDebounceTimer = null;
+  }
+  _setEffModalStatus("");
 }
 
 function _mountEffModalIconPicker(curIcon, fallbackSpec) {
@@ -4438,7 +4942,12 @@ function _mountEffModalIconPicker(curIcon, fallbackSpec) {
       effModalIcon,
       (chosen) => {
         effModalIcon = chosen || "";
-        effModalDirty.icon = true;
+        if (effModalTarget?.kind === "group") {
+          effModalDirty.meta = true;
+          _flushEffModalPendingMeta(false);
+        } else {
+          _pushEffModalLightIcon(effModalIcon);
+        }
       },
       fallbackSpec
     );
@@ -4450,7 +4959,7 @@ function _mountEffModalIconPicker(curIcon, fallbackSpec) {
 window.openLightEffectEditor = function (targetId) {
   const light = getAllHomeLights().find((l) => l.id === targetId);
   if (!light) return;
-  _clearEffModalWbPreview();
+  _flushEffModalPendingMeta(true);
   _resetEffModalDirty();
   const grpOv = findGroupOverrideForLight(targetId);
   const grpTr = findGroupTransitionForLight(targetId);
@@ -4478,8 +4987,8 @@ window.openLightEffectEditor = function (targetId) {
   effModalPrivate = !!light.ownPrivate;
   document.getElementById("effModalTitle").textContent = light.name;
   document.getElementById("effModalSub").textContent = grpOv
-    ? `${light.parent} · Inherits "${grpOv.name}" (${describeEffect(grpOv.effect)}) · Click Save Settings to apply`
-    : `${light.parent} · Click Save Settings to apply`;
+    ? `${light.parent} · Inherits "${grpOv.name}" (${describeEffect(grpOv.effect)}) · Updates in real time`
+    : `${light.parent} · Updates in real time`;
 
   const inheritPill = document.getElementById("effInheritPill");
   const inheritLbl = grpOv ? `Inherit from ${grpOv.name}` : "Inherit from Global";
@@ -4550,6 +5059,29 @@ window.openLightEffectEditor = function (targetId) {
   const curIcon = (appConfig && appConfig.light_icons && appConfig.light_icons[light.id]) || "";
   _mountEffModalIconPicker(curIcon, { name: light.name, kind: light.pluginId || light.kind, supportsDimming: light.supportsDimming });
 
+  const defOpenSec = document.getElementById("effDefaultOpenSection");
+  const defOpenCb = document.getElementById("effDefaultOpenToggle");
+  const defOpenHint = document.getElementById("effDefaultOpenHint");
+  if (defOpenSec) defOpenSec.classList.toggle("hidden", authRole === "guest");
+  if (defOpenCb) {
+    defOpenCb.checked = Array.isArray(appConfig?.default_open_lights) && appConfig.default_open_lights.includes(light.id);
+  }
+  if (defOpenHint) {
+    const groups = (appConfig && appConfig.groups) || [];
+    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+    const parentPaths = [];
+    const singleMap = new Map([[light.id, light]]);
+    for (const g of groups) {
+      if (_getDirectGroupLights(g, childrenByParent, singleMap).length > 0) {
+        parentPaths.push(getGroupBreadcrumb(g.id, byId));
+      }
+    }
+    defOpenHint.textContent = parentPaths.length
+      ? `Expands: ${parentPaths.join(", ")}`
+      : "Not currently in any group — only appears under All Lights.";
+    defOpenHint.classList.remove("hidden");
+  }
+
   const privSec = document.getElementById("effPrivacySection");
   const privCb = document.getElementById("effPrivateToggle");
   const privHint = document.getElementById("effPrivateHint");
@@ -4577,7 +5109,7 @@ window.openGroupEffectEditor = function (groupId) {
   const { byId, depths } = buildGroupTreeMeta(groups);
   const grp = byId.get(groupId);
   if (!grp) return;
-  _clearEffModalWbPreview();
+  _flushEffModalPendingMeta(true);
   _resetEffModalDirty();
   const inhEffGrp = findInheritedGroupEffect(grp, byId);
   const inhTrGrp = findInheritedGroupTransition(grp, byId);
@@ -4598,7 +5130,7 @@ window.openGroupEffectEditor = function (groupId) {
 
   const memberCount = (grp.members || []).length;
   document.getElementById("effModalTitle").textContent = grp.name;
-  document.getElementById("effModalSub").textContent = `${memberCount} light${memberCount === 1 ? "" : "s"} · Click Save Settings to apply`;
+  document.getElementById("effModalSub").textContent = `${memberCount} light${memberCount === 1 ? "" : "s"} · Updates in real time`;
 
   const inheritPill = document.getElementById("effInheritPill");
   const inheritLbl = inhEffGrp ? `Inherit from ${inhEffGrp.name}` : (grp.parent_id && byId.has(grp.parent_id) ? `Inherit from ${byId.get(grp.parent_id).name}` : "Inherit from Global");
@@ -4648,6 +5180,7 @@ window.openGroupEffectEditor = function (groupId) {
 
   _mountEffModalIconPicker(grp.icon || "", { name: grp.name, kind: "group", autoType: grp.auto_type || "" });
 
+  document.getElementById("effDefaultOpenSection")?.classList.add("hidden");
   const privSec = document.getElementById("effPrivacySection");
   const privCb = document.getElementById("effPrivateToggle");
   const privHint = document.getElementById("effPrivateHint");
@@ -4679,7 +5212,7 @@ window.openGroupEffectEditor = function (groupId) {
 };
 
 window.openGlobalEffectEditor = function () {
-  _clearEffModalWbPreview();
+  _flushEffModalPendingMeta(true);
   _resetEffModalDirty();
   effModalTarget = { kind: "global", name: "Global Default" };
   const gEff = _getGlobalEffectiveEffect();
@@ -4689,7 +5222,7 @@ window.openGlobalEffectEditor = function () {
   effModalWbStrip = null;
 
   document.getElementById("effModalTitle").textContent = "Global Default Effect";
-  document.getElementById("effModalSub").textContent = "Used by any group or light set to Inherit from Global · Click Save Settings to apply";
+  document.getElementById("effModalSub").textContent = "Used by any group or light set to Inherit from Global · Updates in real time";
   document.getElementById("effInheritPill")?.classList.add("hidden");
   document.getElementById("btnEffResetGlobal")?.classList.add("hidden");
   document.getElementById("effModalTabs")?.classList.add("hidden");
@@ -4706,183 +5239,9 @@ window.openGlobalEffectEditor = function () {
   document.getElementById("effectModal").classList.remove("hidden");
 };
 
-async function saveEffectModal() {
-  if (!effModalTarget || !effModalDraft || effModalSaving) return;
-  const t = { ...effModalTarget };
-  const d = JSON.parse(JSON.stringify(effModalDraft));
-  const tr = effModalTransition ? { ...effModalTransition } : null;
-  const wb = effModalWb ? normalizeWhiteBalance(effModalWb) : null;
-  const wbStrip = effModalWbStrip ? { ...effModalWbStrip } : null;
-  const dirty = { ...effModalDirty };
-  const applyChildren = !!document.getElementById("effGroupApplyMembers")?.checked;
-  const btn = document.getElementById("btnEffSave");
-  effModalSaving = true;
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "Saving…";
-  }
-
-  try {
-    if (t.kind === "global") {
-      if (dirty.effect) {
-        const patch = {
-          idle_mode: d.mode || "warm_white_shimmer",
-          solid_color: d.solid_color,
-          warm_white: d.warm_white,
-          shimmer: d.shimmer,
-          color_fx: d.color_fx,
-          test_speed: d.test_speed,
-          custom_effect_id: d.custom_effect_id || "",
-          custom_effect_params: d.custom_effect_params || {},
-        };
-        const res = await api("/api/settings", {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch),
-        });
-        if (res && res.idle_mode !== undefined) appConfig = res;
-        activeSceneId = "";
-      }
-      if (applyChildren) {
-        const res = await api("/api/effects/reset-overrides", { method: "POST" });
-        if (res && res.config) appConfig = res.config;
-        activeSceneId = "";
-      }
-      await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
-      closeModal("effectModal");
-      toast(applyChildren ? "Saved Global effect & updated all lights" : "Saved Global effect");
-      return;
-    }
-
-    const isClear = !d.mode || d.mode === "global";
-
-    if (t.kind === "group") {
-      const grp = ((appConfig && appConfig.groups) || []).find((g) => g.id === t.groupId);
-      if (authRole !== "guest" && grp && (dirty.meta || dirty.icon)) {
-        const nextName = (document.getElementById("effGroupName")?.value || "").trim() || grp.name;
-        const nextDesc = (document.getElementById("effGroupDesc")?.value || "").trim();
-        await api("/api/groups", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: grp.id,
-            name: nextName,
-            description: nextDesc,
-            icon: effModalIcon || "",
-            parent_id: grp.parent_id || "",
-            members: grp.members || [],
-            power: grp.power,
-            brightness: grp.brightness,
-            effect: grp.effect || null,
-            transition: grp.transition || null,
-            private: effModalPrivate,
-            auto_type: grp.auto_type || "",
-          }),
-        });
-      }
-      const stateBody = {};
-      if (dirty.effect) {
-        stateBody.effect = isClear ? null : d;
-        stateBody.clear_effect = isClear;
-      }
-      if (dirty.transition && tr && authRole !== "guest") {
-        if (tr.custom) {
-          stateBody.transition = { on_ms: Math.round(tr.on_ms), off_ms: Math.round(tr.off_ms) };
-          stateBody.clear_transition = false;
-        } else {
-          stateBody.transition = null;
-          stateBody.clear_transition = true;
-        }
-      }
-      if (dirty.effect || dirty.transition) {
-        stateBody.apply_to_members = applyChildren;
-        await api(`/api/groups/${encodeURIComponent(t.groupId)}/state`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(stateBody),
-        });
-        activeSceneId = "";
-      } else if (applyChildren && (dirty.effect === false && dirty.transition === false)) {
-        // Only clear overrides if effect or transition was edited; metadata/icon never clears overrides
-      }
-      await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
-      renderHomeScenes();
-      closeModal("effectModal");
-      toast(`Saved "${t.name}" settings`);
-      return;
-    }
-
-    // Light: strip, zone, or plugin (Hue/Kasa)
-    const lightBody = {};
-    if (dirty.effect) {
-      lightBody.effect = isClear ? null : d;
-      lightBody.clear_effect = isClear;
-    }
-    if (dirty.transition && tr && authRole !== "guest") {
-      if (tr.custom) {
-        lightBody.transition = { on_ms: Math.round(tr.on_ms), off_ms: Math.round(tr.off_ms) };
-        lightBody.clear_transition = false;
-      } else {
-        lightBody.transition = null;
-        lightBody.clear_transition = true;
-      }
-    }
-    if (dirty.meta && authRole !== "guest") {
-      lightBody.private = effModalPrivate;
-    }
-    if (dirty.wb && wb && t.kind === "strip" && authRole !== "guest") {
-      lightBody.white_balance = wb;
-    }
-
-    if (Object.keys(lightBody).length > 0) {
-      if (t.pluginId) {
-        const mod = window.TetraPlugins?.get(t.pluginId);
-        if (mod && typeof mod.patchLight === "function") {
-          await mod.patchLight(t, lightBody, false);
-        }
-      } else if (t.kind === "zone") {
-        await api(`/api/controllers/${t.ctrlId}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(lightBody),
-        });
-      } else {
-        await api(`/api/controllers/${t.ctrlId}/strips/${t.stripIdx}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(lightBody),
-        });
-      }
-      activeSceneId = "";
-    }
-    if (dirty.wb && wb && wbStrip && t.kind === "zone" && authRole !== "guest") {
-      await api(`/api/controllers/${wbStrip.ctrlId}/strips/${wbStrip.stripIdx}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ white_balance: wb }),
-      });
-    }
-    if (dirty.icon && authRole !== "guest" && t.id) {
-      await api("/api/lights/icon", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ light_id: t.id, icon: effModalIcon || "" }),
-      });
-    }
-    await _clearEffModalWbPreview();
-    await Promise.all([loadConfig(), loadControllers(), window.TetraPlugins?.loadAllStates()]);
-    renderHomeScenes();
-    closeModal("effectModal");
-    toast(`Saved "${t.name}" settings`);
-  } catch (err) {
-    toast("Save failed: " + err.message);
-  } finally {
-    effModalSaving = false;
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "Save Settings";
-    }
-  }
+function saveEffectModal() {
+  _flushEffModalPendingMeta(true);
+  closeModal("effectModal");
 }
 
 document.getElementById("btnEffSave")?.addEventListener("click", saveEffectModal);

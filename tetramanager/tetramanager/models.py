@@ -635,6 +635,7 @@ class AppConfig(BaseModel):
     scenes: List[SceneItem] = Field(default_factory=list)
     master_power_memory: Dict[str, bool] = Field(default_factory=dict)
     light_icons: Dict[str, str] = Field(default_factory=dict)
+    default_open_lights: List[str] = Field(default_factory=list)
     enabled_plugins: List[str] = Field(default_factory=list)
     plugins_initialized: bool = False
     plugin_configs: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
