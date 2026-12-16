@@ -1042,14 +1042,18 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         cd["strips"] = strips_out
         return cd
 
-    def _filter_group_for_guest(grp: LightGroup, priv_ids: set[str]) -> Optional[Dict[str, Any]]:
-        if grp.private:
+    def _filter_group_for_guest(
+        grp: LightGroup, priv_ids: set[str], priv_gids: Optional[set[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        if grp.private or (priv_gids is not None and grp.id in priv_gids):
             return None
         pub_members = [m for m in grp.members if m not in priv_ids]
         if grp.members and not pub_members:
             return None
         gd = grp.model_dump()
         gd["members"] = pub_members
+        if priv_gids is not None and gd.get("parent_id") in priv_gids:
+            gd["parent_id"] = ""
         return gd
 
     def _filter_scene_for_guest(
@@ -1064,11 +1068,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
     def _redact_config_for_guest(cfg_obj: AppConfig) -> Dict[str, Any]:
         priv_ids = engine.get_private_member_ids(cfg_obj)
-        priv_gids = {
-            g.id
-            for g in cfg_obj.groups
-            if g.private or (g.members and all(m in priv_ids for m in g.members))
-        }
+        priv_gids = engine.get_private_group_ids(cfg_obj, priv_ids)
         out = cfg_obj.model_dump()
         out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_guest(cfg_obj)
         out.pop("plugins_initialized", None)
@@ -1076,7 +1076,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
         ]
         out["groups"] = [
-            gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, priv_ids)) is not None
+            gd for g in cfg_obj.groups if (gd := _filter_group_for_guest(g, priv_ids, priv_gids)) is not None
         ]
         out.pop("dismissed_auto_groups", None)
         out.pop("auto_groups_initialized", None)
@@ -1752,9 +1752,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         cfg = engine.get_config()
         if is_guest:
             priv_ids = engine.get_private_member_ids(cfg)
+            priv_gids = engine.get_private_group_ids(cfg, priv_ids)
             return {
                 "groups": [
-                    gd for g in cfg.groups if (gd := _filter_group_for_guest(g, priv_ids)) is not None
+                    gd for g in cfg.groups if (gd := _filter_group_for_guest(g, priv_ids, priv_gids)) is not None
                 ]
             }
         return {"groups": [g.model_dump() for g in cfg.groups]}
@@ -1763,9 +1764,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def api_save_group(group: LightGroup):
         if not group.id:
             group.id = uuid.uuid4().hex[:10]
-        saved = engine.upsert_group(group)
+        try:
+            saved, pruned = engine.upsert_group_detailed(group)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-        return {"ok": True, "group": saved.model_dump()}
+        return {"ok": True, "group": saved.model_dump(), "pruned_descendants": pruned}
 
     @app.get("/api/groups/auto/status")
     async def api_auto_groups_status():
@@ -1813,8 +1817,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
             if is_guest:
-                priv_ids = engine.get_private_member_ids(engine.get_config())
-                gd = _filter_group_for_guest(saved, priv_ids)
+                cfg_now = engine.get_config()
+                priv_ids = engine.get_private_member_ids(cfg_now)
+                priv_gids = engine.get_private_group_ids(cfg_now, priv_ids)
+                gd = _filter_group_for_guest(saved, priv_ids, priv_gids)
                 return {"ok": True, "group": gd}
             return {"ok": True, "group": saved.model_dump()}
         except PermissionError as exc:
@@ -1823,8 +1829,11 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.delete("/api/groups/{group_id}")
-    async def api_delete_group(group_id: str):
-        if not engine.delete_group(group_id):
+    async def api_delete_group(
+        group_id: str,
+        cascade: bool = Query(default=False, description="Also delete nested sub-groups"),
+    ):
+        if not engine.delete_group(group_id, cascade=cascade):
             raise HTTPException(status_code=404, detail="Group not found")
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True}
@@ -1837,11 +1846,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         active_sid = st.get("active_scene_id", "")
         if is_guest:
             priv_ids = engine.get_private_member_ids(cfg)
-            priv_gids = {
-                g.id
-                for g in cfg.groups
-                if g.private or (g.members and all(m in priv_ids for m in g.members))
-            }
+            priv_gids = engine.get_private_group_ids(cfg, priv_ids)
             pub_scenes = [
                 sd for s in cfg.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
             ]
@@ -2476,8 +2481,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             saved = engine.update_group_state(**_kw) if req.live else await asyncio.to_thread(engine.update_group_state, **_kw)
             await ws_hub.broadcast_event("state_changed", {"scope": "all"}, exclude=sender if req.live else None)
             if is_guest:
-                priv_ids = engine.get_private_member_ids(engine.get_config())
-                return {"ok": True, "group": _filter_group_for_guest(saved, priv_ids)}
+                cfg_now = engine.get_config()
+                priv_ids = engine.get_private_member_ids(cfg_now)
+                priv_gids = engine.get_private_group_ids(cfg_now, priv_ids)
+                return {"ok": True, "group": _filter_group_for_guest(saved, priv_ids, priv_gids)}
             return {"ok": True, "group": saved.model_dump()}
 
         if msg_type == "scene.activate":

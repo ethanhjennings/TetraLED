@@ -224,6 +224,33 @@ def auto_group_specificity(group: LightGroup) -> int:
     return 1
 
 
+def compute_group_depths(groups: List[LightGroup]) -> Dict[str, int]:
+    """Return cycle-safe nesting depth for every group (top-level root = 0)."""
+    by_id = {g.id: g for g in groups if g.id}
+    depths: Dict[str, int] = {}
+    for g in groups:
+        if not g.id:
+            continue
+        depth = 0
+        seen = {g.id}
+        cur_pid = (getattr(g, "parent_id", "") or "").strip()
+        while cur_pid and cur_pid in by_id and cur_pid not in seen:
+            seen.add(cur_pid)
+            depth += 1
+            cur_pid = (getattr(by_id[cur_pid], "parent_id", "") or "").strip()
+        depths[g.id] = depth
+    return depths
+
+
+def group_specificity_key(
+    group: LightGroup, depths: Optional[Dict[str, int]] = None
+) -> Tuple[int, int]:
+    """Sort key so auto < subtype auto < manual root < deeper manual sub-groups."""
+    base = auto_group_specificity(group)
+    depth = int((depths or {}).get(group.id, 0)) if base >= 2 else 0
+    return (base, depth)
+
+
 def normalize_transition(
     transition: Optional[TransitionConfig], clear_transition: bool = False
 ) -> Optional[TransitionConfig]:
@@ -238,7 +265,8 @@ def build_group_transition_map(
     groups: List[LightGroup],
 ) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
     tmap: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
-    for g in sorted(groups, key=auto_group_specificity):
+    depths = compute_group_depths(groups)
+    for g in sorted(groups, key=lambda grp: group_specificity_key(grp, depths)):
         tr = g.transition
         if tr is None or (tr.on_ms is None and tr.off_ms is None):
             continue

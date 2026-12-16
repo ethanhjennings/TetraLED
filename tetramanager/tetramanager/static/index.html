@@ -252,6 +252,7 @@
         <div class="section-head" style="margin-top:4px;">
           <h2>Groups</h2>
           <div class="btn-row">
+            <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Collapse All</button>
             <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
           </div>
         </div>
@@ -1821,6 +1822,14 @@
             <span>Group Name</span>
             <input id="groupName" required placeholder="Walls, Accent Lights, Living Room..." />
           </label>
+          <label>
+            <span>Parent Group <small class="muted">(optional · up to 10 levels)</small></span>
+            <select id="groupParentId">
+              <option value="">None (Top-level group)</option>
+            </select>
+          </label>
+          <div id="groupParentScopeHint" class="muted hidden" style="font-size:0.76rem; margin-top:-4px;"></div>
+          <div id="groupPruneHint" class="sec-hw-note hidden" style="font-size:0.78rem; color:var(--warn);"></div>
           <label class="checkbox-row">
             <input id="groupPrivate" type="checkbox" />
             <span>Private (hide from Guest Mode)</span>
@@ -1838,8 +1847,14 @@
             <div id="groupMembersPicker" class="member-picker-list"></div>
           </div>
         </div>
-        <div class="modal-footer">
-          <button type="button" id="btnDeleteGroup" class="btn btn-danger hidden" style="margin-right:auto;">Delete Group</button>
+        <div class="modal-footer" style="flex-wrap:wrap; gap:8px;">
+          <div class="btn-row" style="margin-right:auto; gap:8px;">
+            <button type="button" id="btnDeleteGroup" class="btn btn-danger hidden">Delete Group</button>
+            <label id="groupDeleteCascadeWrap" class="checkbox-row hidden" style="margin:0; font-size:0.78rem;">
+              <input id="groupDeleteCascade" type="checkbox" />
+              <span id="groupDeleteCascadeLabel">Delete sub-groups too</span>
+            </label>
+          </div>
           <button type="button" class="btn" onclick="closeModal('groupModal')">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Group</button>
         </div>

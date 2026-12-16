@@ -94,10 +94,16 @@ class TransitionConfig(BaseModel):
     off_ms: Optional[int] = Field(default=None, ge=0, le=10000)
 
 
+MAX_GROUP_NESTING_DEPTH = 10
+
+
 class LightGroup(BaseModel):
     """User-defined group of LED strips, zones, and/or Philips Hue bulbs."""
     id: str = Field(default="")
     name: str = Field(default="Group")
+    # Optional parent LightGroup.id for nested sub-groups ("" = top-level root).
+    # Child `members` must always be a subset of parent `members`; max depth is 10 levels.
+    parent_id: str = Field(default="")
     # Canonical member IDs:
     # - "strip:<ctrl_id>:<strip_idx>"
     # - "zone:<ctrl_id>:<strip_idx>:<zone_idx>"

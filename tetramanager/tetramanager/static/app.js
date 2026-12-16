@@ -2229,19 +2229,190 @@ window.activateScene = async function (sceneId) {
 };
 
 // ---------------- HOME TAB: LIGHT GROUPS & POPUP GROUP EDITOR ----------------
+const MAX_GROUP_NESTING_DEPTH = 10;
+const COLLAPSED_GROUPS_KEY = "tetra_collapsed_groups";
+
+function loadCollapsedGroups() {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+  } catch (_) {
+    return new Set();
+  }
+}
+
+let collapsedGroupIds = loadCollapsedGroups();
+
+function saveCollapsedGroups() {
+  try {
+    localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(Array.from(collapsedGroupIds)));
+  } catch (_) {}
+}
+
+function buildGroupTreeMeta(groups) {
+  const byId = new Map();
+  for (const g of groups || []) {
+    if (g && g.id) byId.set(g.id, g);
+  }
+  const childrenByParent = new Map();
+  const depths = new Map();
+  const roots = [];
+
+  for (const g of groups || []) {
+    if (!g || !g.id) continue;
+    let d = 0;
+    const seen = new Set([g.id]);
+    let cur = (g.parent_id || "").trim();
+    let validParent = "";
+    if (cur && cur !== g.id && byId.has(cur)) {
+      let probe = cur;
+      let cycle = false;
+      while (probe && byId.has(probe)) {
+        if (seen.has(probe)) {
+          cycle = true;
+          break;
+        }
+        seen.add(probe);
+        d += 1;
+        probe = (byId.get(probe).parent_id || "").trim();
+      }
+      if (!cycle) validParent = cur;
+      else d = 0;
+    }
+    depths.set(g.id, d);
+    if (validParent) {
+      if (!childrenByParent.has(validParent)) childrenByParent.set(validParent, []);
+      childrenByParent.get(validParent).push(g);
+    } else {
+      roots.push(g);
+    }
+  }
+
+  const subtreeHeights = new Map();
+  const calcHeight = (gid, seen = new Set()) => {
+    if (subtreeHeights.has(gid)) return subtreeHeights.get(gid);
+    if (seen.has(gid)) return 0;
+    seen.add(gid);
+    const kids = childrenByParent.get(gid) || [];
+    let best = 0;
+    for (const k of kids) {
+      best = Math.max(best, 1 + calcHeight(k.id, seen));
+    }
+    seen.delete(gid);
+    subtreeHeights.set(gid, best);
+    return best;
+  };
+  for (const g of groups || []) {
+    if (g && g.id) calcHeight(g.id);
+  }
+  return { byId, childrenByParent, roots, depths, subtreeHeights };
+}
+
+function getGroupDescendantIds(groupId, childrenByParent) {
+  const out = [];
+  const seen = new Set([groupId]);
+  const q = [...(childrenByParent.get(groupId) || [])];
+  while (q.length) {
+    const g = q.shift();
+    if (!g || seen.has(g.id)) continue;
+    seen.add(g.id);
+    out.push(g.id);
+    for (const k of childrenByParent.get(g.id) || []) q.push(k);
+  }
+  return out;
+}
+
+function getGroupBreadcrumb(groupId, byId) {
+  const names = [];
+  const seen = new Set();
+  let cur = groupId;
+  while (cur && byId.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    const g = byId.get(cur);
+    names.unshift(g.name || "Group");
+    cur = (g.parent_id || "").trim();
+  }
+  return names.join(" › ");
+}
+
+function findInheritedGroupEffect(group, byId) {
+  const seen = new Set([group.id]);
+  let cur = (group.parent_id || "").trim();
+  while (cur && byId.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    const anc = byId.get(cur);
+    if (hasCustomEffect(anc.effect)) return anc;
+    cur = (anc.parent_id || "").trim();
+  }
+  return null;
+}
+
+function hasPrivateGroupAncestor(group, byId) {
+  const seen = new Set([group.id]);
+  let cur = (group.parent_id || "").trim();
+  while (cur && byId.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    const anc = byId.get(cur);
+    if (anc.private) return true;
+    cur = (anc.parent_id || "").trim();
+  }
+  return false;
+}
+
+window.toggleGroupCollapse = function (groupId, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  if (collapsedGroupIds.has(groupId)) collapsedGroupIds.delete(groupId);
+  else collapsedGroupIds.add(groupId);
+  saveCollapsedGroups();
+  renderHomeGroups();
+};
+
+document.getElementById("btnToggleAllGroupsCollapse")?.addEventListener("click", () => {
+  const groups = (appConfig && appConfig.groups) || [];
+  const { childrenByParent } = buildGroupTreeMeta(groups);
+  const parents = groups.filter((g) => (childrenByParent.get(g.id) || []).length > 0);
+  if (!parents.length) return;
+  const anyExpanded = parents.some((g) => !collapsedGroupIds.has(g.id));
+  if (anyExpanded) {
+    for (const g of parents) collapsedGroupIds.add(g.id);
+  } else {
+    collapsedGroupIds.clear();
+  }
+  saveCollapsedGroups();
+  renderHomeGroups();
+});
+
 function renderHomeGroups() {
   const grid = document.getElementById("homeGroupsGrid");
   const secEl = document.getElementById("homeGroupsSection");
+  const collapseAllBtn = document.getElementById("btnToggleAllGroupsCollapse");
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
   if (secEl) secEl.classList.toggle("hidden", authRole === "guest" && !groups.length);
   if (!groups.length) {
+    if (collapseAllBtn) collapseAllBtn.classList.add("hidden");
+    delete grid.dataset.treeSig;
     grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group strips and Hue bulbs together.</div>`;
     return;
   }
 
+  const { byId, childrenByParent, roots, depths } = buildGroupTreeMeta(groups);
+  const parentsWithKids = groups.filter((g) => (childrenByParent.get(g.id) || []).length > 0);
+  if (collapseAllBtn) {
+    collapseAllBtn.classList.toggle("hidden", parentsWithKids.length === 0);
+    if (parentsWithKids.length > 0) {
+      const anyExpanded = parentsWithKids.some((g) => !collapsedGroupIds.has(g.id));
+      collapseAllBtn.textContent = anyExpanded ? "Collapse All" : "Expand All";
+    }
+  }
+
   const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
-  const items = groups.map((g) => {
+  const itemById = new Map();
+  for (const g of groups) {
     const members = (g.members || []).map((id) => lightMap.get(id)).filter(Boolean);
     const anyOn = members.length ? members.some((m) => m.power) : g.power !== false;
     const bri = g.brightness ?? 255;
@@ -2249,22 +2420,50 @@ function renderHomeGroups() {
     const extra = members.length > 3 ? ` +${members.length - 3}` : "";
     const subTxt = members.length ? `${previewNames}${extra}` : "No lights selected";
     const customEff = hasCustomEffect(g.effect);
-    const effLabel = customEff ? describeEffect(g.effect) : "Effect · Global";
-    const dotSt = effectDotStyle(g.effect);
+    const inheritedFrom = customEff ? null : findInheritedGroupEffect(g, byId);
+    const effLabel = customEff
+      ? describeEffect(g.effect)
+      : inheritedFrom
+      ? `Inherit · ${inheritedFrom.name}`
+      : "Effect · Global";
+    const dotSt = effectDotStyle(customEff ? g.effect : inheritedFrom ? inheritedFrom.effect : g.effect);
     const fadeLabel = hasCustomTransition(g.transition) ? fmtFadeShort(g.transition) : "";
-    const allMembersPrivate = !g.private && members.length > 0 && members.every((m) => m.isPrivate);
+    const parentPrivate = !g.private && hasPrivateGroupAncestor(g, byId);
+    const allMembersPrivate = !g.private && !parentPrivate && members.length > 0 && members.every((m) => m.isPrivate);
     const isAuto = !!g.auto_type;
-    const sig = `${g.name}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
-    return { g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel, allMembersPrivate, isAuto, sig };
-  });
+    const depth = depths.get(g.id) || 0;
+    const children = childrenByParent.get(g.id) || [];
+    const collapsed = children.length > 0 && collapsedGroupIds.has(g.id);
+    const canAddSub = depth + 1 < MAX_GROUP_NESTING_DEPTH;
+    const sig = `${g.name}|${g.parent_id || ""}|${depth}|${children.length}|${collapsed ? 1 : 0}|${members.length}|${subTxt}|${customEff ? 1 : 0}|${effLabel}|${dotSt}|${fadeLabel}|${g.private ? 1 : 0}|${parentPrivate ? 1 : 0}|${allMembersPrivate ? 1 : 0}|${isAuto ? 1 : 0}`;
+    itemById.set(g.id, {
+      g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel,
+      parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
+    });
+  }
 
-  // Fast-path: patch switch + brightness in place so CSS slide transitions NEVER snap/abort
-  const existing = Array.from(grid.children).filter((el) => el.dataset && el.dataset.groupId);
+  const visibleItems = [];
+  const treeTokens = [];
+  const collectVisible = (g) => {
+    const it = itemById.get(g.id);
+    if (!it) return;
+    visibleItems.push(it);
+    treeTokens.push(`${g.id}@${it.depth}:${it.collapsed ? "c" : it.children.length}`);
+    if (it.children.length > 0 && !it.collapsed) {
+      for (const c of it.children) collectVisible(c);
+    }
+  };
+  for (const r of roots) collectVisible(r);
+  const treeSig = treeTokens.join(",");
+
+  // Fast-path: patch switch + brightness in place across all depths so CSS slide transitions NEVER snap/abort
+  const existing = Array.from(grid.querySelectorAll('.group-tile[data-group-id]'));
   if (
-    existing.length === items.length &&
-    items.every((it, idx) => existing[idx].dataset.groupId === it.g.id && existing[idx].dataset.tileSig === it.sig)
+    grid.dataset.treeSig === treeSig &&
+    existing.length === visibleItems.length &&
+    visibleItems.every((it, idx) => existing[idx].dataset.groupId === it.g.id && existing[idx].dataset.tileSig === it.sig)
   ) {
-    items.forEach((it, idx) => {
+    visibleItems.forEach((it, idx) => {
       const tile = existing[idx];
       const cb = tile.querySelector('.power-switch input[type="checkbox"]');
       if (cb && cb.checked !== it.anyOn) cb.checked = it.anyOn;
@@ -2280,70 +2479,175 @@ function renderHomeGroups() {
     return;
   }
 
-  grid.innerHTML = items
-    .map(({ g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel, allMembersPrivate, isAuto, sig }) => {
-      const privBadge = g.private
-        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
-        : allMembersPrivate
-        ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
-        : "";
-      const autoBadge = isAuto
-        ? `<span class="badge admin-only" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,228,255,0.12); color:var(--cyan); border:1px solid rgba(56,228,255,0.28);" title="Auto-generated by light type (delete anytime; regenerate in Settings)">Auto</span>`
-        : "";
-      const fadeBadge = fadeLabel
-        ? `<span class="badge admin-only" style="font-size:0.68rem; padding:1px 6px;" title="Custom On/Off fade timing">${esc(fadeLabel)}</span>`
-        : "";
-      return `
-        <div class="strip-tile group-tile ${anyOn ? "is-on" : "is-off"} ${g.private || allMembersPrivate ? "is-private-tile" : ""}" data-group-id="${esc(g.id)}" data-tile-sig="${esc(sig)}">
-          <div class="strip-tile-head">
-            <div style="min-width:0;">
-              <div class="strip-tile-name">
-                <span class="group-badge">${members.length}</span>
-                <span class="txt">${esc(g.name)}</span>
-                ${autoBadge}
-                ${fadeBadge}
-                ${privBadge}
-              </div>
-              <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
+  const renderTile = (it, isBranchHead) => {
+    const {
+      g, members, anyOn, bri, subTxt, customEff, effLabel, dotSt, fadeLabel,
+      parentPrivate, allMembersPrivate, isAuto, depth, children, collapsed, canAddSub, sig,
+    } = it;
+    const privBadge = g.private
+      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode">Private</span>`
+      : parentPrivate
+      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because a parent group is Private">Private</span>`
+      : allMembersPrivate
+      ? `<span class="badge badge-private admin-only" title="Hidden from Guest Mode because all lights in this group are Private">Private</span>`
+      : "";
+    const autoBadge = isAuto
+      ? `<span class="badge admin-only" style="font-size:0.65rem; padding:1px 6px; background:rgba(56,228,255,0.12); color:var(--cyan); border:1px solid rgba(56,228,255,0.28);" title="Auto-generated by light type (delete anytime; regenerate in Settings)">Auto</span>`
+      : "";
+    const fadeBadge = fadeLabel
+      ? `<span class="badge admin-only" style="font-size:0.68rem; padding:1px 6px;" title="Custom On/Off fade timing">${esc(fadeLabel)}</span>`
+      : "";
+    const collapseBtn = children.length > 0
+      ? `<button type="button" class="group-collapse-btn" title="${collapsed ? "Expand" : "Collapse"} ${children.length} sub-group${children.length === 1 ? "" : "s"}" onclick="toggleGroupCollapse('${esc(g.id)}', event)">${collapsed ? "&#9656;" : "&#9662;"} ${children.length}</button>`
+      : "";
+    const addSubBtn = canAddSub
+      ? `<button type="button" class="btn btn-sm btn-subtle admin-only" title="Add a sub-group inside ${esc(g.name)}" onclick="openGroupEditor(null, '${esc(g.id)}')">+ Sub</button>`
+      : "";
+    const extraCls = [
+      anyOn ? "is-on" : "is-off",
+      g.private || parentPrivate || allMembersPrivate ? "is-private-tile" : "",
+      isBranchHead ? "is-branch-head" : "",
+      depth > 0 ? "is-sub-tile" : "",
+    ].filter(Boolean).join(" ");
+    return `
+      <div class="strip-tile group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}">
+        <div class="strip-tile-head">
+          <div style="min-width:0;">
+            <div class="strip-tile-name">
+              <span class="group-badge">${members.length}</span>
+              <span class="txt">${esc(g.name)}</span>
+              ${collapseBtn}
+              ${autoBadge}
+              ${fadeBadge}
+              ${privBadge}
             </div>
-            <label class="power-switch">
-              <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
-              <span class="power-slider"></span>
-            </label>
+            <div class="strip-tile-parent" style="padding-left:0;">${esc(subTxt)}</div>
           </div>
-          <div class="strip-tile-bri">
-            <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
-            <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
-          </div>
-          <div class="tile-effect-row">
-            <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
-              <span class="effect-dot" style="${dotSt}"></span>
-              <span class="eff-label">${esc(effLabel)}</span>
-            </button>
-            ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
-            <button type="button" class="btn btn-sm admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+          <label class="power-switch">
+            <input type="checkbox" ${anyOn ? "checked" : ""} onchange="homeToggleGroup('${esc(g.id)}', this.checked)" />
+            <span class="power-slider"></span>
+          </label>
+        </div>
+        <div class="strip-tile-bri">
+          <input type="range" min="0" max="255" value="${bri}" oninput="homeBriGroup('${esc(g.id)}', +this.value, false)" onchange="homeBriGroup('${esc(g.id)}', +this.value, true)" />
+          <strong id="gbri-${esc(g.id)}">${pct(bri)}</strong>
+        </div>
+        <div class="tile-effect-row">
+          <button type="button" class="effect-pill-btn ${customEff ? "is-custom" : ""}" onclick="openGroupEffectEditor('${esc(g.id)}')">
+            <span class="effect-dot" style="${dotSt}"></span>
+            <span class="eff-label">${esc(effLabel)}</span>
+          </button>
+          ${customEff ? `<button type="button" class="effect-clear-btn" title="Reset group to Global" onclick="clearGroupEffect('${esc(g.id)}')">&times;</button>` : ""}
+          ${addSubBtn}
+          <button type="button" class="btn btn-sm admin-only" onclick="openGroupEditor('${esc(g.id)}')">Edit</button>
+        </div>
+      </div>`;
+  };
+
+  const renderNode = (g) => {
+    const it = itemById.get(g.id);
+    if (!it) return "";
+    if (it.children.length > 0 && !it.collapsed) {
+      return `
+        <div class="group-tree-branch ${it.depth >= 5 ? "is-deep" : ""}" data-branch-id="${esc(g.id)}" data-depth="${it.depth}">
+          ${renderTile(it, true)}
+          <div class="group-children-grid">
+            ${it.children.map(renderNode).join("")}
           </div>
         </div>`;
-    })
-    .join("");
+    }
+    return renderTile(it, false);
+  };
+
+  grid.dataset.treeSig = treeSig;
+  grid.innerHTML = roots.map(renderNode).join("");
 }
 
-document.getElementById("btnNewGroup")?.addEventListener("click", () => openGroupEditor(null));
+document.getElementById("btnNewGroup")?.addEventListener("click", () => openGroupEditor(null, ""));
 
 let groupDraftMembers = new Set();
+
+function getSelectedParentGroupObj() {
+  const pid = (document.getElementById("groupParentId")?.value || "").trim();
+  if (!pid) return null;
+  return ((appConfig && appConfig.groups) || []).find((g) => g.id === pid) || null;
+}
+
+function getAllowedGroupPickerLights() {
+  const all = getAllHomeLights();
+  const parent = getSelectedParentGroupObj();
+  if (!parent) return all;
+  const allowed = new Set(parent.members || []);
+  return all.filter((l) => allowed.has(l.id));
+}
+
+function updateGroupPruneHint() {
+  const hint = document.getElementById("groupPruneHint");
+  if (!hint) return;
+  const id = (document.getElementById("groupId")?.value || "").trim();
+  if (!id) {
+    hint.classList.add("hidden");
+    return;
+  }
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+  const descIds = getGroupDescendantIds(id, childrenByParent);
+  if (!descIds.length) {
+    hint.classList.add("hidden");
+    return;
+  }
+  let affectedGroups = 0;
+  const droppedLights = new Set();
+  for (const did of descIds) {
+    const dg = byId.get(did);
+    if (!dg) continue;
+    let touched = false;
+    for (const m of dg.members || []) {
+      if (!groupDraftMembers.has(m)) {
+        droppedLights.add(m);
+        touched = true;
+      }
+    }
+    if (touched) affectedGroups += 1;
+  }
+  if (affectedGroups > 0) {
+    hint.textContent = `Removing ${droppedLights.size} light${droppedLights.size === 1 ? "" : "s"} will also remove ${droppedLights.size === 1 ? "it" : "them"} from ${affectedGroups} nested sub-group${affectedGroups === 1 ? "" : "s"} (sub-groups must remain subsets of their parent).`;
+    hint.classList.remove("hidden");
+  } else {
+    hint.classList.add("hidden");
+  }
+}
 
 function renderGroupMembersPicker() {
   const wrap = document.getElementById("groupMembersPicker");
   const countEl = document.getElementById("groupSelCount");
   const quickEl = document.getElementById("groupPluginQuickBtns");
+  const scopeHint = document.getElementById("groupParentScopeHint");
   if (!wrap) return;
-  const lights = getAllHomeLights();
+  const parent = getSelectedParentGroupObj();
+  if (parent) {
+    const allowed = new Set(parent.members || []);
+    for (const m of Array.from(groupDraftMembers)) {
+      if (!allowed.has(m)) groupDraftMembers.delete(m);
+    }
+  }
+  const lights = getAllowedGroupPickerLights();
+  if (scopeHint) {
+    if (parent) {
+      const { byId } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
+      const path = getGroupBreadcrumb(parent.id, byId);
+      scopeHint.textContent = `Scoped to the ${lights.length} light${lights.length === 1 ? "" : "s"} in "${path}" (sibling sub-groups may overlap).`;
+      scopeHint.classList.remove("hidden");
+    } else {
+      scopeHint.classList.add("hidden");
+    }
+  }
   const strips = lights.filter((l) => !l.pluginId);
   const pluginMods = window.TetraPlugins ? window.TetraPlugins.getEnabledModules() : [];
   if (countEl) countEl.textContent = String(groupDraftMembers.size);
   if (quickEl) {
     quickEl.innerHTML = pluginMods
-      .filter((m) => m.quickSelectLabel)
+      .filter((m) => m.quickSelectLabel && lights.some((l) => l.pluginId === m.id))
       .map(
         (m) =>
           `<button type="button" class="btn btn-sm" onclick="groupSelectHelper('plugin:${esc(m.id)}')">${esc(m.quickSelectLabel)}</button>`
@@ -2379,8 +2683,20 @@ function renderGroupMembersPicker() {
     const pLights = lights.filter((l) => l.pluginId === mod.id);
     html += renderSection(mod.pickerTitle || mod.name || mod.id, pLights);
   }
-  wrap.innerHTML = html || `<div class="muted">No lights configured yet.</div>`;
+  wrap.innerHTML = html || (parent
+    ? `<div class="muted">Parent group "${esc(parent.name)}" currently has no lights. Add lights to it first.</div>`
+    : `<div class="muted">No lights configured yet.</div>`);
+  updateGroupPruneHint();
 }
+
+document.getElementById("groupParentId")?.addEventListener("change", () => {
+  const before = groupDraftMembers.size;
+  renderGroupMembersPicker();
+  const dropped = before - groupDraftMembers.size;
+  if (dropped > 0) {
+    toast(`Unchecked ${dropped} light${dropped === 1 ? "" : "s"} not in the selected parent group`);
+  }
+});
 
 window.toggleGroupMember = function (id, checked) {
   if (checked) groupDraftMembers.add(id);
@@ -2389,7 +2705,7 @@ window.toggleGroupMember = function (id, checked) {
 };
 
 window.groupSelectHelper = function (mode) {
-  const lights = getAllHomeLights();
+  const lights = getAllowedGroupPickerLights();
   if (mode === "none") {
     groupDraftMembers.clear();
   } else if (mode === "all") {
@@ -2407,9 +2723,39 @@ window.groupSelectHelper = function (mode) {
   renderGroupMembersPicker();
 };
 
-window.openGroupEditor = function (groupId) {
-  const existing = groupId ? ((appConfig && appConfig.groups) || []).find((g) => g.id === groupId) : null;
-  document.getElementById("groupModalTitle").textContent = existing ? `Edit Group · ${existing.name}` : "New Light Group";
+window.openGroupEditor = function (groupId, defaultParentId = "") {
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent, roots, depths, subtreeHeights } = buildGroupTreeMeta(groups);
+  const existing = groupId ? byId.get(groupId) || null : null;
+  const blockedIds = existing ? new Set([existing.id, ...getGroupDescendantIds(existing.id, childrenByParent)]) : new Set();
+  const subHeight = existing ? (subtreeHeights.get(existing.id) || 0) : 0;
+
+  const parentSel = document.getElementById("groupParentId");
+  if (parentSel) {
+    const opts = [`<option value="">None (Top-level group)</option>`];
+    const addOpt = (g) => {
+      if (!g || blockedIds.has(g.id)) return;
+      const d = depths.get(g.id) || 0;
+      const tooDeep = d + 1 + subHeight >= MAX_GROUP_NESTING_DEPTH;
+      const indent = d > 0 ? "— ".repeat(d) : "";
+      const cnt = (g.members || []).length;
+      opts.push(
+        `<option value="${esc(g.id)}" ${tooDeep ? "disabled" : ""}>${esc(indent + g.name)} (${cnt} light${cnt === 1 ? "" : "s"})${tooDeep ? " · max depth" : ""}</option>`
+      );
+      for (const k of childrenByParent.get(g.id) || []) addOpt(k);
+    };
+    for (const r of roots) addOpt(r);
+    parentSel.innerHTML = opts.join("");
+    const wantParent = existing ? (existing.parent_id || "") : (defaultParentId || "");
+    parentSel.value = wantParent && byId.has(wantParent) && !blockedIds.has(wantParent) ? wantParent : "";
+  }
+
+  const chosenParent = getSelectedParentGroupObj();
+  document.getElementById("groupModalTitle").textContent = existing
+    ? `Edit Group · ${existing.name}`
+    : chosenParent
+    ? `New Sub-Group · ${chosenParent.name}`
+    : "New Light Group";
   document.getElementById("groupId").value = existing ? existing.id : "";
   document.getElementById("groupName").value = existing ? existing.name : "";
   document.getElementById("groupAutoHint")?.classList.toggle("hidden", !(existing && existing.auto_type));
@@ -2417,6 +2763,17 @@ window.openGroupEditor = function (groupId) {
   if (grpPrivEl) grpPrivEl.checked = !!(existing && existing.private);
   groupDraftMembers = new Set(existing ? existing.members || [] : []);
   document.getElementById("btnDeleteGroup").classList.toggle("hidden", !existing);
+
+  const descCount = existing ? getGroupDescendantIds(existing.id, childrenByParent).length : 0;
+  const cascWrap = document.getElementById("groupDeleteCascadeWrap");
+  const cascCb = document.getElementById("groupDeleteCascade");
+  const cascLbl = document.getElementById("groupDeleteCascadeLabel");
+  if (cascWrap && cascCb && cascLbl) {
+    cascCb.checked = false;
+    cascWrap.classList.toggle("hidden", !existing || descCount === 0);
+    cascLbl.textContent = `Delete ${descCount} sub-group${descCount === 1 ? "" : "s"} too`;
+  }
+
   renderGroupMembersPicker();
   document.getElementById("groupModal").classList.remove("hidden");
   setTimeout(() => document.getElementById("groupName").focus(), 30);
@@ -2426,11 +2783,13 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
   e.preventDefault();
   const id = document.getElementById("groupId").value.trim();
   const name = document.getElementById("groupName").value.trim();
+  const parent_id = (document.getElementById("groupParentId")?.value || "").trim();
   if (!name) return;
   const existing = id ? ((appConfig && appConfig.groups) || []).find((g) => g.id === id) : null;
   const payload = {
     id,
     name,
+    parent_id,
     members: Array.from(groupDraftMembers),
     power: existing ? existing.power : true,
     brightness: existing ? existing.brightness : 255,
@@ -2440,15 +2799,30 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
     auto_type: existing ? existing.auto_type || "" : "",
   };
   try {
-    await api("/api/groups", {
+    const res = await api("/api/groups", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+    if (parent_id) {
+      const { byId } = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
+      let cur = parent_id;
+      let changedCol = false;
+      const seen = new Set();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (collapsedGroupIds.delete(cur)) changedCol = true;
+        const anc = byId.get(cur);
+        cur = anc ? (anc.parent_id || "").trim() : "";
+      }
+      if (changedCol) saveCollapsedGroups();
+    }
     closeModal("groupModal");
     await loadConfig();
     if (authRole !== "guest") loadAutoGroupsStatus();
-    toast(existing ? `Saved group "${name}"` : `Created group "${name}"`);
+    const prunedN = Array.isArray(res.pruned_descendants) ? res.pruned_descendants.length : 0;
+    const prunedSuffix = prunedN > 0 ? ` (updated ${prunedN} sub-group${prunedN === 1 ? "" : "s"})` : "";
+    toast((existing ? `Saved group "${name}"` : `Created group "${name}"`) + prunedSuffix);
   } catch (err) {
     toast("Save group failed: " + err.message);
   }
@@ -2457,15 +2831,31 @@ document.getElementById("groupForm")?.addEventListener("submit", async (e) => {
 document.getElementById("btnDeleteGroup")?.addEventListener("click", async () => {
   const id = document.getElementById("groupId").value.trim();
   if (!id) return;
-  const existing = ((appConfig && appConfig.groups) || []).find((g) => g.id === id);
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+  const existing = byId.get(id);
+  const descCount = getGroupDescendantIds(id, childrenByParent).length;
+  const cascade = descCount > 0 && !!document.getElementById("groupDeleteCascade")?.checked;
+  if (descCount > 0) {
+    const msg = cascade
+      ? `Delete "${existing?.name || "this group"}" AND its ${descCount} nested sub-group${descCount === 1 ? "" : "s"}?`
+      : `Delete "${existing?.name || "this group"}"? Its ${descCount} sub-group${descCount === 1 ? "" : "s"} will be kept and moved up one level.`;
+    if (!confirm(msg)) return;
+  }
   try {
-    await api(`/api/groups/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await api(`/api/groups/${encodeURIComponent(id)}?cascade=${cascade ? "true" : "false"}`, { method: "DELETE" });
+    collapsedGroupIds.delete(id);
+    saveCollapsedGroups();
     closeModal("groupModal");
     await loadConfig();
     if (authRole !== "guest") loadAutoGroupsStatus();
     toast(
       existing && existing.auto_type
         ? `Deleted auto group "${existing.name}" (regenerate anytime in Settings)`
+        : cascade
+        ? `Deleted "${existing?.name || "group"}" and ${descCount} sub-group${descCount === 1 ? "" : "s"}`
+        : descCount > 0
+        ? `Deleted "${existing?.name || "group"}" (sub-groups moved up)`
         : "Group deleted"
     );
   } catch (err) {
@@ -2602,9 +2992,18 @@ window.homeToggleGroup = async function (groupId, power) {
       });
     }
     const gGrid = document.getElementById("homeGroupsGrid");
+    const groups = (appConfig && appConfig.groups) || [];
+    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+    const affectedIds = new Set([groupId, ...getGroupDescendantIds(groupId, childrenByParent)]);
+    for (const aid of affectedIds) {
+      const ag = byId.get(aid);
+      if (ag) ag.power = desired;
+    }
     if (gGrid) {
-      Array.from(gGrid.children).forEach((tile) => {
-        if (tile.dataset && tile.dataset.groupId === groupId) {
+      gGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
+        if (affectedIds.has(tile.dataset.groupId)) {
+          const cb = tile.querySelector('.power-switch input[type="checkbox"]');
+          if (cb && cb.checked !== desired) cb.checked = desired;
           tile.classList.toggle("is-on", desired);
           tile.classList.toggle("is-off", !desired);
         }
@@ -2631,9 +3030,30 @@ window.homeToggleGroup = async function (groupId, power) {
 };
 
 function _applyGroupBrightnessOptimistic(groupId, brightness) {
-  const grp = ((appConfig && appConfig.groups) || []).find((x) => x.id === groupId);
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+  const grp = byId.get(groupId);
   if (!grp) return;
   grp.brightness = brightness;
+  const descIds = getGroupDescendantIds(groupId, childrenByParent);
+  if (descIds.length) {
+    const descSet = new Set(descIds);
+    for (const did of descIds) {
+      const dg = byId.get(did);
+      if (dg) dg.brightness = brightness;
+    }
+    const gGrid = document.getElementById("homeGroupsGrid");
+    if (gGrid) {
+      gGrid.querySelectorAll('.group-tile[data-group-id]').forEach((tile) => {
+        if (descSet.has(tile.dataset.groupId)) {
+          const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
+          if (rng && !isSliderBusy(rng)) rng.value = brightness;
+          const lbl = document.getElementById(`gbri-${tile.dataset.groupId}`);
+          if (lbl) lbl.textContent = pct(brightness);
+        }
+      });
+    }
+  }
   const grid = document.getElementById("homeStripsGrid");
   for (const mid of grp.members || []) {
     if (mid.startsWith("strip:") || mid.startsWith("zone:")) {

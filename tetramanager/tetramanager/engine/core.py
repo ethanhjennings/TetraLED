@@ -24,6 +24,7 @@ from ..media_player import MpvMediaPlayer, detect_media_type
 from ..models import (
     AUTO_STRIP_FAMILY_BY_TYPE,
     AUTO_STRIP_TYPE_GROUP_NAMES,
+    MAX_GROUP_NESTING_DEPTH,
     AppConfig,
     ControllerConfig,
     CustomEffectDef,
@@ -56,7 +57,7 @@ from .configuration_store import ConfigurationStore
 from .frame_scheduler import FrameScheduler, estimate_controller_buf_cap
 from .sequencer_player import SequencerPlayerMixin
 from .show_player import ShowPlayerMixin
-from .transition_engine import IncandescentFader, TransitionEngineMixin
+from .transition_engine import IncandescentFader, TransitionEngineMixin, compute_group_depths
 
 logger = logging.getLogger(__name__)
 
@@ -1544,6 +1545,8 @@ class ShowEngine(
         if [g.id for g in new_groups] != [g.id for g in cfg.groups]:
             changed = True
         cfg.groups = new_groups
+        if self._normalize_group_hierarchy_unlocked(cfg):
+            changed = True
         return {
             "changed": changed,
             "created": created,
@@ -1636,6 +1639,12 @@ class ShowEngine(
                     dismissed.append(at)
                     dismissed_set.add(at)
             changed = deleted > 0 or len(dismissed) != len(self.config.dismissed_auto_groups)
+            deleted_ids = {g.id for g in self.config.groups if g.auto_type}
+            if deleted_ids:
+                for g in kept:
+                    if (g.parent_id or "") in deleted_ids:
+                        g.parent_id = ""
+                        changed = True
             self.config.groups = kept
             self.config.dismissed_auto_groups = dismissed
             if changed:
@@ -1649,8 +1658,148 @@ class ShowEngine(
             "groups": groups_dump,
         }
 
-    def upsert_group(self, group: LightGroup) -> LightGroup:
+    @staticmethod
+    def _group_descendant_ids_unlocked(groups: List[LightGroup], root_id: str) -> List[str]:
+        children_by_parent: Dict[str, List[str]] = {}
+        for g in groups:
+            pid = (g.parent_id or "").strip()
+            if pid:
+                children_by_parent.setdefault(pid, []).append(g.id)
+        out: List[str] = []
+        seen = {root_id}
+        queue = list(children_by_parent.get(root_id, ()))
+        while queue:
+            cid = queue.pop(0)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            out.append(cid)
+            queue.extend(children_by_parent.get(cid, ()))
+        return out
+
+    @staticmethod
+    def _group_subtree_height_unlocked(groups: List[LightGroup], root_id: str) -> int:
+        children_by_parent: Dict[str, List[str]] = {}
+        for g in groups:
+            pid = (g.parent_id or "").strip()
+            if pid:
+                children_by_parent.setdefault(pid, []).append(g.id)
+        best = 0
+        seen = {root_id}
+        stack = [(root_id, 0)]
+        while stack:
+            nid, h = stack.pop()
+            if h > best:
+                best = h
+            for cid in children_by_parent.get(nid, ()):
+                if cid not in seen:
+                    seen.add(cid)
+                    stack.append((cid, h + 1))
+        return best
+
+    @staticmethod
+    def _prune_descendant_members_unlocked(groups: List[LightGroup], root_id: str) -> List[Dict[str, Any]]:
+        by_id = {g.id: g for g in groups}
+        children_by_parent: Dict[str, List[str]] = {}
+        for g in groups:
+            pid = (g.parent_id or "").strip()
+            if pid:
+                children_by_parent.setdefault(pid, []).append(g.id)
+        pruned: List[Dict[str, Any]] = []
+        seen = {root_id}
+        queue = [root_id]
+        while queue:
+            pid = queue.pop(0)
+            parent = by_id.get(pid)
+            if parent is None:
+                continue
+            allowed = set(parent.members)
+            for cid in children_by_parent.get(pid, ()):
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                child = by_id.get(cid)
+                if child is None:
+                    continue
+                removed = [m for m in child.members if m not in allowed]
+                if removed:
+                    child.members = [m for m in child.members if m in allowed]
+                    pruned.append({"id": child.id, "name": child.name, "removed": removed})
+                queue.append(cid)
+        return pruned
+
+    @classmethod
+    def _normalize_group_hierarchy_unlocked(cls, cfg: AppConfig) -> bool:
+        """Ensure parent_id links are acyclic, within MAX_GROUP_NESTING_DEPTH, and subsets of parents."""
+        changed = False
+        by_id = {g.id: g for g in cfg.groups if g.id}
+        for g in cfg.groups:
+            pid = (g.parent_id or "").strip()
+            if pid != g.parent_id:
+                g.parent_id = pid
+                changed = True
+            if not pid:
+                continue
+            if pid == g.id or pid not in by_id:
+                g.parent_id = ""
+                changed = True
+                continue
+            # Cycle & depth check
+            seen = {g.id}
+            cur = pid
+            depth = 0
+            bad = False
+            while cur and cur in by_id:
+                if cur in seen:
+                    bad = True
+                    break
+                seen.add(cur)
+                depth += 1
+                if depth >= MAX_GROUP_NESTING_DEPTH:
+                    bad = True
+                    break
+                cur = (by_id[cur].parent_id or "").strip()
+            if bad:
+                g.parent_id = ""
+                changed = True
+        depths = compute_group_depths(cfg.groups)
+        for g in sorted(cfg.groups, key=lambda grp: depths.get(grp.id, 0)):
+            if g.parent_id and g.parent_id in by_id:
+                allowed = set(by_id[g.parent_id].members)
+                filtered = [m for m in g.members if m in allowed]
+                if len(filtered) != len(g.members):
+                    g.members = filtered
+                    changed = True
+        return changed
+
+    def get_private_group_ids(
+        self, cfg: AppConfig, priv_member_ids: Optional[set[str]] = None
+    ) -> set[str]:
+        """Return group IDs hidden from Guest Mode (private flag, all-private members, or hidden ancestor)."""
+        priv_ids = self.get_private_member_ids(cfg) if priv_member_ids is None else priv_member_ids
+        by_id = {g.id: g for g in cfg.groups if g.id}
+        base_hidden = {
+            g.id
+            for g in cfg.groups
+            if g.private or (g.members and all(m in priv_ids for m in g.members))
+        }
+        hidden = set(base_hidden)
+        for g in cfg.groups:
+            if g.id in hidden:
+                continue
+            seen = {g.id}
+            cur = (g.parent_id or "").strip()
+            while cur and cur in by_id and cur not in seen:
+                if cur in base_hidden:
+                    hidden.add(g.id)
+                    break
+                seen.add(cur)
+                cur = (by_id[cur].parent_id or "").strip()
+        return hidden
+
+    def upsert_group_detailed(self, group: LightGroup) -> Tuple[LightGroup, List[Dict[str, Any]]]:
         group.name = (group.name or "").strip() or "Group"
+        group.parent_id = (group.parent_id or "").strip()
         seen = set()
         deduped: List[str] = []
         for m in group.members:
@@ -1661,20 +1810,48 @@ class ShowEngine(
         group.effect = self._normalize_effect(group.effect)
         group.transition = self._normalize_transition(group.transition)
         with self._cfg_lock:
-            for idx, existing in enumerate(self.config.groups):
-                if existing.id == group.id:
-                    if existing.auto_type:
-                        if set(group.members) == set(existing.members):
-                            group.auto_type = existing.auto_type
-                        else:
-                            group.auto_type = ""
-                            if existing.auto_type not in self.config.dismissed_auto_groups:
-                                self.config.dismissed_auto_groups.append(existing.auto_type)
+            by_id = {g.id: g for g in self.config.groups}
+            existing_idx = next((i for i, g in enumerate(self.config.groups) if g.id == group.id), None)
+            existing = self.config.groups[existing_idx] if existing_idx is not None else None
+
+            if group.parent_id:
+                if group.parent_id == group.id:
+                    raise ValueError("A group cannot be its own parent")
+                parent = by_id.get(group.parent_id)
+                if parent is None:
+                    raise ValueError("Selected parent group does not exist")
+                if existing is not None:
+                    desc_set = set(self._group_descendant_ids_unlocked(self.config.groups, group.id))
+                    if group.parent_id in desc_set:
+                        raise ValueError("Cannot move a group inside one of its own sub-groups")
+                depths = compute_group_depths(self.config.groups)
+                parent_depth = depths.get(parent.id, 0)
+                sub_h = self._group_subtree_height_unlocked(self.config.groups, group.id) if existing is not None else 0
+                if parent_depth + 1 + sub_h >= MAX_GROUP_NESTING_DEPTH:
+                    raise ValueError(f"Maximum group nesting depth is {MAX_GROUP_NESTING_DEPTH} levels")
+                parent_set = set(parent.members)
+                outside = [m for m in group.members if m not in parent_set]
+                if outside:
+                    raise ValueError(
+                        f"Sub-group lights must be a subset of '{parent.name}' ({len(outside)} light(s) not in parent)"
+                    )
+
+            pruned: List[Dict[str, Any]] = []
+            if existing is not None and existing_idx is not None:
+                if existing.auto_type:
+                    if set(group.members) == set(existing.members) and group.parent_id == (existing.parent_id or ""):
+                        group.auto_type = existing.auto_type
                     else:
                         group.auto_type = ""
-                    self.config.groups[idx] = group
-                    self._save_config_obj(self.config)
-                    return group.model_copy(deep=True)
+                        if existing.auto_type not in self.config.dismissed_auto_groups:
+                            self.config.dismissed_auto_groups.append(existing.auto_type)
+                else:
+                    group.auto_type = ""
+                self.config.groups[existing_idx] = group
+                pruned = self._prune_descendant_members_unlocked(self.config.groups, group.id)
+                self._save_config_obj(self.config)
+                return group.model_copy(deep=True), pruned
+
             group.auto_type = ""
             insert_idx = next(
                 (i for i, g in enumerate(self.config.groups) if g.auto_type),
@@ -1682,16 +1859,33 @@ class ShowEngine(
             )
             self.config.groups.insert(insert_idx, group)
             self._save_config_obj(self.config)
-            return group.model_copy(deep=True)
+            return group.model_copy(deep=True), pruned
 
-    def delete_group(self, group_id: str) -> bool:
+    def upsert_group(self, group: LightGroup) -> LightGroup:
+        saved, _ = self.upsert_group_detailed(group)
+        return saved
+
+    def delete_group(self, group_id: str, cascade: bool = False) -> bool:
         with self._cfg_lock:
             target = next((g for g in self.config.groups if g.id == group_id), None)
             if target is None:
                 return False
-            if target.auto_type and target.auto_type not in self.config.dismissed_auto_groups:
-                self.config.dismissed_auto_groups.append(target.auto_type)
-            self.config.groups = [g for g in self.config.groups if g.id != group_id]
+            if cascade:
+                remove_ids = {group_id} | set(self._group_descendant_ids_unlocked(self.config.groups, group_id))
+                for g in self.config.groups:
+                    if g.id in remove_ids and g.auto_type and g.auto_type not in self.config.dismissed_auto_groups:
+                        self.config.dismissed_auto_groups.append(g.auto_type)
+                self.config.groups = [g for g in self.config.groups if g.id not in remove_ids]
+            else:
+                new_parent = (target.parent_id or "").strip()
+                if new_parent == group_id:
+                    new_parent = ""
+                for g in self.config.groups:
+                    if (g.parent_id or "").strip() == group_id:
+                        g.parent_id = new_parent
+                if target.auto_type and target.auto_type not in self.config.dismissed_auto_groups:
+                    self.config.dismissed_auto_groups.append(target.auto_type)
+                self.config.groups = [g for g in self.config.groups if g.id != group_id]
             self._save_config_obj(self.config)
             return True
 
@@ -1790,9 +1984,9 @@ class ShowEngine(
             if grp is None:
                 raise KeyError(f"Group '{group_id}' not found")
             priv_ids = self.get_private_member_ids(self.config) if guest_mode else set()
-            if guest_mode:
-                if grp.private or (grp.members and all(m in priv_ids for m in grp.members)):
-                    raise PermissionError("This group is private")
+            priv_gids = self.get_private_group_ids(self.config, priv_ids) if guest_mode else set()
+            if guest_mode and group_id in priv_gids:
+                raise PermissionError("This group is private")
             before_led = self._snapshot_led_power_states(self.config) if power is not None else {}
             before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode) if power is not None else []
             if power is not None:
@@ -1806,6 +2000,23 @@ class ShowEngine(
             if power is not None or brightness is not None or apply_to_members:
                 clear_tr_mem = bool(apply_to_members and (clear_transition or transition is not None))
                 clear_eff_mem = bool(apply_to_members and (clear_effect or effect is not None))
+                desc_ids = self._group_descendant_ids_unlocked(self.config.groups, group_id)
+                if desc_ids:
+                    by_id = {g.id: g for g in self.config.groups}
+                    for did in desc_ids:
+                        if guest_mode and did in priv_gids:
+                            continue
+                        dg = by_id.get(did)
+                        if dg is None:
+                            continue
+                        if power is not None:
+                            dg.power = bool(power)
+                        if brightness is not None:
+                            dg.brightness = grp.brightness
+                        if clear_eff_mem:
+                            dg.effect = None
+                        if clear_tr_mem:
+                            dg.transition = None
                 touched_plugins: set = set()
                 for member_id in grp.members:
                     if guest_mode and member_id in priv_ids:
@@ -1861,8 +2072,9 @@ class ShowEngine(
                             z.effect = None
             for plugin in self.plugins.active_plugins:
                 plugin.reset_effect_overrides(guest_mode=guest_mode)
+            priv_gids = self.get_private_group_ids(self.config) if guest_mode else set()
             for g in self.config.groups:
-                if guest_mode and g.private:
+                if guest_mode and (g.private or g.id in priv_gids):
                     continue
                 g.effect = None
             rev, payload = self._next_config_payload_unlocked(self.config)

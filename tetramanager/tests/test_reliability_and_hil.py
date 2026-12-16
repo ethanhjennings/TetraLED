@@ -2080,6 +2080,151 @@ def test_power_relay_config_api_and_wake_holdoff() -> None:
             assert eng._fader.step_power("pwr:strip:hue_test:0", True, 0.05, on_sec=0.4, now_mono=200.55) > 0.0
 
 
+def test_nested_subgroups_subset_depth_specificity_and_privacy() -> None:
+    """Verify nested sub-groups: subset invariant, overlap, depth <= 10, specificity, delete modes, privacy."""
+    import tempfile
+    from fastapi.testclient import TestClient
+
+    from tetramanager.models import (
+        ControllerConfig,
+        EffectOverride,
+        LightGroup,
+        MAX_GROUP_NESTING_DEPTH,
+        StripConfig,
+        TransitionConfig,
+    )
+    from tetramanager.server import create_app
+
+    assert MAX_GROUP_NESTING_DEPTH == 10
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.upsert_controller(
+                ControllerConfig(
+                    id="ngctrl000001",
+                    name="RoomCtrl",
+                    ip="192.168.0.210",
+                    strips=[
+                        StripConfig(pin=16, count=10, name="Ceiling"),
+                        StripConfig(pin=12, count=10, name="Columns"),
+                        StripConfig(pin=4, count=10, name="Tree"),
+                        StripConfig(pin=2, count=10, name="Secret", private=True),
+                    ],
+                )
+            )
+            m_ceil = "strip:ngctrl000001:0"
+            m_col = "strip:ngctrl000001:1"
+            m_tree = "strip:ngctrl000001:2"
+            m_priv = "strip:ngctrl000001:3"
+
+            # 1. Create Living Room -> Walls -> (Ceiling, Columns) + overlapping sibling TopTrim + Christmas
+            assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "members": [m_ceil, m_col, m_tree, m_priv]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "g_walls", "name": "Walls", "parent_id": "g_lr", "members": [m_ceil, m_col, m_priv]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "g_ceil", "name": "Ceiling", "parent_id": "g_walls", "members": [m_ceil]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "g_col", "name": "Columns", "parent_id": "g_walls", "members": [m_col]}).status_code == 200
+            # Overlapping sibling under Walls is allowed!
+            assert client.post("/api/groups", json={"id": "g_overlap", "name": "Accent Walls", "parent_id": "g_walls", "members": [m_ceil, m_col]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "g_xmas", "name": "Christmas", "parent_id": "g_lr", "members": [m_tree]}).status_code == 200
+
+            # 2. Reject outside-parent member, missing parent, self-parent, and cycle
+            assert client.post("/api/groups", json={"id": "g_bad_sub", "name": "Bad", "parent_id": "g_walls", "members": [m_tree]}).status_code == 400
+            assert client.post("/api/groups", json={"id": "g_bad_par", "name": "Bad", "parent_id": "does_not_exist", "members": []}).status_code == 400
+            assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "parent_id": "g_lr", "members": [m_ceil]}).status_code == 400
+            assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "parent_id": "g_ceil", "members": [m_ceil]}).status_code == 400
+
+            # 3. Deeper sub-group overrides shallower parent for effect & transition even if listed earlier
+            eng.update_group_state("g_lr", effect=EffectOverride(mode="solid", solid_color=[10, 10, 10]), transition=TransitionConfig(on_ms=900))
+            eng.update_group_state("g_walls", effect=EffectOverride(mode="solid", solid_color=[20, 20, 20]), transition=TransitionConfig(on_ms=600))
+            eng.update_group_state("g_ceil", effect=EffectOverride(mode="solid", solid_color=[30, 30, 30]), transition=TransitionConfig(on_ms=150))
+            # Reverse order in cfg.groups to prove specificity is strictly by depth, not array order
+            with eng._cfg_lock:
+                eng.config.groups.reverse()
+            eff_map = eng._build_group_effect_map(eng.get_config().groups)
+            tr_map = eng._build_group_transition_map(eng.get_config().groups)
+            assert eff_map[m_ceil].solid_color == [30, 30, 30] and tr_map[m_ceil][0] == 150
+            assert eff_map[m_col].solid_color == [20, 20, 20] and tr_map[m_col][0] == 600
+            assert eff_map[m_tree].solid_color == [10, 10, 10] and tr_map[m_tree][0] == 900
+
+            # 4. Power/brightness propagate to descendants; apply_to_members=False keeps child overrides, True clears them
+            eng.update_group_state("g_lr", power=False, brightness=120)
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert by_id["g_ceil"].power is False and by_id["g_ceil"].brightness == 120
+            assert by_id["g_ceil"].effect.solid_color == [30, 30, 30]
+            eng.update_group_state("g_lr", effect=EffectOverride(mode="solid", solid_color=[55, 55, 55]), apply_to_members=False)
+            assert {g.id: g for g in eng.get_config().groups}["g_ceil"].effect.solid_color == [30, 30, 30]
+            eng.update_group_state(
+                "g_lr",
+                effect=EffectOverride(mode="solid", solid_color=[77, 77, 77]),
+                transition=TransitionConfig(on_ms=500),
+                apply_to_members=True,
+            )
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert by_id["g_walls"].effect is None and by_id["g_ceil"].effect is None
+            assert by_id["g_walls"].transition is None and by_id["g_ceil"].transition is None
+
+            # 5. Cascade-prune when removing a member from parent
+            r_prune = client.post(
+                "/api/groups",
+                json={"id": "g_lr", "name": "Living Room", "members": [m_col, m_tree, m_priv]},
+            )
+            assert r_prune.status_code == 200
+            pruned_ids = {p["id"] for p in r_prune.json()["pruned_descendants"]}
+            assert pruned_ids == {"g_walls", "g_ceil", "g_overlap"}
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert m_ceil not in by_id["g_walls"].members
+            assert by_id["g_ceil"].members == []
+            assert by_id["g_overlap"].members == [m_col]
+
+            # 6. Max depth = 10 levels (d0..d9 OK, d10 rejected, subtree reparent exceeding 10 rejected)
+            prev_id = ""
+            for lvl in range(10):
+                gid = f"d{lvl}"
+                r = client.post("/api/groups", json={"id": gid, "name": f"L{lvl}", "parent_id": prev_id, "members": [m_col]})
+                assert r.status_code == 200, f"level {lvl} failed: {r.text}"
+                prev_id = gid
+            assert client.post("/api/groups", json={"id": "d10", "name": "L10", "parent_id": "d9", "members": [m_col]}).status_code == 400
+            # Subtree of height 1 (sub_p -> sub_c) cannot move under d8 (depth 8 + 1 + 1 = 10 >= 10), CAN move under d7
+            assert client.post("/api/groups", json={"id": "sub_p", "name": "SP", "members": [m_col]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "sub_c", "name": "SC", "parent_id": "sub_p", "members": [m_col]}).status_code == 200
+            assert client.post("/api/groups", json={"id": "sub_p", "name": "SP", "parent_id": "d8", "members": [m_col]}).status_code == 400
+            assert client.post("/api/groups", json={"id": "sub_p", "name": "SP", "parent_id": "d7", "members": [m_col]}).status_code == 200
+
+            # 7. Delete promote (default) vs cascade
+            assert client.delete("/api/groups/g_walls").status_code == 200
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert "g_walls" not in by_id
+            assert by_id["g_ceil"].parent_id == "g_lr" and by_id["g_col"].parent_id == "g_lr"
+            assert client.delete("/api/groups/d0?cascade=true").status_code == 200
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert all(f"d{i}" not in by_id for i in range(10))
+            assert "sub_p" not in by_id and "sub_c" not in by_id
+
+            # 8. Guest Mode privacy cascades down from private parent
+            assert client.post("/api/groups", json={"id": "g_priv_child", "name": "SecretOnly", "parent_id": "g_lr", "members": [m_priv]}).status_code == 200
+            priv_gids = eng.get_private_group_ids(eng.get_config())
+            assert "g_priv_child" in priv_gids and "g_lr" not in priv_gids and "g_xmas" not in priv_gids
+            assert client.post("/api/groups", json={"id": "g_lr", "name": "Living Room", "private": True, "members": [m_col, m_tree, m_priv]}).status_code == 200
+            priv_gids = eng.get_private_group_ids(eng.get_config())
+            assert {"g_lr", "g_xmas", "g_col", "g_ceil", "g_priv_child"}.issubset(priv_gids)
+            try:
+                eng.update_group_state("g_xmas", power=True, guest_mode=True)
+                assert False, "expected PermissionError for child of private parent"
+            except PermissionError:
+                pass
+
+            # 9. Deleting auto-groups promotes custom children to root instead of orphaning them
+            assert client.post("/api/groups/auto/regenerate", json={"restore_deleted": True}).status_code == 200
+            auto_g = next(g for g in eng.get_config().groups if g.auto_type)
+            auto_id = auto_g.id
+            auto_mem = auto_g.members[:1]
+            assert client.post("/api/groups", json={"id": "g_under_auto", "name": "UnderAuto", "parent_id": auto_id, "members": auto_mem}).status_code == 200
+            assert client.delete("/api/groups/auto").status_code == 200
+            by_id = {g.id: g for g in eng.get_config().groups}
+            assert "g_under_auto" in by_id and by_id["g_under_auto"].parent_id == ""
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2098,7 +2243,8 @@ def run_all() -> None:
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
-    print("tests/test_reliability_and_hil.py OK (17 tests)")
+    test_nested_subgroups_subset_depth_specificity_and_privacy()
+    print("tests/test_reliability_and_hil.py OK (18 tests)")
 
 
 if __name__ == "__main__":

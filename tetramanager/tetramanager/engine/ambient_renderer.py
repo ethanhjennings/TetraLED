@@ -36,7 +36,7 @@ from .channel_mapper import (
     resolve_strip_scale_factors,
 )
 from .frame_scheduler import estimate_controller_wire_time_us
-from .transition_engine import auto_group_specificity
+from .transition_engine import auto_group_specificity, compute_group_depths, group_specificity_key
 
 if TYPE_CHECKING:
     from .core import ShowEngine
@@ -74,7 +74,8 @@ class AmbientRendererMixin:
     @staticmethod
     def _build_group_effect_map(groups: List[LightGroup]) -> Dict[str, EffectOverride]:
         gmap: Dict[str, EffectOverride] = {}
-        for g in sorted(groups, key=auto_group_specificity):
+        depths = compute_group_depths(groups)
+        for g in sorted(groups, key=lambda grp: group_specificity_key(grp, depths)):
             if g.effect is not None and g.effect.mode and g.effect.mode != "global":
                 for m in g.members:
                     gmap[m] = g.effect
@@ -162,8 +163,9 @@ class AmbientRendererMixin:
                         n += 1
         for plugin in self.plugins.active_plugins:
             n += plugin.count_custom_effects(exclude_private=exclude_private)
+        priv_gids = self.get_private_group_ids(cfg) if exclude_private else set()
         for g in cfg.groups:
-            if exclude_private and g.private:
+            if exclude_private and (g.private or g.id in priv_gids):
                 continue
             if g.effect is not None and g.effect.mode and g.effect.mode != "global":
                 n += 1
