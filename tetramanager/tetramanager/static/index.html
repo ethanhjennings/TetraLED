@@ -515,6 +515,7 @@
               </div>
               <div class="btn-row">
                 <button id="btnOpenUsbWizard" type="button" class="btn btn-sm">USB Node Setup</button>
+                <button id="btnOpenUsbFlasher" type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);">Flash ESP32 (USB)</button>
                 <button id="btnQuickPairFleet" type="button" class="btn btn-sm">Pair &amp; Lock Fleet</button>
                 <label class="btn btn-sm">
                   Fleet OTA (.bin)
@@ -2097,8 +2098,8 @@
     <div class="modal-card modal-md">
       <div class="card-head">
         <div>
-          <h2>USB Node Setup &amp; Security Provisioning</h2>
-          <div class="muted" style="margin-top:2px;">Configure Wi-Fi, Node Name, and Per-Node Encryption Key over USB during or after flashing.</div>
+          <h2>USB Node Setup &amp; Flasher</h2>
+          <div class="muted" style="margin-top:2px;">Flash firmware onto generic ESP32s in your browser, or configure Wi-Fi, Node Name, and Fleet Security Key over USB.</div>
         </div>
         <button class="btn-icon" onclick="closeModal('usbSetupModal')">&times;</button>
       </div>
@@ -2106,6 +2107,7 @@
       <div class="mode-pills" id="usbModeTabs" style="margin-bottom:12px;">
         <button type="button" class="pill active" data-usb-tab="pi">Raspberry Pi USB Port</button>
         <button type="button" class="pill" data-usb-tab="webserial">Browser Direct USB (Web Serial)</button>
+        <button type="button" class="pill" data-usb-tab="flash">Flash ESP32 (Browser)</button>
         <button type="button" class="pill" data-usb-tab="cli">Windows flash.ps1 CLI</button>
       </div>
 
@@ -2129,7 +2131,176 @@
         </div>
       </div>
 
-      <!-- Pane 3: Windows flash.ps1 CLI -->
+      <!-- Pane 3: Browser Direct ESP32 Flasher (esptool-js) -->
+      <div id="usbPaneFlash" class="usb-pane hidden">
+        <div id="usbFlashBanner" class="sec-hw-note" style="margin-bottom:10px;"></div>
+
+        <div class="flash-source-box">
+          <div class="flash-source-head">
+            <label class="flash-radio">
+              <input type="radio" name="usbFlashSource" value="builtin" checked />
+              <strong>Built-in TetraNode Firmware (ESP32)</strong>
+            </label>
+            <button type="button" id="btnUsbFlashRefreshFw" class="btn btn-sm btn-subtle" title="Re-check compiled firmware on this server">Refresh</button>
+          </div>
+          <div id="usbFlashBuiltinMeta" class="flash-builtin-meta">
+            <span class="muted">Checking server firmware&hellip;</span>
+          </div>
+
+          <div class="flash-source-divider"></div>
+
+          <label class="flash-radio">
+            <input type="radio" name="usbFlashSource" value="local" />
+            <strong>Local <code>.bin</code> File (Any ESP32 / Custom Firmware)</strong>
+          </label>
+          <div id="usbFlashLocalWrap" class="flash-local-wrap hidden">
+            <div class="form-grid-2" style="margin-top:8px;">
+              <label>
+                <span>Firmware Binary (<code>.bin</code>)</span>
+                <input id="usbFlashFile" type="file" accept=".bin,application/octet-stream" />
+              </label>
+              <label>
+                <span>Flash Offset</span>
+                <div style="display:flex; gap:6px;">
+                  <select id="usbFlashOffsetPreset" style="flex:1;">
+                    <option value="0x0">0x0 — Full Merged / Factory</option>
+                    <option value="0x10000">0x10000 — App / OTA Only</option>
+                    <option value="0x1000">0x1000 — ESP32 Bootloader</option>
+                    <option value="0x8000">0x8000 — Partition Table</option>
+                    <option value="0xe000">0xe000 — OTA Boot Data (boot_app0)</option>
+                    <option value="custom">Custom hex offset&hellip;</option>
+                  </select>
+                  <input id="usbFlashOffsetCustom" type="text" class="hidden" placeholder="0x10000" style="width:110px;" />
+                </div>
+                <span id="usbFlashOffsetErr" class="hidden" style="color:var(--danger); font-size:0.74rem; margin-top:2px;"></span>
+              </label>
+            </div>
+            <div id="usbFlashFileHint" class="muted" style="font-size:0.76rem; margin-top:6px;">
+              Select a compiled <code>.bin</code> image (merged factory image or app-only <code>.ino.bin</code>).
+            </div>
+          </div>
+        </div>
+
+        <div class="form-grid-2" style="margin-top:10px; align-items:start;">
+          <label>
+            <span>Flash Baud Rate</span>
+            <select id="usbFlashBaud">
+              <option value="460800" selected>460800 (Recommended)</option>
+              <option value="921600">921600 (Fastest)</option>
+              <option value="230400">230400 (Safe)</option>
+              <option value="115200">115200 (Most Compatible)</option>
+            </select>
+          </label>
+          <div>
+            <label class="checkbox-row" style="margin-top:18px;">
+              <input id="usbFlashErase" type="checkbox" checked />
+              <span>Erase entire flash before writing</span>
+            </label>
+            <div id="usbFlashEraseHint" class="muted" style="font-size:0.74rem; margin-top:4px; line-height:1.35;"></div>
+          </div>
+        </div>
+
+        <details class="flash-advanced" style="margin-top:10px;">
+          <summary>Advanced Flash Options &amp; Chip Tools</summary>
+          <div class="flash-advanced-body">
+            <div class="form-grid-2">
+              <label>
+                <span>Before Reset</span>
+                <select id="usbFlashBefore">
+                  <option value="default_reset" selected>default_reset (Auto DTR/RTS)</option>
+                  <option value="usb_reset">usb_reset (USB-JTAG / CDC)</option>
+                  <option value="no_reset">no_reset (Manual BOOT button)</option>
+                </select>
+              </label>
+              <label>
+                <span>After Reset</span>
+                <select id="usbFlashAfter">
+                  <option value="hard_reset" selected>hard_reset (Reboot firmware)</option>
+                  <option value="soft_reset">soft_reset</option>
+                  <option value="no_reset">no_reset (Stay in bootloader)</option>
+                </select>
+              </label>
+              <label>
+                <span>Flash Mode</span>
+                <select id="usbFlashMode">
+                  <option value="keep" selected>keep (From image)</option>
+                  <option value="dio">DIO (Most compatible)</option>
+                  <option value="dout">DOUT</option>
+                  <option value="qio">QIO</option>
+                  <option value="qout">QOUT</option>
+                </select>
+              </label>
+              <label>
+                <span>Flash Frequency</span>
+                <select id="usbFlashFreq">
+                  <option value="keep" selected>keep (From image)</option>
+                  <option value="80m">80 MHz</option>
+                  <option value="40m">40 MHz</option>
+                  <option value="26m">26 MHz</option>
+                  <option value="20m">20 MHz</option>
+                </select>
+              </label>
+              <label>
+                <span>Flash Size</span>
+                <select id="usbFlashSize">
+                  <option value="keep" selected>keep (From image)</option>
+                  <option value="detect">detect (Auto)</option>
+                  <option value="2MB">2 MB</option>
+                  <option value="4MB">4 MB</option>
+                  <option value="8MB">8 MB</option>
+                  <option value="16MB">16 MB</option>
+                </select>
+              </label>
+              <div style="display:flex; flex-direction:column; gap:6px; justify-content:center;">
+                <label class="checkbox-row">
+                  <input id="usbFlashVerifyMd5" type="checkbox" checked />
+                  <span>Verify MD5 after write</span>
+                </label>
+                <label class="checkbox-row">
+                  <input id="usbFlashCompress" type="checkbox" checked />
+                  <span>Compress transfer (zlib)</span>
+                </label>
+              </div>
+            </div>
+            <div class="btn-row" style="margin-top:10px;">
+              <button type="button" id="btnUsbFlashDetect" class="btn btn-sm">Detect Chip Info</button>
+              <button type="button" id="btnUsbFlashDetectWebUsb" class="btn btn-sm btn-subtle hidden" title="Detect WCH CH340/CH341 via WebUSB when no OS serial driver is loaded">Detect via WebUSB</button>
+              <button type="button" id="btnUsbFlashEraseOnly" class="btn btn-danger btn-sm" style="margin-left:auto;">Erase Flash Only</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="btn-row" style="margin-top:12px;">
+          <button type="button" id="btnUsbFlashStart" class="btn btn-primary btn-sm">Flash ESP32 (Web Serial)</button>
+          <button type="button" id="btnUsbFlashWebUsb" class="btn btn-sm btn-subtle hidden" title="Direct WebUSB for WCH CH340/CH341 boards when no OS serial driver is installed (e.g. macOS without DriverKit approval)">Flash via WebUSB (CH340)</button>
+        </div>
+
+        <div id="usbFlashProgressWrap" class="flash-progress-wrap hidden">
+          <div class="flash-progress-head">
+            <strong id="usbFlashStage">Preparing&hellip;</strong>
+            <span id="usbFlashPct" class="muted">0%</span>
+          </div>
+          <div class="flash-progress-track">
+            <div id="usbFlashFill" class="flash-progress-fill" style="width:0%;"></div>
+          </div>
+          <div id="usbFlashDetail" class="muted" style="font-size:0.75rem; margin-top:4px;"></div>
+        </div>
+
+        <div id="usbFlashResult" class="flash-result hidden"></div>
+
+        <div id="usbFlashLogWrap" class="hidden" style="margin-top:10px;">
+          <div class="flash-log-head">
+            <span class="muted" style="font-size:0.74rem;">esptool-js output</span>
+            <div style="display:flex; gap:6px;">
+              <button type="button" id="btnUsbFlashCopyLog" class="btn btn-sm btn-subtle" style="padding:2px 8px; font-size:0.72rem;">Copy</button>
+              <button type="button" id="btnUsbFlashClearLog" class="btn btn-sm btn-subtle" style="padding:2px 8px; font-size:0.72rem;">Clear</button>
+            </div>
+          </div>
+          <pre id="usbFlashLog" class="usb-log" style="max-height:190px;"></pre>
+        </div>
+      </div>
+
+      <!-- Pane 4: Windows flash.ps1 CLI -->
       <div id="usbPaneCli" class="usb-pane hidden">
         <div class="sec-hw-note">
           If your ESP32 is plugged into Windows (e.g. <code>COM4</code>) and you're accessing TetraManager over LAN HTTP, run these commands in PowerShell (passwords are encrypted with Windows DPAPI and never saved in git):
@@ -2387,6 +2558,7 @@
   <script src="/static/ws_client.js"></script>
   <script src="/static/viewport3d.js"></script>
   <script src="/static/color_picker.js"></script>
+  <script src="/static/esp_flasher.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/effect_studio_ui.js"></script>
   <script src="/static/sequencer_ui.js"></script>

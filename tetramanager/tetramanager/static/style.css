@@ -1231,6 +1231,137 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   overflow-y: auto;
   margin: 0;
 }
+.flash-source-box {
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+}
+.flash-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.flash-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.flash-builtin-meta {
+  margin-top: 6px;
+  padding-left: 22px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+.flash-fw-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.flash-fw-parts {
+  margin-top: 4px;
+  font-size: 0.73rem;
+}
+.flash-source-divider {
+  border-top: 1px solid var(--border);
+  margin: 10px 0;
+}
+.flash-local-wrap {
+  padding-left: 22px;
+}
+.flash-advanced {
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 0.8rem;
+}
+.flash-advanced > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+  user-select: none;
+}
+.flash-advanced-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.flash-progress-wrap {
+  margin-top: 12px;
+  background: var(--panel-deep);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.flash-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.8rem;
+  margin-bottom: 6px;
+}
+.flash-progress-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.flash-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan), #5cf2a4);
+  transition: width 120ms ease-out;
+}
+.flash-progress-fill.is-indeterminate {
+  position: absolute;
+  animation: flashIndeterminate 1.2s ease-in-out infinite;
+}
+@keyframes flashIndeterminate {
+  0% { left: -40%; }
+  100% { left: 100%; }
+}
+.flash-result {
+  margin-top: 10px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+}
+.flash-result-ok {
+  background: rgba(74, 222, 128, 0.1);
+  border-color: rgba(74, 222, 128, 0.45);
+}
+.flash-result-err {
+  background: rgba(255, 92, 114, 0.1);
+  border-color: rgba(255, 92, 114, 0.45);
+}
+.flash-result-title {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+.flash-result-ok .flash-result-title { color: var(--green); }
+.flash-result-err .flash-result-title { color: #ff8093; }
+.flash-boot-tip {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+.flash-boot-tip strong { color: var(--text); }
+.flash-log-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
 .form-grid-2 {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

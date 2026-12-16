@@ -3,6 +3,7 @@ capacity-aware lookahead, show startup prefill, pause-seeking, and hardware vali
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -2347,6 +2348,103 @@ def test_color_fx_builtin_modes_palettes_spaces_and_scenes() -> None:
             assert restored.idle_mode == "gradient" and restored.color_fx.palette_id == "cyberpunk" and restored.color_fx.mirror is True
 
 
+def test_esp32_browser_flasher_firmware_api():
+    """Verify admin-only ESP32 firmware manifest/part serving, merged trimming, and auth gates."""
+    prev_env = os.environ.pop("TETRALED_FIRMWARE_DIR", None)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = os.path.join(tmp, "tetramanager")
+            fw_dir = os.path.join(tmp, "tetranode", "build")
+            src_dir = os.path.join(tmp, "tetranode", "esp32")
+            os.makedirs(base_dir)
+            os.makedirs(src_dir)
+            with open(os.path.join(src_dir, "config.h"), "w", encoding="utf-8") as fh:
+                fh.write('#define TETRANODE_FW_VERSION "9.8.7"\n')
+
+            app = create_app(base_dir=base_dir)
+            eng: ShowEngine = app.state.engine
+            client = TestClient(app)
+
+            # 1. Missing build directory
+            r = client.get("/api/firmware/esp32/info")
+            assert r.status_code == 200
+            d = r.json()
+            assert d["available"] is False and d["has_factory_image"] is False
+            assert d["version"] == "9.8.7" and d["parts"] == []
+            assert client.get("/api/firmware/esp32/part/app").status_code == 404
+            assert client.get("/api/firmware/esp32/part/evil").status_code == 404
+
+            # 2. App-only (.ino.bin)
+            os.makedirs(fw_dir)
+            app_bytes = bytes([0xE9, 0x04, 0x02, 0x2F]) + b"TETRA_APP" * 100
+            with open(os.path.join(fw_dir, "esp32.ino.bin"), "wb") as fh:
+                fh.write(app_bytes)
+            d = client.get("/api/firmware/esp32/info").json()
+            assert d["available"] is True and d["has_factory_image"] is False and d["preserves_nvs"] is True
+            assert len(d["parts"]) == 1 and d["parts"][0]["address"] == 0x10000
+            assert set(d["missing"]) == {"bootloader", "partitions", "boot_app0"}
+            rp = client.get("/api/firmware/esp32/part/app")
+            assert rp.status_code == 200 and rp.content == app_bytes
+            assert rp.headers["x-content-sha256"] == hashlib.sha256(app_bytes).hexdigest()
+            assert rp.headers["x-content-md5"] == hashlib.md5(app_bytes).hexdigest()
+
+            # 3. Full 4-part factory image (boot_app0 extracted from esp32.ino.merged.bin)
+            bl_bytes = bytes([0xE9, 0x03, 0x02, 0x2F]) + b"\x11" * 252  # dio, 4MB, 80m
+            pt_bytes = b"\xaa\x50\x01\x02" + b"\x22" * 60
+            ba_bytes = b"\x01\x00\x00\x00" + b"\xff" * (0x2000 - 4)
+            merged = bytearray(b"\xff" * 0x40000)
+            merged[0x1000:0x1000 + len(bl_bytes)] = bl_bytes
+            merged[0x8000:0x8000 + len(pt_bytes)] = pt_bytes
+            merged[0xE000:0x10000] = ba_bytes
+            merged[0x10000:0x10000 + len(app_bytes)] = app_bytes
+            with open(os.path.join(fw_dir, "esp32.ino.bootloader.bin"), "wb") as fh:
+                fh.write(bl_bytes)
+            with open(os.path.join(fw_dir, "esp32.ino.partitions.bin"), "wb") as fh:
+                fh.write(pt_bytes)
+            with open(os.path.join(fw_dir, "esp32.ino.merged.bin"), "wb") as fh:
+                fh.write(merged)
+
+            d = client.get("/api/firmware/esp32/info").json()
+            assert d["available"] is True and d["has_factory_image"] is True and d["preserves_nvs"] is True
+            assert d["flash_mode"] == "dio" and d["flash_size"] == "4MB" and d["flash_freq"] == "80m"
+            assert [(p["id"], p["address"]) for p in d["parts"]] == [
+                ("bootloader", 0x1000),
+                ("partitions", 0x8000),
+                ("boot_app0", 0xE000),
+                ("app", 0x10000),
+            ]
+            assert client.get("/api/firmware/esp32/part/boot_app0").content == ba_bytes
+            assert client.get("/api/firmware/esp32/part/bootloader").content == bl_bytes
+            assert client.get("/api/firmware/esp32/part/partitions").content == pt_bytes
+            assert client.get("/api/firmware/esp32/part/merged").status_code == 404
+
+            # 4. Merged-only fallback trims trailing 0xFF to 4 KB boundary
+            for fn in ("esp32.ino.bootloader.bin", "esp32.ino.partitions.bin", "esp32.ino.bin"):
+                os.remove(os.path.join(fw_dir, fn))
+            d = client.get("/api/firmware/esp32/info").json()
+            assert d["available"] is True and d["has_factory_image"] is True and d["preserves_nvs"] is False
+            assert len(d["parts"]) == 1 and d["parts"][0]["id"] == "merged" and d["parts"][0]["address"] == 0
+            assert d["parts"][0]["size"] == 0x11000  # 0x10000 + 904 bytes -> rounded to 4 KB
+            assert len(client.get("/api/firmware/esp32/part/merged").content) == 0x11000
+
+            # 5. Auth & Guest Mode gates (401 unauth, 403 guest)
+            eng.security.set_ui_password("supersecret", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            assert client.get("/api/firmware/esp32/info").status_code == 401
+            assert client.get("/api/firmware/esp32/part/merged").status_code == 401
+            rg = client.post("/api/auth/guest")
+            assert rg.status_code == 200
+            assert client.get("/api/firmware/esp32/info").status_code == 403
+            assert client.get("/api/firmware/esp32/part/merged").status_code == 403
+            rl = client.post("/api/auth/login", json={"password": "supersecret"})
+            assert rl.status_code == 200
+            assert client.get("/api/firmware/esp32/info").status_code == 200
+            eng.streamer.close()
+    finally:
+        if prev_env is not None:
+            os.environ["TETRALED_FIRMWARE_DIR"] = prev_env
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -2367,7 +2465,8 @@ def run_all() -> None:
     test_power_relay_config_api_and_wake_holdoff()
     test_nested_subgroups_subset_depth_specificity_and_privacy()
     test_color_fx_builtin_modes_palettes_spaces_and_scenes()
-    print("tests/test_reliability_and_hil.py OK (19 tests)")
+    test_esp32_browser_flasher_firmware_api()
+    print("tests/test_reliability_and_hil.py OK (20 tests)")
 
 
 if __name__ == "__main__":

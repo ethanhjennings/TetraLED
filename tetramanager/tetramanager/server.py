@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -1013,6 +1014,228 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"USB provisioning failed: {exc}")
+
+    # ------------------------------------------------------------------
+    # ESP32 Browser Serial Flasher Firmware API (admin-only)
+    # ------------------------------------------------------------------
+    _FW_MAX_BYTES = 16 * 1024 * 1024
+    _FW_ALLOWED_PARTS = frozenset({"bootloader", "partitions", "boot_app0", "app", "merged"})
+    _FW_FLASH_MODES = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}
+    _FW_FLASH_FREQS = {0: "40m", 1: "26m", 2: "20m", 15: "80m"}
+    _FW_FLASH_SIZES = {0: "1MB", 1: "2MB", 2: "4MB", 3: "8MB", 4: "16MB", 5: "32MB", 6: "64MB", 7: "128MB"}
+
+    def _read_fw_version() -> str:
+        repo_root = os.path.dirname(os.path.abspath(engine.base_dir))
+        cfg_h = os.path.join(repo_root, "tetranode", "esp32", "config.h")
+        if os.path.isfile(cfg_h):
+            try:
+                with open(cfg_h, "r", encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read(16384)
+                m = re.search(r'#define\s+TETRANODE_FW_VERSION\s+"([^"]+)"', text)
+                if m:
+                    return m.group(1).strip()
+            except OSError:
+                pass
+        return "unknown"
+
+    def _read_fw_file_bounded(path: str) -> Optional[bytes]:
+        try:
+            st = os.stat(path)
+            if not os.path.isfile(path) or st.st_size <= 0 or st.st_size > _FW_MAX_BYTES:
+                return None
+            with open(path, "rb") as fh:
+                return fh.read(st.st_size)
+        except OSError:
+            return None
+
+    def _inspect_esp32_fw_dir(fw_dir: str, include_bytes: bool = False) -> tuple[Dict[str, Any], Dict[str, bytes]]:
+        blobs: Dict[str, bytes] = {}
+        empty_meta: Dict[str, Any] = {
+            "available": False,
+            "has_factory_image": False,
+            "preserves_nvs": False,
+            "chip_family": "ESP32",
+            "version": _read_fw_version(),
+            "total_bytes": 0,
+            "updated_at": 0.0,
+            "flash_mode": "dio",
+            "flash_freq": "80m",
+            "flash_size": "4MB",
+            "parts": [],
+            "missing": ["bootloader", "partitions", "boot_app0", "app"],
+        }
+        if not os.path.isdir(fw_dir):
+            return empty_meta, blobs
+
+        p_bl = os.path.join(fw_dir, "esp32.ino.bootloader.bin")
+        p_pt = os.path.join(fw_dir, "esp32.ino.partitions.bin")
+        p_ba = os.path.join(fw_dir, "boot_app0.bin")
+        p_app = os.path.join(fw_dir, "esp32.ino.bin")
+        p_merged = os.path.join(fw_dir, "esp32.ino.merged.bin")
+
+        bl_raw = _read_fw_file_bounded(p_bl)
+        if bl_raw is not None and (len(bl_raw) < 16 or bl_raw[0] != 0xE9):
+            bl_raw = None
+        pt_raw = _read_fw_file_bounded(p_pt)
+        if pt_raw is not None and (len(pt_raw) < 32 or pt_raw[:2] != b"\xaa\x50"):
+            pt_raw = None
+        app_raw = _read_fw_file_bounded(p_app)
+        if app_raw is not None and (len(app_raw) < 16 or app_raw[0] != 0xE9):
+            app_raw = None
+        ba_raw = _read_fw_file_bounded(p_ba)
+        if ba_raw is not None and len(ba_raw) != 0x2000:
+            ba_raw = None
+
+        mtimes: List[float] = []
+        for p, raw in ((p_bl, bl_raw), (p_pt, pt_raw), (p_ba, ba_raw), (p_app, app_raw)):
+            if raw is not None:
+                try:
+                    mtimes.append(os.path.getmtime(p))
+                except OSError:
+                    pass
+
+        merged_valid = False
+        if os.path.isfile(p_merged):
+            try:
+                mst = os.stat(p_merged)
+                if 0x11000 <= mst.st_size <= _FW_MAX_BYTES:
+                    with open(p_merged, "rb") as fh:
+                        fh.seek(0x1000)
+                        hdr_bl = fh.read(4)
+                        fh.seek(0x8000)
+                        hdr_pt = fh.read(2)
+                        merged_valid = (len(hdr_bl) == 4 and hdr_bl[0] == 0xE9 and hdr_pt == b"\xaa\x50")
+                        if merged_valid and ba_raw is None:
+                            fh.seek(0xE000)
+                            cand_ba = fh.read(0x2000)
+                            if len(cand_ba) == 0x2000 and cand_ba.rstrip(b"\xff"):
+                                ba_raw = cand_ba
+                                mtimes.append(mst.st_mtime)
+            except OSError:
+                merged_valid = False
+
+        def _make_part(part_id: str, label: str, address: int, raw: bytes) -> Dict[str, Any]:
+            if include_bytes:
+                blobs[part_id] = raw
+            return {
+                "id": part_id,
+                "label": label,
+                "address": address,
+                "address_hex": hex(address),
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "md5": hashlib.md5(raw).hexdigest(),
+                "url": f"/api/firmware/esp32/part/{part_id}",
+            }
+
+        def _decode_header(hdr: bytes) -> None:
+            if len(hdr) >= 4 and hdr[0] == 0xE9:
+                empty_meta["flash_mode"] = _FW_FLASH_MODES.get(hdr[2], "dio")
+                empty_meta["flash_size"] = _FW_FLASH_SIZES.get((hdr[3] >> 4) & 0x0F, "4MB")
+                empty_meta["flash_freq"] = _FW_FLASH_FREQS.get(hdr[3] & 0x0F, "80m")
+
+        parts: List[Dict[str, Any]] = []
+        if bl_raw is not None and pt_raw is not None and ba_raw is not None and app_raw is not None:
+            _decode_header(bl_raw[:4])
+            parts = [
+                _make_part("bootloader", "Bootloader", 0x1000, bl_raw),
+                _make_part("partitions", "Partition Table", 0x8000, pt_raw),
+                _make_part("boot_app0", "OTA Boot Data", 0xE000, ba_raw),
+                _make_part("app", "TetraNode App", 0x10000, app_raw),
+            ]
+            empty_meta.update(
+                available=True,
+                has_factory_image=True,
+                preserves_nvs=True,
+                total_bytes=sum(pt["size"] for pt in parts),
+                updated_at=max(mtimes) if mtimes else 0.0,
+                parts=parts,
+                missing=[],
+            )
+            return empty_meta, blobs
+
+        if merged_valid:
+            merged_raw = _read_fw_file_bounded(p_merged)
+            if merged_raw is not None:
+                trimmed_len = len(merged_raw.rstrip(b"\xff"))
+                if trimmed_len > 0:
+                    rounded = min(len(merged_raw), (trimmed_len + 4095) & ~4095)
+                    trimmed = merged_raw[:rounded]
+                    _decode_header(trimmed[0x1000:0x1004])
+                    parts = [_make_part("merged", "Merged Factory Image", 0x0, trimmed)]
+                    try:
+                        mt = os.path.getmtime(p_merged)
+                    except OSError:
+                        mt = 0.0
+                    empty_meta.update(
+                        available=True,
+                        has_factory_image=True,
+                        preserves_nvs=False,
+                        total_bytes=len(trimmed),
+                        updated_at=mt,
+                        parts=parts,
+                        missing=[],
+                    )
+                    return empty_meta, blobs
+
+        if app_raw is not None:
+            _decode_header(app_raw[:4])
+            parts = [_make_part("app", "TetraNode App (OTA-only)", 0x10000, app_raw)]
+            empty_meta.update(
+                available=True,
+                has_factory_image=False,
+                preserves_nvs=True,
+                total_bytes=len(app_raw),
+                updated_at=max(mtimes) if mtimes else 0.0,
+                parts=parts,
+                missing=[
+                    k
+                    for k, raw in (("bootloader", bl_raw), ("partitions", pt_raw), ("boot_app0", ba_raw))
+                    if raw is None
+                ],
+            )
+        return empty_meta, blobs
+
+    def _resolve_esp32_firmware(include_bytes: bool = False) -> tuple[Dict[str, Any], Dict[str, bytes]]:
+        env_dir = os.environ.get("TETRALED_FIRMWARE_DIR", "").strip()
+        if env_dir:
+            return _inspect_esp32_fw_dir(env_dir, include_bytes=include_bytes)
+        base_abs = os.path.abspath(engine.base_dir)
+        repo_root = os.path.dirname(base_abs)
+        candidates = [
+            os.path.join(repo_root, "tetranode", "build"),
+            os.path.join(base_abs, "data", "firmware"),
+        ]
+        fallback: Optional[tuple[Dict[str, Any], Dict[str, bytes]]] = None
+        for cand in candidates:
+            meta, blobs = _inspect_esp32_fw_dir(cand, include_bytes=include_bytes)
+            if meta["has_factory_image"]:
+                return meta, blobs
+            if meta["available"] and fallback is None:
+                fallback = (meta, blobs)
+        if fallback is not None:
+            return fallback
+        return _inspect_esp32_fw_dir(candidates[0], include_bytes=False)
+
+    @app.get("/api/firmware/esp32/info")
+    async def api_firmware_esp32_info():
+        meta, _ = await asyncio.to_thread(_resolve_esp32_firmware, False)
+        return meta
+
+    @app.get("/api/firmware/esp32/part/{part_id}")
+    async def api_firmware_esp32_part(part_id: str):
+        if part_id not in _FW_ALLOWED_PARTS:
+            raise HTTPException(status_code=404, detail="Firmware part not found")
+        meta, blobs = await asyncio.to_thread(_resolve_esp32_firmware, True)
+        raw = blobs.get(part_id)
+        if raw is None:
+            raise HTTPException(status_code=404, detail="Firmware part not available")
+        part_meta = next((p for p in meta["parts"] if p["id"] == part_id), None)
+        headers = {"Content-Disposition": f'attachment; filename="tetranode-esp32-{part_id}.bin"'}
+        if part_meta:
+            headers["X-Content-SHA256"] = part_meta["sha256"]
+            headers["X-Content-MD5"] = part_meta["md5"]
+        return Response(content=raw, media_type="application/octet-stream", headers=headers)
 
     # ------------------------------------------------------------------
     # Status & global settings (with strict Guest Mode privacy filtering)

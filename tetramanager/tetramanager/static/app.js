@@ -143,6 +143,7 @@ let revealedApiToken = "";
 let usbActiveTab = "pi";
 let usbDetectedInfo = null;
 let wsPort = null;
+let wsPortIsWebUsb = false;
 let wsReader = null;
 let wsReadBuffer = "";
 let wsReading = false;
@@ -321,6 +322,13 @@ window.closeModal = function (id) {
       stopEditorPreview(false);
     }
     clearStripWhiteBalancePreview();
+  }
+  if (id === "usbSetupModal") {
+    if (window.TetraFlasher && window.TetraFlasher.isBusy()) {
+      toast("Flashing in progress — wait until it finishes before closing.");
+      return;
+    }
+    if (window.TetraFlasher) window.TetraFlasher.onModalClosed();
   }
   document.getElementById(id).classList.add("hidden");
 };
@@ -6518,21 +6526,29 @@ document.getElementById("btnNodeSecReset")?.addEventListener("click", async () =
 
 // ---------------- USB NODE SETUP WIZARD (Pi USB Serial + Web Serial) ----------------
 function setUsbTab(tab) {
+  if (window.TetraFlasher && window.TetraFlasher.isBusy() && tab !== "flash") {
+    toast("Flashing in progress — wait until it finishes.");
+    return;
+  }
   usbActiveTab = tab;
   document.querySelectorAll("#usbModeTabs .pill").forEach((b) => {
     b.classList.toggle("active", b.dataset.usbTab === tab);
   });
   document.getElementById("usbPanePi").classList.toggle("hidden", tab !== "pi");
   document.getElementById("usbPaneWebSerial").classList.toggle("hidden", tab !== "webserial");
+  document.getElementById("usbPaneFlash")?.classList.toggle("hidden", tab !== "flash");
   document.getElementById("usbPaneCli").classList.toggle("hidden", tab !== "cli");
-  document.getElementById("usbProvisionFormWrap").classList.toggle("hidden", tab === "cli");
+  document.getElementById("usbProvisionFormWrap").classList.toggle("hidden", tab === "cli" || tab === "flash");
+  if (tab === "flash" && window.TetraFlasher) {
+    window.TetraFlasher.onTabShown();
+  }
 }
 
 document.querySelectorAll("#usbModeTabs .pill").forEach((btn) => {
   btn.addEventListener("click", () => setUsbTab(btn.dataset.usbTab));
 });
 
-async function openUsbSetupWizard() {
+async function openUsbSetupWizard(initialTab = null) {
   await loadSecurityStatus();
   const hasWebSerial = typeof navigator !== "undefined" && "serial" in navigator;
   const banner = document.getElementById("usbWebSerialBanner");
@@ -6550,13 +6566,39 @@ async function openUsbSetupWizard() {
   document.getElementById("usbLogOut").classList.add("hidden");
   usbDetectedInfo = null;
 
-  setUsbTab(hasWebSerial ? "webserial" : "pi");
+  if (window.TetraFlasher) {
+    window.TetraFlasher.init({
+      releaseWebSerialPort,
+      connectAndProvision: async (port, opts = {}) => {
+        setUsbTab("webserial");
+        try {
+          await connectWebSerialWithPort(port, {
+            isWebUsb: !!opts.isWebUsb,
+            bootDelayMs: opts.bootDelayMs ?? 1200,
+            probeRetries: 4,
+          });
+        } catch (e) {
+          toast("Reconnect failed: " + e.message);
+        }
+      },
+      toast,
+    });
+  }
+
+  const validTabs = new Set(["pi", "webserial", "flash", "cli"]);
+  const chosenTab = typeof initialTab === "string" && validTabs.has(initialTab)
+    ? initialTab
+    : hasWebSerial
+      ? "webserial"
+      : "pi";
+  setUsbTab(chosenTab);
   document.getElementById("usbSetupModal").classList.remove("hidden");
   await scanPiUsbPorts();
 }
 
-document.getElementById("btnOpenUsbWizard")?.addEventListener("click", openUsbSetupWizard);
-document.getElementById("btnOpenUsbWizardSettings")?.addEventListener("click", openUsbSetupWizard);
+document.getElementById("btnOpenUsbWizard")?.addEventListener("click", () => openUsbSetupWizard());
+document.getElementById("btnOpenUsbWizardSettings")?.addEventListener("click", () => openUsbSetupWizard());
+document.getElementById("btnOpenUsbFlasher")?.addEventListener("click", () => openUsbSetupWizard("flash"));
 
 function renderUsbDetectedNode(info, logText) {
   usbDetectedInfo = info || null;
@@ -6644,7 +6686,10 @@ async function wsWaitOutput(ms, marker = null) {
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 60));
     const slice = wsReadBuffer.slice(startLen);
-    if (marker && slice.includes(marker)) return slice;
+    if (marker) {
+      const idx = slice.indexOf(marker);
+      if (idx >= 0 && slice.indexOf("\n", idx) >= 0) return slice;
+    }
   }
   return wsReadBuffer.slice(startLen);
 }
@@ -6694,33 +6739,67 @@ async function wsProbeNode() {
   return info;
 }
 
-document.getElementById("btnWebSerialConnect")?.addEventListener("click", async () => {
+async function releaseWebSerialPort() {
+  const prevPort = wsPort;
+  const prevIsWebUsb = wsPortIsWebUsb;
+  wsReading = false;
+  try { if (wsReader) await wsReader.cancel(); } catch (_) {}
+  await new Promise((r) => setTimeout(r, 80));
+  try { if (wsPort) await wsPort.close(); } catch (_) {}
+  wsPort = null;
+  wsPortIsWebUsb = false;
+  document.getElementById("btnWebSerialConnect")?.classList.remove("hidden");
+  document.getElementById("btnWebSerialDisconnect")?.classList.add("hidden");
+  document.getElementById("btnWebSerialProbe")?.classList.add("hidden");
+  const st = document.getElementById("usbWebSerialState");
+  if (st) st.textContent = "Not connected";
+  return prevPort ? { port: prevPort, isWebUsb: prevIsWebUsb } : null;
+}
+
+async function connectWebSerialWithPort(port, { isWebUsb = false, bootDelayMs = 300, probeRetries = 1 } = {}) {
+  await releaseWebSerialPort();
+  const st = document.getElementById("usbWebSerialState");
+  if (bootDelayMs > 500 && st) st.textContent = "Waiting for ESP32 to boot…";
+  if (bootDelayMs > 0) await new Promise((r) => setTimeout(r, bootDelayMs));
+  wsPort = port;
+  wsPortIsWebUsb = !!isWebUsb;
   try {
-    wsPort = await navigator.serial.requestPort();
     await wsPort.open({ baudRate: 115200 });
+    try {
+      await wsPort.setSignals({ dataTerminalReady: false, requestToSend: false });
+    } catch (_) {}
     wsReadBuffer = "";
     wsStartReadLoop();
-    document.getElementById("btnWebSerialConnect").classList.add("hidden");
-    document.getElementById("btnWebSerialDisconnect").classList.remove("hidden");
-    document.getElementById("btnWebSerialProbe").classList.remove("hidden");
-    document.getElementById("usbWebSerialState").textContent = "Connected @ 115200 baud";
-    await new Promise((r) => setTimeout(r, 300));
-    const info = await wsProbeNode();
+    document.getElementById("btnWebSerialConnect")?.classList.add("hidden");
+    document.getElementById("btnWebSerialDisconnect")?.classList.remove("hidden");
+    document.getElementById("btnWebSerialProbe")?.classList.remove("hidden");
+    if (st) st.textContent = isWebUsb ? "Connected via WebUSB @ 115200 baud" : "Connected @ 115200 baud";
+    let info = null;
+    const attempts = Math.max(1, probeRetries);
+    for (let i = 0; i < attempts; i++) {
+      info = await wsProbeNode();
+      if (info) break;
+      if (i + 1 < attempts) await new Promise((r) => setTimeout(r, 900));
+    }
     toast(info ? `Connected to ${info.name} (${info.id})` : "USB Serial connected");
+    return info;
+  } catch (e) {
+    await releaseWebSerialPort();
+    throw e;
+  }
+}
+
+document.getElementById("btnWebSerialConnect")?.addEventListener("click", async () => {
+  try {
+    const port = await navigator.serial.requestPort();
+    await connectWebSerialWithPort(port, { isWebUsb: false, bootDelayMs: 300, probeRetries: 1 });
   } catch (e) {
     toast("Web Serial connect failed: " + e.message);
   }
 });
 
 document.getElementById("btnWebSerialDisconnect")?.addEventListener("click", async () => {
-  wsReading = false;
-  try { if (wsReader) await wsReader.cancel(); } catch (_) {}
-  try { if (wsPort) await wsPort.close(); } catch (_) {}
-  wsPort = null;
-  document.getElementById("btnWebSerialConnect").classList.remove("hidden");
-  document.getElementById("btnWebSerialDisconnect").classList.add("hidden");
-  document.getElementById("btnWebSerialProbe").classList.add("hidden");
-  document.getElementById("usbWebSerialState").textContent = "Not connected";
+  await releaseWebSerialPort();
 });
 
 document.getElementById("btnWebSerialProbe")?.addEventListener("click", async () => {
