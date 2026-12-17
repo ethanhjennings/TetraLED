@@ -1044,7 +1044,9 @@ class HuePlugin(LightProviderPlugin):
             if eff.mode in COLOR_FX_MODES:
                 bri_g = float(global_brightness)
                 gam = float(gamma)
-                samples = render_color_fx_samples(n, eff.mode, t_sec, eff.color_fx)
+                samples = render_color_fx_samples(
+                    n, eff.mode, t_sec, eff.color_fx, custom_palettes=cfg.custom_palettes
+                )
                 rows_cfx: List[Tuple[int, float, float, float, float, float]] = []
                 for idx, (ch, s) in enumerate(zip(channels, bulb_scales)):
                     if s <= 0.001 or bri_g <= 0.0:

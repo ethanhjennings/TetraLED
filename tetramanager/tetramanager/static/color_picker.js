@@ -2,11 +2,29 @@
 (function () {
   "use strict";
 
-  const COLOR_FX_MODES = ["gradient", "palette", "breathe", "twinkle", "meteor", "fire", "marquee"];
+  const COLOR_FX_MODES = ["pattern", "breathe", "twinkle", "meteor", "fire", "marquee"];
+  const LEGACY_COLOR_FX_MODES = ["gradient", "palette"];
+
+  function isColorFxMode(m) {
+    return COLOR_FX_MODES.includes(m) || LEGACY_COLOR_FX_MODES.includes(m);
+  }
+
+  function canonicalColorFxMode(m) {
+    if (m === "gradient" || m === "palette") return "pattern";
+    return m;
+  }
 
   const COLOR_FX_META = {
+    pattern: {
+      label: "Pattern",
+      scaleLabel: "Repeats",
+      intensityLabel: "Depth",
+      showOffset: true,
+      showStaticBtn: true,
+      defaultSpeed: 0.8,
+    },
     gradient: {
-      label: "Gradient",
+      label: "Pattern",
       scaleLabel: "Repeats",
       intensityLabel: null,
       showOffset: true,
@@ -14,7 +32,7 @@
       defaultSpeed: 0.4,
     },
     palette: {
-      label: "Palette",
+      label: "Pattern",
       scaleLabel: "Wave Scale",
       intensityLabel: "Contrast",
       showOffset: true,
@@ -88,7 +106,24 @@
     { id: "patriot", name: "Starlight", stops: [{ pos: 0, color: [217, 4, 41] }, { pos: 0.5, color: [255, 255, 255] }, { pos: 1, color: [0, 53, 102] }] },
     { id: "monochrome", name: "Silver Mist", stops: [{ pos: 0, color: [27, 38, 59] }, { pos: 0.38, color: [119, 141, 169] }, { pos: 0.72, color: [224, 225, 221] }, { pos: 1, color: [255, 255, 255] }] },
     { id: "vapor", name: "Vapor Haze", stops: [{ pos: 0, color: [255, 113, 206] }, { pos: 0.25, color: [1, 205, 254] }, { pos: 0.5, color: [5, 255, 161] }, { pos: 0.75, color: [185, 103, 255] }, { pos: 1, color: [255, 251, 150] }] },
-  ];
+  ].map((g) => ({ ...g, kind: "gradient" }));
+
+  const BUILTIN_DISCRETE_PALETTES = [
+    { id: "pal_christmas", name: "Holiday Classic", colors: [[217, 4, 41], [0, 148, 50], [255, 209, 102], [255, 245, 224]] },
+    { id: "pal_candy_cane", name: "Candy Cane", colors: [[230, 12, 32], [255, 250, 245]] },
+    { id: "pal_winter", name: "Winter Frost", colors: [[255, 255, 255], [140, 220, 255], [24, 96, 220]] },
+    { id: "pal_halloween", name: "Halloween", colors: [[255, 102, 0], [132, 24, 212], [48, 204, 16]] },
+    { id: "pal_autumn", name: "Autumn Harvest", colors: [[196, 24, 24], [235, 92, 16], [250, 164, 24], [255, 218, 92]] },
+    { id: "pal_warm_whites", name: "Cozy Whites", colors: [[255, 126, 41], [255, 193, 120], [255, 222, 178], [255, 248, 238]] },
+    { id: "pal_rainbow", name: "Primary Rainbow", colors: [[255, 0, 0], [255, 140, 0], [255, 230, 0], [0, 210, 72], [0, 130, 255], [140, 48, 255]] },
+    { id: "pal_neon", name: "Neon Arcade", colors: [[255, 20, 147], [0, 245, 255], [255, 238, 0], [155, 48, 255]] },
+    { id: "pal_pastel", name: "Pastel Dots", colors: [[255, 173, 198], [255, 214, 165], [253, 255, 182], [186, 255, 201], [168, 228, 255], [212, 186, 255]] },
+    { id: "pal_patriot", name: "Red White Blue", colors: [[220, 16, 40], [255, 255, 255], [12, 72, 200]] },
+    { id: "pal_ocean", name: "Reef & Tide", colors: [[6, 40, 128], [0, 150, 178], [0, 230, 210], [168, 248, 236]] },
+    { id: "pal_fire", name: "Ember Sparks", colors: [[160, 8, 8], [255, 88, 0], [255, 204, 0], [255, 248, 210]] },
+    { id: "pal_traffic", name: "Signal", colors: [[255, 20, 20], [255, 180, 0], [0, 220, 64]] },
+    { id: "pal_monochrome", name: "Noir & Ice", colors: [[255, 255, 255], [148, 172, 204], [48, 64, 96]] },
+  ].map((p) => ({ ...p, kind: "palette" }));
 
   const DEFAULT_SWATCHES = [
     // Whites & Warm Temps
@@ -284,11 +319,63 @@
       .sort((a, b) => a.pos - b.pos);
   }
 
+  function normColors(colors) {
+    if (!Array.isArray(colors) || !colors.length) {
+      return BUILTIN_DISCRETE_PALETTES[0].colors.map((c) => [...c]);
+    }
+    return colors.slice(0, 16).map((c) => (typeof c === "string" ? hexToRgb(c) : normRgb(c)));
+  }
+
+  function stopsFromColors(colors) {
+    const nc = normColors(colors);
+    if (nc.length === 1) return [{ pos: 0, color: [...nc[0]] }];
+    return nc.map((c, i) => ({ pos: +(i / (nc.length - 1)).toFixed(4), color: [...c] }));
+  }
+
+  function colorsFromStops(stops) {
+    const ns = normStops(stops);
+    return ns.map((s) => [...s.color]);
+  }
+
+  function colorsToCssSwatches(colors) {
+    const nc = normColors(colors);
+    if (nc.length === 1) return rgbToHex(nc[0]);
+    const step = 100 / nc.length;
+    const parts = [];
+    nc.forEach((c, i) => {
+      const hex = rgbToHex(c);
+      parts.push(`${hex} ${(i * step).toFixed(2)}%`, `${hex} ${((i + 1) * step).toFixed(2)}%`);
+    });
+    return `linear-gradient(90deg, ${parts.join(", ")})`;
+  }
+
+  function resolveSourceForConfig(cfg) {
+    const r = cfg || {};
+    const wantKind = r.source_kind === "palette" ? "palette" : "gradient";
+    const pid = String(r.palette_id || "");
+    const linked = r.linked !== undefined ? !!r.linked : (pid !== "custom" && !(Array.isArray(r.stops) && r.stops.length) && !(Array.isArray(r.colors) && r.colors.length));
+    if (linked && pid && pid !== "custom") {
+      const hit = getAllPalettes().find((p) => p.id === pid);
+      if (hit) {
+        const stops = hit.kind === "palette" ? stopsFromColors(hit.colors) : normStops(hit.stops);
+        const colors = hit.kind === "palette" ? normColors(hit.colors) : colorsFromStops(hit.stops);
+        return { kind: wantKind, palette_id: hit.id, linked: true, custom: !!hit.custom, name: hit.name, stops, colors };
+      }
+    }
+    if (wantKind === "palette") {
+      const colors = Array.isArray(r.colors) && r.colors.length
+        ? normColors(r.colors)
+        : (Array.isArray(r.stops) && r.stops.length ? colorsFromStops(r.stops) : normColors(BUILTIN_DISCRETE_PALETTES[0].colors));
+      return { kind: "palette", palette_id: "custom", linked: false, custom: true, name: "Custom", stops: stopsFromColors(colors), colors };
+    }
+    const stops = Array.isArray(r.stops) && r.stops.length
+      ? normStops(r.stops)
+      : normStops((BUILTIN_PALETTES.find((p) => p.id === pid) || BUILTIN_PALETTES[0]).stops);
+    return { kind: "gradient", palette_id: "custom", linked: false, custom: true, name: "Custom", stops, colors: colorsFromStops(stops) };
+  }
+
   function resolveStopsForConfig(cfg) {
-    if (cfg && Array.isArray(cfg.stops) && cfg.stops.length > 0) return normStops(cfg.stops);
-    const pid = (cfg && cfg.palette_id) || "sunset";
-    const hit = getAllPalettes().find((p) => p.id === pid) || BUILTIN_PALETTES[0];
-    return normStops(hit.stops);
+    return resolveSourceForConfig(cfg).stops;
   }
 
   function sampleStops(stops, pos) {
@@ -407,25 +494,65 @@
     return next;
   }
 
+  function _serializeSavedEntry(p) {
+    const kind = p.kind === "palette" ? "palette" : "gradient";
+    if (kind === "palette") {
+      return { id: p.id, name: p.name, kind: "palette", colors: normColors(p.colors || colorsFromStops(p.stops)) };
+    }
+    return { id: p.id, name: p.name, kind: "gradient", stops: normStops(p.stops) };
+  }
+
   function getSavedPalettes() {
     const srv = typeof persist.getServerPalettes === "function" ? persist.getServerPalettes() : null;
     const raw = Array.isArray(srv) && srv.length > 0 ? srv : readLs(LS_SAVED_PALETTES, []);
     if (!Array.isArray(raw)) return [];
-    return raw
-      .filter((p) => p && typeof p.id === "string" && Array.isArray(p.stops) && p.stops.length > 0)
-      .map((p) => ({ id: p.id, name: String(p.name || "Custom"), stops: normStops(p.stops), custom: true }))
-      .slice(0, 32);
+    const out = [];
+    for (const p of raw) {
+      if (!p || typeof p.id !== "string") continue;
+      const kind = p.kind === "palette" ? "palette" : "gradient";
+      if (kind === "palette") {
+        const cols = Array.isArray(p.colors) && p.colors.length
+          ? normColors(p.colors)
+          : (Array.isArray(p.stops) && p.stops.length ? colorsFromStops(p.stops) : null);
+        if (!cols) continue;
+        out.push({ id: p.id, name: String(p.name || "Custom"), kind: "palette", colors: cols, stops: stopsFromColors(cols), custom: true });
+      } else {
+        if (!Array.isArray(p.stops) || !p.stops.length) continue;
+        const st = normStops(p.stops);
+        out.push({ id: p.id, name: String(p.name || "Custom"), kind: "gradient", stops: st, colors: colorsFromStops(st), custom: true });
+      }
+      if (out.length >= 64) break;
+    }
+    return out;
+  }
+
+  function getAllGradients() {
+    return [...getSavedPalettes().filter((p) => p.kind === "gradient"), ...BUILTIN_PALETTES];
+  }
+
+  function getAllDiscretePalettes() {
+    return [...getSavedPalettes().filter((p) => p.kind === "palette"), ...BUILTIN_DISCRETE_PALETTES];
+  }
+
+  function getAllSources(kind) {
+    if (kind === "palette") return getAllDiscretePalettes();
+    if (kind === "gradient") return getAllGradients();
+    return [...getSavedPalettes(), ...BUILTIN_DISCRETE_PALETTES, ...BUILTIN_PALETTES];
   }
 
   function getAllPalettes() {
-    return [...getSavedPalettes(), ...BUILTIN_PALETTES];
+    return getAllSources();
   }
 
-  function savePalette(name, stops) {
-    const cleanName = String(name || "").trim() || "My Palette";
-    const id = "cp_" + Math.random().toString(16).slice(2, 10);
-    const entry = { id, name: cleanName, stops: normStops(stops) };
-    const next = [entry, ...getSavedPalettes().map((p) => ({ id: p.id, name: p.name, stops: p.stops }))].slice(0, 32);
+  function savePalette(name, data, kind = "gradient") {
+    const k = kind === "palette" ? "palette" : "gradient";
+    const cleanName = String(name || "").trim() || (k === "palette" ? "My Palette" : "My Gradient");
+    const prefix = k === "palette" ? "pal_c_" : "cp_";
+    const id = prefix + Math.random().toString(16).slice(2, 10);
+    const entry = k === "palette"
+      ? { id, name: cleanName, kind: "palette", colors: normColors(data) }
+      : { id, name: cleanName, kind: "gradient", stops: normStops(data) };
+    const next = [entry, ...getSavedPalettes().map(_serializeSavedEntry)].slice(0, 64);
     writeLs(LS_SAVED_PALETTES, next);
     if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
       persist.onSavePalettes(next);
@@ -433,10 +560,26 @@
     return entry;
   }
 
+  function updateSavedPalette(id, data, kind) {
+    const cur = getSavedPalettes();
+    const hit = cur.find((p) => p.id === id);
+    if (!hit) return null;
+    const k = kind === "palette" ? "palette" : (kind === "gradient" ? "gradient" : hit.kind);
+    const updated = k === "palette"
+      ? { id: hit.id, name: hit.name, kind: "palette", colors: normColors(data) }
+      : { id: hit.id, name: hit.name, kind: "gradient", stops: normStops(data) };
+    const next = cur.map((p) => (p.id === id ? updated : _serializeSavedEntry(p))).slice(0, 64);
+    writeLs(LS_SAVED_PALETTES, next);
+    if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
+      persist.onSavePalettes(next);
+    }
+    return updated;
+  }
+
   function removeSavedPalette(id) {
     const next = getSavedPalettes()
       .filter((p) => p.id !== id)
-      .map((p) => ({ id: p.id, name: p.name, stops: p.stops }));
+      .map(_serializeSavedEntry);
     writeLs(LS_SAVED_PALETTES, next);
     if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
       persist.onSavePalettes(next);
@@ -947,23 +1090,42 @@
     };
   }
 
-  // ---- Reusable Gradient & Palette Editor ----
+  // ---- Reusable Gradient, Palette & Pattern Editor ----
   function mountGradientEditor(containerEl, options = {}) {
     if (!containerEl) return null;
     const onChange = typeof options.onChange === "function" ? options.onChange : () => {};
 
-    let mode = COLOR_FX_MODES.includes(options.mode) ? options.mode : "gradient";
+    let mode = isColorFxMode(options.mode) ? canonicalColorFxMode(options.mode) : "pattern";
     let cfg = normalizeColorFx(options.config);
     let selectedIdx = 0;
     let stopEditorOpen = false;
     let draggingPin = -1;
     let subPicker = null;
+    let patternEditor = null;
     let draggingSlider = false;
 
     const root = document.createElement("div");
     root.className = "tgfx-root";
     root.innerHTML = `
-      <div class="tgfx-pal-strip" title="Choose a built-in or saved palette"></div>
+      <div class="tgfx-pattern-shell hidden"></div>
+      <div class="tgfx-fx-shell">
+      <div class="tgfx-kind-row" style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+        <div class="mode-pills tgfx-kind-pills" style="margin:0;">
+          <button type="button" class="pill active" data-skind="gradient" style="padding:3px 10px; font-size:0.74rem;">Gradient</button>
+          <button type="button" class="pill" data-skind="palette" style="padding:3px 10px; font-size:0.74rem;">Palette</button>
+        </div>
+        <span class="muted tgfx-link-hint" style="font-size:0.72rem;"></span>
+      </div>
+      <div class="tgfx-pal-strip" title="Choose a built-in or saved gradient/palette"></div>
+
+      <div class="tgfx-swatch-editor hidden" style="margin:6px 0;">
+        <div class="tgfx-swatch-list" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;"></div>
+        <div class="btn-row" style="margin-top:6px; gap:6px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-subtle tgfx-btn-add-swatch">+ Color</button>
+          <button type="button" class="btn btn-sm btn-subtle tgfx-btn-rand-swatch">Random</button>
+          <button type="button" class="btn btn-sm btn-subtle tgfx-btn-save-swatch" style="margin-left:auto;">+ Save Palette</button>
+        </div>
+      </div>
 
       <div class="tgfx-bar-outer">
         <div class="tgfx-bar" title="Click to add a stop · Drag pins to reposition · Click a pin to edit its color"></div>
@@ -977,7 +1139,7 @@
           <button type="button" class="btn btn-sm btn-subtle tgfx-btn-even" title="Evenly distribute stops">Even</button>
           <button type="button" class="btn btn-sm btn-subtle tgfx-btn-rev-stops" title="Reverse stop colors">Flip</button>
           <button type="button" class="btn btn-sm btn-subtle tgfx-btn-rand-pal" title="Generate random harmonious palette">Random</button>
-          <button type="button" class="btn btn-sm btn-subtle tgfx-btn-save-pal" title="Save this palette">+ Save Palette</button>
+          <button type="button" class="btn btn-sm btn-subtle tgfx-btn-save-pal" title="Save this gradient">+ Save Gradient</button>
         </div>
       </div>
 
@@ -1032,11 +1194,20 @@
           <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="tgfx-cb-mirror" /><span>Mirror</span></label>
         </div>
       </div>
+      </div>
     `;
 
     containerEl.innerHTML = "";
     containerEl.appendChild(root);
 
+    const patternShell = root.querySelector(".tgfx-pattern-shell");
+    const fxShell = root.querySelector(".tgfx-fx-shell");
+    const kindPills = root.querySelector(".tgfx-kind-pills");
+    const linkHint = root.querySelector(".tgfx-link-hint");
+    const swatchEditor = root.querySelector(".tgfx-swatch-editor");
+    const swatchList = root.querySelector(".tgfx-swatch-list");
+    const barOuter = root.querySelector(".tgfx-bar-outer");
+    const stopToolbar = root.querySelector(".tgfx-stop-toolbar");
     const palStrip = root.querySelector(".tgfx-pal-strip");
     const barEl = root.querySelector(".tgfx-bar");
     const stopInfo = root.querySelector(".tgfx-stop-info");
@@ -1068,31 +1239,152 @@
     const cbRev = root.querySelector(".tgfx-cb-reverse");
     const cbMir = root.querySelector(".tgfx-cb-mirror");
 
+    function cloneCfgOut() {
+      const out = {
+        ...cfg,
+        stops: Array.isArray(cfg.stops) ? cfg.stops.map((s) => ({ pos: s.pos, color: [...s.color] })) : [],
+        colors: Array.isArray(cfg.colors) ? cfg.colors.map((c) => [...c]) : [],
+        layers: Array.isArray(cfg.layers)
+          ? cfg.layers.map((ly) =>
+              window.TetraPattern && typeof window.TetraPattern.cloneLayer === "function"
+                ? window.TetraPattern.cloneLayer(ly)
+                : JSON.parse(JSON.stringify(ly))
+            )
+          : [],
+      };
+      return out;
+    }
+
     function emit(isFinal) {
-      onChange({ ...cfg, stops: cfg.stops.map((s) => ({ pos: s.pos, color: [...s.color] })) }, isFinal);
+      onChange(cloneCfgOut(), isFinal);
+    }
+
+    function getActiveColors() {
+      if (Array.isArray(cfg.colors) && cfg.colors.length) return normColors(cfg.colors);
+      return resolveSourceForConfig(cfg).colors;
+    }
+
+    function getActiveStops() {
+      if (Array.isArray(cfg.stops) && cfg.stops.length) return normStops(cfg.stops);
+      return resolveSourceForConfig(cfg).stops;
+    }
+
+    function ensurePatternEditor() {
+      if (!patternEditor && window.TetraPattern && typeof window.TetraPattern.mountPatternEditor === "function") {
+        patternEditor = window.TetraPattern.mountPatternEditor(patternShell, {
+          config: cfg,
+          onChange(nextCfg, isFinal) {
+            cfg = normalizeColorFx(nextCfg);
+            emit(isFinal);
+          },
+        });
+      }
+      return patternEditor;
+    }
+
+    function syncShell() {
+      const isPat = canonicalColorFxMode(mode) === "pattern";
+      patternShell.classList.toggle("hidden", !isPat);
+      fxShell.classList.toggle("hidden", isPat);
+      if (isPat) {
+        const pe = ensurePatternEditor();
+        if (pe) pe.setConfig(cfg);
+        return;
+      }
+      if (patternEditor && typeof patternEditor.pausePreview === "function") {
+        patternEditor.pausePreview();
+      }
+      const isPal = cfg.source_kind === "palette";
+      kindPills.querySelectorAll(".pill").forEach((b) => b.classList.toggle("active", b.dataset.skind === (isPal ? "palette" : "gradient")));
+      swatchEditor.classList.toggle("hidden", !isPal);
+      barOuter.classList.toggle("hidden", isPal);
+      stopToolbar.classList.toggle("hidden", isPal);
+      if (isPal) stopPickerWrap.classList.add("hidden");
+      else syncSubPicker();
+      if (linkHint) {
+        const src = resolveSourceForConfig(cfg);
+        linkHint.textContent = src.linked ? `Linked: ${src.name}` : "Custom";
+      }
+    }
+
+    function renderSwatches() {
+      if (cfg.source_kind !== "palette") return;
+      const cols = getActiveColors();
+      swatchList.innerHTML = cols
+        .map((c, idx) => {
+          const hex = rgbToHex(c);
+          return `<div class="tpat-swatch-chip" style="--sw:${hex};" data-idx="${idx}">
+            <button type="button" class="tpat-swatch-btn" data-idx="${idx}" title="Color ${idx + 1} (${hex.toUpperCase()}) · Click to edit"><span>${idx + 1}</span></button>
+            ${cols.length > 1 ? `<button type="button" class="tpat-swatch-del" data-idx="${idx}" title="Remove color ${idx + 1}">&times;</button>` : ""}
+          </div>`;
+        })
+        .join("");
+      swatchList.querySelectorAll(".tpat-swatch-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = +btn.dataset.idx;
+          const cur = getActiveColors();
+          openPopoverPicker(btn, cur[idx], (rgb, isFinal) => {
+            const next = getActiveColors();
+            next[idx] = [...rgb];
+            cfg.palette_id = "custom";
+            cfg.colors = next;
+            cfg.stops = stopsFromColors(next);
+            renderSwatches();
+            renderPalettes();
+            if (linkHint) linkHint.textContent = "Custom";
+            emit(isFinal);
+          });
+        });
+      });
+      swatchList.querySelectorAll(".tpat-swatch-del").forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const idx = +btn.dataset.idx;
+          const next = getActiveColors();
+          if (next.length <= 1) return;
+          next.splice(idx, 1);
+          cfg.palette_id = "custom";
+          cfg.colors = next;
+          cfg.stops = stopsFromColors(next);
+          renderSwatches();
+          renderPalettes();
+          if (linkHint) linkHint.textContent = "Custom";
+          emit(true);
+        });
+      });
     }
 
     function renderPalettes() {
-      const pals = getAllPalettes();
+      const isPal = cfg.source_kind === "palette";
+      const pals = getAllSources(isPal ? "palette" : "gradient");
       palStrip.innerHTML = pals
-        .map(
-          (p) => `
+        .map((p) => {
+          const bg = p.kind === "palette" ? colorsToCssSwatches(p.colors) : stopsToCssGradient(p.stops);
+          return `
             <button type="button" class="tgfx-pal-chip ${cfg.palette_id === p.id ? "active" : ""}" data-pid="${escHtml(p.id)}" title="${escHtml(p.name)}${p.custom ? " (right-click to delete)" : ""}">
-              <span class="tgfx-pal-bar" style="background:${stopsToCssGradient(p.stops)};"></span>
+              <span class="tgfx-pal-bar" style="background:${bg};"></span>
               <span class="tgfx-pal-name">${escHtml(p.name)}</span>
-            </button>`
-        )
+            </button>`;
+        })
         .join("");
       palStrip.querySelectorAll(".tgfx-pal-chip").forEach((btn) => {
         btn.addEventListener("click", () => {
           const p = getAllPalettes().find((x) => x.id === btn.dataset.pid);
           if (!p) return;
           cfg.palette_id = p.id;
-          cfg.stops = normStops(p.stops);
+          cfg.source_kind = p.kind === "palette" ? "palette" : "gradient";
+          if (cfg.source_kind === "palette") {
+            cfg.colors = [];
+            cfg.stops = [];
+          } else {
+            cfg.stops = [];
+            cfg.colors = [];
+          }
           selectedIdx = 0;
+          syncShell();
           renderBar();
+          renderSwatches();
           renderPalettes();
-          syncSubPicker();
           emit(true);
         });
         btn.addEventListener("contextmenu", (ev) => {
@@ -1102,25 +1394,28 @@
           removeSavedPalette(p.id);
           if (cfg.palette_id === p.id) cfg.palette_id = "custom";
           renderPalettes();
-          persist.toast(`Removed palette "${p.name}"`);
+          if (patternEditor) patternEditor.refreshSaved();
+          persist.toast(`Removed ${p.kind === "palette" ? "palette" : "gradient"} "${p.name}"`);
         });
       });
     }
 
     function renderBar() {
-      if (selectedIdx >= cfg.stops.length) selectedIdx = Math.max(0, cfg.stops.length - 1);
-      barEl.style.background = stopsToCssGradient(cfg.stops, cfg.blend);
-      barEl.innerHTML = cfg.stops
+      if (cfg.source_kind === "palette") return;
+      const curStops = getActiveStops();
+      if (selectedIdx >= curStops.length) selectedIdx = Math.max(0, curStops.length - 1);
+      barEl.style.background = stopsToCssGradient(curStops, cfg.blend);
+      barEl.innerHTML = curStops
         .map((st, idx) => {
           const hex = rgbToHex(st.color);
           return `<button type="button" class="tgfx-pin ${idx === selectedIdx ? "selected" : ""}" data-idx="${idx}" style="left:${(st.pos * 100).toFixed(2)}%; background:${hex};" title="Stop ${idx + 1}: ${Math.round(st.pos * 100)}% (${hex.toUpperCase()})"></button>`;
         })
         .join("");
-      const cur = cfg.stops[selectedIdx];
+      const cur = curStops[selectedIdx];
       if (cur) {
-        stopInfo.textContent = `Stop ${selectedIdx + 1}/${cfg.stops.length} · ${Math.round(cur.pos * 100)}% · ${rgbToHex(cur.color).toUpperCase()}`;
+        stopInfo.textContent = `Stop ${selectedIdx + 1}/${curStops.length} · ${Math.round(cur.pos * 100)}% · ${rgbToHex(cur.color).toUpperCase()}`;
       }
-      btnDelStop.disabled = cfg.stops.length <= 2;
+      btnDelStop.disabled = curStops.length <= 2;
 
       barEl.querySelectorAll(".tgfx-pin").forEach((pin) => {
         let moved = false;
@@ -1136,6 +1431,7 @@
         });
         pin.addEventListener("pointermove", (ev) => {
           if (draggingPin < 0) return;
+          if (!cfg.stops || !cfg.stops.length) cfg.stops = getActiveStops();
           const rect = barEl.getBoundingClientRect();
           if (rect.width <= 0) return;
           const np = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
@@ -1170,10 +1466,11 @@
     }
 
     function syncSubPicker() {
-      stopPickerWrap.classList.toggle("hidden", !stopEditorOpen);
+      stopPickerWrap.classList.toggle("hidden", !stopEditorOpen || cfg.source_kind === "palette");
       btnEditStop.textContent = stopEditorOpen ? "Hide Color Picker" : "Edit Stop Color";
-      if (!stopEditorOpen) return;
-      const cur = cfg.stops[selectedIdx] || cfg.stops[0];
+      if (!stopEditorOpen || cfg.source_kind === "palette") return;
+      const curStops = getActiveStops();
+      const cur = curStops[selectedIdx] || curStops[0];
       if (!cur) return;
       if (!subPicker) {
         subPicker = mountColorPicker(stopPickerWrap, {
@@ -1182,11 +1479,14 @@
           showHarmonies: false,
           showPalettes: false,
           onChange(rgb, isFinal) {
-            if (!cfg.stops[selectedIdx]) return;
-            cfg.stops[selectedIdx].color = [...rgb];
+            const nextStops = getActiveStops();
+            if (!nextStops[selectedIdx]) return;
+            nextStops[selectedIdx].color = [...rgb];
+            cfg.stops = nextStops;
             cfg.palette_id = "custom";
             renderBar();
             renderPalettes();
+            if (linkHint) linkHint.textContent = "Custom";
             emit(isFinal);
           },
         });
@@ -1230,23 +1530,26 @@
 
     barEl.addEventListener("click", (ev) => {
       if (ev.target.classList.contains("tgfx-pin")) return;
-      if (cfg.stops.length >= 16) {
+      const nextStops = getActiveStops();
+      if (nextStops.length >= 16) {
         persist.toast("Maximum 16 gradient stops");
         return;
       }
       const rect = barEl.getBoundingClientRect();
       if (rect.width <= 0) return;
       const pos = clamp((ev.clientX - rect.left) / rect.width, 0, 1);
-      const color = sampleStops(cfg.stops, pos);
+      const color = sampleStops(nextStops, pos);
       const added = { pos, color };
-      cfg.stops.push(added);
-      cfg.stops.sort((a, b) => a.pos - b.pos);
+      nextStops.push(added);
+      nextStops.sort((a, b) => a.pos - b.pos);
+      cfg.stops = nextStops;
       selectedIdx = cfg.stops.indexOf(added);
       cfg.palette_id = "custom";
       stopEditorOpen = true;
       renderBar();
       renderPalettes();
       syncSubPicker();
+      if (linkHint) linkHint.textContent = "Custom";
       emit(true);
     });
 
@@ -1256,32 +1559,39 @@
     });
 
     btnDelStop.addEventListener("click", () => {
-      if (cfg.stops.length <= 2) return;
-      cfg.stops.splice(selectedIdx, 1);
+      const nextStops = getActiveStops();
+      if (nextStops.length <= 2) return;
+      nextStops.splice(selectedIdx, 1);
+      cfg.stops = nextStops;
       selectedIdx = Math.max(0, Math.min(selectedIdx, cfg.stops.length - 1));
       cfg.palette_id = "custom";
       renderBar();
       renderPalettes();
       syncSubPicker();
+      if (linkHint) linkHint.textContent = "Custom";
       emit(true);
     });
 
     root.querySelector(".tgfx-btn-even")?.addEventListener("click", () => {
-      const n = cfg.stops.length;
+      const nextStops = getActiveStops();
+      const n = nextStops.length;
       if (n < 2) return;
-      cfg.stops.forEach((s, i) => { s.pos = i / (n - 1); });
+      nextStops.forEach((s, i) => { s.pos = i / (n - 1); });
+      cfg.stops = nextStops;
       cfg.palette_id = "custom";
       renderBar();
       renderPalettes();
+      if (linkHint) linkHint.textContent = "Custom";
       emit(true);
     });
 
     root.querySelector(".tgfx-btn-rev-stops")?.addEventListener("click", () => {
-      cfg.stops = cfg.stops.map((s) => ({ pos: 1 - s.pos, color: [...s.color] })).sort((a, b) => a.pos - b.pos);
+      cfg.stops = getActiveStops().map((s) => ({ pos: 1 - s.pos, color: [...s.color] })).sort((a, b) => a.pos - b.pos);
       cfg.palette_id = "custom";
       renderBar();
       renderPalettes();
       syncSubPicker();
+      if (linkHint) linkHint.textContent = "Custom";
       emit(true);
     });
 
@@ -1292,15 +1602,78 @@
       renderBar();
       renderPalettes();
       syncSubPicker();
+      if (linkHint) linkHint.textContent = "Custom";
       emit(true);
     });
 
     root.querySelector(".tgfx-btn-save-pal")?.addEventListener("click", () => {
+      const name = prompt("Name this custom gradient:", "My Gradient");
+      if (!name) return;
+      const entry = savePalette(name, getActiveStops(), "gradient");
+      cfg.palette_id = entry.id;
+      cfg.stops = [];
+      renderPalettes();
+      if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
+      emit(true);
+      persist.toast(`Saved gradient "${entry.name}"`);
+    });
+
+    kindPills.querySelectorAll(".pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextKind = btn.dataset.skind === "palette" ? "palette" : "gradient";
+        if (cfg.source_kind === nextKind) return;
+        cfg.source_kind = nextKind;
+        const list = getAllSources(nextKind);
+        if (list.length) {
+          cfg.palette_id = list[0].id;
+          cfg.stops = [];
+          cfg.colors = [];
+        }
+        syncShell();
+        renderPalettes();
+        renderBar();
+        renderSwatches();
+        emit(true);
+      });
+    });
+
+    root.querySelector(".tgfx-btn-add-swatch")?.addEventListener("click", () => {
+      const next = getActiveColors();
+      if (next.length >= 16) {
+        persist.toast("Maximum 16 palette colors");
+        return;
+      }
+      next.push(randomVividRgb());
+      cfg.palette_id = "custom";
+      cfg.colors = next;
+      cfg.stops = stopsFromColors(next);
+      renderSwatches();
+      renderPalettes();
+      if (linkHint) linkHint.textContent = "Custom";
+      emit(true);
+    });
+
+    root.querySelector(".tgfx-btn-rand-swatch")?.addEventListener("click", () => {
+      const next = randomHarmonyStops().map((s) => s.color);
+      cfg.palette_id = "custom";
+      cfg.colors = next;
+      cfg.stops = stopsFromColors(next);
+      renderSwatches();
+      renderPalettes();
+      if (linkHint) linkHint.textContent = "Custom";
+      emit(true);
+    });
+
+    root.querySelector(".tgfx-btn-save-swatch")?.addEventListener("click", () => {
       const name = prompt("Name this custom palette:", "My Palette");
       if (!name) return;
-      const entry = savePalette(name, cfg.stops);
+      const entry = savePalette(name, getActiveColors(), "palette");
       cfg.palette_id = entry.id;
+      cfg.colors = [];
+      cfg.stops = [];
       renderPalettes();
+      if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
+      emit(true);
       persist.toast(`Saved palette "${entry.name}"`);
     });
 
@@ -1328,34 +1701,50 @@
     cbRev.addEventListener("change", () => { cfg.reverse = cbRev.checked; emit(true); });
     cbMir.addEventListener("change", () => { cfg.mirror = cbMir.checked; emit(true); });
 
+    syncShell();
     renderPalettes();
     renderBar();
+    renderSwatches();
     syncControls();
 
     return {
       isBusy() {
-        return draggingPin >= 0 || draggingSlider || (subPicker && subPicker.isBusy());
+        return (
+          draggingPin >= 0 ||
+          draggingSlider ||
+          (subPicker && subPicker.isBusy()) ||
+          (patternEditor && typeof patternEditor.isBusy === "function" && patternEditor.isBusy())
+        );
       },
       setState(nextMode, nextCfg) {
-        if (COLOR_FX_MODES.includes(nextMode)) mode = nextMode;
+        if (isColorFxMode(nextMode)) mode = canonicalColorFxMode(nextMode);
         if (this.isBusy()) {
+          syncShell();
           syncControls();
           return;
         }
         const incoming = normalizeColorFx(nextCfg);
-        const sameStops = JSON.stringify(incoming.stops) === JSON.stringify(cfg.stops);
-        const samePal = incoming.palette_id === cfg.palette_id && incoming.blend === cfg.blend;
         cfg = incoming;
-        if (!sameStops || !samePal) {
+        syncShell();
+        if (canonicalColorFxMode(mode) !== "pattern") {
           renderBar();
+          renderSwatches();
           renderPalettes();
-          if (subPicker && cfg.stops[selectedIdx]) subPicker.setRgb(cfg.stops[selectedIdx].color);
+          if (subPicker && cfg.source_kind !== "palette") {
+            const st = getActiveStops();
+            if (st[selectedIdx]) subPicker.setRgb(st[selectedIdx].color);
+          }
+          syncControls();
         }
-        syncControls();
       },
       refreshSaved() {
         renderPalettes();
+        renderBar();
+        renderSwatches();
         if (subPicker) subPicker.refreshSaved();
+        if (patternEditor && typeof patternEditor.refreshSaved === "function") {
+          patternEditor.refreshSaved();
+        }
       },
     };
   }
@@ -1380,11 +1769,23 @@
 
   function normalizeColorFx(raw) {
     const r = raw || {};
-    const palette_id = String(r.palette_id || "sunset");
-    const stops = resolveStopsForConfig({ palette_id, stops: r.stops });
+    const source_kind = r.source_kind === "palette" ? "palette" : "gradient";
+    const palette_id = String(r.palette_id || (source_kind === "palette" ? "pal_christmas" : "sunset"));
+    const hasInlineStops = Array.isArray(r.stops) && r.stops.length > 0;
+    const hasInlineColors = Array.isArray(r.colors) && r.colors.length > 0;
+    const stops = hasInlineStops ? normStops(r.stops) : [];
+    const colors = hasInlineColors ? normColors(r.colors) : [];
+    const rawLayers = Array.isArray(r.layers) ? r.layers.slice(0, 6) : [];
+    const layers = rawLayers.map((ly, idx) =>
+      window.TetraPattern && typeof window.TetraPattern.normalizeLayer === "function"
+        ? window.TetraPattern.normalizeLayer(ly, idx)
+        : ly
+    );
     return {
+      source_kind,
       palette_id,
       stops,
+      colors,
       speed: clamp(r.speed != null ? Number(r.speed) : 0.8, 0, 8),
       scale: clamp(r.scale != null ? Number(r.scale) : 1.0, 0.1, 8),
       intensity: clamp(r.intensity != null ? Number(r.intensity) : 0.75, 0.01, 1.0),
@@ -1395,6 +1796,7 @@
       blend: ["smooth", "linear", "hard"].includes(r.blend) ? r.blend : "smooth",
       offset: clamp(r.offset != null ? Number(r.offset) : 0, 0, 1),
       color_space: ["rgb", "hsv", "oklab"].includes(r.color_space) ? r.color_space : "rgb",
+      layers,
     };
   }
 
@@ -1465,8 +1867,12 @@
 
   window.TetraColor = {
     COLOR_FX_MODES,
+    LEGACY_COLOR_FX_MODES,
     COLOR_FX_META,
+    isColorFxMode,
+    canonicalColorFxMode,
     BUILTIN_PALETTES,
+    BUILTIN_DISCRETE_PALETTES,
     DEFAULT_SWATCHES,
     rgbToHex,
     hexToRgb,
@@ -1476,17 +1882,33 @@
     rgbToHsl,
     hslToRgb,
     kelvinToRgb,
+    normRgb,
     normStops,
+    normColors,
+    stopsFromColors,
+    colorsFromStops,
+    resolveSourceForConfig,
     resolveStopsForConfig,
     sampleStops,
     stopsToCssGradient,
+    colorsToCssSwatches,
+    randomVividRgb,
+    randomHarmonyStops,
     normalizeColorFx,
     computeHarmonies,
     getAllPalettes,
+    getAllGradients,
+    getAllDiscretePalettes,
+    getAllSources,
     getSavedPalettes,
+    savePalette,
+    updateSavedPalette,
+    removeSavedPalette,
     getSavedColors,
     getPaletteName,
     setPersistenceCallbacks,
+    canSyncServer: () => !!(persist && persist.canSyncServer && persist.canSyncServer()),
+    toast: (msg) => { if (persist && persist.toast) persist.toast(msg); },
     mountColorPicker,
     mountGradientEditor,
     openPopoverPicker,

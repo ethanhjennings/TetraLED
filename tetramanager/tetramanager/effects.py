@@ -9,7 +9,7 @@ from __future__ import annotations
 import colorsys
 import math
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .dither import (
     DITHER_MIN_FPS,
@@ -20,6 +20,7 @@ from .dither import (
     round_pwm_u8,
 )
 from .models import COLOR_FX_MODES, ColorFxConfig, ControllerConfig, ShimmerConfig, WarmWhiteConfig
+from .patterns import BUILTIN_DISCRETE_PALETTES, render_pattern_samples, resolve_color_source
 
 KELVIN_MIN: int = 1500
 KELVIN_MAX: int = 10000
@@ -1673,19 +1674,21 @@ def _lerp_color(
     return (c0[0] + (c1[0] - c0[0]) * f, c0[1] + (c1[1] - c0[1]) * f, c0[2] + (c1[2] - c0[2]) * f)
 
 
-def resolve_color_fx_stops(cfg: ColorFxConfig) -> Tuple[Tuple[float, Tuple[int, int, int]], ...]:
-    if cfg.stops:
-        items = []
-        for s in cfg.stops:
-            c = s.color or [255, 190, 100]
-            r = max(0, min(255, int(c[0]) if len(c) > 0 else 0))
-            g = max(0, min(255, int(c[1]) if len(c) > 1 else 0))
-            b = max(0, min(255, int(c[2]) if len(c) > 2 else 0))
-            items.append((round(max(0.0, min(1.0, float(s.pos))), 4), (r, g, b)))
-        items.sort(key=lambda x: x[0])
-        return tuple(items)
-    _, preset = BUILTIN_PALETTES.get(cfg.palette_id, BUILTIN_PALETTES["sunset"])
-    return tuple(preset)
+def resolve_color_fx_stops(
+    cfg: ColorFxConfig,
+    custom_palettes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Tuple[float, Tuple[int, int, int]], ...]:
+    linked = (cfg.palette_id != "custom" and not cfg.stops and not getattr(cfg, "colors", None))
+    _, stops, _ = resolve_color_source(
+        cfg.palette_id,
+        getattr(cfg, "source_kind", "gradient"),
+        cfg.stops,
+        getattr(cfg, "colors", ()),
+        linked,
+        BUILTIN_PALETTES,
+        custom_palettes,
+    )
+    return stops
 
 
 @lru_cache(maxsize=256)
@@ -1766,12 +1769,26 @@ def render_color_fx_samples(
     mode: str,
     t_sec: float,
     cfg: ColorFxConfig,
+    custom_palettes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Tuple[float, float, float]]:
     """Return `count` normalized linear-ready sRGB `(r, g, b)` floats in `[0.0, 1.0]`."""
     if count <= 0:
         return []
-    stops = resolve_color_fx_stops(cfg)
+    if mode == "pattern":
+        return render_pattern_samples(
+            count,
+            t_sec,
+            cfg,
+            builtin_gradients=BUILTIN_PALETTES,
+            build_lut_fn=_build_palette_lut_256,
+            sample_lut_fn=_sample_lut_clamped,
+            pixel_hashes_fn=_color_fx_pixel_hashes,
+            custom_palettes=custom_palettes,
+        )
+    stops = resolve_color_fx_stops(cfg, custom_palettes=custom_palettes)
     blend = cfg.blend if cfg.blend in ("smooth", "linear", "hard") else "smooth"
+    if getattr(cfg, "source_kind", "gradient") == "palette":
+        blend = "hard"
     cspace = cfg.color_space if cfg.color_space in ("rgb", "hsv", "oklab") else "rgb"
     lut = _build_palette_lut_256(stops, blend, cspace)
     c_first = stops[0][1]
@@ -1981,6 +1998,7 @@ def render_color_fx_controller(
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     min_lit: float = MIN_LIT_PWM,
+    custom_palettes: Optional[List[Dict[str, Any]]] = None,
 ) -> bytes:
     """Render any built-in `COLOR_FX_MODES` effect with float gamma, white balance & optional dithering."""
     total_ch = controller.total_channels()
@@ -2011,7 +2029,7 @@ def render_color_fx_controller(
             continue
         has_wb = not strip.is_white_balance_identity()
         wb_r, wb_g, wb_b, _, _ = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
-        samples = render_color_fx_samples(strip.count, mode, t_sec, cfg)
+        samples = render_color_fx_samples(strip.count, mode, t_sec, cfg, custom_palettes=custom_palettes)
         for p, (rf, gf, bf) in enumerate(samples):
             off = start + p * bpp
             if off + bpp > total_ch:

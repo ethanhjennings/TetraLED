@@ -935,7 +935,9 @@ class KasaPlugin(LightProviderPlugin):
                 if eff.mode == "rainbow":
                     raw = render_rainbow_controller(vctrl, t_sec)
                 elif eff.mode in COLOR_FX_MODES:
-                    raw = render_color_fx_controller(vctrl, eff.mode, t_sec, eff.color_fx)
+                    raw = render_color_fx_controller(
+                        vctrl, eff.mode, t_sec, eff.color_fx, custom_palettes=cfg.custom_palettes
+                    )
                 elif eff.mode == "fast_chase":
                     chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
                     raw = render_fast_chase_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)

@@ -595,6 +595,7 @@ class AmbientRendererMixin:
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
                 min_lit=min_lit,
+                custom_palettes=self.config.custom_palettes,
             )
         if mode == "rainbow":
             return render_rainbow_controller(

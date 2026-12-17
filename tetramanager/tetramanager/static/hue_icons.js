@@ -332,6 +332,24 @@
         }
         return { stops: [fallbackKelvinToRgb(kelvin || 2950)], isAnimated: false };
       }
+      case "pattern": {
+        const cfx = eff.color_fx || {};
+        let stops = null;
+        if (typeof window !== "undefined" && window.TetraPattern && typeof window.TetraPattern.getPatternCardStops === "function") {
+          const ps = window.TetraPattern.getPatternCardStops(cfx);
+          if (Array.isArray(ps) && ps.length) stops = ps.map((c) => normRgb(c));
+        }
+        if (!stops && typeof window !== "undefined" && window.TetraColor && typeof window.TetraColor.resolveStopsForConfig === "function") {
+          const resolved = window.TetraColor.resolveStopsForConfig(cfx);
+          if (Array.isArray(resolved) && resolved.length) stops = resolved.slice(0, 4).map((s) => normRgb(s.color));
+        }
+        if (!stops) stops = [[255, 90, 54], [255, 196, 86]];
+        const layers = Array.isArray(cfx.layers) && cfx.layers.length ? cfx.layers : null;
+        const isAnimated = layers
+          ? layers.some((l) => l && l.enabled !== false && l.anim && l.anim !== "static" && Number(l.speed ?? 0.6) > 0.01)
+          : Number(cfx.speed ?? 0.8) > 0.01;
+        return { stops, isAnimated };
+      }
       case "gradient":
       case "palette":
       case "breathe":

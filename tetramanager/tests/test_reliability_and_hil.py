@@ -3426,7 +3426,7 @@ def test_color_fx_builtin_modes_palettes_spaces_and_scenes() -> None:
     from tetramanager.models import COLOR_FX_MODES, ColorFxConfig, ControllerConfig, GradientStop, StripConfig
     from tetramanager.server import create_app
 
-    assert len(COLOR_FX_MODES) == 7
+    assert len(COLOR_FX_MODES) == 8 and "pattern" in COLOR_FX_MODES
     assert len(BUILTIN_PALETTES) >= 20
 
     # 1. Stop validation: hex strings, sorting, 16-stop cap, and builtin palette lookup when empty
@@ -3576,6 +3576,226 @@ def test_color_fx_builtin_modes_palettes_spaces_and_scenes() -> None:
     r_bloom, f_bloom = _rise_fall_ratio(0.25, 10.0)
     assert f_snap > r_snap * 8, f"expected slow fall >> fast rise, got rise={r_snap} fall={f_snap}"
     assert r_bloom > f_bloom * 8, f"expected slow rise >> fast fall, got rise={r_bloom} fall={f_bloom}"
+
+    # 7. Discrete palettes, pattern tokens (gaps, random, subsets, hold, seed), gradient-of-gradient,
+    #    live linking to custom_palettes, multi-layer compositing, animations, and perf.
+    from tetramanager.models import (
+        PATTERN_ANIM_MODES,
+        GradientMapStop,
+        PatternLayer,
+    )
+    from tetramanager.patterns import (
+        BUILTIN_DISCRETE_PALETTES,
+        GRADIENT_PATTERN_PRESETS,
+        PALETTE_PATTERN_PRESETS,
+    )
+
+    assert len(BUILTIN_DISCRETE_PALETTES) >= 12
+    assert len(PALETTE_PATTERN_PRESETS) >= 10
+    assert len(GRADIENT_PATTERN_PRESETS) >= 8
+
+    # 7a. Alternating discrete palette + transparent gap "_" + block_size + softness
+    rg_cols = [[255, 0, 0], [0, 255, 0], [0, 0, 255]]
+    ly_gap = PatternLayer(
+        source_kind="palette",
+        palette_id="custom",
+        linked=False,
+        colors=rg_cols,
+        tokens=["0", "_", "1"],
+        block_size=1,
+        softness=0.0,
+        anim="static",
+    )
+    sg = render_color_fx_samples(6, "pattern", 0.0, ColorFxConfig(layers=[ly_gap]))
+    assert sg[0][0] > 0.99 and sg[0][1] < 0.01
+    assert max(sg[1]) < 0.01  # "_" gap is black on empty canvas
+    assert sg[2][1] > 0.99 and sg[2][0] < 0.01
+    assert sg[3][0] > 0.99 and max(sg[4]) < 0.01 and sg[5][1] > 0.99
+
+    ly_blk = PatternLayer(
+        source_kind="palette",
+        palette_id="custom",
+        linked=False,
+        colors=rg_cols,
+        tokens=["0", "1"],
+        block_size=3,
+        softness=0.0,
+        anim="static",
+    )
+    sb = render_color_fx_samples(6, "pattern", 0.0, ColorFxConfig(layers=[ly_blk]))
+    assert all(sb[i][0] > 0.99 for i in range(3))
+    assert all(sb[i][1] > 0.99 for i in range(3, 6))
+
+    ly_soft = ly_blk.model_copy(update={"block_size": 4, "softness": 1.0})
+    ss = render_color_fx_samples(8, "pattern", 0.0, ColorFxConfig(layers=[ly_soft]))
+    assert any(0.05 < c[0] < 0.95 and 0.05 < c[1] < 0.95 for c in ss), "softness did not blend adjacent blocks"
+
+    # 7b. Random token "?" determinism, subset "?0,2" constraint, random_hold epoch switch, random_seed re-roll
+    ly_rand = PatternLayer(
+        source_kind="palette",
+        palette_id="custom",
+        linked=False,
+        colors=rg_cols,
+        tokens=["?"],
+        block_size=1,
+        anim="static",
+        random_hold=0.0,
+        random_seed=42,
+    )
+    sr1 = render_color_fx_samples(60, "pattern", 0.0, ColorFxConfig(layers=[ly_rand]))
+    sr2 = render_color_fx_samples(60, "pattern", 99.5, ColorFxConfig(layers=[ly_rand]))
+    assert sr1 == sr2, "random_hold=0 should be static/deterministic across time"
+    assert len({(round(r), round(g), round(b)) for r, g, b in sr1}) >= 2
+    sr_reroll = render_color_fx_samples(60, "pattern", 0.0, ColorFxConfig(layers=[ly_rand.model_copy(update={"random_seed": 999})]))
+    assert sr_reroll != sr1, "changing random_seed should change random pattern output"
+
+    ly_sub = ly_rand.model_copy(update={"tokens": ["?0,2"], "random_hold": 0.5})
+    ssub0 = render_color_fx_samples(80, "pattern", 0.1, ColorFxConfig(layers=[ly_sub]))
+    ssub1 = render_color_fx_samples(80, "pattern", 1.1, ColorFxConfig(layers=[ly_sub]))
+    assert all(g < 0.01 for _, g, _ in ssub0), "subset ?0,2 must exclude color index 1 (green)"
+    assert any(r > 0.99 for r, _, _ in ssub0) and any(b > 0.99 for _, _, b in ssub0)
+    assert ssub0 != ssub1, "random_hold=0.5 should advance across epoch boundaries"
+
+    # 7c. Gradient-of-gradient grad_map: mirror symmetry (pingpong), alpha=0 transparency, stepped hard blend
+    rb_stops = [GradientStop(pos=0.0, color=[255, 0, 0]), GradientStop(pos=1.0, color=[0, 0, 255])]
+    ly_pp = PatternLayer(
+        source_kind="gradient",
+        palette_id="custom",
+        linked=False,
+        stops=rb_stops,
+        blend="linear",
+        map_blend="linear",
+        grad_map=[
+            GradientMapStop(pos=0.0, val=0.0, alpha=1.0),
+            GradientMapStop(pos=0.5, val=1.0, alpha=1.0),
+            GradientMapStop(pos=1.0, val=0.0, alpha=1.0),
+        ],
+        anim="static",
+    )
+    spp = render_color_fx_samples(11, "pattern", 0.0, ColorFxConfig(layers=[ly_pp]))
+    assert spp[0][0] > 0.95 and spp[10][0] > 0.95 and spp[5][2] > 0.95
+    assert abs(spp[2][0] - spp[8][0]) < 0.03
+
+    ly_alpha = ly_pp.model_copy(
+        update={
+            "grad_map": [
+                GradientMapStop(pos=0.0, val=0.0, alpha=0.0),
+                GradientMapStop(pos=0.5, val=1.0, alpha=1.0),
+                GradientMapStop(pos=1.0, val=0.0, alpha=0.0),
+            ]
+        }
+    )
+    sa = render_color_fx_samples(11, "pattern", 0.0, ColorFxConfig(layers=[ly_alpha]))
+    assert max(sa[0]) < 0.02 and max(sa[10]) < 0.02 and sa[5][2] > 0.95
+
+    ly_step = ly_pp.model_copy(
+        update={
+            "map_blend": "hard",
+            "grad_map": [
+                GradientMapStop(pos=0.0, val=0.0, alpha=1.0),
+                GradientMapStop(pos=0.5, val=1.0, alpha=1.0),
+            ],
+        }
+    )
+    sst = render_color_fx_samples(10, "pattern", 0.0, ColorFxConfig(layers=[ly_step]))
+    assert all((c[0] > 0.95 and c[2] < 0.05) or (c[2] > 0.95 and c[0] < 0.05) for c in sst)
+
+    # 7d. Live linking to custom_palettes (both gradient and discrete palette)
+    cp_v1 = [
+        {"id": "cp_pal1", "name": "MyPal", "kind": "palette", "colors": [[255, 0, 0]]},
+        {"id": "cp_grad1", "name": "MyGrad", "kind": "gradient", "stops": [{"pos": 0.0, "color": [255, 0, 0]}, {"pos": 1.0, "color": [255, 0, 0]}]},
+    ]
+    cp_v2 = [
+        {"id": "cp_pal1", "name": "MyPal", "kind": "palette", "colors": [[0, 255, 0]]},
+        {"id": "cp_grad1", "name": "MyGrad", "kind": "gradient", "stops": [{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 1.0, "color": [0, 0, 255]}]},
+    ]
+    ly_lp = PatternLayer(source_kind="palette", palette_id="cp_pal1", linked=True, tokens=["0"], anim="static")
+    ly_lg = PatternLayer(source_kind="gradient", palette_id="cp_grad1", linked=True, anim="static")
+    assert render_color_fx_samples(3, "pattern", 0.0, ColorFxConfig(layers=[ly_lp]), custom_palettes=cp_v1)[0][0] > 0.95
+    assert render_color_fx_samples(3, "pattern", 0.0, ColorFxConfig(layers=[ly_lp]), custom_palettes=cp_v2)[0][1] > 0.95
+    assert render_color_fx_samples(3, "pattern", 0.0, ColorFxConfig(layers=[ly_lg]), custom_palettes=cp_v1)[0][0] > 0.95
+    assert render_color_fx_samples(3, "pattern", 0.0, ColorFxConfig(layers=[ly_lg]), custom_palettes=cp_v2)[0][2] > 0.95
+
+    # 7e. Multi-layer compositing: normal with gap, add, mask, subtract, disabled skipped, 6-layer cap
+    base_red = PatternLayer(source_kind="palette", palette_id="custom", linked=False, colors=[[255, 0, 0]], tokens=["0"], anim="static")
+    over_blue_gap = PatternLayer(source_kind="palette", palette_id="custom", linked=False, colors=[[0, 0, 255]], tokens=["0", "_"], anim="static", blend_mode="normal")
+    sn = render_color_fx_samples(4, "pattern", 0.0, ColorFxConfig(layers=[base_red, over_blue_gap]))
+    assert sn[0][2] > 0.99 and sn[0][0] < 0.01  # blue overwrites red
+    assert sn[1][0] > 0.99 and sn[1][2] < 0.01  # gap reveals red base
+
+    sadd = render_color_fx_samples(2, "pattern", 0.0, ColorFxConfig(layers=[base_red, over_blue_gap.model_copy(update={"blend_mode": "add"})]))
+    assert sadd[0][0] > 0.99 and sadd[0][2] > 0.99  # red + blue = magenta
+    assert sadd[1][0] > 0.99 and sadd[1][2] < 0.01
+
+    over_white_gap = PatternLayer(source_kind="palette", palette_id="custom", linked=False, colors=[[255, 255, 255]], tokens=["0", "_"], anim="static", blend_mode="mask")
+    smask = render_color_fx_samples(2, "pattern", 0.0, ColorFxConfig(layers=[base_red, over_white_gap]))
+    assert smask[0][0] > 0.99 and max(smask[1]) < 0.01  # white luma mask keeps slot 0, hides slot 1
+    smask_b = render_color_fx_samples(2, "pattern", 0.0, ColorFxConfig(layers=[base_red, over_blue_gap.model_copy(update={"blend_mode": "mask"})]))
+    assert 0.10 < smask_b[0][0] < 0.13 and max(smask_b[1]) < 0.01  # blue luma mask (~0.114)
+
+    base_white = PatternLayer(source_kind="palette", palette_id="custom", linked=False, colors=[[255, 255, 255]], tokens=["0"], anim="static")
+    ssub_pix = render_color_fx_samples(2, "pattern", 0.0, ColorFxConfig(layers=[base_white, over_blue_gap.model_copy(update={"blend_mode": "subtract"})]))
+    assert ssub_pix[0][0] > 0.99 and ssub_pix[0][1] > 0.99 and ssub_pix[0][2] < 0.01  # white - blue = yellow
+
+    sdis = render_color_fx_samples(2, "pattern", 0.0, ColorFxConfig(layers=[base_red, over_blue_gap.model_copy(update={"enabled": False})]))
+    assert sdis[0][0] > 0.99 and sdis[0][2] < 0.01
+
+    capped = ColorFxConfig(layers=[base_red.model_copy(update={"id": f"l{i}"}) for i in range(10)])
+    assert len(capped.layers) == 6
+
+    # 7f. All PATTERN_ANIM_MODES produce finite [0, 1] values and 3-layer 300px stays fast (< 5 ms/frame)
+    for anim_mode in PATTERN_ANIM_MODES:
+        ly_a = PatternLayer(source_kind="palette", palette_id="pal_rainbow", linked=True, tokens=["0", "1", "2", "?"], anim=anim_mode, speed=1.4)
+        out = render_color_fx_samples(300, "pattern", 1.23, ColorFxConfig(layers=[ly_a]))
+        assert len(out) == 300
+        assert all(0.0 <= r <= 1.0 and 0.0 <= g <= 1.0 and 0.0 <= b <= 1.0 for r, g, b in out), f"out-of-range for anim={anim_mode}"
+
+    three_layer_cfx = ColorFxConfig(
+        layers=[
+            PatternLayer(source_kind="gradient", palette_id="aurora", linked=True, anim="scroll", speed=0.8),
+            PatternLayer(source_kind="palette", palette_id="pal_christmas", linked=True, tokens=["0", "_", "1", "?"], anim="bounce", speed=1.1, blend_mode="add", opacity=0.7),
+            PatternLayer(source_kind="gradient", palette_id="sunset", linked=True, preset="ribbon", anim="wave", speed=1.5, blend_mode="screen", opacity=0.5),
+        ]
+    )
+    t_p0 = time.perf_counter()
+    for i in range(50):
+        render_color_fx_controller(big_ctrl, "pattern", i * 0.02, three_layer_cfx)
+    pat_ms = (time.perf_counter() - t_p0) * 1000.0 / 50.0
+    assert pat_ms < 5.0, f"3-layer pattern too slow: {pat_ms:.2f} ms/frame"
+
+    # 7g. API persistence for custom_palettes (kind='palette', cap 64) and scene capture/restore of pattern layers
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            rp = client.patch(
+                "/api/settings",
+                json={
+                    "idle_mode": "pattern",
+                    "custom_palettes": [
+                        {"id": f"cp_{i}", "name": f"P{i}", "kind": "palette", "colors": [[255, i * 2 % 255, 0]]}
+                        for i in range(70)
+                    ],
+                    "color_fx": {
+                        "layers": [
+                            {"id": "a", "name": "Base", "source_kind": "palette", "palette_id": "cp_0", "linked": True, "tokens": ["0", "_", "?0,1"], "block_size": 2, "anim": "scroll", "speed": 0.9},
+                            {"id": "b", "name": "Ribbon", "source_kind": "gradient", "palette_id": "aurora", "linked": True, "anim": "wave", "blend_mode": "add", "opacity": 0.6},
+                        ]
+                    },
+                },
+            )
+            assert rp.status_code == 200
+            dp = rp.json()
+            assert len(dp["custom_palettes"]) == 64
+            assert dp["custom_palettes"][0]["kind"] == "palette"
+            assert dp["idle_mode"] == "pattern" and len(dp["color_fx"]["layers"]) == 2
+            assert dp["color_fx"]["layers"][0]["tokens"] == ["0", "_", "?0,1"]
+
+            eng = app.state.engine
+            sc = eng.capture_scene("Pattern Scene", accent_color="#38e4ff")
+            eng.update_settings({"idle_mode": "solid", "solid_color": [10, 20, 30]})
+            rest = eng.activate_scene(sc.id)
+            assert rest.idle_mode == "pattern" and len(rest.color_fx.layers) == 2
+            assert rest.color_fx.layers[1].blend_mode == "add"
 
 
 def test_esp32_browser_flasher_firmware_api():

@@ -133,18 +133,62 @@ class ShimmerConfig(BaseModel):
 
 
 COLOR_FX_MODES = (
-    "gradient",
-    "palette",
+    "pattern",
     "breathe",
     "twinkle",
     "meteor",
     "fire",
     "marquee",
+    "gradient",  # Legacy alias for pattern (gradient sweep)
+    "palette",   # Legacy alias for pattern (gradient waves)
+)
+
+PATTERN_ANIM_MODES = (
+    "static",
+    "scroll",
+    "bounce",
+    "wave",
+    "breathe",
+    "pulse",
+    "twinkle",
+    "cycle",
+    "strobe",
+)
+
+PATTERN_BLEND_MODES = (
+    "normal",
+    "add",
+    "screen",
+    "multiply",
+    "max",
+    "mask",
+    "subtract",
 )
 
 
+def _coerce_rgb_triplet(raw_c: Any, fallback: Tuple[int, int, int] = (255, 190, 100)) -> List[int]:
+    if isinstance(raw_c, str) and raw_c.strip().startswith("#"):
+        h = raw_c.strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        if len(h) == 6:
+            try:
+                return [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)]
+            except Exception:
+                return list(fallback)
+    if not isinstance(raw_c, (list, tuple)):
+        return list(fallback)
+    rgb = []
+    for i in range(3):
+        try:
+            rgb.append(max(0, min(255, int(round(float(raw_c[i]))))))
+        except Exception:
+            rgb.append(0)
+    return rgb
+
+
 class GradientStop(BaseModel):
-    """Single color stop inside a gradient/palette (pos 0.0..1.0, RGB 0..255)."""
+    """Single color stop inside a gradient (pos 0.0..1.0, RGB 0..255)."""
     pos: float = Field(default=0.0, ge=0.0, le=1.0)
     color: List[int] = Field(default_factory=lambda: [255, 190, 100])
 
@@ -158,34 +202,148 @@ class GradientStop(BaseModel):
             except Exception:
                 p = 0.0
             d["pos"] = max(0.0, min(1.0, p))
-            raw_c = d.get("color")
-            if isinstance(raw_c, str) and raw_c.strip().startswith("#"):
-                h = raw_c.strip().lstrip("#")
-                if len(h) == 3:
-                    h = "".join(ch * 2 for ch in h)
-                if len(h) == 6:
-                    try:
-                        raw_c = [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)]
-                    except Exception:
-                        raw_c = [255, 190, 100]
-            if not isinstance(raw_c, (list, tuple)):
-                raw_c = [255, 190, 100]
-            rgb = []
-            for i in range(3):
-                try:
-                    rgb.append(max(0, min(255, int(round(float(raw_c[i]))))))
-                except Exception:
-                    rgb.append(0)
-            d["color"] = rgb
+            d["color"] = _coerce_rgb_triplet(d.get("color"))
             return d
         return data
 
 
-class ColorFxConfig(BaseModel):
-    """Shared configuration for built-in Gradient, Palette, Breathe, Twinkle, Meteor, Fire & Marquee modes."""
+class GradientMapStop(BaseModel):
+    """Single stop inside a gradient-of-gradient pattern mapping.
+
+    `pos` is the location along the pattern cycle (0..1), `val` is the referenced
+    position inside the linked source gradient (0..1), and `alpha` is optional
+    layer opacity (0..1) for overlay ribbons/bands.
+    """
+    pos: float = Field(default=0.0, ge=0.0, le=1.0)
+    val: float = Field(default=0.0, ge=0.0, le=1.0)
+    alpha: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_map_stop(cls, data):
+        if isinstance(data, dict):
+            d = dict(data)
+            for k, default in (("pos", 0.0), ("val", 0.0), ("alpha", 1.0)):
+                try:
+                    v = float(d.get(k, default))
+                except Exception:
+                    v = default
+                d[k] = max(0.0, min(1.0, v))
+            return d
+        return data
+
+
+def _sanitize_pattern_token(raw: Any) -> str:
+    s = str(raw if raw is not None else "0").strip()
+    if s in ("_", "-", "off", ""):
+        return "_"
+    if s == "?":
+        return "?"
+    if s.startswith("?"):
+        parts = []
+        for chunk in s[1:].split(","):
+            chunk = chunk.strip()
+            if chunk.isdigit():
+                idx = max(0, min(15, int(chunk)))
+                if idx not in parts:
+                    parts.append(idx)
+        return "?" + ",".join(str(i) for i in sorted(parts)) if parts else "?"
+    try:
+        return str(max(0, min(15, int(s))))
+    except Exception:
+        return "0"
+
+
+class PatternLayer(BaseModel):
+    """Single stackable layer inside the unified `pattern` effect."""
+    id: str = Field(default="ly_1")
+    name: str = Field(default="Layer 1")
+    enabled: bool = True
+    # Linked color source (either continuous "gradient" or discrete "palette")
+    source_kind: Literal["gradient", "palette"] = "gradient"
     palette_id: str = Field(default="sunset")
-    # Empty list means resolve automatically from `BUILTIN_PALETTES[palette_id]`.
+    linked: bool = True
     stops: List[GradientStop] = Field(default_factory=list)
+    colors: List[List[int]] = Field(default_factory=list)
+    blend: Literal["smooth", "linear", "hard"] = "smooth"
+    color_space: Literal["rgb", "hsv", "oklab"] = "rgb"
+    # Pattern definition
+    preset: str = Field(default="sweep")
+    tokens: List[str] = Field(default_factory=lambda: ["0", "1"])  # Discrete palette pattern slots (1..32)
+    grad_map: List[GradientMapStop] = Field(default_factory=list)  # Gradient-of-gradient stops (2..16)
+    map_blend: Literal["smooth", "linear", "hard"] = "smooth"
+    block_size: int = Field(default=1, ge=1, le=64)  # LEDs per discrete token
+    softness: float = Field(default=0.0, ge=0.0, le=1.0)  # Edge fade for discrete tokens
+    random_hold: float = Field(default=0.0, ge=0.0, le=10.0)  # 0 = static random; >0 = re-roll interval (s)
+    random_seed: int = Field(default=1, ge=0, le=999999)
+    # Motion & animation
+    anim: Literal[
+        "static", "scroll", "bounce", "wave", "breathe", "pulse", "twinkle", "cycle", "strobe"
+    ] = "static"
+    speed: float = Field(default=0.8, ge=0.0, le=8.0)
+    scale: float = Field(default=1.0, ge=0.1, le=8.0)
+    offset: float = Field(default=0.0, ge=0.0, le=1.0)
+    intensity: float = Field(default=0.75, ge=0.05, le=1.0)
+    reverse: bool = False
+    mirror: bool = False
+    # Layer compositing
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    blend_mode: Literal[
+        "normal", "add", "screen", "multiply", "max", "mask", "subtract"
+    ] = "normal"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_layer(cls, data):
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "colors" in d and isinstance(d["colors"], list):
+            d["colors"] = [_coerce_rgb_triplet(c) for c in d["colors"][:16]]
+        if "tokens" in d and isinstance(d["tokens"], list):
+            toks = [_sanitize_pattern_token(t) for t in d["tokens"][:32]]
+            d["tokens"] = toks if toks else ["0", "1"]
+        if d.get("source_kind") not in ("gradient", "palette"):
+            d["source_kind"] = "gradient"
+        if d.get("anim") not in PATTERN_ANIM_MODES:
+            d["anim"] = "static"
+        if d.get("blend_mode") not in PATTERN_BLEND_MODES:
+            d["blend_mode"] = "normal"
+        if d.get("blend") not in ("smooth", "linear", "hard"):
+            d["blend"] = "smooth"
+        if d.get("map_blend") not in ("smooth", "linear", "hard"):
+            d["map_blend"] = "smooth"
+        if d.get("color_space") not in ("rgb", "hsv", "oklab"):
+            d["color_space"] = "rgb"
+        return d
+
+    @model_validator(mode="after")
+    def _normalize_lists(self):
+        if len(self.stops) > 16:
+            self.stops = self.stops[:16]
+        if len(self.stops) > 1:
+            self.stops = sorted(self.stops, key=lambda s: float(s.pos))
+        if len(self.colors) > 16:
+            self.colors = self.colors[:16]
+        if len(self.tokens) > 32:
+            self.tokens = self.tokens[:32]
+        if not self.tokens:
+            self.tokens = ["0", "1"]
+        if len(self.grad_map) > 16:
+            self.grad_map = self.grad_map[:16]
+        if len(self.grad_map) > 1:
+            self.grad_map = sorted(self.grad_map, key=lambda s: float(s.pos))
+        return self
+
+
+class ColorFxConfig(BaseModel):
+    """Shared configuration for built-in Pattern, Breathe, Twinkle, Meteor, Fire & Marquee modes."""
+    source_kind: Literal["gradient", "palette"] = "gradient"
+    palette_id: str = Field(default="sunset")
+    # Empty list means resolve automatically from linked `palette_id`.
+    stops: List[GradientStop] = Field(default_factory=list)
+    # Optional discrete color swatches when `source_kind == "palette"` and unlinked/custom.
+    colors: List[List[int]] = Field(default_factory=list)
     speed: float = Field(default=0.8, ge=0.0, le=8.0)       # 0.0 = static / frozen
     scale: float = Field(default=1.0, ge=0.1, le=8.0)       # Repeats / zoom / count
     intensity: float = Field(default=0.75, ge=0.01, le=1.0) # Depth / tail / density / contrast
@@ -196,6 +354,21 @@ class ColorFxConfig(BaseModel):
     blend: Literal["smooth", "linear", "hard"] = "smooth"
     offset: float = Field(default=0.0, ge=0.0, le=1.0)      # Phase / alignment shift
     color_space: Literal["rgb", "hsv", "oklab"] = "rgb"
+    # Stacked layers for `pattern` mode (up to 6). When empty, a default single layer
+    # is synthesized from the top-level fields above.
+    layers: List[PatternLayer] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_cfx(cls, data):
+        if isinstance(data, dict):
+            d = dict(data)
+            if "colors" in d and isinstance(d["colors"], list):
+                d["colors"] = [_coerce_rgb_triplet(c) for c in d["colors"][:16]]
+            if d.get("source_kind") not in ("gradient", "palette"):
+                d["source_kind"] = "gradient"
+            return d
+        return data
 
     @model_validator(mode="after")
     def _sort_and_cap_stops(self):
@@ -203,6 +376,10 @@ class ColorFxConfig(BaseModel):
             self.stops = self.stops[:16]
         if len(self.stops) > 1:
             self.stops = sorted(self.stops, key=lambda s: float(s.pos))
+        if len(self.colors) > 16:
+            self.colors = self.colors[:16]
+        if len(self.layers) > 6:
+            self.layers = self.layers[:6]
         return self
 
 

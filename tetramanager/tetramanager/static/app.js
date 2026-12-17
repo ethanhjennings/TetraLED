@@ -157,8 +157,9 @@ const EFFECT_MODE_LABELS = {
   global: "Global",
   warm_white_shimmer: "White",
   solid: "Solid",
-  gradient: "Gradient",
-  palette: "Palette",
+  pattern: "Pattern",
+  gradient: "Pattern",
+  palette: "Pattern",
   breathe: "Breathe",
   shimmer: "Shimmer",
   twinkle: "Twinkle",
@@ -1262,7 +1263,7 @@ function updateIdleModeUi(mode) {
     "hidden",
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
-  const isColorFx = !!(window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(mode));
+  const isColorFx = !!(window.TetraColor && window.TetraColor.isColorFxMode(mode));
   document.getElementById("solidControls")?.classList.toggle("hidden", mode !== "solid");
   document.getElementById("colorFxControls")?.classList.toggle("hidden", !isColorFx);
   document.getElementById("customEffectControls")?.classList.toggle("hidden", mode !== "custom_effect");
@@ -1713,6 +1714,9 @@ if (window.TetraColor) {
     onSavePalettes: (pals) => {
       if (appConfig) appConfig.custom_palettes = pals;
       scheduleSettingsPatch({ custom_palettes: pals }, false);
+      if (effColorFxEditor && !effColorFxEditor.isBusy?.()) effColorFxEditor.refreshSaved();
+      if (homeColorFxEditor && !homeColorFxEditor.isBusy?.()) homeColorFxEditor.refreshSaved();
+      if (typeof refreshStaticHueCardColors === "function") refreshStaticHueCardColors();
     },
   });
   ["smColorPicker", "effSmColorPicker", "sceneColorPicker", "studioEffColor"].forEach((id) => {
@@ -1738,17 +1742,24 @@ function ensureHomeSolidPicker() {
         scheduleSettingsPatch({ solid_color: nextRgb }, !isFinal);
       },
       onUseAsGradient(stops, paletteId) {
+        const pid = paletteId || "custom";
+        const linked = pid !== "custom";
         const nextCfx = {
           ...window.TetraColor.normalizeColorFx(appConfig?.color_fx),
-          palette_id: paletteId || "custom",
-          stops,
+          source_kind: "gradient",
+          palette_id: pid,
+          stops: linked ? [] : stops,
+          colors: [],
+          layers: window.TetraPattern
+            ? [window.TetraPattern.defaultLayer(0, { source_kind: "gradient", palette_id: pid, linked, stops: linked ? [] : stops })]
+            : [],
         };
         if (appConfig) {
-          appConfig.idle_mode = "gradient";
+          appConfig.idle_mode = "pattern";
           appConfig.color_fx = nextCfx;
         }
-        updateIdleModeUi("gradient");
-        scheduleSettingsPatch({ idle_mode: "gradient", color_fx: nextCfx }, false);
+        updateIdleModeUi("pattern");
+        scheduleSettingsPatch({ idle_mode: "pattern", color_fx: nextCfx }, false);
       },
     });
   } else {
@@ -1766,8 +1777,14 @@ function ensureHomeColorFxEditor(mode) {
       mode,
       config: appConfig?.color_fx,
       onChange(nextCfg, isFinal) {
+        const curMode = appConfig?.idle_mode;
+        const patch = { color_fx: nextCfg };
+        if (curMode === "gradient" || curMode === "palette") {
+          if (appConfig) appConfig.idle_mode = "pattern";
+          patch.idle_mode = "pattern";
+        }
         if (appConfig) appConfig.color_fx = nextCfg;
-        scheduleSettingsPatch({ color_fx: nextCfg }, !isFinal);
+        scheduleSettingsPatch(patch, !isFinal);
       },
     });
   } else {
@@ -2635,6 +2652,14 @@ function applyStatusPayload(st) {
     const modeNames = {
       warm_white_shimmer: "White",
       shimmer: "Shimmer",
+      pattern: "Pattern",
+      gradient: "Pattern",
+      palette: "Pattern",
+      breathe: "Breathe",
+      twinkle: "Twinkle",
+      meteor: "Meteor",
+      fire: "Fire",
+      marquee: "Marquee",
       chase_strobe: "Chase + Strobe",
       fast_chase: "Fast Chase",
       sync_strobe: "Sync Strobe",
@@ -2860,8 +2885,14 @@ function describeEffect(eff) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
     return `${base} · ${pal}`;
   }
-  if (window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(eff.mode) && eff.color_fx) {
-    const pname = window.TetraColor.getPaletteName(eff.color_fx.palette_id);
+  if (window.TetraColor && window.TetraColor.isColorFxMode(eff.mode) && eff.color_fx) {
+    const canon = window.TetraColor.canonicalColorFxMode(eff.mode);
+    const layers = Array.isArray(eff.color_fx.layers) ? eff.color_fx.layers : [];
+    if (canon === "pattern" && layers.length > 1) {
+      return `Pattern · ${layers.length} layers`;
+    }
+    const pid = canon === "pattern" && layers.length === 1 ? layers[0].palette_id : eff.color_fx.palette_id;
+    const pname = window.TetraColor.getPaletteName(pid);
     return `${base} · ${pname}`;
   }
   return base;
@@ -2876,6 +2907,20 @@ function effectDotStyle(eff) {
   switch (eff.mode) {
     case "solid":
       return `background:${rgbToHex(eff.solid_color)};`;
+    case "pattern": {
+      if (window.TetraPattern && typeof window.TetraPattern.getPatternCardStops === "function") {
+        const cols = window.TetraPattern.getPatternCardStops(eff.color_fx);
+        if (Array.isArray(cols) && cols.length) {
+          const cs = cols.map((c) => `rgb(${c[0]},${c[1]},${c[2]})`).join(",");
+          return `background:linear-gradient(135deg,${cs});`;
+        }
+      }
+      if (window.TetraColor) {
+        const stops = window.TetraColor.resolveStopsForConfig(eff.color_fx);
+        return `background:${window.TetraColor.stopsToCssGradient(stops, eff.color_fx?.blend || "smooth")};`;
+      }
+      return "background:linear-gradient(135deg,#ff3b1f,#ffd166);";
+    }
     case "gradient":
     case "palette":
     case "breathe":
@@ -2884,6 +2929,10 @@ function effectDotStyle(eff) {
     case "fire":
     case "marquee": {
       if (window.TetraColor) {
+        if (eff.color_fx?.source_kind === "palette" && typeof window.TetraColor.resolveSourceForConfig === "function") {
+          const src = window.TetraColor.resolveSourceForConfig(eff.color_fx);
+          return `background:${window.TetraColor.colorsToCssSwatches(src.colors)};`;
+        }
         const stops = window.TetraColor.resolveStopsForConfig(eff.color_fx);
         return `background:${window.TetraColor.stopsToCssGradient(stops, eff.color_fx?.blend || "smooth")};`;
       }
@@ -6421,8 +6470,9 @@ function syncEffectModalUi(opts = {}) {
   const d = effModalDraft;
   const mode = d.mode || "global";
 
+  const pillMode = window.TetraColor ? window.TetraColor.canonicalColorFxMode(mode) : mode;
   document.querySelectorAll("#effModePills .pill").forEach((p) => {
-    p.classList.toggle("active", p.dataset.mode === mode);
+    p.classList.toggle("active", p.dataset.mode === pillMode);
   });
 
   document.getElementById("effGlobalNote").classList.toggle("hidden", mode !== "global");
@@ -6432,7 +6482,7 @@ function syncEffectModalUi(opts = {}) {
     "hidden",
     !["fast_chase", "sync_strobe", "chase_strobe"].includes(mode)
   );
-  const isEffColorFx = !!(window.TetraColor && window.TetraColor.COLOR_FX_MODES.includes(mode));
+  const isEffColorFx = !!(window.TetraColor && window.TetraColor.isColorFxMode(mode));
   document.getElementById("effSolidControls").classList.toggle("hidden", mode !== "solid");
   document.getElementById("effColorFxControls")?.classList.toggle("hidden", !isEffColorFx);
   document.getElementById("effCustomControls")?.classList.toggle("hidden", mode !== "custom_effect");
@@ -6457,11 +6507,18 @@ function syncEffectModalUi(opts = {}) {
             },
             onUseAsGradient(stops, paletteId) {
               if (!effModalDraft) return;
-              effModalDraft.mode = "gradient";
+              const pid = paletteId || "custom";
+              const linked = pid !== "custom";
+              effModalDraft.mode = "pattern";
               effModalDraft.color_fx = {
                 ...window.TetraColor.normalizeColorFx(effModalDraft.color_fx),
-                palette_id: paletteId || "custom",
-                stops,
+                source_kind: "gradient",
+                palette_id: pid,
+                stops: linked ? [] : stops,
+                colors: [],
+                layers: window.TetraPattern
+                  ? [window.TetraPattern.defaultLayer(0, { source_kind: "gradient", palette_id: pid, linked, stops: linked ? [] : stops })]
+                  : [],
               };
               syncEffectModalUi();
               pushEffectModalLive(true);
@@ -6480,7 +6537,7 @@ function syncEffectModalUi(opts = {}) {
       if (!effColorFxEditor) {
         if (deferHeavy) {
           requestAnimationFrame(() => {
-            if (effModalDraft && effModalTarget && window.TetraColor?.COLOR_FX_MODES.includes(effModalDraft.mode)) syncEffectModalUi();
+            if (effModalDraft && effModalTarget && window.TetraColor?.isColorFxMode(effModalDraft.mode)) syncEffectModalUi();
           });
         } else {
           effColorFxEditor = window.TetraColor.mountGradientEditor(mount, {
@@ -6488,6 +6545,9 @@ function syncEffectModalUi(opts = {}) {
             config: d.color_fx,
             onChange(nextCfg, isFinal) {
               if (!effModalDraft) return;
+              if (effModalDraft.mode === "gradient" || effModalDraft.mode === "palette") {
+                effModalDraft.mode = "pattern";
+              }
               effModalDraft.color_fx = nextCfg;
               pushEffectModalLive(isFinal);
             },

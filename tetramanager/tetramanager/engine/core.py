@@ -902,7 +902,7 @@ class ShowEngine(
             if "custom_colors" in updates and isinstance(self.config.custom_colors, list):
                 self.config.custom_colors = [str(c).strip() for c in self.config.custom_colors if c][:32]
             if "custom_palettes" in updates and isinstance(self.config.custom_palettes, list):
-                self.config.custom_palettes = [p for p in self.config.custom_palettes if isinstance(p, dict)][:32]
+                self.config.custom_palettes = [p for p in self.config.custom_palettes if isinstance(p, dict)][:64]
             if "black_floor" in updates:
                 self.streamer.min_lit = float(self.config.black_floor)
             if "idle_mode" in updates:
