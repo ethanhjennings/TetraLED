@@ -752,6 +752,9 @@ class ShowPlayerMixin:
                     # compatibility overwrites (using advancing future frames during live seeks!).
                     try:
                         preview_raw = reader.read_frame(seek_idx)
+                        last_sent_raw_frame = preview_raw
+                        last_sent_gb = global_brightness
+                        last_sent_gamma = gamma
                         self._invalidate_show_queue(
                             preview_raw,
                             now_us,
@@ -774,6 +777,9 @@ class ShowPlayerMixin:
                         )
                         try:
                             freeze_raw = reader.read_frame(cur_idx)
+                            last_sent_raw_frame = freeze_raw
+                            last_sent_gb = global_brightness
+                            last_sent_gamma = gamma
                             self._invalidate_show_queue(freeze_raw, now_us, flush_hue=True)
                         except Exception:
                             pass
@@ -943,8 +949,19 @@ class ShowPlayerMixin:
                     with self._state_lock:
                         has_queued = bool(self._show_sent_targets)
                         returning_to_idle = (self._mode == "idle") and (not self._stop.is_set())
-                    if returning_to_idle and last_sent_raw_frame is not None and any(last_sent_raw_frame):
-                        self._run_show_stop_fade_out(last_sent_raw_frame, last_sent_gb, last_sent_gamma)
+                    fade_raw = last_sent_raw_frame
+                    if returning_to_idle and (not was_paused) and frame_count > 0:
+                        try:
+                            vis_show_us = clock.current_show_us(master_clock_us())
+                            if vis_show_us < 0:
+                                fade_raw = None
+                            else:
+                                vis_idx = min(frame_count - 1, max(0, int(vis_show_us // clock.frame_step_us)))
+                                fade_raw = reader.read_frame(vis_idx)
+                        except Exception:
+                            pass
+                    if returning_to_idle and fade_raw is not None and any(fade_raw):
+                        self._run_show_stop_fade_out(fade_raw, last_sent_gb, last_sent_gamma)
                     elif has_queued:
                         self._invalidate_show_queue(
                             bytes(reader.header.channel_count),
@@ -1173,7 +1190,7 @@ class ShowPlayerMixin:
     def _on_bridge_frame(self: ShowEngine, raw_frame: bytes, _source_ip: str) -> None:
         """Forward a live xLights DDP frame to all ESP32 TetraNodes and show-capable plugins."""
         with self._state_lock:
-            if self._mode == "show":
+            if self._mode == "show" or (self._mode == "sequencer" and self._seq_live_output):
                 return
 
         with self._cfg_lock:

@@ -188,10 +188,8 @@
   }
 
   // ---------------- WebSocket Real-Time Sync & Scrubbing ----------------
-  let _hotPatchInFlight = false;
-  let _hotPatchPending = false;
-  let _hotPatchPendingPersist = false;
-  let _hotPatchLastTs = 0;
+  // Per-project autosave queue so switching projects mid-save never drops edits or mixes revisions
+  const _hotPatchQueues = new Map();
   let _conflictPromptOpen = false;
 
   function _isRevisionConflict(err) {
@@ -338,77 +336,188 @@
     return r;
   }
 
+  function _cloneProjectSnapshot(p) {
+    if (!p) return null;
+    try {
+      if (typeof structuredClone === "function") return structuredClone(p);
+    } catch (_) {}
+    return JSON.parse(JSON.stringify(p));
+  }
+
+  function _getHotPatchQueue(projId) {
+    let q = _hotPatchQueues.get(projId);
+    if (!q) {
+      q = {
+        inFlight: false,
+        pending: false,
+        pendingPersist: false,
+        pendingSnap: null,
+        pendingPlayheadMs: 0,
+        lastTs: 0,
+        lastKnownRev: 1,
+        timer: null,
+        gen: 0,
+        waiters: [], // { targetGen, persist, resolve }
+      };
+      _hotPatchQueues.set(projId, q);
+    }
+    return q;
+  }
+
+  function _resolveHotPatchWaiters(q, completedGen, didPersist) {
+    if (!q.waiters.length) return;
+    const keep = [];
+    for (const w of q.waiters) {
+      if (completedGen >= w.targetGen && (!w.persist || didPersist)) {
+        try { w.resolve(); } catch (_) {}
+      } else {
+        keep.push(w);
+      }
+    }
+    q.waiters = keep;
+  }
+
+  async function _runHotPatchFlush(projId) {
+    const q = _hotPatchQueues.get(projId);
+    if (!q) return;
+    q.timer = null;
+    if (q.inFlight || !q.pending || !q.pendingSnap) return;
+    const doPersist = q.pendingPersist;
+    const snapProj = q.pendingSnap;
+    const snapGen = q.gen;
+    const snapPlayhead = q.pendingPlayheadMs;
+    q.pending = false;
+    q.pendingPersist = false;
+    q.pendingSnap = null;
+    q.inFlight = true;
+    q.lastTs = performance.now();
+    // Always send the highest acknowledged revision for this project ID
+    const snapRev = Math.max(1, q.lastKnownRev || snapProj.revision || 1);
+    snapProj.revision = snapRev;
+    let persistedOk = false;
+    let settledError = false;
+    try {
+      const isCurrent = !!(project && project.id === projId);
+      if (window.TetraWS && window.TetraWS.connected) {
+        try {
+          const wsPayload = {
+            project: snapProj,
+            persist: doPersist,
+            expected_revision: doPersist ? snapRev : undefined,
+          };
+          if (isCurrent && !isPlaying) wsPayload.t_ms = snapPlayhead;
+          const wsRes = await window.TetraWS.call("seq.patch_project", wsPayload);
+          if (wsRes && wsRes.revision) {
+            q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(wsRes.revision) || snapRev);
+            if (project && project.id === projId) project.revision = q.lastKnownRev;
+          }
+          if (doPersist) persistedOk = true;
+          if (!q.pending && project && project.id === projId) _projectDirty = false;
+          return;
+        } catch (wsErr) {
+          if (_isRevisionConflict(wsErr)) {
+            await _handleRevisionConflict(snapProj, wsErr);
+            if (project && project.id === projId && project.revision) {
+              q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(project.revision) || snapRev);
+            }
+            settledError = true;
+            return;
+          }
+        }
+      }
+      if (doPersist) {
+        try {
+          const r = await persistProjectHttp(snapProj);
+          if (r && r.project && r.project.revision) {
+            q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(r.project.revision) || snapRev);
+          }
+          persistedOk = true;
+          if (!q.pending && project && project.id === projId) _projectDirty = false;
+        } catch (httpErr) {
+          settledError = true;
+          if (_isRevisionConflict(httpErr)) {
+            await _handleRevisionConflict(snapProj, httpErr);
+            if (project && project.id === projId && project.revision) {
+              q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(project.revision) || snapRev);
+            }
+          }
+        }
+      }
+    } finally {
+      q.inFlight = false;
+      _resolveHotPatchWaiters(q, snapGen, persistedOk || settledError);
+      if (q.pending) {
+        const wait = q.pendingPersist ? 0 : Math.max(0, 16 - (performance.now() - q.lastTs));
+        if (wait <= 1) {
+          _runHotPatchFlush(projId);
+        } else if (!q.timer) {
+          q.timer = setTimeout(() => _runHotPatchFlush(projId), wait);
+        }
+      } else if (!q.waiters.length && (!project || project.id !== projId)) {
+        _hotPatchQueues.delete(projId);
+      }
+    }
+  }
+
   function syncHotProject(persist = false, immediate = false) {
     if (!project) return Promise.resolve();
+    const projId = project.id;
+    const q = _getHotPatchQueue(projId);
     _projectDirty = true;
-    _hotPatchPending = true;
-    if (persist) _hotPatchPendingPersist = true;
+    q.pending = true;
+    if (persist) q.pendingPersist = true;
+    q.pendingSnap = _cloneProjectSnapshot(project);
+    q.pendingPlayheadMs = playheadMs;
+    if (project.revision && project.revision > (q.lastKnownRev || 1)) {
+      q.lastKnownRev = project.revision;
+    }
+    q.gen += 1;
+    const targetGen = q.gen;
 
-    const flush = async () => {
-      hotPatchTimer = null;
-      if (_hotPatchInFlight || !_hotPatchPending || !project) return;
-      const doPersist = _hotPatchPendingPersist;
-      _hotPatchPending = false;
-      _hotPatchPendingPersist = false;
-      _hotPatchInFlight = true;
-      _hotPatchLastTs = performance.now();
-      const snapProj = project;
-      const snapId = snapProj.id;
-      const snapRev = snapProj.revision || 1;
-      try {
-        if (window.TetraWS && window.TetraWS.connected) {
-          try {
-            const wsRes = await window.TetraWS.call("seq.patch_project", {
-              project: snapProj,
-              persist: doPersist,
-              expected_revision: doPersist ? snapRev : undefined,
-              t_ms: isPlaying ? undefined : playheadMs,
-            });
-            if (wsRes && wsRes.revision && project && project.id === snapId) {
-              project.revision = wsRes.revision;
-            }
-            if (!_hotPatchPending && project && project.id === snapId) _projectDirty = false;
-            return;
-          } catch (wsErr) {
-            if (_isRevisionConflict(wsErr)) {
-              await _handleRevisionConflict(snapProj, wsErr);
-              return;
-            }
-          }
-        }
-        if (doPersist) {
-          try {
-            await persistProjectHttp(snapProj);
-            if (!_hotPatchPending && project && project.id === snapId) _projectDirty = false;
-          } catch (httpErr) {
-            if (_isRevisionConflict(httpErr)) {
-              await _handleRevisionConflict(snapProj, httpErr);
-            }
-          }
-        }
-      } finally {
-        _hotPatchInFlight = false;
-        if (_hotPatchPending) {
-          const wait = _hotPatchPendingPersist ? 0 : Math.max(0, 16 - (performance.now() - _hotPatchLastTs));
-          if (wait <= 1) flush();
-          else if (!hotPatchTimer) hotPatchTimer = setTimeout(flush, wait);
-        }
-      }
-    };
+    const donePromise = persist
+      ? new Promise((resolve) => {
+          q.waiters.push({ targetGen, persist: true, resolve });
+        })
+      : Promise.resolve();
 
-    if (_hotPatchInFlight) return Promise.resolve();
-    const elapsed = performance.now() - _hotPatchLastTs;
+    if (q.inFlight) return donePromise;
+    const elapsed = performance.now() - q.lastTs;
     if (immediate || persist || elapsed >= 16) {
-      if (hotPatchTimer) {
-        clearTimeout(hotPatchTimer);
-        hotPatchTimer = null;
+      if (q.timer) {
+        clearTimeout(q.timer);
+        q.timer = null;
       }
-      return flush();
+      _runHotPatchFlush(projId);
+    } else if (!q.timer) {
+      q.timer = setTimeout(() => _runHotPatchFlush(projId), Math.max(1, 16 - elapsed));
     }
-    if (!hotPatchTimer) {
-      hotPatchTimer = setTimeout(flush, Math.max(1, 16 - elapsed));
+    return donePromise;
+  }
+
+  async function flushOutgoingProject(projId, forcePersist = false) {
+    if (!projId) return;
+    const q = _hotPatchQueues.get(projId);
+    if (forcePersist && project && project.id === projId && (_projectDirty || (q && q.pending))) {
+      await syncHotProject(true, true);
+      return;
     }
-    return Promise.resolve();
+    if (!q) return;
+    if (q.pending && !q.pendingPersist) q.pendingPersist = true;
+    if (q.timer) {
+      clearTimeout(q.timer);
+      q.timer = null;
+    }
+    if (!q.inFlight && q.pending) {
+      const targetGen = q.gen;
+      const p = new Promise((resolve) => q.waiters.push({ targetGen, persist: true, resolve }));
+      _runHotPatchFlush(projId);
+      await p;
+      return;
+    }
+    if (q.inFlight || q.pending) {
+      const targetGen = q.gen;
+      await new Promise((resolve) => q.waiters.push({ targetGen, persist: true, resolve }));
+    }
   }
 
   function sendScrub(tMs, immediate = false) {
@@ -586,6 +695,9 @@
   }
 
   async function openProject(projectId) {
+    if (project && project.id && project.id !== projectId) {
+      await flushOutgoingProject(project.id, _projectDirty);
+    }
     if (isPlaying || isPausedInSession) {
       ++_transportSeq;
       isPlaying = false;
@@ -2585,7 +2697,15 @@
     // Bake to .fseq Modal
     document.getElementById("btnSeqBake")?.addEventListener("click", () => {
       if (!project) return;
-      document.getElementById("bakeFilename").value = `${project.name.replace(/[^a-zA-Z0-9 _-]/g, "_")}.fseq`;
+      const shows = (typeof appConfig !== "undefined" && appConfig && Array.isArray(appConfig.shows)) ? appConfig.shows : [];
+      const ownerShowId = project.linked_show_id || `show_${project.id}`;
+      const ownShow = shows.find((s) => s.id === ownerShowId && s.fseq_file);
+      let defaultFile = ownShow ? ownShow.fseq_file : `${project.name.replace(/[^a-zA-Z0-9 _-]/g, "_")}.fseq`;
+      if (!ownShow && shows.some((s) => s.id !== ownerShowId && (s.fseq_file || "").toLowerCase() === defaultFile.toLowerCase())) {
+        const shortId = String(project.id || "proj").replace(/[^a-zA-Z0-9_-]/g, "").slice(-8) || "proj";
+        defaultFile = `${defaultFile.replace(/\.fseq$/i, "")}_${shortId}.fseq`;
+      }
+      document.getElementById("bakeFilename").value = defaultFile;
       document.getElementById("bakeShowName").value = project.name;
       const fpsSel = document.getElementById("bakeTargetFps");
       if (fpsSel) fpsSel.value = String(project.fps || 60);
@@ -2608,11 +2728,25 @@
       try {
         await persistProjectHttp(bakingProject);
         const bakeStartRev = bakingProject.revision;
-        const res = await api(`/api/sequencer/projects/${encodeURIComponent(bakingProjectId)}/bake`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ filename, create_show, show_name, target_fps }),
-        });
+        const runBake = (overwrite = false) =>
+          api(`/api/sequencer/projects/${encodeURIComponent(bakingProjectId)}/bake`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename, create_show, show_name, target_fps, overwrite }),
+          });
+        let res;
+        try {
+          res = await runBake(false);
+        } catch (bakeErr) {
+          const msg = String(bakeErr?.message || bakeErr || "");
+          if ((bakeErr?.status === 409 || /already (used|exists)|belongs to another show/i.test(msg)) &&
+              typeof confirm === "function" &&
+              confirm(`${msg}\n\nReplace the existing .fseq file?`)) {
+            res = await runBake(true);
+          } else {
+            throw bakeErr;
+          }
+        }
         const concurrentChanged = !!(
           res &&
           (res.concurrent_edit_detected ||

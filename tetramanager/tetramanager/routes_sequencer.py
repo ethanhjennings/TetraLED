@@ -71,6 +71,7 @@ class BakeSequenceRequest(BaseModel):
     show_name: Optional[str] = None
     progress: str = "in_progress"
     target_fps: Optional[int] = None
+    overwrite: bool = False
 
 
 class XlightsRulesUpdateRequest(BaseModel):
@@ -161,7 +162,16 @@ def create_sequencer_router(
             proj = engine.sequencer.load_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        analysis = await asyncio.to_thread(engine.sequencer.set_active_project, proj)
+        with engine._state_lock:
+            in_other_seq = (
+                engine._mode == "sequencer"
+                and bool(engine._seq_session_project_id)
+                and engine._seq_session_project_id != proj.id
+            )
+        if in_other_seq:
+            analysis = await asyncio.to_thread(engine.sequencer.get_project_analysis, proj)
+        else:
+            analysis = await asyncio.to_thread(engine.sequencer.set_active_project, proj)
         return {
             "project": proj.model_dump(),
             "analysis": _trim_analysis_for_ui(analysis),
@@ -393,50 +403,59 @@ def create_sequencer_router(
                 admin_only=True,
             )
 
-        info = await asyncio.to_thread(
-            engine.sequencer.bake_project_to_fseq, proj, cfg, req.filename, _prog, req.target_fps
-        )
-        show_out = None
-        updated_rev = None
-        pre_link_rev = source_rev
-        concurrent_edit = False
-        if req.create_show:
-            # Refresh latest cfg & project after long bake so concurrent edits are NEVER overwritten!
-            latest_cfg = engine.get_config()
-            latest_proj = None
-            try:
-                latest_proj = engine.sequencer.load_project(project_id)
-            except KeyError:
-                latest_proj = proj
-            if latest_proj is not None:
-                pre_link_rev = int(latest_proj.revision)
-                concurrent_edit = pre_link_rev != source_rev
-            show_id = (latest_proj.linked_show_id if latest_proj else proj.linked_show_id) or f"show_{proj.id}"
-            existing_show = next((s for s in latest_cfg.shows if s.id == show_id), None)
-            show_obj = ShowItem(
-                id=show_id,
-                name=(req.show_name or (latest_proj.name if latest_proj else proj.name) or "Baked Sequence").strip(),
-                fseq_file=str(info["filename"]),
-                media_file=proj.media_file,
-                media_type=proj.media_type,
-                av_offset_ms=proj.av_offset_ms,
-                progress=(existing_show.progress if existing_show else req.progress),  # type: ignore[arg-type]
-                notes=(latest_proj.notes if latest_proj else proj.notes),
-                private=(existing_show.private if existing_show else False),
+        try:
+            reserved_name = engine.sequencer.reserve_bake_filename(proj, cfg, req.filename, overwrite=bool(req.overwrite))
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+        try:
+            info = await asyncio.to_thread(
+                engine.sequencer.bake_project_to_fseq, proj, cfg, reserved_name, _prog, req.target_fps
             )
-            saved_show = engine.upsert_show(show_obj)
-            linked_proj = engine.sequencer.set_project_linked_show(project_id, saved_show.id)
-            updated_rev = linked_proj.revision if linked_proj is not None else None
-            show_out = saved_show.model_dump()
-            await ws_hub.broadcast_event("state_changed", {"scope": "config"})
-        else:
-            try:
-                latest_now = engine.sequencer.load_project(project_id)
-                pre_link_rev = int(latest_now.revision)
-                concurrent_edit = pre_link_rev != source_rev
-                updated_rev = pre_link_rev
-            except KeyError:
-                pass
+            show_out = None
+            updated_rev = None
+            pre_link_rev = source_rev
+            concurrent_edit = False
+            if req.create_show:
+                # Refresh latest cfg & project after long bake so concurrent edits are NEVER overwritten!
+                latest_cfg = engine.get_config()
+                latest_proj = None
+                try:
+                    latest_proj = engine.sequencer.load_project(project_id)
+                except KeyError:
+                    latest_proj = proj
+                if latest_proj is not None:
+                    pre_link_rev = int(latest_proj.revision)
+                    concurrent_edit = pre_link_rev != source_rev
+                ref_proj = latest_proj if latest_proj is not None else proj
+                show_id = ref_proj.linked_show_id or f"show_{proj.id}"
+                existing_show = next((s for s in latest_cfg.shows if s.id == show_id), None)
+                show_obj = ShowItem(
+                    id=show_id,
+                    name=(req.show_name or ref_proj.name or "Baked Sequence").strip(),
+                    fseq_file=str(info["filename"]),
+                    media_file=ref_proj.media_file,
+                    media_type=ref_proj.media_type,
+                    av_offset_ms=ref_proj.av_offset_ms,
+                    progress=(existing_show.progress if existing_show else req.progress),  # type: ignore[arg-type]
+                    notes=ref_proj.notes,
+                    private=(existing_show.private if existing_show else False),
+                )
+                saved_show = engine.upsert_show(show_obj)
+                linked_proj = engine.sequencer.set_project_linked_show(project_id, saved_show.id)
+                updated_rev = linked_proj.revision if linked_proj is not None else None
+                show_out = saved_show.model_dump()
+                await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+            else:
+                try:
+                    latest_now = engine.sequencer.load_project(project_id)
+                    pre_link_rev = int(latest_now.revision)
+                    concurrent_edit = pre_link_rev != source_rev
+                    updated_rev = pre_link_rev
+                except KeyError:
+                    pass
+        finally:
+            engine.sequencer.release_bake_filename(reserved_name, proj.id)
         return {
             "ok": True,
             "file": info,

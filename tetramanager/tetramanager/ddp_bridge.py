@@ -77,6 +77,9 @@ class DdpFrameAssembler:
     def channel_count(self) -> int:
         return len(self._buf)
 
+    def reset(self) -> None:
+        self._buf.clear()
+
     def feed(self, pkt: bytes) -> Optional[bytes]:
         parsed = parse_ddp_packet(pkt)
         if parsed is None:
@@ -111,6 +114,9 @@ class DdpBridgeReceiver:
         self._thread: Optional[threading.Thread] = None
         self._sock: Optional[socket.socket] = None
         self._assembler = DdpFrameAssembler()
+        self._last_pkt_mono: float = 0.0
+        self._assembler_source_ip: str = ""
+        self._reset_assembler_flag: bool = False
 
         self._lock = threading.Lock()
         self._listening: bool = False
@@ -153,6 +159,7 @@ class DdpBridgeReceiver:
         with self._lock:
             self._last_rx_mono = 0.0
             self._rx_fps = 0.0
+            self._reset_assembler_flag = True
 
     def is_active(self, timeout_sec: Optional[float] = None) -> bool:
         t = self.idle_timeout_sec if timeout_sec is None else timeout_sec
@@ -222,7 +229,19 @@ class DdpBridgeReceiver:
                     self._blocked_packets += 1
                 continue
 
+            src_ip = addr[0]
             now = time.monotonic()
+            with self._lock:
+                force_reset = self._reset_assembler_flag
+                self._reset_assembler_flag = False
+                last_frame_mono = self._last_rx_mono
+            pkt_expired = (self._last_pkt_mono > 0.0) and ((now - self._last_pkt_mono) >= self.idle_timeout_sec)
+            frame_expired = (last_frame_mono > 0.0) and ((now - last_frame_mono) >= self.idle_timeout_sec)
+            source_changed = bool(self._assembler_source_ip) and (self._assembler_source_ip != src_ip)
+            if force_reset or pkt_expired or frame_expired or source_changed:
+                self._assembler.reset()
+            self._last_pkt_mono = now
+            self._assembler_source_ip = src_ip
             frame = self._assembler.feed(pkt)
 
             with self._lock:

@@ -8753,9 +8753,35 @@ document.getElementById("btnAutoPackChannels")?.addEventListener("click", () => 
 });
 
 function recalcStripOffsets(forcePack = false) {
+  const allAuto = forcePack || editingStrips.every((s) => !s._custom_ddp_start);
+  if (allAuto) {
+    // Group enabled strips by physical GPIO pin so shared pins occupy a single contiguous DDP range.
+    const pinOrder = [];
+    const byPin = new Map();
+    for (const s of editingStrips) {
+      if (!s.enabled || !(s.count > 0)) continue;
+      const pin = Math.floor(+s.pin || 0);
+      if (!byPin.has(pin)) {
+        pinOrder.push(pin);
+        byPin.set(pin, []);
+      }
+      byPin.get(pin).push(s);
+    }
+    let cursor = 0;
+    for (const pin of pinOrder) {
+      for (const s of byPin.get(pin)) {
+        s.start_channel = cursor;
+        cursor += s.count * stripTypeMeta(s.strip_type).ch;
+      }
+    }
+    for (const s of editingStrips) {
+      if (!s.enabled || !(s.count > 0)) s.start_channel = cursor;
+    }
+    return;
+  }
   let cursor = 0;
   for (const s of editingStrips) {
-    if (forcePack || !s._custom_ddp_start) {
+    if (!s._custom_ddp_start) {
       s.start_channel = cursor;
     } else {
       s.start_channel = Math.max(0, Math.floor(+s.start_channel || 0));
@@ -9267,6 +9293,11 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
       return;
     }
   }
+  const rawMaxBri = document.getElementById("ctrlMaxBri")?.value;
+  const parsedMaxBri = rawMaxBri === "" || rawMaxBri == null ? 255 : Number(rawMaxBri);
+  const max_brightness = Number.isFinite(parsedMaxBri)
+    ? Math.max(0, Math.min(255, Math.round(parsedMaxBri)))
+    : 255;
   const payload = {
     id,
     name: document.getElementById("ctrlName").value.trim(),
@@ -9274,8 +9305,10 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     enabled: document.getElementById("ctrlEnabled").checked,
     brightness: existing ? (existing.config.brightness ?? 255) : 255,
     fseq_start_channel: +document.getElementById("ctrlStartCh").value || 1,
-    max_brightness: +document.getElementById("ctrlMaxBri").value || 255,
+    max_brightness,
     frame_interp: document.getElementById("ctrlFrameInterp")?.checked !== false,
+    temporal_dither: existing ? !!existing.config.temporal_dither : false,
+    white_dither: existing ? !!existing.config.white_dither : false,
     visibility: _normVis(document.getElementById("ctrlVisibility")?.value, false),
     private: _normVis(document.getElementById("ctrlVisibility")?.value, false) !== "public",
     sync_interval_s: +document.getElementById("ctrlSyncInt").value || 60,

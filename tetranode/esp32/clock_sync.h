@@ -209,6 +209,13 @@ class ClockSyncClient {
     return g;
   }
 
+  uint64_t epochId() const {
+    portENTER_CRITICAL(&_mux);
+    uint64_t e = _epochId;
+    portEXIT_CRITICAL(&_mux);
+    return e;
+  }
+
   ClockSyncStats getStats() const {
     int64_t now = esp_timer_get_time();
     ClockSyncStats st;

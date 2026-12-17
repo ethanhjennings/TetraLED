@@ -391,13 +391,14 @@ def apply_strip_postprocess(
 
     out = bytearray(frame_data)
     total_len = len(out)
+    wire_offsets = ctrl.strip_wire_offsets() if ctrl.has_interleaved_shared_pins() else None
     cursor = 0
 
     for si, s in enumerate(ctrl.strips):
         if not s.enabled or s.count <= 0:
             continue
         bpp = s.ddp_channels_per_led()
-        start = s.start_channel if s.start_channel >= 0 else cursor
+        start = wire_offsets[si] if wire_offsets is not None else (s.start_channel if s.start_channel >= 0 else cursor)
         span = s.count * bpp
         end = min(start + span, total_len)
 
@@ -525,7 +526,8 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
     and converts 3-ch xLights RGB into 4-ch RGBW or 5-ch RGBCCT (FW1906/WS2805)
     with optional accurate white extraction when configured.
     """
-    total_ddp = ctrl.total_channels()
+    interleaved = ctrl.has_interleaved_shared_pins()
+    total_ddp = ctrl.hardware_total_channels() if interleaved else ctrl.total_channels()
     if total_ddp <= 0:
         return b""
 
@@ -534,18 +536,19 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
         s.enabled and s.count > 0 and s.ddp_channels_per_led() > 3 and s.fseq_mode != "native"
         for s in ctrl.strips
     )
-    if (not needs_convert) and (not ctrl.has_custom_channel_layout()):
+    if (not needs_convert) and (not ctrl.has_custom_channel_layout()) and (not interleaved):
         chunk = raw_frame[ch_start : ch_start + total_ddp]
         if len(chunk) < total_ddp:
             chunk = chunk + bytes(total_ddp - len(chunk))
         return chunk
 
     out = bytearray(total_ddp)
+    wire_offsets = ctrl.strip_wire_offsets() if interleaved else None
     src_cursor = ch_start
     dst_cursor = 0
     raw_len = len(raw_frame)
 
-    for s in ctrl.strips:
+    for si, s in enumerate(ctrl.strips):
         if not s.enabled or s.count <= 0:
             continue
         ddp_bpp = s.ddp_channels_per_led()
@@ -555,7 +558,7 @@ def extract_controller_fseq_frame(ctrl: ControllerConfig, raw_frame: bytes) -> b
             if (s.fseq_start_channel is not None and int(s.fseq_start_channel) >= 1)
             else src_cursor
         )
-        dst_base = s.start_channel if s.start_channel >= 0 else dst_cursor
+        dst_base = wire_offsets[si] if wire_offsets is not None else (s.start_channel if s.start_channel >= 0 else dst_cursor)
 
         if ddp_bpp == fseq_bpp:
             span = s.count * ddp_bpp

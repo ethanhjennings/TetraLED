@@ -204,6 +204,8 @@ static void netPollTask(void* param) {
   while (true) {
     if (!g_otaInProgress && WiFi.status() == WL_CONNECTED) {
       g_clockSync.poll();
+      // Reset timestamp history and stale queued frames BEFORE ingesting packets on a new epoch.
+      g_ddp.syncClockGeneration(g_clockSync.lockGeneration());
       g_ddp.poll(g_clockSync.nowPiMs(), g_clockSync.isSynced());
       g_api.pollNetwork();
     }
@@ -839,6 +841,7 @@ void loop() {
   uint32_t lockGen = g_clockSync.lockGeneration();
   if (lockGen != g_lastLockGen) {
     g_lastLockGen = lockGen;
+    g_ddp.syncClockGeneration(lockGen);
     g_ddp.resetDropStats();
     // Clear any transient startup/re-lock drops 1.5s after lock settles
     g_resetDropsAtUs = esp_timer_get_time() + 1500000LL;

@@ -529,6 +529,13 @@ class ControllerManager:
             )
 
     async def push_config(self, ctrl: ControllerConfig) -> dict:
+        from .models import MAX_NODE_DDP_CHANNELS
+
+        req_ch = max(ctrl.total_channels(), ctrl.hardware_total_channels())
+        if req_ch > MAX_NODE_DDP_CHANNELS:
+            raise ValueError(
+                f"Controller requires {req_ch} DDP channels, exceeding node maximum of {MAX_NODE_DDP_CHANNELS}"
+            )
         body = {
             "name": ctrl.name,
             "sync_interval_s": ctrl.sync_interval_s,

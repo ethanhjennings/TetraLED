@@ -39,6 +39,8 @@ class ConfigurationStore:
         self._disk_thread: Optional[threading.Thread] = None
         self.rev: int = 0
         self.disk_rev_written: int = 0
+        self.last_write_error: Optional[str] = None
+        self._consecutive_write_failures: int = 0
 
     @staticmethod
     def _quarantine_corrupt_file(path: str, tag: str) -> Optional[str]:
@@ -276,7 +278,7 @@ class ConfigurationStore:
                     payload = self._get_current_config().model_dump_json(indent=2)
             self.write_payload(rev, payload)
 
-    def flush_pending(self) -> None:
+    def flush_pending(self, *, rethrow: bool = True) -> bool:
         with self._disk_pending_lock:
             rev = self._pending_disk_rev
             payload = self._pending_disk_payload
@@ -285,12 +287,35 @@ class ConfigurationStore:
             self._pending_disk_dirty = False
             self._pending_disk_due_mono = 0.0
         if not dirty or rev <= 0:
-            return
+            return True
         if payload is None:
             with self.cfg_lock:
                 rev = self.rev
                 payload = self._get_current_config().model_dump_json(indent=2)
-        self.write_payload(rev, payload)
+        try:
+            self.write_payload(rev, payload)
+            self.last_write_error = None
+            self._consecutive_write_failures = 0
+            return True
+        except Exception as exc:
+            self._consecutive_write_failures += 1
+            self.last_write_error = str(exc)
+            backoff = min(5.0, 0.25 * (2 ** min(4, self._consecutive_write_failures - 1)))
+            with self._disk_pending_lock:
+                if rev >= self._pending_disk_rev:
+                    self._pending_disk_rev = rev
+                    self._pending_disk_payload = None
+                    self._pending_disk_dirty = True
+                    self._pending_disk_due_mono = time.monotonic() + backoff
+            logger.error(
+                "Deferred settings save failed (attempt %d, retrying in %.2fs): %s",
+                self._consecutive_write_failures,
+                backoff,
+                exc,
+            )
+            if rethrow:
+                raise
+            return False
 
     def save_obj(self, cfg: AppConfig, defer_save: bool = False) -> None:
         rev, payload = self.next_payload_unlocked(cfg)
@@ -307,7 +332,7 @@ class ConfigurationStore:
         if self._disk_thread is not None:
             self._disk_thread.join(timeout=3.0)
             self._disk_thread = None
-        self.flush_pending()
+        self.flush_pending(rethrow=False)
 
     def _writer_loop(self) -> None:
         """Coalesces rapid live slider updates into durable power-cut-safe disk writes."""
@@ -324,5 +349,5 @@ class ConfigurationStore:
                 self._disk_wake.wait(timeout=min(rem, 0.5))
                 self._disk_wake.clear()
                 continue
-            self.flush_pending()
-        self.flush_pending()
+            self.flush_pending(rethrow=False)
+        self.flush_pending(rethrow=False)

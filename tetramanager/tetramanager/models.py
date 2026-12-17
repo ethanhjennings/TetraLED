@@ -416,6 +416,9 @@ class StripConfig(VisibilitySyncMixin, BaseModel):
         return native
 
 
+MAX_NODE_DDP_CHANNELS = 6144
+
+
 class ControllerConfig(VisibilitySyncMixin, BaseModel):
     id: str  # MAC hex (12 chars) or manual ID
     name: str
@@ -547,13 +550,92 @@ class ControllerConfig(VisibilitySyncMixin, BaseModel):
             return 0
         return max(pin_us.values()) + 300
 
+    def has_interleaved_shared_pins(self) -> bool:
+        """Return True if any shared GPIO pin's logical strips are non-contiguous or interleaved."""
+        pin_last_end: dict[int, int] = {}
+        cursor = 0
+        for s in self.strips:
+            if not s.enabled or s.count <= 0:
+                continue
+            bpp = s.ddp_channels_per_led()
+            start = s.start_channel if s.start_channel >= 0 else cursor
+            end = start + s.count * bpp
+            prev_end = pin_last_end.get(s.pin)
+            if prev_end is not None and start != prev_end:
+                return True
+            pin_last_end[s.pin] = end
+            cursor = end
+        return False
+
+    def strip_wire_offsets(self) -> dict[int, int]:
+        """Return emitted DDP byte start offset per enabled strip index (packed contiguously by pin when interleaved)."""
+        if not self.has_interleaved_shared_pins():
+            offsets: dict[int, int] = {}
+            cursor = 0
+            for si, s in enumerate(self.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                start = s.start_channel if s.start_channel >= 0 else cursor
+                offsets[si] = start
+                cursor = start + s.count * s.ddp_channels_per_led()
+            return offsets
+
+        by_pin: dict[int, List[Tuple[int, int]]] = {}
+        pin_order: List[int] = []
+        for si, s in enumerate(self.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            if s.pin not in by_pin:
+                pin_order.append(s.pin)
+                by_pin[s.pin] = []
+            by_pin[s.pin].append((si, s.count * s.ddp_channels_per_led()))
+        offsets = {}
+        wire_cursor = 0
+        for pin in pin_order:
+            for si, span in by_pin[pin]:
+                offsets[si] = wire_cursor
+                wire_cursor += span
+        return offsets
+
+    def hardware_total_channels(self) -> int:
+        """Total DDP channel bytes required by the emitted `hardware_strips()` descriptor."""
+        max_end = 0
+        for hs in self.hardware_strips():
+            bpp = STRIP_TYPE_DDP_CHANNELS.get(str(hs.get("strip_type", "ws281x")), 3)
+            end = int(hs.get("start_channel", 0)) + int(hs.get("count", 0)) * bpp
+            if end > max_end:
+                max_end = end
+        return max_end
+
+    def repack_frame_for_hardware(self, frame_data: bytes) -> bytes:
+        """Repack a logical-strip-ordered DDP buffer into contiguous per-pin wire order if needed."""
+        if not frame_data or not self.has_interleaved_shared_pins():
+            return frame_data
+        wire_offsets = self.strip_wire_offsets()
+        out = bytearray(self.hardware_total_channels())
+        cursor = 0
+        for si, s in enumerate(self.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            span = s.count * s.ddp_channels_per_led()
+            log_start = s.start_channel if s.start_channel >= 0 else cursor
+            wire_start = wire_offsets[si]
+            chunk = frame_data[log_start : log_start + span]
+            if chunk:
+                out[wire_start : wire_start + len(chunk)] = chunk
+            cursor = log_start + span
+        return bytes(out)
+
     def hardware_strips(self) -> List[dict]:
         """Build the physical RMT strip list for TetraNode /api/config.
 
         Multiple logical strips sharing the same GPIO pin are automatically merged
         into a single physical RMT output on the ESP32 while TetraManager controls
-        each logical strip's power, brightness, and reversal independently.
+        each logical strip's power, brightness, and reversal independently. When
+        logical strips on a shared pin are interleaved or non-contiguous, outputs
+        are repacked contiguously by physical pin so descriptors never overlap.
         """
+        interleaved = self.has_interleaved_shared_pins()
         grouped: dict[int, dict] = {}
         order: List[int] = []
         cursor = 0
@@ -573,6 +655,7 @@ class ControllerConfig(VisibilitySyncMixin, BaseModel):
                     "swap_white": s.swap_white,
                     "reversed": s.reversed,
                     "start_channel": start,
+                    "_bpp": bpp,
                     "_merged": False,
                 }
             else:
@@ -583,9 +666,14 @@ class ControllerConfig(VisibilitySyncMixin, BaseModel):
             cursor = start + s.count * bpp
 
         out: List[dict] = []
+        wire_cursor = 0
         for pin in order:
             item = dict(grouped[pin])
+            bpp = int(item.pop("_bpp", 3))
             item.pop("_merged", None)
+            if interleaved:
+                item["start_channel"] = wire_cursor
+                wire_cursor += int(item["count"]) * bpp
             out.append(item)
         return out
 

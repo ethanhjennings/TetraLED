@@ -41,6 +41,7 @@ class SequencerPlayerMixin:
             self._active_show = None
             self._mode = "sequencer"
             self._paused = False
+            self._seq_session_project_id = proj.id
             self._seq_loop = bool(loop)
             self._seq_loop_start_ms = max(0, int(loop_start_ms or 0))
             self._seq_loop_end_ms = max(0, int(loop_end_ms or 0))
@@ -92,6 +93,7 @@ class SequencerPlayerMixin:
         if paused:
             with self._state_lock:
                 in_seq = self._mode == "sequencer"
+                in_show = self._mode == "show"
                 was_playing = in_seq and not self._paused
                 if was_playing and self._seq_base_mono > 0.0:
                     frozen_ms = (time.monotonic() - self._seq_base_mono) * 1000.0
@@ -105,14 +107,23 @@ class SequencerPlayerMixin:
                 else:
                     frozen_ms = max(0.0, frozen_ms)
 
-                self._paused = True
                 self._seq_pos_ms = frozen_ms
+                if not in_seq:
+                    # Never alter a running FSEQ show's shared pause flag, position, media, or LEDs!
+                    return {
+                        "ok": True,
+                        "paused": True,
+                        "active": False,
+                        "pos_ms": round(frozen_ms, 2),
+                    }
+
+                self._paused = True
                 self._seq_base_mono = time.monotonic() - (frozen_ms / 1000.0)
                 self._show_pos_sec = frozen_ms / 1000.0
-                do_live = self._seq_live_output
+                do_live = self._seq_live_output and not in_show
             self._seq_wake.set()
 
-            if in_seq and self.media.is_running():
+            if self.media.is_running():
                 self.media.pause(True)
 
             if proj is not None:
@@ -120,9 +131,10 @@ class SequencerPlayerMixin:
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(proj, frozen_ms, cfg)
                 with self._seq_frame_lock:
                     with self._state_lock:
-                        still_paused = self._paused or self._mode != "sequencer"
-                    if still_paused:
-                        if do_live:
+                        still_paused_seq = (self._mode == "sequencer") and self._paused
+                        emit_live = still_paused_seq and do_live and self._calib_driver is None
+                    if still_paused_seq:
+                        if emit_live:
                             self._freeze_sequencer_frame(fseq_bytes)
                         if self._preview_callback is not None:
                             self._preview_callback(int(round(frozen_ms)), rgb_u8.tobytes(), 0, True)
@@ -130,7 +142,7 @@ class SequencerPlayerMixin:
             return {
                 "ok": True,
                 "paused": True,
-                "active": in_seq,
+                "active": True,
                 "pos_ms": round(frozen_ms, 2),
             }
 
@@ -140,6 +152,13 @@ class SequencerPlayerMixin:
 
         pending_seek: Optional[float] = None
         with self._state_lock:
+            if self._mode == "show":
+                return {
+                    "ok": False,
+                    "paused": False,
+                    "active": False,
+                    "error": "Cannot resume sequencer while an FSEQ show is playing",
+                }
             can_resume = (
                 self._mode == "sequencer"
                 and proj.id == self._seq_session_project_id
@@ -175,13 +194,17 @@ class SequencerPlayerMixin:
 
     def sequencer_stop(self: ShowEngine, keep_pos: bool = True) -> None:
         with self._state_lock:
-            if self._mode == "sequencer":
-                self._mode = "idle"
-                self._paused = False
-                if not keep_pos:
-                    self._seq_pos_ms = 0.0
-                self._seq_sent_targets.clear()
-                self._command_seq += 1
+            was_seq = self._mode == "sequencer"
+            if not keep_pos:
+                self._seq_pos_ms = 0.0
+            if not was_seq:
+                # Never stop an independent FSEQ show's media player or static-light state!
+                return
+            self._mode = "idle"
+            self._paused = False
+            self._seq_session_project_id = ""
+            self._seq_sent_targets.clear()
+            self._command_seq += 1
         self._claim_media_owner()
         self._seq_wake.set()
         self.media.stop()
@@ -213,13 +236,15 @@ class SequencerPlayerMixin:
         with self._state_lock:
             self._seq_pos_ms = clamped_ms
             in_seq = self._mode == "sequencer"
+            in_show = self._mode == "show"
             if in_seq:
                 self._seq_seek_ms = clamped_ms
                 self._seq_base_mono = time.monotonic() - (clamped_ms / 1000.0)
                 self._show_pos_sec = clamped_ms / 1000.0
-            if live_output is not None:
+            if live_output is not None and not in_show:
                 self._seq_live_output = bool(live_output)
-            do_live = self._seq_live_output
+            req_live = bool(live_output) if live_output is not None else self._seq_live_output
+            do_live = req_live and (not in_show) and (self._calib_driver is None)
             is_playing = in_seq and not self._paused
         if in_seq:
             self._seq_wake.set()
@@ -228,9 +253,16 @@ class SequencerPlayerMixin:
         rgb_u8, fseq_bytes, layout = self.sequencer.render_frame(proj, clamped_ms, cfg)
         if not is_playing:
             with self._seq_frame_lock:
+                with self._state_lock:
+                    can_emit_live = (
+                        do_live
+                        and self._mode != "show"
+                        and self._calib_driver is None
+                        and (self._mode != "sequencer" or self._paused)
+                    )
                 if push_preview and self._preview_callback is not None:
                     self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 0, True)
-                if do_live:
+                if can_emit_live:
                     self._freeze_sequencer_frame(fseq_bytes)
         elif push_preview and self._preview_callback is not None:
             self._preview_callback(int(round(clamped_ms)), rgb_u8.tobytes(), 1, True)
@@ -238,13 +270,23 @@ class SequencerPlayerMixin:
 
     def _run_sequencer_session(self: ShowEngine, cmd_seq: int) -> None:
         """Direct real-time high-FPS playback of the active Sequencer project on the Pi."""
+        with self._state_lock:
+            pinned_id = self._seq_session_project_id
         proj0 = self.sequencer.get_active_project()
+        if pinned_id and (proj0 is None or proj0.id != pinned_id):
+            try:
+                proj0 = self.sequencer.load_project(pinned_id)
+            except KeyError:
+                proj0 = None
         if proj0 is None:
             with self._state_lock:
                 if self._command_seq == cmd_seq:
                     self._mode = "idle"
+                    self._seq_session_project_id = ""
             self._reconcile_playback_static_mode(restore=True)
             return
+        session_proj_id = proj0.id
+        pinned_proj = proj0
 
         session_media_token = self._claim_media_owner()
         cfg0 = self.get_config()
@@ -304,9 +346,10 @@ class SequencerPlayerMixin:
                     if pending_seek is not None:
                         self._seq_seek_ms = None
 
-                proj = self.sequencer.get_active_project()
-                if proj is None:
-                    break
+                active_proj = self.sequencer.get_active_project()
+                if active_proj is not None and active_proj.id == session_proj_id:
+                    pinned_proj = active_proj
+                proj = pinned_proj
                 fps = max(10, min(120, int(proj.fps)))
                 period_s = 1.0 / fps
 

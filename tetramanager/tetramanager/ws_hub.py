@@ -8,12 +8,13 @@ streaming to the browser's 3D room visualizer.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 import struct
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Set
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from fastapi import WebSocket
 
@@ -32,21 +33,136 @@ class WsClient:
     subscribed_tile_colors: bool = False
     connected_at: float = field(default_factory=time.monotonic)
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _control_queue: Deque[Tuple[str, asyncio.Future]] = field(default_factory=collections.deque)
+    _pending_preview: Optional[bytes] = None
+    _pending_preview_futs: List[asyncio.Future] = field(default_factory=list)
+    _wake: Optional[asyncio.Event] = None
+    _writer_task: Optional[asyncio.Task] = None
+    _closed: bool = False
+    _on_dead: Optional[Callable[["WsClient"], None]] = None
+
+    def _ensure_writer(self) -> asyncio.AbstractEventLoop:
+        loop = asyncio.get_running_loop()
+        if self._wake is None:
+            self._wake = asyncio.Event()
+        if self._writer_task is None or self._writer_task.done():
+            self._writer_task = loop.create_task(self._writer_loop())
+        return loop
+
+    def close_writer(self) -> None:
+        self._closed = True
+        while self._control_queue:
+            _, fut = self._control_queue.popleft()
+            if not fut.done():
+                fut.set_result(False)
+        self._pending_preview = None
+        for fut in self._pending_preview_futs:
+            if not fut.done():
+                fut.set_result(False)
+        self._pending_preview_futs.clear()
+        if self._wake is not None:
+            self._wake.set()
+        task = self._writer_task
+        self._writer_task = None
+        if task is not None and not task.done():
+            try:
+                cur = asyncio.current_task()
+            except RuntimeError:
+                cur = None
+            if task is not cur:
+                task.cancel()
+        cb = self._on_dead
+        if cb is not None:
+            try:
+                cb(self)
+            except Exception:
+                pass
+
+    async def _writer_loop(self) -> None:
+        try:
+            while not self._closed:
+                # Always drain all pending JSON control messages before sending the next preview frame.
+                if self._control_queue:
+                    txt, fut = self._control_queue.popleft()
+                    try:
+                        await asyncio.wait_for(self.ws.send_text(txt), timeout=1.5)
+                        if not fut.done():
+                            fut.set_result(True)
+                    except Exception:
+                        if not fut.done():
+                            fut.set_result(False)
+                        self.close_writer()
+                        return
+                    continue
+                if self._pending_preview is not None:
+                    pkt = self._pending_preview
+                    futs = self._pending_preview_futs
+                    self._pending_preview = None
+                    self._pending_preview_futs = []
+                    try:
+                        await asyncio.wait_for(self.ws.send_bytes(pkt), timeout=0.6)
+                        for fut in futs:
+                            if not fut.done():
+                                fut.set_result(True)
+                    except Exception:
+                        for fut in futs:
+                            if not fut.done():
+                                fut.set_result(False)
+                        self.close_writer()
+                        return
+                    continue
+                assert self._wake is not None
+                self._wake.clear()
+                await self._wake.wait()
+        except asyncio.CancelledError:
+            pass
 
     async def send_json_safe(self, data: Dict[str, Any]) -> bool:
+        if self._closed:
+            return False
         try:
             txt = json.dumps(data, separators=(",", ":"))
-            async with self._send_lock:
-                await asyncio.wait_for(self.ws.send_text(txt), timeout=1.5)
+            loop = self._ensure_writer()
+            fut: asyncio.Future = loop.create_future()
+            self._control_queue.append((txt, fut))
+            assert self._wake is not None
+            self._wake.set()
+            return bool(await fut)
+        except Exception:
+            return False
+
+    def enqueue_preview(self, payload: bytes) -> bool:
+        """Replace the single pending binary preview frame for this client without spawning a task."""
+        if self._closed:
+            return False
+        try:
+            self._ensure_writer()
+            # Superseded previews resolve as True (cleanly dropped as stale, not a socket error).
+            for old_fut in self._pending_preview_futs:
+                if not old_fut.done():
+                    old_fut.set_result(True)
+            self._pending_preview_futs = []
+            self._pending_preview = payload
+            assert self._wake is not None
+            self._wake.set()
             return True
         except Exception:
             return False
 
     async def send_bytes_safe(self, payload: bytes) -> bool:
+        if self._closed:
+            return False
         try:
-            async with self._send_lock:
-                await asyncio.wait_for(self.ws.send_bytes(payload), timeout=0.6)
-            return True
+            loop = self._ensure_writer()
+            for old_fut in self._pending_preview_futs:
+                if not old_fut.done():
+                    old_fut.set_result(True)
+            fut: asyncio.Future = loop.create_future()
+            self._pending_preview = payload
+            self._pending_preview_futs = [fut]
+            assert self._wake is not None
+            self._wake.set()
+            return bool(await fut)
         except Exception:
             return False
 
@@ -77,17 +193,19 @@ class WebSocketHub:
     async def register(self, ws: WebSocket, role: str) -> WsClient:
         if self._loop is None:
             self._loop = asyncio.get_running_loop()
-        client = WsClient(ws=ws, role=role)
+        client = WsClient(ws=ws, role=role, _on_dead=self._clients.discard)
         self._clients.add(client)
         return client
 
     def unregister(self, client: WsClient) -> None:
         self._clients.discard(client)
+        client.close_writer()
 
     async def disconnect_guests(self, code: int = 4401, reason: str = "Guest Mode disabled") -> None:
         guests = [c for c in list(self._clients) if c.role == "guest"]
         for c in guests:
             self._clients.discard(c)
+            c.close_writer()
             try:
                 await c.ws.close(code=code, reason=reason)
             except Exception:
@@ -124,7 +242,7 @@ class WebSocketHub:
             if ok is not True:
                 self._clients.discard(c)
 
-    async def broadcast_preview_rgb(self, time_ms: int, rgb_bytes: bytes, flags: int = 0) -> None:
+    def _enqueue_preview_on_loop(self, time_ms: int, rgb_bytes: bytes, flags: int = 0) -> None:
         subs = [c for c in list(self._clients) if c.subscribed_preview and c.role == "admin"]
         if not subs:
             return
@@ -132,11 +250,14 @@ class WebSocketHub:
         pkt = struct.pack(PREVIEW_HDR_FMT, PREVIEW_MAGIC, 1, flags, max(0, int(time_ms)) & 0xFFFFFFFF, led_count) + rgb_bytes
         dead: list[WsClient] = []
         for c in subs:
-            ok = await c.send_bytes_safe(pkt)
-            if not ok:
+            if not c.enqueue_preview(pkt):
                 dead.append(c)
         for c in dead:
             self._clients.discard(c)
+
+    async def broadcast_preview_rgb(self, time_ms: int, rgb_bytes: bytes, flags: int = 0) -> None:
+        self._enqueue_preview_on_loop(time_ms, rgb_bytes, flags)
+        await asyncio.sleep(0)
 
     def push_preview_from_thread(self, time_ms: int, rgb_bytes: bytes, flags: int = 0, force: bool = False) -> None:
         """Non-blocking bridge called by ShowEngine's high-frequency render thread."""
@@ -150,8 +271,10 @@ class WebSocketHub:
         self._last_preview_push = now
         try:
             self._loop.call_soon_threadsafe(
-                asyncio.ensure_future,
-                self.broadcast_preview_rgb(time_ms, rgb_bytes, flags),
+                self._enqueue_preview_on_loop,
+                time_ms,
+                rgb_bytes,
+                flags,
             )
         except Exception:
             pass

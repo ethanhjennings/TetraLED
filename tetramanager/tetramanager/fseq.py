@@ -60,6 +60,11 @@ class FseqReader:
         self._zstd_dctx = zstd.ZstdDecompressor() if zstd is not None else None
         self._cached_block_idx: int = -1
         self._cached_block_data: bytes = b""
+        self._declared_hdr_len: int = 28
+        self._declared_comp_blocks: int = 0
+        self._declared_sparse_count: int = 0
+        self._table_end_offset: int = 28
+        self._header_truncated: bool = False
         self.header = self._parse_header()
 
     def close(self) -> None:
@@ -90,10 +95,18 @@ class FseqReader:
         var_start = 28
 
         if major >= 2:
-            ext = base[20:28] + self._fp.read(4)
+            ext_tail = self._fp.read(4)
+            if len(ext_tail) < 4:
+                self._header_truncated = True
+                ext_tail = ext_tail.ljust(4, b"\x00")
+            ext = base[20:28] + ext_tail
             comp_raw, comp_blocks_lo, sparse_count, _flags2, _uid = struct.unpack("<BBBBQ", ext)
             comp_type = comp_raw & 0x0F
             comp_block_count = ((comp_raw & 0xF0) << 4) | comp_blocks_lo
+            self._declared_hdr_len = hdr_len
+            self._declared_comp_blocks = comp_block_count
+            self._declared_sparse_count = sparse_count
+            self._table_end_offset = 32 + comp_block_count * 8 + sparse_count * 6
 
             # In FSEQ v2.x, compression block table ALWAYS starts right after the 32-byte fixed header,
             # followed immediately by the sparse range table; hdr_len points to the variable headers (mf/sp).
@@ -102,6 +115,7 @@ class FseqReader:
             for _ in range(comp_block_count):
                 entry = self._fp.read(8)
                 if len(entry) < 8:
+                    self._header_truncated = True
                     break
                 first_frame, length = struct.unpack("<II", entry)
                 if length > 0:
@@ -116,6 +130,7 @@ class FseqReader:
             for _ in range(sparse_count):
                 sr = self._fp.read(6)
                 if len(sr) < 6:
+                    self._header_truncated = True
                     break
                 start_ch = sr[0] | (sr[1] << 8) | (sr[2] << 16)
                 cnt = sr[3] | (sr[4] << 8) | (sr[5] << 16)
@@ -166,6 +181,10 @@ class FseqReader:
         _first_frame, file_offset, comp_len = self._blocks[block_idx]
         self._fp.seek(file_offset)
         compressed = self._fp.read(comp_len)
+        if len(compressed) < comp_len:
+            raise ValueError(
+                f"Truncated FSEQ compression block {block_idx}: expected {comp_len} bytes, got {len(compressed)}"
+            )
 
         if self.header.compression_type == 1:
             if self._zstd_dctx is None:
@@ -229,6 +248,79 @@ class FseqReader:
             full[start_ch : start_ch + len(chunk)] = chunk
             cursor += cnt
         return bytes(full)
+
+
+def validate_fseq(filepath: str) -> Dict[str, object]:
+    """Fully validate an uploaded .fseq file (offsets, tables, compression blocks, and frame counts)."""
+    file_size = os.path.getsize(filepath)
+    with FseqReader(filepath) as r:
+        h = r.header
+        if r._header_truncated:
+            raise ValueError("Truncated FSEQ v2 header or block/sparse table")
+        if h.major_version >= 2 and h.data_offset < r._table_end_offset:
+            raise ValueError(
+                f"Invalid FSEQ data_offset {h.data_offset} (overlaps header tables ending at {r._table_end_offset})"
+            )
+        if h.data_offset > file_size:
+            raise ValueError(f"Truncated FSEQ file: data_offset {h.data_offset} exceeds size {file_size}")
+        if h.channel_count <= 0:
+            raise ValueError("FSEQ channel_count must be positive")
+        if h.compression_type not in (0, 1, 2):
+            raise ValueError(f"Unsupported FSEQ compression type: {h.compression_type}")
+
+        stored_frame = r._stored_frame_size
+        if h.frame_count > 0 and stored_frame <= 0:
+            raise ValueError("FSEQ has non-zero frames with empty stored channel size")
+
+        if h.compression_type == 0:
+            needed = h.data_offset + h.frame_count * stored_frame
+            if needed > file_size:
+                raise ValueError(
+                    f"Truncated uncompressed FSEQ payload: need {needed} bytes, file is {file_size} bytes"
+                )
+        else:
+            if h.frame_count > 0 and not r._blocks:
+                raise ValueError("Compressed FSEQ declares frames but contains no compression blocks")
+            prev_first = -1
+            for bidx, (first_f, foff, clen) in enumerate(r._blocks):
+                if bidx == 0 and h.frame_count > 0 and first_f != 0:
+                    raise ValueError(f"First FSEQ compression block starts at frame {first_f}, expected 0")
+                if first_f <= prev_first:
+                    raise ValueError(f"FSEQ compression blocks are not strictly ordered at block {bidx}")
+                if first_f >= h.frame_count and h.frame_count > 0:
+                    raise ValueError(f"FSEQ compression block {bidx} first_frame {first_f} >= frame_count {h.frame_count}")
+                if foff < h.data_offset or clen <= 0 or foff + clen > file_size:
+                    raise ValueError(
+                        f"FSEQ compression block {bidx} exceeds file bounds (offset={foff}, len={clen}, size={file_size})"
+                    )
+                prev_first = first_f
+
+            for bidx, (first_f, _foff, _clen) in enumerate(r._blocks):
+                block_data = r._read_block(bidx)
+                next_first = r._blocks[bidx + 1][0] if bidx + 1 < len(r._blocks) else h.frame_count
+                expected_frames = max(0, next_first - first_f)
+                expected_bytes = expected_frames * stored_frame
+                if len(block_data) < expected_bytes:
+                    raise ValueError(
+                        f"Truncated decoded FSEQ block {bidx}: expected {expected_bytes} bytes, got {len(block_data)}"
+                    )
+                if stored_frame > 0 and (len(block_data) % stored_frame) != 0:
+                    raise ValueError(
+                        f"Misaligned decoded FSEQ block {bidx}: {len(block_data)} bytes is not a multiple of frame size {stored_frame}"
+                    )
+
+        comp_names = {0: "none", 1: "zstd", 2: "zlib"}
+        return {
+            "filename": os.path.basename(filepath),
+            "version": f"{h.major_version}.{h.minor_version}",
+            "channels": h.channel_count,
+            "frames": h.frame_count,
+            "step_time_ms": h.step_time_ms,
+            "fps": round(h.fps, 2),
+            "duration_sec": round(h.duration_sec, 2),
+            "compression": comp_names.get(h.compression_type, str(h.compression_type)),
+            "media_filename": h.media_filename,
+        }
 
 
 def inspect_fseq(filepath: str) -> Dict[str, object]:

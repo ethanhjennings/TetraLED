@@ -1568,14 +1568,18 @@ class HueEntertainmentStreamer:
                 wake_extra = True
 
             if urgent_commit:
-                self._urgent_commit = True
-                self._extra_urgent_commit = True
-                self._urgent_commit_seq += 1
-                if self._desired_mode == "entertainment":
-                    self._queue.clear()
-                    self._force_instant_send = True
-                wake_main = True
-                wake_extra = True
+                if ent_targets is not None or extra_targets is not None:
+                    self._urgent_commit_seq += 1
+                if ent_targets is not None:
+                    self._urgent_commit = True
+                    wake_main = True
+                if extra_targets is not None:
+                    self._extra_urgent_commit = True
+                    if self._desired_mode == "native_idle" and cfg.native_static_idle and cfg.area_id:
+                        self._urgent_commit = True
+                        wake_main = True
+                    else:
+                        wake_extra = True
 
         if wake_main:
             self._wake.set()

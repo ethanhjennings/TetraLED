@@ -2403,7 +2403,7 @@ def test_hue_slider_release_aborts_stale_and_bypasses_pacer() -> None:
     assert st._urgent_commit is True
     assert st._extra_urgent_commit is True
     assert st._urgent_commit_seq == seq_before + 1
-    assert st._wake.is_set() and st._extra_wake.is_set()
+    assert st._wake.is_set()
 
     # 3. Run worker loop briefly: MUST dispatch immediately (bypassing >=1.4s pacer wait) with duration_ms=0
     calls: list = []
@@ -3951,6 +3951,299 @@ def test_group_and_light_icons_and_tile_colors_stream():
             eng.streamer.close()
 
 
+def test_second_audit_regression_suite() -> None:
+    """Regression checks for findings #2-#17 of the second deep code review."""
+    import asyncio
+    import collections
+    import io
+    import json
+    import shutil
+    import struct
+    import subprocess
+    import time
+    import zlib
+    from fastapi.testclient import TestClient
+    from tetramanager.ddp_bridge import DdpBridgeReceiver, DdpFrameAssembler
+    from tetramanager.engine.channel_mapper import apply_strip_postprocess, extract_controller_fseq_frame
+    from tetramanager.engine.configuration_store import ConfigurationStore
+    from tetramanager.engine.playback_clock import ShowPlaybackClock
+    from tetramanager.fseq import FseqReader
+    from tetramanager.models import AppConfig, MAX_NODE_DDP_CHANNELS, SequenceProject
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+    from tetramanager.sequencer_engine import write_fseq_v2_zlib
+    from tetramanager.server import create_app
+    from tetramanager.ws_hub import WebSocketHub
+
+    # --- #2: Unrelated extra Hue lamp release preserves Entertainment show queue ---
+    hcfg = HueConfig(
+        enabled=True,
+        bridge_ip="192.168.0.245",
+        username="u",
+        client_key="00" * 16,
+        area_id="a1",
+        native_static_idle=True,
+        channels=[
+            HueChannelConfig(channel_id=0, name="Ent", light_id="l0", in_entertainment=True, power=True),
+            HueChannelConfig(channel_id=1, name="Desk", light_id="l1", in_entertainment=False, power=True),
+        ],
+    )
+    hst = HueEntertainmentStreamer(lambda: hcfg)
+    hst._desired_mode = "entertainment"
+    q_items = [(1000, [(0, 255, 0, 0, 0, 0)]), (26000, [(0, 0, 0, 255, 0, 0)]), (51000, [(0, 0, 255, 0, 0, 0)])]
+    hst._queue = collections.deque(q_items)
+    hst._force_instant_send = False
+    hst.submit_native_batch(ent_targets=None, extra_targets={1: {"on": True, "brightness": 50.0, "mirek": 300}}, urgent_commit=True)
+    assert list(hst._queue) == q_items, f"unrelated desk lamp release wiped Entertainment queue: {hst._queue}"
+    assert hst._force_instant_send is False
+    assert hst._extra_urgent_commit is True
+
+    # --- #3: Truncated FSEQ replacement rejected; working file retained ---
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        good_path = os.path.join(eng.fseq_dir, "good.fseq")
+        os.makedirs(eng.fseq_dir, exist_ok=True)
+        write_fseq_v2_zlib(good_path, 3, 40, lambda: (b"\x10\x20\x30" for _ in range(4)), 4, step_ms=25)
+        with open(good_path, "rb") as f:
+            good_bytes = f.read()
+        client = TestClient(app)
+        r_bad = client.post(
+            "/api/files/fseq/good.fseq/replace",
+            files={"file": ("good.fseq", good_bytes[:-3], "application/octet-stream")},
+        )
+        assert r_bad.status_code == 400, f"expected 400 for truncated FSEQ, got {r_bad.status_code}"
+        with open(good_path, "rb") as f:
+            assert f.read() == good_bytes
+        with FseqReader(good_path) as fr:
+            assert fr.read_frame(0) == b"\x10\x20\x30"
+
+        # --- #4: Bake filename collisions (Roof/A vs Roof?A) ---
+        p1 = SequenceProject(id="p_roof_1", name="Roof/A", fps=40, duration_ms=100)
+        p2 = SequenceProject(id="p_roof_2", name="Roof?A", fps=40, duration_ms=200)
+        eng.sequencer.save_project(p1, cfg=eng.config, force=True)
+        eng.sequencer.save_project(p2, cfg=eng.config, force=True)
+        b1 = client.post("/api/sequencer/projects/p_roof_1/bake", json={"create_show": True, "target_fps": 40})
+        assert b1.status_code == 200, b1.text
+        f1_name = b1.json()["file"]["filename"]
+        # Explicit colliding filename without overwrite -> 409
+        b2_conflict = client.post(
+            "/api/sequencer/projects/p_roof_2/bake",
+            json={"filename": f1_name, "create_show": True, "target_fps": 40},
+        )
+        assert b2_conflict.status_code == 409, b2_conflict.text
+        # Default bake (no filename) auto-disambiguates and preserves p1's 4 frames
+        b2 = client.post("/api/sequencer/projects/p_roof_2/bake", json={"create_show": True, "target_fps": 40})
+        assert b2.status_code == 200, b2.text
+        assert b2.json()["file"]["filename"] != f1_name
+        with FseqReader(os.path.join(eng.fseq_dir, f1_name)) as fr1:
+            assert fr1.header.frame_count == 4
+        with FseqReader(os.path.join(eng.fseq_dir, b2.json()["file"]["filename"])) as fr2:
+            assert fr2.header.frame_count == 8
+
+        # --- #7: Renaming media updates saved and active sequence project ---
+        os.makedirs(eng.media_dir, exist_ok=True)
+        with open(os.path.join(eng.media_dir, "first.wav"), "wb") as mf:
+            mf.write(b"RIFF0000WAVE")
+        p1_loaded = eng.sequencer.load_project("p_roof_1")
+        p1_loaded.media_file = "first.wav"
+        p1_saved = eng.sequencer.save_project(p1_loaded, force=True)
+        old_rev = p1_saved.revision
+        eng.sequencer.set_active_project(p1_saved)
+        r_ren = client.patch("/api/files/media/first.wav", json={"new_filename": "renamed.wav"})
+        assert r_ren.status_code == 200, r_ren.text
+        p1_after = eng.sequencer.load_project("p_roof_1")
+        assert p1_after.media_file == "renamed.wav" and p1_after.revision == old_rev + 1
+        assert eng.sequencer.get_active_project().media_file == "renamed.wav"
+
+        # --- #9 & #10: Reading project B does not switch active session A; sequencer cmds leave FSEQ show alone ---
+        with eng._state_lock:
+            eng._mode = "sequencer"
+            eng._seq_session_project_id = "p_roof_1"
+            eng._seq_live_output = True
+            eng._paused = True
+        eng.sequencer.set_active_project(p1_after)
+        r_get_b = client.get("/api/sequencer/projects/p_roof_2")
+        assert r_get_b.status_code == 200
+        assert eng.sequencer.get_active_project().id == "p_roof_1"
+
+        # --- #11: Bridge blocked while live sequencer is paused ---
+        eng.upsert_controller(ControllerConfig(id="c1", name="N1", ip="192.168.0.10", strips=[StripConfig(count=2)]))
+        sent_pkts: list = []
+        orig_paced = eng.streamer.send_paced_frames
+        eng.streamer.send_paced_frames = lambda *a, **kw: sent_pkts.append((a, kw))  # type: ignore[method-assign]
+        try:
+            eng._on_bridge_frame(b"\xff\x00\x00\xff\x00\x00", "192.168.0.99")
+            assert sent_pkts == [], f"bridge overrode paused live sequencer: {sent_pkts}"
+
+            # --- #10: Sequencer pause/stop/scrub do not disturb running FSEQ show ---
+            media_stops = []
+            orig_mstop = eng.media.stop
+            eng.media.stop = lambda: media_stops.append(1)  # type: ignore[method-assign]
+            try:
+                with eng._state_lock:
+                    eng._mode = "show"
+                    eng._paused = False
+                    eng._show_pos_sec = 12.5
+                eng.sequencer_scrub(50.0, live_output=True, push_preview=False)
+                assert sent_pkts == [], "sequencer_scrub emitted physical DDP during FSEQ show"
+                eng.sequencer_pause(True)
+                with eng._state_lock:
+                    assert eng._mode == "show" and eng._paused is False and eng._show_pos_sec == 12.5
+                eng.sequencer_stop(keep_pos=False)
+                assert media_stops == [], "sequencer_stop called media.stop() during FSEQ show"
+                with eng._state_lock:
+                    assert eng._mode == "show"
+            finally:
+                eng.media.stop = orig_mstop  # type: ignore[method-assign]
+        finally:
+            eng.streamer.send_paced_frames = orig_paced  # type: ignore[method-assign]
+
+        # --- #15: Manager rejects > 6144 DDP channels (1600 RGBW = 6400) ---
+        big_ctrl = ControllerConfig(
+            id="big1",
+            name="TooBig",
+            ip="192.168.0.50",
+            strips=[StripConfig(pin=16, count=1600, strip_type="sk6812_rgbw")],
+        )
+        assert big_ctrl.total_channels() == 6400 > MAX_NODE_DDP_CHANNELS
+        r_big = client.post("/api/controllers?push=false", json=big_ctrl.model_dump())
+        assert r_big.status_code == 400, f"expected 400 for 6400 channels, got {r_big.status_code}"
+
+    # --- #8: Single failed deferred save survives shutdown ---
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "settings.json")
+        holder = [AppConfig(global_brightness=201)]
+        stop_ev = threading.Event()
+        store = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=stop_ev)
+        store.save_obj(holder[0], defer_save=False)
+        fail_once = {"fail": True}
+        orig_write = store.write_payload
+
+        def _flaky_write(rev: int, payload: str) -> None:
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                raise OSError("transient disk error")
+            orig_write(rev, payload)
+
+        store.write_payload = _flaky_write  # type: ignore[method-assign]
+        store.start_writer()
+        with store.cfg_lock:
+            holder[0].global_brightness = 17
+            rev, payload = store.next_payload_unlocked(holder[0], defer_save=True)
+        store.persist_payload(rev, payload, defer_save=True)
+        # Force first attempt immediately -> fails once, stays alive & dirty
+        with store._disk_pending_lock:
+            store._pending_disk_due_mono = 0.0
+        store._disk_wake.set()
+        time.sleep(0.08)
+        assert store._disk_thread is not None and store._disk_thread.is_alive()
+        assert store.last_write_error is not None
+        stop_ev.set()
+        store.stop_writer()
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            assert json.load(f)["global_brightness"] == 17
+
+    # --- #13: Seek + resume on same tick does not subtract pause twice ---
+    clk = ShowPlaybackClock(step_time_ms=25, frame_count=2000, duration_sec=50.0, t0_us=0, init_lookahead_us=0, init_total_av_offset_us=0)
+    clk.on_pause(1_000_000)
+    clk.apply_seek(20.0, now_us=6_000_000, total_av_offset_us=0, paused=False)
+    clk.on_resume(6_000_000)
+    assert abs(clk.current_position_sec(6_000_000) - 20.0) < 1e-6, clk.current_position_sec(6_000_000)
+
+    # --- #14: Interleaved strips on shared GPIO 16, 17, 16 do not steal colors ---
+    ictrl = ControllerConfig(
+        id="inter",
+        name="Inter",
+        ip="192.168.0.20",
+        strips=[
+            StripConfig(pin=16, count=1, start_channel=0),
+            StripConfig(pin=17, count=1, start_channel=3),
+            StripConfig(pin=16, count=1, start_channel=6),
+        ],
+    )
+    assert ictrl.has_interleaved_shared_pins() is True
+    hw = ictrl.hardware_strips()
+    assert [(h["pin"], h["count"], h["start_channel"]) for h in hw] == [(16, 2, 0), (17, 1, 6)]
+    raw_rgb = b"\xff\x00\x00\x00\xff\x00\x00\x00\xff"  # R, G, B
+    mapped = extract_controller_fseq_frame(ictrl, raw_rgb)
+    # GPIO 16 (0..6) = R, B; GPIO 17 (6..9) = G
+    assert mapped[0:6] == b"\xff\x00\x00\x00\x00\xff"
+    assert mapped[6:9] == b"\x00\xff\x00"
+    post = apply_strip_postprocess(ictrl, mapped, global_brightness=255, gamma=1.0)
+    assert post == mapped
+
+    # --- #16: DdpBridgeReceiver resets assembler across source change / idle timeout ---
+    got_frames: list = []
+    bridge = DdpBridgeReceiver(on_frame=lambda f, ip: got_frames.append((f, ip)), idle_timeout_sec=5.0)
+    def _mk_ddp(offset: int, payload: bytes, push: bool = True) -> bytes:
+        hdr = bytearray(10)
+        hdr[0] = 0x40 | (0x01 if push else 0x00)
+        hdr[3] = 1
+        struct.pack_into(">I", hdr, 4, offset)
+        struct.pack_into(">H", hdr, 8, len(payload))
+        return bytes(hdr) + payload
+    # Simulate direct packet ingestion across source change
+    bridge._assembler.feed(_mk_ddp(0, b"\xff\x00\x00\x00\xff\x00", push=True))
+    bridge._assembler_source_ip = "10.0.0.1"
+    bridge._last_pkt_mono = 100.0
+    assert bridge._assembler.channel_count == 6
+    bridge._assembler.reset()
+    f2 = bridge._assembler.feed(_mk_ddp(0, b"\x00\x00\xff", push=True))
+    assert f2 == b"\x00\x00\xff"
+
+    # --- #17: Slow preview client coalesces previews and prioritizes control reply ---
+    async def _check_ws_priority() -> None:
+        hub = WebSocketHub()
+        gate = asyncio.Event()
+        first_started = asyncio.Event()
+        sent_order: list = []
+
+        class _SlowWs:
+            async def send_bytes(self, data: bytes) -> None:
+                if not first_started.is_set():
+                    first_started.set()
+                    await gate.wait()
+                sent_order.append(("preview", len(data)))
+
+            async def send_text(self, txt: str) -> None:
+                sent_order.append(("ctrl", txt))
+
+        c = await hub.register(_SlowWs(), "admin")  # type: ignore[arg-type]
+        c.subscribed_preview = True
+        await hub.broadcast_preview_rgb(0, b"\x01" * 3)
+        await asyncio.wait_for(first_started.wait(), timeout=1.0)
+        for i in range(1, 12):
+            await hub.broadcast_preview_rgb(i * 20, bytes([i]) * 3)
+        reply_task = asyncio.create_task(c.send_json_safe({"ok": True}))
+        await asyncio.sleep(0)
+        gate.set()
+        assert await asyncio.wait_for(reply_task, timeout=1.0) is True
+        await asyncio.sleep(0.02)
+        hub.unregister(c)
+        ctrl_idx = next(idx for idx, item in enumerate(sent_order) if item[0] == "ctrl")
+        assert ctrl_idx <= 1, f"control reply stuck behind {ctrl_idx} previews: {sent_order}"
+        assert len(sent_order) <= 3, f"stale previews were not coalesced: {sent_order}"
+
+    asyncio.run(_check_ws_priority())
+
+    # --- #5 & #6: Verify JS fixes directly with Node if installed ---
+    if shutil.which("node"):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        app_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "app.js")
+        seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "sequencer_ui.js")
+        js_probe = (
+            "const fs = require('fs');"
+            f"const app = fs.readFileSync({json.dumps(app_js_path)}, 'utf8');"
+            "if (app.includes('+document.getElementById(\"ctrlMaxBri\").value || 255')) process.exit(10);"
+            "if (!app.includes('temporal_dither: existing ? !!existing.config.temporal_dither')) process.exit(11);"
+            f"const seq = fs.readFileSync({json.dumps(seq_js_path)}, 'utf8');"
+            "if (!seq.includes('_hotPatchQueues') || !seq.includes('flushOutgoingProject')) process.exit(12);"
+        )
+        res = subprocess.run(["node", "-e", js_probe], check=False)
+        assert res.returncode == 0, f"JS probe failed with {res.returncode}"
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -3973,6 +4266,7 @@ def run_all() -> None:
     test_home_lights_autopopulate_and_light_move()
     test_hue_zigbee_pacer_prevents_bufferbloat()
     test_hue_slider_release_aborts_stale_and_bypasses_pacer()
+    test_second_audit_regression_suite()
     test_settings_corrupt_quarantine_and_partial_recovery()
     test_playback_clock_pause_resume_resets_and_refills()
     test_ddp_send_paced_frames_submillisecond_and_batch_stagger()

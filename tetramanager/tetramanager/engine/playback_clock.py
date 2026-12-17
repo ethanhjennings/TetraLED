@@ -128,6 +128,10 @@ class ShowPlaybackClock:
         if paused:
             # Anchor pause clock at the new seek position so unpausing resumes right here!
             self.pause_started_us = int(now_us)
+        else:
+            # Seek already re-anchored `show_origin_us` while resumed; clear any prior pause
+            # anchor so `on_resume()` on the same tick never subtracts the old pause twice!
+            self.pause_started_us = None
         return clamped, seek_idx
 
     def on_pause(self, now_us: int) -> None:

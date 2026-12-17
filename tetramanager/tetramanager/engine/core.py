@@ -949,6 +949,19 @@ class ShowEngine(
         return saved
 
     @staticmethod
+    def validate_controller_channels(ctrl: ControllerConfig, max_channels: Optional[int] = None) -> None:
+        from ..models import MAX_NODE_DDP_CHANNELS
+
+        limit = int(max_channels) if (max_channels and int(max_channels) > 0) else MAX_NODE_DDP_CHANNELS
+        logical_end = ctrl.total_channels()
+        hw_end = ctrl.hardware_total_channels()
+        required = max(logical_end, hw_end)
+        if required > limit:
+            raise ValueError(
+                f"Controller requires {required} DDP channels, exceeding the node maximum of {limit}"
+            )
+
+    @staticmethod
     def validate_controller_relay(ctrl: ControllerConfig) -> None:
         if not ctrl.relay_enabled:
             return
@@ -3826,6 +3839,12 @@ class ShowEngine(
             if self._active_show is not None and self._active_show.media_file == old_name:
                 self._active_show.media_file = new_name
                 self._active_show.media_type = new_type
+            if self._seq_session_media_file == old_name:
+                self._seq_session_media_file = new_name
+        try:
+            self.sequencer.rename_media_references(old_name, new_name)
+        except Exception as exc:
+            logger.warning("Failed to update sequence project media references (%s -> %s): %s", old_name, new_name, exc)
         return updated
 
     def delete_show(self, show_id: str) -> bool:

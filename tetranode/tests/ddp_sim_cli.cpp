@@ -151,7 +151,7 @@ int main() {
       bool hasTs = false, isInterp = false;
       if (rx.popDueFrame(nowUs, true, wireTimeUs, outBuf.data(), outBuf.size(),
                          waitUs, outTs, hasTs, errUs, isInterp)) {
-        rx.recordTxResult(true, outTs, hasTs, errUs, isInterp);
+        rx.recordTxResult(true, hasTs, outTs, errUs, isInterp);
         size_t ddpBpp = stripDdpChannels(stripType);
         size_t wireBpp = stripWireBytes(stripType);
         uint8_t r = (outBuf.size() > 0) ? outBuf[0] : 0;

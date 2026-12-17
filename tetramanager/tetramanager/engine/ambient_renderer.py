@@ -896,7 +896,7 @@ class AmbientRendererMixin:
             wb_applied_in_float = sole_eff.mode in _FLOAT_WB_MODES
             return apply_strip_postprocess(
                 ctrl,
-                wire,
+                ctrl.repack_frame_for_hardware(wire),
                 scale_map=scale_map,
                 skip_brightness=float_scaled,
                 skip_white_balance=wb_applied_in_float,
@@ -1039,7 +1039,7 @@ class AmbientRendererMixin:
 
             cursor = start + span
 
-        return bytes(out)
+        return ctrl.repack_frame_for_hardware(bytes(out))
 
     def _run_studio_preview_step(self: ShowEngine, eff_def: CustomEffectDef, target_id: str) -> None:
         """Stream live 60 Hz Effect Studio draft directly to room LEDs + 30 Hz 3D browser preview."""

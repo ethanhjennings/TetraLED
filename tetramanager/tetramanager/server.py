@@ -1522,6 +1522,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             ctrl.id = uuid.uuid4().hex[:12]
         try:
             engine.validate_controller_relay(ctrl)
+            engine.validate_controller_channels(ctrl)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         saved = engine.upsert_controller(ctrl)
@@ -2342,7 +2343,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             with open(tmp, "wb") as out:
                 while chunk := await file.read(1024 * 1024):
                     out.write(chunk)
-            info = inspect_fseq(tmp)
+            from .fseq import validate_fseq
+            info = await asyncio.to_thread(validate_fseq, tmp)
             os.replace(tmp, dest)
             info["filename"] = name
             info["size_bytes"] = os.path.getsize(dest)
@@ -3025,8 +3027,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     saved_rev = saved_proj.revision
                 else:
                     # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
-                    with engine.sequencer._lock:
-                        engine.sequencer._active_project = proj_obj
+                    # (never hijack an active sequencer session running a different project!)
+                    with engine._state_lock:
+                        can_hot_swap = (
+                            engine._mode != "sequencer"
+                            or not engine._seq_session_project_id
+                            or engine._seq_session_project_id == proj_obj.id
+                        )
+                    if can_hot_swap:
+                        with engine.sequencer._lock:
+                            engine.sequencer._active_project = proj_obj
                 if "t_ms" in payload:
                     await asyncio.to_thread(engine.sequencer_scrub, float(payload["t_ms"]), None, True)
                 return {"ok": True, "revision": saved_rev}

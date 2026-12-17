@@ -175,7 +175,7 @@ static void testHighFpsOverflowNoStarvationAndSafeLookahead() {
       uint32_t outTs = 0;
       bool hasTs = false, isInterp = false;
       if (rx.popDueFrame(g_sim_us, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
-        rx.recordTxResult(true, outTs, true, errUs, false);
+        rx.recordTxResult(true, true, outTs, errUs, false);
         displayed++;
       }
     }
@@ -204,7 +204,7 @@ static void testHighFpsOverflowNoStarvationAndSafeLookahead() {
       uint32_t outTs = 0;
       bool hasTs = false, isInterp = false;
       if (rx.popDueFrame(g_sim_us, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
-        rx.recordTxResult(true, outTs, true, errUs, false);
+        rx.recordTxResult(true, true, outTs, errUs, false);
         displayed++;
       }
     }
@@ -349,7 +349,7 @@ static void testInterpolationOrderedDithering() {
     int seenOne = 0;
     for (int64_t tUs = 101000; tUs < 149000; tUs += 1000) {
       if (rxNoDith.popDueFrame(tUs, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
-        rxNoDith.recordTxResult(true, outTs, hasTs, errUs, isInterp);
+        rxNoDith.recordTxResult(true, hasTs, outTs, errUs, isInterp);
         assert(out[0] >= prev0);  // Strictly monotonic: NEVER drops 1 -> 0 when temporalDither=false!
         prev0 = out[0];
         if (out[0] == 1) seenOne++;
@@ -392,7 +392,7 @@ static void testInterpolationOrderedDithering() {
   uint8_t prevWw = 0;
   for (int64_t tUs = 101000; tUs < 149000; tUs += 1000) {
     if (rx.popDueFrame(tUs, true, 300, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp)) {
-      rx.recordTxResult(true, outTs, hasTs, errUs, isInterp);
+      rx.recordTxResult(true, hasTs, outTs, errUs, isInterp);
       assert(isInterp);
       assert(out[1] == 0);    // 0 -> 0 MUST never sparkle!
       assert(out[2] == 255);  // 255 -> 255 MUST never droop!
@@ -478,6 +478,49 @@ static void testSupersededTimestampedFramesRejectedAndWrapSafe() {
   assert(!rx.popDueFrame(wrappedNowUs + 5000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
 }
 
+static void testClockEpochResetAndRecordTxTimestamp() {
+  DdpReceiver rx;
+  assert(rx.begin(15));
+  rx.setInterpEnabled(false);
+
+  std::vector<uint8_t> out(15, 0);
+  int32_t waitUs = 0, errUs = 0;
+  uint32_t outTs = 0;
+  bool hasTs = false, isInterp = false;
+
+  // 1. Display frame at 3,600,000 ms under clock generation 1
+  assert(rx.syncClockGeneration(1));
+  std::vector<uint8_t> fHigh(15, 0xCC);
+  sendFullFrame(rx, 3600000, fHigh, 3599990);
+  assert(rx.popDueFrame(3600000000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 3600000);
+
+  // 2. Simulate Pi reboot (new clock generation 2): lower timestamps 10000, 10025, 10050 MUST be accepted
+  assert(rx.syncClockGeneration(2));
+  std::vector<uint8_t> f1(15, 0x11), f2(15, 0x22), f3(15, 0x33);
+  sendFullFrame(rx, 10000, f1, 9990);
+  sendFullFrame(rx, 10025, f2, 9990);
+  // Repeated syncClockGeneration(2) (e.g. loop() catching up after netPollTask) MUST be a no-op!
+  assert(!rx.syncClockGeneration(2));
+  assert(rx.popDueFrame(10000000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 10000 && out[0] == 0x11);
+  assert(rx.popDueFrame(10025000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 10025 && out[0] == 0x22);
+  sendFullFrame(rx, 10050, f3, 10030);
+  assert(rx.popDueFrame(10050000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 10050 && out[0] == 0x33);
+
+  // 3. Stale-frame check remains active within generation 2
+  sendFullFrame(rx, 10010, f1, 10055);
+  assert(!rx.popDueFrame(10055000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+
+  // 4. recordTxResult records actual targetMs (both 0 and 12345), never the boolean hasTs flag!
+  rx.recordTxResult(true, true, 12345U, 10, false);
+  assert(rx.getStats().lastFrameTs == 12345U);
+  rx.recordTxResult(true, true, 0U, 5, false);
+  assert(rx.getStats().lastFrameTs == 0U);
+}
+
 int main() {
   testFragmentRejectionAndReassembly();
   testHighFpsOverflowNoStarvationAndSafeLookahead();
@@ -485,6 +528,7 @@ int main() {
   testImmediateFragmentCoverageAndPartialUpdates();
   testInterpolationOrderedDithering();
   testSupersededTimestampedFramesRejectedAndWrapSafe();
+  testClockEpochResetAndRecordTxTimestamp();
   std::printf("tetranode/tests/test_ddp_receiver.cpp OK (ALL C++ assertions passed)\n");
   return 0;
 }

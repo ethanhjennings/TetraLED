@@ -707,7 +707,7 @@ class HuePlugin(LightProviderPlugin):
             )
         elif force_all or force_chs:
             self.streamer.force_power_resync(None if force_all else force_chs)
-        elif urgent:
+        elif urgent and not in_show:
             self.streamer.flush_urgent_commit()
 
     # ------------------------------------------------------------------

@@ -280,6 +280,7 @@ class NodeControlApi {
     }
     j += ",\"total_leds\":" + String(_cfg.totalLeds());
     j += ",\"total_channels\":" + String(_cfg.totalChannels());
+    j += ",\"max_total_channels\":" + String(MAX_TOTAL_CHANNELS);
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
@@ -713,7 +714,10 @@ class NodeControlApi {
         int arrStart = body.indexOf('[', stripsKey);
         int arrEnd = (arrStart >= 0) ? body.indexOf(']', arrStart) : -1;
         if (arrStart >= 0 && arrEnd > arrStart) {
+          StripConfig parsedStrips[MAX_STRIPS];
           uint8_t newCount = 0;
+          uint32_t rawMaxEnd = 0;
+          uint32_t rawCursor = 0;
           int cursor = arrStart + 1;
           while (cursor < arrEnd && newCount < MAX_STRIPS) {
             int objStart = body.indexOf('{', cursor);
@@ -747,10 +751,29 @@ class NodeControlApi {
               sc.startChannel = (uint16_t)iVal;
             }
 
-            _cfg.strips[newCount++] = sc;
+            if (sc.enabled && sc.count > 0) {
+              uint32_t len = (uint32_t)sc.count * stripDdpChannels(sc.stripType);
+              uint32_t st = (sc.startChannel == 0xFFFF) ? rawCursor : (uint32_t)sc.startChannel;
+              uint32_t en = st + len;
+              if (en > rawMaxEnd) rawMaxEnd = en;
+              rawCursor = en;
+            }
+            parsedStrips[newCount++] = sc;
             cursor = objEnd + 1;
           }
+          if (rawMaxEnd > MAX_TOTAL_CHANNELS) {
+            sendProtectedJson(
+                400,
+                "POST",
+                "/api/config",
+                nonce,
+                "{\"error\":\"Strip layout exceeds max_total_channels (" + String(MAX_TOTAL_CHANNELS) + ")\"}");
+            return;
+          }
           if (newCount > 0) {
+            for (int i = 0; i < newCount; i++) {
+              _cfg.strips[i] = parsedStrips[i];
+            }
             _cfg.stripCount = newCount;
             for (int i = newCount; i < MAX_STRIPS; i++) {
               _cfg.strips[i].enabled = false;

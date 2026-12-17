@@ -720,6 +720,37 @@ class DdpReceiver {
     _errRingCount = 0;
   }
 
+  // Called whenever the clock sync generation changes (initial lock, Pi reboot/epoch change,
+  // or large step). Clears queued frames, partial assemblies, and `_lastFrameValid` exactly once
+  // per generation so lower timestamps on a new epoch are never rejected as superseded while
+  // avoiding double-clearing frames already accepted on the new epoch.
+  bool syncClockGeneration(uint32_t lockGen) {
+    if (_mutex && _slots && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      if (_hasClockGen && lockGen == _clockGen) {
+        xSemaphoreGive(_mutex);
+        return false;
+      }
+      _hasClockGen = true;
+      _clockGen = lockGen;
+      for (size_t i = 0; i < _slotCount; i++) {
+        _slots[i].occupied = false;
+      }
+      for (size_t i = 0; i < REASSEMBLY_SLOTS; i++) {
+        _reasm[i].valid = false;
+        _reasm[i].pushSeen = false;
+        _reasm[i].rangeCount = 0;
+        _reasm[i].overflowed = false;
+      }
+      _immPending = false;
+      _lastFrameValid = false;
+      _interpSubIdx = 0;
+      _interpFps = 0;
+      xSemaphoreGive(_mutex);
+      return true;
+    }
+    return false;
+  }
+
   void clearQueue() {
     if (_mutex && _slots && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
       for (size_t i = 0; i < _slotCount; i++) {
@@ -783,6 +814,8 @@ class DdpReceiver {
   uint8_t* _lastFrame;
   uint32_t _lastFrameTargetMs;
   bool _lastFrameValid;
+  uint32_t _clockGen = 0;
+  bool _hasClockGen = false;
   volatile bool _interpEnabled;
   volatile bool _temporalDither;
   volatile bool _whiteDither;

@@ -511,6 +511,8 @@ class SequencerManager:
         os.makedirs(os.path.dirname(self.spatial_path), exist_ok=True)
 
         self._lock = threading.RLock()
+        self._bake_lock = threading.Lock()
+        self._active_bake_files: Dict[str, str] = {}
         self._spatial_map: SpatialMapConfig = self._load_spatial_map()
         self.xlights_rules: XlightsRulesStore = XlightsRulesStore(base_dir)
         self.custom_effects: CustomEffectStore = CustomEffectStore(base_dir)
@@ -788,6 +790,42 @@ class SequencerManager:
             latest = self.load_project(project_id)
             latest.stem_cues = stem_cues
             return self.save_project(latest)
+
+    def rename_media_references(self, old_name: str, new_name: str) -> int:
+        """Update `media_file` / `media_type` on all saved projects (and active in-memory project)."""
+        new_type = detect_media_type(new_name)
+        updated = 0
+        with self._lock:
+            for fn in sorted(os.listdir(self.projects_dir)):
+                if not fn.endswith(".json"):
+                    continue
+                pid = fn[:-5]
+                try:
+                    proj = self.load_project(pid)
+                except Exception:
+                    continue
+                if proj.media_file and (proj.media_file == old_name or os.path.basename(proj.media_file) == old_name):
+                    proj.media_file = new_name
+                    proj.media_type = new_type
+                    self.save_project(proj)
+                    updated += 1
+            if self._active_project is not None and self._active_project.media_file and (
+                self._active_project.media_file == old_name
+                or os.path.basename(self._active_project.media_file) == old_name
+            ):
+                self._active_project.media_file = new_name
+                self._active_project.media_type = new_type
+                self._refresh_active_audio_locked()
+        return updated
+
+    def get_project_analysis(self, proj: SequenceProject) -> Dict[str, Any]:
+        """Return audio analysis for `proj` without mutating `_active_project`."""
+        with self._lock:
+            if self._active_project is not None and self._active_project.id == proj.id:
+                return dict(self._active_analysis)
+        if proj.media_file:
+            return self.analyze_project_media(proj.media_file)
+        return {}
 
     def delete_project(self, project_id: str) -> bool:
         path = self._project_path(project_id)
@@ -1140,6 +1178,73 @@ class SequencerManager:
         fseq_bytes = pack_rgb_to_fseq_frame(rgb_u8, layout)
         return rgb_u8, fseq_bytes, layout
 
+    @staticmethod
+    def _sanitize_bake_filename(raw_name: str) -> str:
+        safe = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", (raw_name or "sequence").strip()).lstrip(".") or "sequence"
+        if not safe.lower().endswith(".fseq"):
+            safe += ".fseq"
+        return safe
+
+    def reserve_bake_filename(
+        self,
+        proj: SequenceProject,
+        cfg: AppConfig,
+        requested_filename: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> str:
+        """Reserve a unique `.fseq` destination for `proj`, preventing cross-project overwrites & races."""
+        owner_show_id = proj.linked_show_id or f"show_{proj.id}"
+        explicit = bool(requested_filename and requested_filename.strip())
+        if explicit:
+            candidate = self._sanitize_bake_filename(requested_filename or "")
+        else:
+            existing_own = next((s for s in cfg.shows if s.id == owner_show_id and s.fseq_file), None)
+            if existing_own is not None:
+                candidate = self._sanitize_bake_filename(existing_own.fseq_file)
+            else:
+                candidate = self._sanitize_bake_filename(proj.name or "sequence")
+
+        short_id = re.sub(r"[^a-zA-Z0-9_-]", "", proj.id or "")[-8:] or "proj"
+        with self._bake_lock:
+            def _conflict_reason(name: str) -> Optional[str]:
+                key = name.lower()
+                holder = self._active_bake_files.get(key)
+                if holder is not None and holder != proj.id:
+                    return f"'{name}' is currently being baked by another project ({holder})"
+                other_show = next((s for s in cfg.shows if s.fseq_file.lower() == key and s.id != owner_show_id), None)
+                if other_show is not None:
+                    return f"'{name}' belongs to another show ('{other_show.name}')"
+                own_show = next((s for s in cfg.shows if s.id == owner_show_id and s.fseq_file.lower() == key), None)
+                dest_path = os.path.join(self.fseq_dir, name)
+                if os.path.exists(dest_path) and own_show is None and holder != proj.id:
+                    return f"'{name}' already exists on disk and is not linked to this project"
+                return None
+
+            reason = _conflict_reason(candidate)
+            if reason is not None:
+                if explicit:
+                    if not overwrite:
+                        raise FileExistsError(f"{reason}; choose another filename or set overwrite=true")
+                    holder = self._active_bake_files.get(candidate.lower())
+                    if holder is not None and holder != proj.id:
+                        raise FileExistsError(f"{reason}; wait for it to finish")
+                else:
+                    stem = candidate[:-5]
+                    candidate = f"{stem}_{short_id}.fseq"
+                    suffix = 2
+                    while _conflict_reason(candidate) is not None:
+                        candidate = f"{stem}_{short_id}_{suffix}.fseq"
+                        suffix += 1
+
+            self._active_bake_files[candidate.lower()] = proj.id
+            return candidate
+
+    def release_bake_filename(self, filename: str, project_id: str) -> None:
+        key = (filename or "").lower()
+        with self._bake_lock:
+            if self._active_bake_files.get(key) == project_id:
+                self._active_bake_files.pop(key, None)
+
     def bake_project_to_fseq(
         self,
         proj: SequenceProject,
@@ -1147,6 +1252,7 @@ class SequencerManager:
         output_filename: Optional[str] = None,
         progress_cb: Optional[Callable[[int, int], None]] = None,
         target_fps: Optional[int] = None,
+        overwrite: bool = False,
     ) -> Dict[str, Any]:
         """Bake full SequenceProject to standard xLights .fseq v2 zlib file at `target_fps` (or project.fps)."""
         # Freeze complete room layout & isolated per-export render state upfront so live config edits
@@ -1167,9 +1273,14 @@ class SequencerManager:
         bake_states: Dict[str, ShaderStateBox] = {}
         bake_last_rgb: Dict[str, np.ndarray] = {}
 
-        safe_base = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", (output_filename or proj.name or "sequence").strip()) or "sequence"
-        if not safe_base.lower().endswith(".fseq"):
-            safe_base += ".fseq"
+        with self._bake_lock:
+            own_key = self._sanitize_bake_filename(output_filename).lower() if (output_filename and output_filename.strip()) else ""
+            already_reserved = bool(own_key) and self._active_bake_files.get(own_key) == proj.id
+        safe_base = (
+            self._sanitize_bake_filename(output_filename or "")
+            if already_reserved
+            else self.reserve_bake_filename(proj, cfg, output_filename, overwrite=overwrite)
+        )
         dest = os.path.join(self.fseq_dir, safe_base)
         os.makedirs(self.fseq_dir, exist_ok=True)
 
@@ -1197,6 +1308,10 @@ class SequencerManager:
                         last_report = now
                         progress_cb(f_idx + 1, total_frames)
 
-        return write_fseq_v2_zlib(
-            dest, frozen_layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
-        )
+        try:
+            return write_fseq_v2_zlib(
+                dest, frozen_layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
+            )
+        finally:
+            if not already_reserved:
+                self.release_bake_filename(safe_base, proj.id)
