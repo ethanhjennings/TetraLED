@@ -8571,6 +8571,8 @@ window.openControllerEditor = function (id) {
   if (ctrlRelayIdleEl) ctrlRelayIdleEl.value = c.relay_idle_off_s ?? 300;
   const ctrlRelayBootEl = document.getElementById("ctrlRelayBootDelayMs");
   if (ctrlRelayBootEl) ctrlRelayBootEl.value = c.relay_boot_delay_ms ?? 250;
+  const ctrlEthOffEl = document.getElementById("ctrlEthOffPin");
+  if (ctrlEthOffEl) ctrlEthOffEl.value = c.eth_off_pin ?? -1;
   updateControllerRelayUi();
 
   let ddpCursorLoad = 0;
@@ -9286,6 +9288,9 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
   const relay_power_save = !!document.getElementById("ctrlRelayPowerSave")?.checked;
   const relay_idle_off_s = Math.max(5, Math.min(86400, Math.floor(+(document.getElementById("ctrlRelayIdleOffSec")?.value ?? 300) || 300)));
   const relay_boot_delay_ms = Math.max(0, Math.min(5000, Math.floor(+(document.getElementById("ctrlRelayBootDelayMs")?.value ?? 250) || 0)));
+  const rawEthOff = document.getElementById("ctrlEthOffPin")?.value;
+  const parsedEthOff = rawEthOff === "" || rawEthOff == null ? -1 : Number(rawEthOff);
+  const eth_off_pin = Number.isFinite(parsedEthOff) ? Math.max(-1, Math.min(48, Math.trunc(parsedEthOff))) : -1;
   if (relay_enabled) {
     const conflictStrip = cleanStrips.find((s) => s.enabled !== false && Math.floor(+s.pin) === relay_pin);
     if (conflictStrip) {
@@ -9318,6 +9323,7 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     relay_power_save,
     relay_idle_off_s,
     relay_boot_delay_ms,
+    eth_off_pin,
     strips: cleanStrips,
   };
   try {
@@ -9371,12 +9377,14 @@ document.getElementById("btnCtrlRelayPresetElite4d")?.addEventListener("click", 
   const pin = document.getElementById("ctrlRelayPin");
   const inv = document.getElementById("ctrlRelayInvert");
   const boot = document.getElementById("ctrlRelayBootDelayMs");
+  const ethOff = document.getElementById("ctrlEthOffPin");
   if (en) en.checked = true;
   if (pin) pin.value = 18;
   if (inv) inv.checked = false;
   if (boot && (!boot.value || +boot.value === 0)) boot.value = 250;
+  if (ethOff) ethOff.value = 5;
   updateControllerRelayUi();
-  toast("Applied Elite 4D-EXMU preset (GPIO 18, Active-High) — click Save & Push");
+  toast("Applied Elite 4D-EXMU preset (Relay GPIO 18 Active-High, Eth PHY Off GPIO 5) — click Save & Push");
 });
 
 window.saveNodeRelayPatch = async function (id, patch) {

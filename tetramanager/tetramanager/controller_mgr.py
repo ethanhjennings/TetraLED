@@ -549,6 +549,7 @@ class ControllerManager:
             "relay_power_save": bool(ctrl.relay_power_save),
             "relay_idle_off_s": int(ctrl.relay_idle_off_s),
             "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
+            "eth_off_pin": int(ctrl.eth_off_pin),
             "strips": ctrl.hardware_strips(),
         }
         return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
@@ -592,6 +593,7 @@ class ControllerManager:
             "relay_power_save": bool(ctrl.relay_power_save),
             "relay_idle_off_s": int(ctrl.relay_idle_off_s),
             "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
+            "eth_off_pin": int(ctrl.eth_off_pin),
         }
         return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=3.5)
 

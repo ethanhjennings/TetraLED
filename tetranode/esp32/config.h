@@ -5,7 +5,7 @@
 #include <soc/soc_caps.h>
 #include "pixel_codec.h"
 
-#define TETRANODE_FW_VERSION "1.6.6"
+#define TETRANODE_FW_VERSION "1.6.7"
 
 // Maximum strips supported by this chip's hardware RMT TX channels (capped at 8)
 #if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && (SOC_RMT_TX_CANDIDATES_PER_GROUP < 8)
@@ -120,6 +120,7 @@ struct NodeConfig {
   bool relayPowerSave;      // true = cut relay power after relayIdleOffSec of dark/idle output
   uint32_t relayIdleOffSec; // Seconds of all-black/idle output before cutting power (5..86400)
   uint16_t relayBootDelayMs;// Delay (ms) after energizing relay before transmitting LED data (0..5000)
+  int8_t ethOffPin;         // Optional GPIO held LOW at boot to power down unused Ethernet PHY/oscillator (-1=off, 5=Elite 4D-EXMU)
   uint8_t stripCount;
   StripConfig strips[MAX_STRIPS];
 
@@ -138,6 +139,7 @@ struct NodeConfig {
     relayPowerSave = false;
     relayIdleOffSec = 300;
     relayBootDelayMs = 250;
+    ethOffPin = -1;
     stripCount = 1;
     for (int i = 0; i < MAX_STRIPS; i++) {
       strips[i].enabled = false;
@@ -201,6 +203,7 @@ struct NodeConfig {
     if (relayIdleOffSec < 5) relayIdleOffSec = 5;
     if (relayIdleOffSec > 86400) relayIdleOffSec = 86400;
     if (relayBootDelayMs > 5000) relayBootDelayMs = 5000;
+    if (ethOffPin < -1 || ethOffPin > 48) ethOffPin = -1;
   }
 };
 
@@ -250,6 +253,7 @@ class ConfigStore {
     prefs.putBool("rly_ps", cfg.relayPowerSave);
     prefs.putUInt("rly_idle", cfg.relayIdleOffSec);
     prefs.putUShort("rly_boot", cfg.relayBootDelayMs);
+    prefs.putChar("eth_off", cfg.ethOffPin);
     prefs.putUChar("scount", cfg.stripCount);
     prefs.putBytes("strips2", cfg.strips, sizeof(cfg.strips));
     prefs.end();
@@ -327,6 +331,7 @@ class ConfigStore {
     cfg.relayPowerSave = prefs.getBool("rly_ps", false);
     cfg.relayIdleOffSec = prefs.getUInt("rly_idle", 300);
     cfg.relayBootDelayMs = prefs.getUShort("rly_boot", 250);
+    cfg.ethOffPin = prefs.getChar("eth_off", -1);
     cfg.stripCount = prefs.getUChar("scount", 1);
     if (cfg.stripCount > MAX_STRIPS) cfg.stripCount = MAX_STRIPS;
   }

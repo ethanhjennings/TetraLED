@@ -311,6 +311,9 @@ class NodeControlApi {
       j += ",\"relay_boot_delay_ms\":" + String(_cfg.relayBootDelayMs);
       j += ",\"relay_on\":" + String((_relay && _relay->isEnergized()) ? "true" : "false");
     }
+    if (_cfg.ethOffPin >= 0) {
+      j += ",\"eth_off_pin\":" + String((int)_cfg.ethOffPin);
+    }
     j += ",\"sync_interval_s\":" + String(_cfg.syncIntervalSec);
     j += ",\"synced\":" + String(cs.synced ? "true" : "false");
     j += ",\"rtt_us\":" + String((long)cs.lastRttUs);
@@ -363,6 +366,7 @@ class NodeControlApi {
     j += ",\"relay_idle_off_s\":" + String((unsigned long)_cfg.relayIdleOffSec);
     j += ",\"relay_boot_delay_ms\":" + String(_cfg.relayBootDelayMs);
     j += ",\"relay_state\":\"" + String(_relay ? _relay->stateStr() : "disabled") + "\"";
+    j += ",\"eth_off_pin\":" + String((int)_cfg.ethOffPin);
     j += ",\"max_strips\":" + String(MAX_STRIPS);
     j += ",\"sec_mode\":\"" + String(secModeName(_sec.mode())) + "\"";
     j += ",\"sec_paired\":" + String(_sec.isPaired() ? "true" : "false");
@@ -719,6 +723,10 @@ class NodeControlApi {
       }
       if (MiniJson::getInt(body, "relay_boot_delay_ms", iVal)) {
         _cfg.relayBootDelayMs = (uint16_t)constrain(iVal, 0, 5000);
+        relayChanged = true;
+      }
+      if (MiniJson::getInt(body, "eth_off_pin", iVal)) {
+        _cfg.ethOffPin = (iVal >= 0 && iVal <= 48) ? (int8_t)iVal : (int8_t)-1;
         relayChanged = true;
       }
 

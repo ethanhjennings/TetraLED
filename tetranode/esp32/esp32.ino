@@ -105,6 +105,36 @@ static bool relayPinConflictsWithStrips(uint8_t pin) {
   return false;
 }
 
+static int8_t g_ethOffActivePin = -1;
+
+static void applyEthOffPinUnlocked(bool isInitialBoot) {
+  int8_t want = g_cfg.ethOffPin;
+  bool valid = false;
+  bool conflict = false;
+  if (want >= 0 && want <= 48) {
+    uint8_t pin = static_cast<uint8_t>(want);
+    conflict = relayPinConflictsWithStrips(pin) || (g_cfg.relayEnabled && g_cfg.relayPin == pin);
+    valid = !conflict && relayPinCanDrive(pin);
+  }
+  if (g_ethOffActivePin >= 0 && (!valid || g_ethOffActivePin != want)) {
+    uint8_t prev = static_cast<uint8_t>(g_ethOffActivePin);
+    if (!relayPinConflictsWithStrips(prev) && !(g_cfg.relayEnabled && g_cfg.relayPin == prev)) {
+      relayPinRelease(prev);
+    }
+    g_ethOffActivePin = -1;
+  }
+  if (valid) {
+    const bool firstClaim = (g_ethOffActivePin != want);
+    relayPinDrive(static_cast<uint8_t>(want), false, firstClaim);
+    g_ethOffActivePin = want;
+    if (isInitialBoot || firstClaim) {
+      Serial.printf("[ETH] GPIO %d held LOW (unused Ethernet PHY/oscillator powered off for clean Wi-Fi)\n", (int)want);
+    }
+  } else if (want >= 0 && conflict) {
+    Serial.printf("[ETH] eth_off_pin GPIO %d skipped (PIN CONFLICT WITH STRIP/RELAY!)\n", (int)want);
+  }
+}
+
 static void applyRelayConfigUnlocked(bool isInitialBoot) {
   const bool conflict = relayPinConflictsWithStrips(g_cfg.relayPin);
   g_relay.configure(
@@ -129,6 +159,7 @@ static void applyRelayConfigUnlocked(bool isInitialBoot) {
   } else if (!isInitialBoot) {
     Serial.println("[RELAY] Disabled (GPIO released)");
   }
+  applyEthOffPinUnlocked(isInitialBoot);
 }
 
 static void applyRelayConfig() {
@@ -476,6 +507,10 @@ static void printStatus() {
                 g_cfg.relayInvert ? "active-low" : "active-high",
                 g_cfg.relayPowerSave ? "ON" : "OFF",
                 (unsigned long)g_cfg.relayIdleOffSec, (unsigned)g_cfg.relayBootDelayMs);
+  if (g_cfg.ethOffPin >= 0) {
+    Serial.printf("EthOff:    GPIO=%d (%s)\n", (int)g_cfg.ethOffPin,
+                  (g_ethOffActivePin == g_cfg.ethOffPin) ? "held LOW" : "skipped/conflict");
+  }
   SecCounters sc = g_sec.getCounters();
   const HwSecInfo& hw = g_sec.hwInfo();
   Serial.printf("Security:  mode=%s paired=%s fp=%s arduinoOTA=%s | err(http=%u ddp=%u replay=%u sync=%u disc=%u)\n",
@@ -509,6 +544,7 @@ static void printHelp() {
   Serial.println("  bri <0..255>                   - Set controller max brightness cap");
   Serial.println("  interp <0|1>                   - Toggle on-node sub-frame interpolation (default 1)");
   Serial.println("  relay [off|wake|<pin> [inv:0|1] [idle_s] [boot_ms]] - Configure optional power relay");
+  Serial.println("  ethoff <pin|-1>                - Hold unused Ethernet PHY power pin LOW (-1=off, 5=Elite 4D-EXMU)");
   Serial.println("  strip <idx> <pin> <count> [type:ws281x|fw1906|ws2805|sk6812_rgbw|tm1814|ws2811_400k|ws2812_wwa] [order] [swap:none|ww_cw|w_first] [rev:0|1]");
   Serial.println("  test                           - Toggle local warm-white shimmer test");
   Serial.println("  identify                       - Blink LEDs for 3s");
@@ -668,6 +704,12 @@ static void processSerialCommand(String line) {
       ConfigStore::save(g_cfg);
       applyRelayConfig();
     }
+  } else if (cmd == "ethoff" && tokCount >= 2) {
+    int p = tokens[1].toInt();
+    g_cfg.ethOffPin = (p >= 0 && p <= 48) ? (int8_t)p : (int8_t)-1;
+    ConfigStore::save(g_cfg);
+    applyRelayConfig();
+    Serial.printf("[CLI] eth_off_pin set to %d\n", (int)g_cfg.ethOffPin);
   } else if (cmd == "sync" && tokCount >= 2) {
     g_cfg.syncIntervalSec = (uint16_t)constrain(tokens[1].toInt(), 5, 600);
     g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
@@ -755,6 +797,10 @@ void setup() {
   bool loaded = ConfigStore::load(g_cfg, defaultName);
   Serial.printf("[SYS] Node '%s' (%s) config %s\n",
                 g_cfg.nodeName, g_macHex.c_str(), loaded ? "loaded from NVS" : "initialized defaults (GPIO 16)");
+
+  // Power down any unused onboard Ethernet PHY/oscillator BEFORE Wi-Fi init so
+  // its 50 MHz harmonic (e.g., 49x50=2450 MHz in ch 10) cannot corrupt RF calibration or links.
+  applyEthOffPinUnlocked(true);
 
   // Initialize Wi-Fi / LwIP TCP/IP stack BEFORE creating any UDP/HTTP sockets
   String host = sanitizeHostname(g_cfg.nodeName);

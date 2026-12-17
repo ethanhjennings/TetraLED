@@ -963,6 +963,17 @@ class ShowEngine(
 
     @staticmethod
     def validate_controller_relay(ctrl: ControllerConfig) -> None:
+        eth_off = int(getattr(ctrl, "eth_off_pin", -1))
+        if eth_off >= 0:
+            if 6 <= eth_off <= 11:
+                raise ValueError(f"Ethernet PHY power-off GPIO {eth_off} uses reserved flash pins (6–11)")
+            if ctrl.relay_enabled and eth_off == int(ctrl.relay_pin):
+                raise ValueError(f"Ethernet PHY power-off GPIO {eth_off} conflicts with Relay GPIO {ctrl.relay_pin}")
+            for s in ctrl.strips:
+                if s.enabled and int(s.pin) == eth_off:
+                    raise ValueError(
+                        f"Ethernet PHY power-off GPIO {eth_off} conflicts with an enabled LED strip on GPIO {s.pin}"
+                    )
         if not ctrl.relay_enabled:
             return
         for s in ctrl.strips:

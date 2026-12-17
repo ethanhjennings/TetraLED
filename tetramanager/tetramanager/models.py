@@ -439,6 +439,8 @@ class ControllerConfig(VisibilitySyncMixin, BaseModel):
     relay_power_save: bool = False
     relay_idle_off_s: int = Field(default=300, ge=5, le=86400)
     relay_boot_delay_ms: int = Field(default=250, ge=0, le=5000)
+    # Optional GPIO held LOW at boot to power down an unused onboard Ethernet PHY/oscillator (-1=off, 5=Elite 4D-EXMU)
+    eth_off_pin: int = Field(default=-1, ge=-1, le=48)
     security_mode: str = Field(default="open")  # "open" | "auth" | "encrypted"
     private: bool = False
     visibility: VisibilityLevel = "public"

@@ -1529,6 +1529,12 @@
                 When <strong>Power Saving</strong> is off, the relay stays energized while booted. When enabled, the node cuts strip power after the idle timeout of all-black output, wakes instantly when lights or shows start, and holds LED data &amp; fade onset for the <strong>Strip Boot Delay</strong> so pixels finish powering up cleanly.
               </div>
             </div>
+            <div class="form-grid-3" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+              <label title="Optional GPIO held LOW at boot to power down an unused onboard Ethernet PHY &amp; 50 MHz oscillator while using Wi-Fi (-1 = disabled, 5 = Gledopto Elite 4D-EXMU LAN8720). Eliminates 2.4 GHz channel 9/10 harmonic interference.">
+                <span>Ethernet PHY Off GPIO <small class="muted">(-1=off, 5=Elite 4D)</small></span>
+                <input id="ctrlEthOffPin" type="number" min="-1" max="48" value="-1" />
+              </label>
+            </div>
           </div>
         </div>
 
