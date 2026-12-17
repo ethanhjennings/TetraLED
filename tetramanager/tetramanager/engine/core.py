@@ -24,11 +24,14 @@ from ..media_player import MpvMediaPlayer, detect_media_type
 from ..models import (
     AUTO_STRIP_FAMILY_BY_TYPE,
     AUTO_STRIP_TYPE_GROUP_NAMES,
+    MAX_EFFECT_PRESETS,
+    MAX_EFFECT_STACK_LAYERS,
     MAX_GROUP_NESTING_DEPTH,
     AppConfig,
     ControllerConfig,
     CustomEffectDef,
     EffectOverride,
+    EffectPreset,
     LightGroup,
     SceneGroupState,
     SceneItem,
@@ -849,6 +852,22 @@ class ShowEngine(
             return None
         return effect
 
+    def _ensure_guest_effect_allowed(self, effect: Optional[EffectOverride]) -> None:
+        if effect is None:
+            return
+        cids = []
+        if effect.custom_effect_id:
+            cids.append(str(effect.custom_effect_id).strip())
+        for ly in effect.layers or []:
+            if ly.custom_effect_id:
+                cids.append(str(ly.custom_effect_id).strip())
+        for cid in cids:
+            if not cid:
+                continue
+            ceff = self.sequencer.custom_effects.get_effect_readonly(cid)
+            if ceff is not None and ceff.private:
+                raise PermissionError("This custom effect is private")
+
     # ------------------------------------------------------------------
     # Global Settings, Controllers, Strips, & Zones CRUD
     # ------------------------------------------------------------------
@@ -861,6 +880,7 @@ class ShowEngine(
                     "shows",
                     "groups",
                     "scenes",
+                    "effect_presets",
                     "auto_groups_initialized",
                     "dismissed_auto_groups",
                     "home_lights",
@@ -903,6 +923,8 @@ class ShowEngine(
                 self.config.custom_colors = [str(c).strip() for c in self.config.custom_colors if c][:32]
             if "custom_palettes" in updates and isinstance(self.config.custom_palettes, list):
                 self.config.custom_palettes = [p for p in self.config.custom_palettes if isinstance(p, dict)][:64]
+            if "effect_layers" in updates:
+                self.config.effect_layers = list(self.config.effect_layers or [])[:MAX_EFFECT_STACK_LAYERS]
             if "black_floor" in updates:
                 self.streamer.min_lit = float(self.config.black_floor)
             if "idle_mode" in updates:
@@ -1360,6 +1382,7 @@ class ShowEngine(
         private: Optional[bool] = None,
         visibility: Optional[str] = None,
         disabled: Optional[bool] = None,
+        guest_mode: bool = False,
         defer_save: bool = False,
     ) -> ControllerConfig:
         with self._cfg_lock:
@@ -1388,6 +1411,8 @@ class ShowEngine(
             if name is not None:
                 zone.name = str(name).strip() or zone.name
             if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
                 zone.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 zone.transition = self._normalize_transition(transition, clear_transition)
@@ -1467,6 +1492,8 @@ class ShowEngine(
                             if not z.private and not z.disabled:
                                 z.brightness = bri
                     if clear_effect or effect is not None:
+                        if not clear_effect:
+                            self._ensure_guest_effect_allowed(effect)
                         norm_eff = self._normalize_effect(effect, clear_effect)
                         for z in strip.zones:
                             if not z.private:
@@ -1501,6 +1528,8 @@ class ShowEngine(
             if name is not None:
                 strip.name = str(name).strip()
             if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
                 strip.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 strip.transition = self._normalize_transition(transition, clear_transition)
@@ -2628,6 +2657,8 @@ class ShowEngine(
             if brightness is not None:
                 grp.brightness = max(0, min(255, int(brightness)))
             if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
                 grp.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 grp.transition = self._normalize_transition(transition, clear_transition)
@@ -3037,6 +3068,7 @@ class ShowEngine(
                 color_fx=cfg.color_fx.model_copy(deep=True),
                 custom_effect_id=str(cfg.custom_effect_id or ""),
                 custom_effect_params=dict(cfg.custom_effect_params or {}),
+                effect_layers=[ly.model_copy(deep=True) for ly in (cfg.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS],
                 lights=lights,
                 groups=groups,
                 private=is_private,
@@ -3075,6 +3107,56 @@ class ShowEngine(
                 sc.private = bool(private)
             self._save_config_obj(self.config)
             return sc.model_copy(deep=True)
+
+    def save_effect_preset(
+        self,
+        name: str,
+        effect: EffectOverride,
+        *,
+        preset_id: str = "",
+        accent_color: str = "",
+        private: bool = False,
+    ) -> EffectPreset:
+        clean_name = (name or "").strip()[:48] or "Preset"
+        clean_color = (accent_color or "").strip()
+        if clean_color and not (clean_color.startswith("#") and len(clean_color) in (4, 7)):
+            clean_color = ""
+        eff_copy = effect.model_copy(deep=True)
+        if not eff_copy.mode or eff_copy.mode == "global":
+            eff_copy.mode = "warm_white_shimmer"
+        with self._cfg_lock:
+            cfg = self.config
+            pid = (preset_id or "").strip() or f"ep_{uuid.uuid4().hex[:10]}"
+            existing = next((p for p in cfg.effect_presets if p.id == pid), None)
+            preset = EffectPreset(
+                id=pid,
+                name=clean_name,
+                accent_color=clean_color,
+                effect=eff_copy,
+                private=bool(private),
+                created_at=existing.created_at if existing and existing.created_at else time.time(),
+            )
+            replaced = False
+            for idx, cur in enumerate(cfg.effect_presets):
+                if cur.id == pid:
+                    cfg.effect_presets[idx] = preset
+                    replaced = True
+                    break
+            if not replaced:
+                if len(cfg.effect_presets) >= MAX_EFFECT_PRESETS:
+                    raise ValueError(f"Maximum {MAX_EFFECT_PRESETS} effect presets reached")
+                cfg.effect_presets.append(preset)
+            self._save_config_obj(cfg)
+            return preset.model_copy(deep=True)
+
+    def delete_effect_preset(self, preset_id: str) -> bool:
+        with self._cfg_lock:
+            before = len(self.config.effect_presets)
+            self.config.effect_presets = [p for p in self.config.effect_presets if p.id != preset_id]
+            changed = len(self.config.effect_presets) != before
+            if changed:
+                self._save_config_obj(self.config)
+            return changed
 
     def delete_scene(self, scene_id: str) -> bool:
         with self._cfg_lock:
@@ -3126,6 +3208,7 @@ class ShowEngine(
             cfg.color_fx = sc.color_fx.model_copy(deep=True)
             cfg.custom_effect_id = str(sc.custom_effect_id or "")
             cfg.custom_effect_params = dict(sc.custom_effect_params or {})
+            cfg.effect_layers = [ly.model_copy(deep=True) for ly in (sc.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS]
             if sc.global_brightness is not None:
                 cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))
 

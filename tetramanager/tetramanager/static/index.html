@@ -1868,7 +1868,13 @@
 
   <!-- ==================== MODAL: UNIFIED LIGHT / GROUP / GLOBAL EFFECTS & SETTINGS ==================== -->
   <div id="effectModal" class="modal hidden">
-    <div class="modal-card modal-md" style="max-width:740px;">
+    <div id="effModalFrame" class="eff-modal-frame">
+      <button type="button" id="btnEffStackEdge" class="eff-stack-edge-btn" title="Show or hide effect stack" aria-expanded="false" aria-controls="effStackPanel">
+        <span class="eff-stack-edge-chev" aria-hidden="true">&rsaquo;</span>
+        <span class="eff-stack-edge-label">Layers</span>
+        <span id="effStackEdgeCount" class="eff-stack-badge hidden">1</span>
+      </button>
+      <div class="modal-card modal-md eff-modal-card">
       <div class="card-head">
         <div>
           <h2 id="effModalTitle">Light Settings</h2>
@@ -1883,7 +1889,70 @@
       </div>
 
       <div id="effTabEffect">
-        <div class="mode-pills" id="effModePills">
+        <div class="eff-modal-shell">
+          <aside id="effStackPanel" class="eff-stack-panel" aria-label="Effect Stack">
+            <div class="eff-stack-inner">
+              <div class="eff-stack-head">
+                <strong id="effStackTitle">Effect Stack</strong>
+                <button type="button" id="btnEffAddLayer" class="btn btn-sm btn-subtle" title="Add an effect layer on top">+ Add</button>
+              </div>
+              <div class="muted eff-stack-hint">Blended top to bottom</div>
+              <div id="effStackList" class="eff-stack-list"></div>
+              <div id="effStackLayerControls" class="eff-stack-controls">
+                <div class="eff-stack-ctrl-head">
+                  <span id="effStackSelLabel" class="muted">Layer 1</span>
+                  <span id="effStackBaseTag" class="badge hidden">Base</span>
+                </div>
+                <label>
+                  <span>Blend Mode</span>
+                  <select id="effLayerBlend">
+                    <option value="normal">Normal</option>
+                    <option value="add">Add (Additive)</option>
+                    <option value="subtract">Subtract</option>
+                    <option value="screen">Screen</option>
+                    <option value="multiply">Multiply</option>
+                    <option value="max">Lighten (Max)</option>
+                    <option value="min">Darken (Min)</option>
+                    <option value="mask">Mask (Luma)</option>
+                    <option value="difference">Difference</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Opacity <strong id="effLayerOpacityVal">100%</strong></span>
+                  <input type="range" id="effLayerOpacity" min="0" max="100" step="1" value="100" />
+                </label>
+                <label>
+                  <span>Label <small class="muted">(optional)</small></span>
+                  <input type="text" id="effLayerName" maxlength="48" placeholder="Auto from effect" />
+                </label>
+              </div>
+            </div>
+          </aside>
+
+          <div class="eff-modal-main">
+            <div id="effPresetsBar" class="eff-presets-bar">
+              <button type="button" id="btnEffStackToggle" class="btn btn-sm btn-subtle eff-stack-inline-btn" title="Show or hide effect stack" aria-expanded="false" aria-controls="effStackPanel">
+                <span>Layers</span>
+                <span id="effStackInlineCount" class="eff-stack-badge hidden">1</span>
+              </button>
+              <div id="effPresetsStrip" class="eff-presets-strip"></div>
+              <button type="button" id="btnEffSavePresetOpen" class="btn btn-sm btn-subtle admin-only eff-preset-save-btn" title="Save current effect (including all layers) as a preset">+ Save Preset</button>
+            </div>
+            <div id="effPresetSaveForm" class="eff-preset-save-form hidden admin-only">
+              <input type="text" id="effPresetNameInput" maxlength="48" placeholder="Preset name (e.g. Cozy Sparkle)…" />
+              <label class="checkbox-row" style="margin:0; font-size:0.74rem; white-space:nowrap;">
+                <input type="checkbox" id="effPresetPrivateToggle" />
+                <span>Private</span>
+              </label>
+              <button type="button" id="btnEffPresetSaveConfirm" class="btn btn-sm btn-primary">Save</button>
+              <button type="button" id="btnEffPresetSaveCancel" class="btn btn-sm btn-subtle">Cancel</button>
+            </div>
+            <button type="button" id="effActiveLayerBanner" class="eff-active-layer-banner hidden" title="Open effect stack">
+              <span id="effActiveLayerDot" class="effect-dot"></span>
+              <span id="effActiveLayerText">Editing Layer 1 of 2</span>
+              <span class="muted" style="margin-left:auto; font-size:0.7rem;">Edit stack &rsaquo;</span>
+            </button>
+            <div class="mode-pills" id="effModePills">
           <button type="button" class="pill active" data-mode="global" id="effInheritPill">Inherit from Global</button>
           <button type="button" class="pill" data-mode="warm_white_shimmer">White</button>
           <button type="button" class="pill" data-mode="solid">Solid</button>
@@ -2012,6 +2081,8 @@
           </div>
           <div id="effCustomSliders" class="inline-sliders" style="margin-top:0; padding-top:0; border-top:none;"></div>
         </div>
+          </div>
+        </div>
       </div>
 
       <div id="effTabSettings" class="hidden admin-only">
@@ -2137,6 +2208,7 @@
         <button type="button" id="btnEffResetGlobal" class="btn btn-subtle" style="margin-right:auto;">Inherit from Global</button>
         <span id="effModalStatus" class="muted" style="font-size:0.76rem; margin-right:6px;"></span>
         <button type="button" id="btnEffSave" class="btn btn-primary">Done</button>
+      </div>
       </div>
     </div>
   </div>

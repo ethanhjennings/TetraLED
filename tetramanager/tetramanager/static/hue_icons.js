@@ -318,6 +318,27 @@
   ];
 
   function effectToCardStops(eff, customEffectsCache) {
+    if (eff && Array.isArray(eff.layers) && eff.layers.length > 0) {
+      const enabled = eff.layers.filter((l) => l && l.enabled !== false && (l.opacity == null || Number(l.opacity) > 0.01));
+      if (!enabled.length) return { stops: [], isAnimated: false };
+      if (enabled.length === 1 && eff.layers.length === 1) {
+        return effectToCardStops({ ...enabled[0], layers: [] }, customEffectsCache);
+      }
+      const picked = [];
+      let isAnim = false;
+      for (const ly of enabled) {
+        const res = effectToCardStops({ ...ly, layers: [] }, customEffectsCache);
+        if (res.isAnimated) isAnim = true;
+        if (res.stops && res.stops.length) {
+          picked.push(res.stops[0]);
+          if (enabled.length <= 2 && res.stops.length > 1) {
+            picked.push(res.stops[res.stops.length - 1]);
+          }
+        }
+        if (picked.length >= 4) break;
+      }
+      return { stops: picked.slice(0, 4), isAnimated: isAnim };
+    }
     if (!eff || !eff.mode || eff.mode === "off") {
       return { stops: [], isAnimated: false };
     }

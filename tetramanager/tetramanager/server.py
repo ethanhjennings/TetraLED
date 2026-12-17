@@ -205,6 +205,14 @@ class SceneMetaPatch(BaseModel):
     private: Optional[bool] = None
 
 
+class EffectPresetRequest(BaseModel):
+    id: str = ""
+    name: str
+    accent_color: str = ""
+    effect: EffectOverride
+    private: bool = False
+
+
 class StripPreviewRequest(BaseModel):
     active: bool = True
     strips: Optional[List[StripConfig]] = None
@@ -502,6 +510,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/controllers",
         "/api/plugins",
         "/api/scenes",
+        "/api/effect-presets",
         "/api/groups",
         "/api/shows",
         "/api/effects/custom",
@@ -545,6 +554,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "color_fx",
         "custom_effect_id",
         "custom_effect_params",
+        "effect_layers",
         "home_bpm",
     }
 
@@ -1353,6 +1363,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
         ]
         out["shows"] = [s.model_dump() for s in cfg_obj.shows if not s.private]
+        pub_presets = []
+        for ep in (cfg_obj.effect_presets or []):
+            if ep.private:
+                continue
+            try:
+                engine._ensure_guest_effect_allowed(ep.effect)
+            except PermissionError:
+                continue
+            pub_presets.append(ep.model_dump())
+        out["effect_presets"] = pub_presets
         priv_group_keys = {f"group:{gid}" for gid in priv_gids}
         out["master_power_memory"] = {
             k: bool(v)
@@ -1436,6 +1456,23 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 ceff = engine.sequencer.custom_effects.get_effect(cid_req)
                 if ceff is not None and ceff.private:
                     raise HTTPException(status_code=403, detail="This custom effect is private")
+            if isinstance(clean_payload.get("effect_layers"), list):
+                cleaned_layers = []
+                for ly in clean_payload["effect_layers"]:
+                    if not isinstance(ly, dict):
+                        continue
+                    ly_c = dict(ly)
+                    if isinstance(ly_c.get("warm_white"), dict) and "fps" in ly_c["warm_white"]:
+                        ww_l = dict(ly_c["warm_white"])
+                        ww_l.pop("fps", None)
+                        ly_c["warm_white"] = ww_l
+                    l_cid = str(ly_c.get("custom_effect_id") or "").strip()
+                    if l_cid:
+                        l_ceff = engine.sequencer.custom_effects.get_effect(l_cid)
+                        if l_ceff is not None and l_ceff.private:
+                            raise HTTPException(status_code=403, detail="This custom effect is private")
+                    cleaned_layers.append(ly_c)
+                clean_payload["effect_layers"] = cleaned_layers
         if not live:
             logger.info("Settings updated via API: %s", clean_payload)
         updated = (
@@ -1828,6 +1865,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 private=req.private,
                 visibility=req.visibility,
                 disabled=req.disabled,
+                guest_mode=is_guest,
                 defer_save=req.live,
             )
             ctrl = (
@@ -1838,6 +1876,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "controllers"})
             out = _filter_controller_for_guest(ctrl) if is_guest else ctrl.model_dump()
             return {"ok": True, "controller": out}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except (IndexError, ValueError) as exc:
@@ -2257,6 +2297,46 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             "scenes": [s.model_dump() for s in cfg.scenes],
             "active_scene_id": active_sid,
         }
+
+    @app.get("/api/effect-presets")
+    async def api_list_effect_presets(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        cfg = engine.get_config()
+        if is_guest:
+            out = []
+            for ep in (cfg.effect_presets or []):
+                if ep.private:
+                    continue
+                try:
+                    engine._ensure_guest_effect_allowed(ep.effect)
+                except PermissionError:
+                    continue
+                out.append(ep.model_dump())
+            return {"presets": out}
+        return {"presets": [ep.model_dump() for ep in (cfg.effect_presets or [])]}
+
+    @app.post("/api/effect-presets")
+    async def api_save_effect_preset(req: EffectPresetRequest):
+        try:
+            saved = engine.save_effect_preset(
+                name=req.name,
+                effect=req.effect,
+                preset_id=req.id,
+                accent_color=req.accent_color,
+                private=req.private,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "preset": saved.model_dump()}
+
+    @app.delete("/api/effect-presets/{preset_id}")
+    async def api_delete_effect_preset(preset_id: str):
+        removed = engine.delete_effect_preset(preset_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Effect preset not found")
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True}
 
     @app.post("/api/scenes/capture")
     async def api_capture_scene(req: SceneCaptureRequest):
@@ -2726,6 +2806,23 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     ceff = engine.sequencer.custom_effects.get_effect(cid_req)
                     if ceff is not None and ceff.private:
                         raise PermissionError("This custom effect is private")
+                if isinstance(patch.get("effect_layers"), list):
+                    cleaned_layers = []
+                    for ly in patch["effect_layers"]:
+                        if not isinstance(ly, dict):
+                            continue
+                        ly_c = dict(ly)
+                        if isinstance(ly_c.get("warm_white"), dict) and "fps" in ly_c["warm_white"]:
+                            ww_l = dict(ly_c["warm_white"])
+                            ww_l.pop("fps", None)
+                            ly_c["warm_white"] = ww_l
+                        l_cid = str(ly_c.get("custom_effect_id") or "").strip()
+                        if l_cid:
+                            l_ceff = engine.sequencer.custom_effects.get_effect(l_cid)
+                            if l_ceff is not None and l_ceff.private:
+                                raise PermissionError("This custom effect is private")
+                        cleaned_layers.append(ly_c)
+                    patch["effect_layers"] = cleaned_layers
             updated = (
                 engine.update_settings(patch, defer_save=True)
                 if live
@@ -2849,6 +2946,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 private=req.private,
                 visibility=req.visibility,
                 disabled=req.disabled,
+                guest_mode=is_guest,
                 defer_save=req.live,
             )
             ctrl = engine.update_zone_state(**_kw) if req.live else await asyncio.to_thread(engine.update_zone_state, **_kw)

@@ -383,10 +383,81 @@ class ColorFxConfig(BaseModel):
         return self
 
 
+EFFECT_BLEND_MODES = (
+    "normal",
+    "add",
+    "subtract",
+    "screen",
+    "multiply",
+    "max",
+    "min",
+    "mask",
+    "difference",
+)
+MAX_EFFECT_STACK_LAYERS = 6
+MAX_EFFECT_PRESETS = 64
+
+
+class EffectStackLayer(BaseModel):
+    """Single effect layer inside a stacked `EffectOverride` (composited in order)."""
+    id: str = Field(default="")
+    name: str = Field(default="")
+    enabled: bool = True
+    blend_mode: str = Field(default="normal")
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    mode: str = Field(default="warm_white_shimmer")
+    solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
+    test_fps: int = Field(default=0, ge=0, le=200)
+    warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
+    shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
+    color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
+    custom_effect_id: str = Field(default="")
+    custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_layer(cls, data):
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        bm = str(d.get("blend_mode") or "normal").strip().lower()
+        d["blend_mode"] = bm if bm in EFFECT_BLEND_MODES else "normal"
+        mode = str(d.get("mode") or "warm_white_shimmer").strip()
+        if not mode or mode == "global":
+            mode = "warm_white_shimmer"
+        d["mode"] = mode
+        if "solid_color" in d:
+            d["solid_color"] = _coerce_rgb_triplet(d.get("solid_color"), (255, 190, 100))
+        if "name" in d and d["name"] is not None:
+            d["name"] = str(d["name"]).strip()[:48]
+        if "opacity" in d:
+            try:
+                d["opacity"] = max(0.0, min(1.0, float(d["opacity"])))
+            except Exception:
+                d["opacity"] = 1.0
+        return d
+
+    def as_effect_override(self) -> "EffectOverride":
+        return EffectOverride(
+            mode=self.mode,
+            solid_color=self.solid_color,
+            test_speed=self.test_speed,
+            test_fps=self.test_fps,
+            warm_white=self.warm_white,
+            shimmer=self.shimmer,
+            color_fx=self.color_fx,
+            custom_effect_id=self.custom_effect_id,
+            custom_effect_params=self.custom_effect_params,
+        )
+
+
 class EffectOverride(BaseModel):
     """Per-light or per-group idle effect configuration.
 
     mode == "global" inherits from the parent group (if any) or the global room mode bar.
+    When `layers` contains 2+ entries (or a muted/dimmed single entry), the stack is composited
+    bottom-to-top using each layer's `blend_mode` and `opacity`.
     """
     mode: str = Field(default="global")
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
@@ -397,6 +468,32 @@ class EffectOverride(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    layers: List[EffectStackLayer] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _cap_layers(self):
+        if len(self.layers) > MAX_EFFECT_STACK_LAYERS:
+            self.layers = self.layers[:MAX_EFFECT_STACK_LAYERS]
+        return self
+
+    def has_stack(self) -> bool:
+        n = len(self.layers)
+        if n > 1:
+            return True
+        if n == 1:
+            ly = self.layers[0]
+            return (not ly.enabled) or ly.opacity < 0.999
+        return False
+
+
+class EffectPreset(BaseModel):
+    """Saved reusable single- or multi-layer effect preset."""
+    id: str = Field(default="")
+    name: str = Field(default="Preset")
+    accent_color: str = Field(default="")
+    effect: EffectOverride = Field(default_factory=lambda: EffectOverride(mode="warm_white_shimmer"))
+    private: bool = False
+    created_at: float = 0.0
 
 
 class TransitionConfig(BaseModel):
@@ -469,6 +566,7 @@ class SceneItem(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
     private: bool = False
@@ -990,6 +1088,8 @@ class AppConfig(BaseModel):
     custom_palettes: List[Dict[str, Any]] = Field(default_factory=list)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    effect_layers: List[EffectStackLayer] = Field(default_factory=list)
+    effect_presets: List[EffectPreset] = Field(default_factory=list)
     controllers: List[ControllerConfig] = Field(default_factory=list)
     groups: List[LightGroup] = Field(default_factory=list)
     auto_groups_initialized: bool = False
@@ -1060,6 +1160,14 @@ class AppConfig(BaseModel):
         data["plugin_configs"] = p_cfgs
         data["enabled_plugins"] = enabled
         return data
+
+    @model_validator(mode="after")
+    def _cap_effect_collections(self):
+        if len(self.effect_layers) > MAX_EFFECT_STACK_LAYERS:
+            self.effect_layers = self.effect_layers[:MAX_EFFECT_STACK_LAYERS]
+        if len(self.effect_presets) > MAX_EFFECT_PRESETS:
+            self.effect_presets = self.effect_presets[:MAX_EFFECT_PRESETS]
+        return self
 
 
 # ----------------------------------------------------------------------

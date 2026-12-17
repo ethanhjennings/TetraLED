@@ -137,8 +137,24 @@ const briTimers = {};
 const groupBriTimers = {};
 let effModalTarget = null;
 let effModalDraft = null;
+let effModalLayers = [];
+let effModalLayerIdx = 0;
+let effModalStackOpen = false;
+let effModalInheritedBase = null;
 let effModalTransition = null;
 let effModalTimer = null;
+const MAX_EFFECT_STACK_LAYERS = 6;
+const EFFECT_BLEND_LABELS = {
+  normal: "Normal",
+  add: "Add",
+  subtract: "Subtract",
+  screen: "Screen",
+  multiply: "Multiply",
+  max: "Max",
+  min: "Min",
+  mask: "Mask",
+  difference: "Diff",
+};
 let securityState = null;
 let authRole = "admin";
 let authRequiredLocked = false;
@@ -380,7 +396,14 @@ window.closeModal = function (id) {
     if (typeof _flushEffModalPendingMeta === "function") _flushEffModalPendingMeta(true);
     effModalTarget = null;
     effModalDraft = null;
+    effModalLayers = [];
+    effModalLayerIdx = 0;
+    effModalStackOpen = false;
+    effModalInheritedBase = null;
     effModalTransition = null;
+    const frame = document.getElementById("effModalFrame");
+    if (frame) frame.classList.remove("is-stack-open", "is-settings-tab");
+    document.getElementById("effPresetSaveForm")?.classList.add("hidden");
     effModalWb = null;
     effModalWbStrip = null;
     effModalGlobalOverridesCleared = false;
@@ -988,6 +1011,7 @@ async function loadConfig() {
   renderHomeStrips();
   updateOverridesBar();
   renderShows();
+  if (effModalDraft && typeof renderEffPresetsBar === "function") renderEffPresetsBar(true);
 }
 
 const _VIS_RANK = { public: 0, private: 1, invisible: 2 };
@@ -1272,7 +1296,8 @@ function updateIdleModeUi(mode) {
   if (document.getElementById("homeCustomEffectSelect") && mode === "custom_effect") syncHomeCustomEffectUi();
   const gBtn = document.getElementById("btnGlobalEffect");
   if (gBtn) {
-    const lbl = EFFECT_MODE_LABELS[mode] || mode || "Global";
+    const stackLen = Array.isArray(appConfig?.effect_layers) ? appConfig.effect_layers.length : 0;
+    const lbl = stackLen > 1 ? `${stackLen} layers` : (EFFECT_MODE_LABELS[mode] || mode || "Global");
     gBtn.textContent = mode && mode !== "off" ? `Global · ${lbl}` : "Global Effect";
   }
 }
@@ -2876,6 +2901,20 @@ function hasCustomEffect(eff) {
 
 function describeEffect(eff) {
   if (!hasCustomEffect(eff)) return "Global";
+  if (Array.isArray(eff.layers) && eff.layers.length > 1) {
+    const active = eff.layers.filter((l) => l && l.enabled !== false);
+    const list = active.length ? active : eff.layers;
+    const shortLbl = (l) => {
+      if (l.mode === "custom_effect") {
+        const hit = customEffectsCache.find((e) => e.id === l.custom_effect_id);
+        return hit ? hit.name : "Studio FX";
+      }
+      return EFFECT_MODE_LABELS[l.mode] || l.mode || "Effect";
+    };
+    if (list.length === 1) return `${shortLbl(list[0])} (${eff.layers.length} layers)`;
+    if (list.length === 2) return `${shortLbl(list[0])} + ${shortLbl(list[1])}`;
+    return `${shortLbl(list[0])} + ${list.length - 1} more`;
+  }
   if (eff.mode === "custom_effect") {
     const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
     return hit ? hit.name : "Studio FX";
@@ -2900,6 +2939,21 @@ function describeEffect(eff) {
 
 function effectDotStyle(eff) {
   if (!hasCustomEffect(eff)) return "background:var(--muted);";
+  if (Array.isArray(eff.layers) && eff.layers.length > 1) {
+    if (window.TetraIcons && typeof window.TetraIcons.effectToCardStops === "function") {
+      const res = window.TetraIcons.effectToCardStops(eff, customEffectsCache);
+      if (res && Array.isArray(res.stops) && res.stops.length >= 2) {
+        const cs = res.stops.map((c) => `rgb(${c[0]},${c[1]},${c[2]})`).join(",");
+        return `background:linear-gradient(135deg,${cs});`;
+      }
+      if (res && Array.isArray(res.stops) && res.stops.length === 1) {
+        const c = res.stops[0];
+        return `background:rgb(${c[0]},${c[1]},${c[2]});`;
+      }
+    }
+    const first = eff.layers.find((l) => l && l.enabled !== false) || eff.layers[0];
+    return effectDotStyle({ ...first, layers: [] });
+  }
   if (eff.mode === "custom_effect") {
     const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
     return `background:${hit?.accent_color || "#38e4ff"};`;
@@ -3457,10 +3511,13 @@ function _getGlobalEffectiveEffect() {
   return {
     mode: c.idle_mode || "warm_white_shimmer",
     solid_color: c.solid_color,
+    test_speed: c.test_speed,
     warm_white: c.warm_white,
     shimmer: c.shimmer,
     color_fx: c.color_fx,
     custom_effect_id: c.custom_effect_id,
+    custom_effect_params: c.custom_effect_params,
+    layers: Array.isArray(c.effect_layers) ? c.effect_layers : [],
   };
 }
 
@@ -6464,12 +6521,403 @@ function mergeEffectDraft(existing) {
   };
 }
 
+function _stripEffLayerMeta(ly) {
+  const flat = mergeEffectDraft(ly);
+  return flat;
+}
+
+function _effLayerFromFlat(flat, idx = 0, meta = {}) {
+  const base = mergeEffectDraft(flat);
+  const bmRaw = String(meta.blend_mode || (idx === 0 ? "normal" : "add")).toLowerCase();
+  const blend_mode = EFFECT_BLEND_LABELS[bmRaw] ? bmRaw : "normal";
+  const opNum = meta.opacity != null ? Number(meta.opacity) : 1.0;
+  return {
+    ...base,
+    id: String(meta.id || `el_${Math.random().toString(16).slice(2, 8)}`),
+    name: String(meta.name || "").slice(0, 48),
+    enabled: meta.enabled !== false,
+    blend_mode,
+    opacity: Number.isFinite(opNum) ? Math.max(0, Math.min(1, opNum)) : 1.0,
+  };
+}
+
+function _serializeEffLayer(ly, idx = 0) {
+  const flat = _stripEffLayerMeta(ly);
+  if (!flat.mode || flat.mode === "global") flat.mode = "warm_white_shimmer";
+  return {
+    id: String(ly.id || `el_${idx + 1}`),
+    name: String(ly.name || "").trim().slice(0, 48),
+    enabled: ly.enabled !== false,
+    blend_mode: EFFECT_BLEND_LABELS[ly.blend_mode] ? ly.blend_mode : "normal",
+    opacity: Math.max(0, Math.min(1, Number(ly.opacity ?? 1.0))),
+    ...flat,
+  };
+}
+
+function _initEffModalLayers(effObj, inheritedBase = null, keepOpen = false) {
+  effModalInheritedBase = inheritedBase ? JSON.parse(JSON.stringify(inheritedBase)) : null;
+  const rawLayers = effObj && Array.isArray(effObj.layers) ? effObj.layers : [];
+  if (rawLayers.length > 0 && effObj.mode !== "global") {
+    effModalLayers = rawLayers.slice(0, MAX_EFFECT_STACK_LAYERS).map((ly, i) => _effLayerFromFlat(ly, i, ly));
+  } else {
+    effModalLayers = [_effLayerFromFlat(effObj || buildDefaultEffectFromGlobal("global"), 0, { blend_mode: "normal", opacity: 1.0, enabled: true })];
+  }
+  effModalLayerIdx = 0;
+  effModalDraft = effModalLayers[0];
+  if (!keepOpen) effModalStackOpen = false;
+  document.getElementById("effPresetSaveForm")?.classList.add("hidden");
+  _applyEffStackOpenUi();
+}
+
+function _buildEffModalPayload() {
+  if (!effModalLayers.length) {
+    return effModalDraft ? { ..._stripEffLayerMeta(effModalDraft), layers: [] } : null;
+  }
+  if (effModalLayers.length === 1) {
+    const only = effModalLayers[0];
+    if (!only.mode || only.mode === "global") {
+      return { ..._stripEffLayerMeta(only), mode: "global", layers: [] };
+    }
+    if (only.enabled !== false && (only.opacity ?? 1) >= 0.999) {
+      return { ..._stripEffLayerMeta(only), layers: [] };
+    }
+    return { ..._stripEffLayerMeta(only), layers: [_serializeEffLayer(only, 0)] };
+  }
+  const base =
+    effModalLayers.find((l) => l.enabled !== false && l.mode && l.mode !== "off" && l.mode !== "global") ||
+    effModalLayers.find((l) => l.enabled !== false) ||
+    effModalLayers[0];
+  const flat = _stripEffLayerMeta(base);
+  if (!flat.mode || flat.mode === "global") flat.mode = "warm_white_shimmer";
+  return { ...flat, layers: effModalLayers.map(_serializeEffLayer) };
+}
+
+function _applyEffStackOpenUi() {
+  const frame = document.getElementById("effModalFrame");
+  const isEffTab = effModalTab === "effect";
+  const open = !!(effModalStackOpen && isEffTab);
+  if (frame) {
+    frame.classList.toggle("is-stack-open", open);
+    frame.classList.toggle("is-settings-tab", !isEffTab);
+  }
+  const expStr = open ? "true" : "false";
+  document.getElementById("btnEffStackEdge")?.setAttribute("aria-expanded", expStr);
+  document.getElementById("btnEffStackToggle")?.setAttribute("aria-expanded", expStr);
+
+  const banner = document.getElementById("effActiveLayerBanner");
+  if (banner) {
+    const n = effModalLayers.length;
+    const showBanner = n > 1 && !open;
+    banner.classList.toggle("hidden", !showBanner);
+    if (showBanner) {
+      const ly = effModalLayers[effModalLayerIdx] || effModalLayers[0];
+      const dot = document.getElementById("effActiveLayerDot");
+      const txt = document.getElementById("effActiveLayerText");
+      if (dot) dot.setAttribute("style", effectDotStyle(_stripEffLayerMeta(ly)));
+      if (txt) {
+        const name = ly.name || describeEffect(_stripEffLayerMeta(ly));
+        const tag = effModalLayerIdx === 0 ? "Base" : `${EFFECT_BLEND_LABELS[ly.blend_mode] || ly.blend_mode} · ${Math.round((ly.opacity ?? 1) * 100)}%`;
+        txt.textContent = `Layer ${effModalLayerIdx + 1}/${n}: ${name} (${tag})`;
+      }
+    }
+  }
+}
+
+function setEffModalStackOpen(open) {
+  effModalStackOpen = !!open;
+  _applyEffStackOpenUi();
+}
+
+function renderEffStackPanel() {
+  const n = effModalLayers.length;
+  if (effModalLayerIdx >= n) effModalLayerIdx = Math.max(0, n - 1);
+  if (n > 0) effModalDraft = effModalLayers[effModalLayerIdx];
+
+  const title = document.getElementById("effStackTitle");
+  if (title) title.textContent = `Effect Stack (${n}/${MAX_EFFECT_STACK_LAYERS})`;
+  const addBtn = document.getElementById("btnEffAddLayer");
+  if (addBtn) addBtn.disabled = n >= MAX_EFFECT_STACK_LAYERS;
+
+  const edgeCnt = document.getElementById("effStackEdgeCount");
+  const inlCnt = document.getElementById("effStackInlineCount");
+  [edgeCnt, inlCnt].forEach((el) => {
+    if (!el) return;
+    el.textContent = String(n);
+    el.classList.toggle("hidden", n <= 1);
+  });
+
+  const listEl = document.getElementById("effStackList");
+  if (listEl) {
+    listEl.innerHTML = effModalLayers
+      .map((ly, idx) => {
+        const flat = _stripEffLayerMeta(ly);
+        const label = ly.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
+        const opPct = Math.round((ly.opacity ?? 1) * 100);
+        const meta = idx === 0
+          ? (opPct < 100 ? `Base · ${opPct}%` : "Base")
+          : `${EFFECT_BLEND_LABELS[ly.blend_mode] || ly.blend_mode} · ${opPct}%`;
+        return `
+          <div class="eff-stack-row ${idx === effModalLayerIdx ? "active" : ""} ${ly.enabled === false ? "is-muted" : ""}" data-sidx="${idx}">
+            <button type="button" class="tpat-layer-eye eff-st-eye" data-sidx="${idx}" title="${ly.enabled === false ? "Enable layer" : "Mute layer"}">${ly.enabled === false ? "&#9675;" : "&#9673;"}</button>
+            <span class="effect-dot" style="${effectDotStyle(flat)}"></span>
+            <span class="eff-stack-info">
+              <span class="eff-stack-name">${esc(label)}</span>
+              <span class="muted eff-stack-meta">${esc(meta)}</span>
+            </span>
+            <span class="eff-stack-acts">
+              <button type="button" class="tpat-mini-btn eff-st-up" data-sidx="${idx}" ${idx === 0 ? "disabled" : ""} title="Move toward base">&uarr;</button>
+              <button type="button" class="tpat-mini-btn eff-st-dn" data-sidx="${idx}" ${idx === n - 1 ? "disabled" : ""} title="Move toward top">&darr;</button>
+              <button type="button" class="tpat-mini-btn eff-st-dup" data-sidx="${idx}" ${n >= MAX_EFFECT_STACK_LAYERS ? "disabled" : ""} title="Duplicate layer">&#10697;</button>
+              <button type="button" class="tpat-mini-btn eff-st-del" data-sidx="${idx}" ${n <= 1 ? "disabled" : ""} title="Remove layer">&times;</button>
+            </span>
+          </div>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".eff-stack-row").forEach((row) => {
+      row.addEventListener("click", (ev) => {
+        if (ev.target.closest("button")) return;
+        effModalLayerIdx = +row.dataset.sidx;
+        effModalDraft = effModalLayers[effModalLayerIdx];
+        syncEffectModalUi();
+      });
+    });
+    listEl.querySelectorAll(".eff-st-eye").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const i = +btn.dataset.sidx;
+        effModalLayers[i].enabled = effModalLayers[i].enabled === false;
+        syncEffectModalUi();
+        pushEffectModalLive(true);
+      });
+    });
+    listEl.querySelectorAll(".eff-st-up").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const i = +btn.dataset.sidx;
+        if (i <= 0) return;
+        [effModalLayers[i - 1], effModalLayers[i]] = [effModalLayers[i], effModalLayers[i - 1]];
+        if (effModalLayerIdx === i) effModalLayerIdx = i - 1;
+        else if (effModalLayerIdx === i - 1) effModalLayerIdx = i;
+        if (effModalLayerIdx === 0 && effModalLayers[0].blend_mode !== "normal" && effModalLayers.length === 1) {
+          effModalLayers[0].blend_mode = "normal";
+        }
+        effModalDraft = effModalLayers[effModalLayerIdx];
+        syncEffectModalUi();
+        pushEffectModalLive(true);
+      });
+    });
+    listEl.querySelectorAll(".eff-st-dn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const i = +btn.dataset.sidx;
+        if (i >= effModalLayers.length - 1) return;
+        [effModalLayers[i + 1], effModalLayers[i]] = [effModalLayers[i], effModalLayers[i + 1]];
+        if (effModalLayerIdx === i) effModalLayerIdx = i + 1;
+        else if (effModalLayerIdx === i + 1) effModalLayerIdx = i;
+        effModalDraft = effModalLayers[effModalLayerIdx];
+        syncEffectModalUi();
+        pushEffectModalLive(true);
+      });
+    });
+    listEl.querySelectorAll(".eff-st-dup").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (effModalLayers.length >= MAX_EFFECT_STACK_LAYERS) return;
+        const i = +btn.dataset.sidx;
+        if (effModalLayers.length === 1 && effModalLayers[0].mode === "global") {
+          _materializeInheritedBaseLayer();
+        }
+        const src = effModalLayers[i];
+        const copy = _effLayerFromFlat(src, i + 1, {
+          name: src.name ? `${src.name} Copy` : "",
+          enabled: true,
+          blend_mode: "add",
+          opacity: src.opacity,
+        });
+        if (!copy.mode || copy.mode === "global") copy.mode = "warm_white_shimmer";
+        effModalLayers.splice(i + 1, 0, copy);
+        effModalLayerIdx = i + 1;
+        effModalDraft = effModalLayers[effModalLayerIdx];
+        syncEffectModalUi();
+        pushEffectModalLive(true);
+      });
+    });
+    listEl.querySelectorAll(".eff-st-del").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (effModalLayers.length <= 1) return;
+        const i = +btn.dataset.sidx;
+        effModalLayers.splice(i, 1);
+        if (effModalLayerIdx >= effModalLayers.length) effModalLayerIdx = effModalLayers.length - 1;
+        if (effModalLayers.length === 1) {
+          effModalLayers[0].blend_mode = "normal";
+        }
+        effModalDraft = effModalLayers[effModalLayerIdx];
+        syncEffectModalUi();
+        pushEffectModalLive(true);
+      });
+    });
+  }
+
+  const cur = effModalLayers[effModalLayerIdx];
+  if (cur) {
+    const selLbl = document.getElementById("effStackSelLabel");
+    if (selLbl) selLbl.textContent = `Layer ${effModalLayerIdx + 1} of ${n}`;
+    const baseTag = document.getElementById("effStackBaseTag");
+    if (baseTag) baseTag.classList.toggle("hidden", effModalLayerIdx !== 0);
+    const blendSel = document.getElementById("effLayerBlend");
+    if (blendSel) {
+      blendSel.value = effModalLayerIdx === 0 ? "normal" : (cur.blend_mode || "add");
+      blendSel.disabled = effModalLayerIdx === 0;
+    }
+    const opPct = Math.round((cur.opacity ?? 1) * 100);
+    setSliderIfIdle(document.getElementById("effLayerOpacity"), opPct, document.getElementById("effLayerOpacityVal"), `${opPct}%`);
+    const nameInp = document.getElementById("effLayerName");
+    if (nameInp && document.activeElement !== nameInp) {
+      nameInp.value = cur.name || "";
+    }
+  }
+  _applyEffStackOpenUi();
+}
+
+function _materializeInheritedBaseLayer() {
+  const inh = effModalInheritedBase || _getGlobalEffectiveEffect();
+  if (inh && Array.isArray(inh.layers) && inh.layers.length > 0) {
+    effModalLayers = inh.layers.slice(0, MAX_EFFECT_STACK_LAYERS).map((ly, i) => _effLayerFromFlat(ly, i, ly));
+  } else {
+    const flat = mergeEffectDraft(inh);
+    if (!flat.mode || flat.mode === "global" || flat.mode === "off") flat.mode = "warm_white_shimmer";
+    effModalLayers = [_effLayerFromFlat(flat, 0, { blend_mode: "normal", opacity: 1.0, enabled: true })];
+  }
+  effModalLayerIdx = 0;
+  effModalDraft = effModalLayers[0];
+}
+
+function renderEffPresetsBar(force = false) {
+  const strip = document.getElementById("effPresetsStrip");
+  if (!strip) return;
+  const presets = Array.isArray(appConfig?.effect_presets) ? appConfig.effect_presets : [];
+  const isAdmin = authRole !== "guest";
+  const sig = `${isAdmin ? 1 : 0}|` + presets.map((p) => `${p.id}:${p.name}:${p.effect?.mode}:${p.effect?.layers?.length || 0}`).join("|");
+  if (!force && strip.dataset.sig === sig) return;
+  strip.dataset.sig = sig;
+
+  if (!presets.length) {
+    strip.innerHTML = `<span class="eff-presets-empty">No saved presets</span>`;
+    return;
+  }
+  strip.innerHTML = presets
+    .map((p) => {
+      const lcnt = Array.isArray(p.effect?.layers) ? p.effect.layers.length : 0;
+      const dot = effectDotStyle(p.effect);
+      const priv = p.private ? " (private)" : "";
+      return `
+        <div class="eff-preset-chip" role="button" tabindex="0" data-epid="${esc(p.id)}" title="Apply ${esc(p.name)}${priv}">
+          <span class="eff-preset-dot" style="${dot}"></span>
+          <span>${esc(p.name)}</span>
+          ${lcnt > 1 ? `<span class="eff-preset-count">&times;${lcnt}</span>` : ""}
+          ${isAdmin ? `<button type="button" class="eff-preset-del" data-epid="${esc(p.id)}" title="Delete preset">&times;</button>` : ""}
+        </div>`;
+    })
+    .join("");
+
+  strip.querySelectorAll(".eff-preset-chip").forEach((chip) => {
+    const apply = () => _applyEffPreset(chip.dataset.epid);
+    chip.addEventListener("click", (ev) => {
+      if (ev.target.closest(".eff-preset-del")) return;
+      apply();
+    });
+    chip.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        apply();
+      }
+    });
+  });
+  strip.querySelectorAll(".eff-preset-del").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      _deleteEffPreset(btn.dataset.epid);
+    });
+  });
+}
+
+function _applyEffPreset(presetId) {
+  const presets = Array.isArray(appConfig?.effect_presets) ? appConfig.effect_presets : [];
+  const hit = presets.find((p) => p.id === presetId);
+  if (!hit || !hit.effect || !effModalTarget) return;
+  _initEffModalLayers(hit.effect, effModalInheritedBase, true);
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+  toast(`Applied preset "${hit.name}"`);
+}
+
+async function _saveCurrentEffPreset() {
+  if (authRole === "guest" || !effModalTarget) return;
+  const inp = document.getElementById("effPresetNameInput");
+  const privCb = document.getElementById("effPresetPrivateToggle");
+  const name = (inp?.value || "").trim();
+  if (!name) {
+    toast("Enter a preset name");
+    inp?.focus();
+    return;
+  }
+  let payload = _buildEffModalPayload();
+  if (!payload || !payload.mode || payload.mode === "global") {
+    const inh = effModalInheritedBase || _getGlobalEffectiveEffect();
+    payload = { ...mergeEffectDraft(inh), layers: Array.isArray(inh?.layers) ? inh.layers : [] };
+    if (!payload.mode || payload.mode === "global") payload.mode = "warm_white_shimmer";
+  }
+  const existing = (appConfig?.effect_presets || []).find((p) => p.name.toLowerCase() === name.toLowerCase());
+  try {
+    const res = await api("/api/effect-presets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: existing ? existing.id : "",
+        name,
+        effect: payload,
+        private: !!privCb?.checked,
+      }),
+    });
+    if (res && res.preset && appConfig) {
+      const list = Array.isArray(appConfig.effect_presets) ? [...appConfig.effect_presets] : [];
+      const idx = list.findIndex((p) => p.id === res.preset.id);
+      if (idx >= 0) list[idx] = res.preset;
+      else list.push(res.preset);
+      appConfig.effect_presets = list;
+    }
+    document.getElementById("effPresetSaveForm")?.classList.add("hidden");
+    if (inp) inp.value = "";
+    if (privCb) privCb.checked = false;
+    renderEffPresetsBar(true);
+    toast(existing ? `Updated preset "${name}"` : `Saved preset "${name}"`);
+  } catch (err) {
+    toast("Save preset failed: " + err.message);
+  }
+}
+
+async function _deleteEffPreset(presetId) {
+  if (authRole === "guest" || !presetId) return;
+  const hit = (appConfig?.effect_presets || []).find((p) => p.id === presetId);
+  try {
+    await api(`/api/effect-presets/${encodeURIComponent(presetId)}`, { method: "DELETE" });
+    if (appConfig && Array.isArray(appConfig.effect_presets)) {
+      appConfig.effect_presets = appConfig.effect_presets.filter((p) => p.id !== presetId);
+    }
+    renderEffPresetsBar(true);
+    toast(`Deleted preset "${hit?.name || "Preset"}"`);
+  } catch (err) {
+    toast("Delete preset failed: " + err.message);
+  }
+}
+
 function syncEffectModalUi(opts = {}) {
   if (!effModalDraft || !effModalTarget) return;
   const deferHeavy = !!(opts && opts.deferHeavy);
   const d = effModalDraft;
   const mode = d.mode || "global";
 
+  const inheritPillEl = document.getElementById("effInheritPill");
+  if (inheritPillEl) {
+    inheritPillEl.classList.toggle("hidden", effModalTarget.kind === "global" || effModalLayers.length > 1);
+  }
   const pillMode = window.TetraColor ? window.TetraColor.canonicalColorFxMode(mode) : mode;
   document.querySelectorAll("#effModePills .pill").forEach((p) => {
     p.classList.toggle("active", p.dataset.mode === pillMode);
@@ -6624,6 +7072,8 @@ function syncEffectModalUi(opts = {}) {
     setSliderIfIdle(document.getElementById("effTrOnSlider"), tr.on_ms, document.getElementById("effTrOnVal"), fmtFadeMs(tr.on_ms));
     setSliderIfIdle(document.getElementById("effTrOffSlider"), tr.off_ms, document.getElementById("effTrOffVal"), fmtFadeMs(tr.off_ms));
   }
+  renderEffStackPanel();
+  renderEffPresetsBar();
 }
 
 let effModalTab = "effect";
@@ -7011,6 +7461,7 @@ function setEffectModalTab(tab) {
   });
   document.getElementById("effTabEffect")?.classList.toggle("hidden", effModalTab !== "effect");
   document.getElementById("effTabSettings")?.classList.toggle("hidden", effModalTab !== "settings");
+  _applyEffStackOpenUi();
   const card = document.querySelector("#effectModal .modal-card");
   if (card) card.scrollTop = 0;
 }
@@ -7128,6 +7579,7 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
       if (effObj.test_speed !== undefined) appConfig.test_speed = effObj.test_speed;
       appConfig.custom_effect_id = effObj.custom_effect_id || "";
       appConfig.custom_effect_params = { ...(effObj.custom_effect_params || {}) };
+      appConfig.effect_layers = Array.isArray(effObj.layers) ? JSON.parse(JSON.stringify(effObj.layers)) : [];
       if (applyMembers) {
         for (const g of appConfig.groups || []) g.effect = null;
         for (const item of controllersCache) {
@@ -7194,12 +7646,24 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
   if (scope === "transition" || scope === "both") effModalDirty.transition = true;
 
   const target = { ...effModalTarget };
-  const draft = JSON.parse(JSON.stringify(effModalDraft));
+  const builtPayload = _buildEffModalPayload();
+  const draft = JSON.parse(JSON.stringify(builtPayload || effModalDraft));
   const trDraft = effModalTransition ? { ...effModalTransition } : null;
   const isClear = !draft.mode || draft.mode === "global";
   const applyMembers = !!(document.getElementById("effGroupApplyMembers")?.checked);
   _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, applyMembers);
 
+  const cur = effModalLayers[effModalLayerIdx];
+  if (cur && effModalStackOpen) {
+    const activeRow = document.querySelector(`#effStackList .eff-stack-row[data-sidx="${effModalLayerIdx}"]`);
+    if (activeRow) {
+      const flat = _stripEffLayerMeta(cur);
+      const dot = activeRow.querySelector(".effect-dot");
+      const nameEl = activeRow.querySelector(".eff-stack-name");
+      if (dot) dot.setAttribute("style", effectDotStyle(flat));
+      if (nameEl) nameEl.textContent = cur.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
+    }
+  }
   const key = `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId || "global"}`;
   liveDispatch(
     key,
@@ -7223,6 +7687,7 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
             test_speed: d.test_speed,
             custom_effect_id: d.custom_effect_id || "",
             custom_effect_params: d.custom_effect_params || {},
+            effect_layers: Array.isArray(d.layers) ? d.layers : [],
           };
           if (isLive) patch.live = true;
           const res = await api("/api/settings", {
@@ -7380,7 +7845,7 @@ window.openLightEffectEditor = function (targetId) {
     kasaId: light.kasaId,
     name: light.name,
   };
-  effModalDraft = mergeEffectDraft(light.effect);
+  _initEffModalLayers(light.effect, grpOv?.effect || _getGlobalEffectiveEffect());
   effModalTransition = {
     custom: hasCustomTransition(light.transition),
     on_ms: light.transition?.on_ms ?? inhOn,
@@ -7503,6 +7968,7 @@ window.openLightEffectEditor = function (targetId) {
   _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, privHint, effModalInheritVisNote);
 
   setEffectModalTab("effect");
+  renderEffPresetsBar(true);
   syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
@@ -7523,7 +7989,7 @@ window.openGroupEffectEditor = function (groupId) {
   const inhOn = inhTrGrp?.transition?.on_ms ?? gOn;
   const inhOff = inhTrGrp?.transition?.off_ms ?? gOff;
   effModalTarget = { kind: "group", groupId: grp.id, name: grp.name };
-  effModalDraft = mergeEffectDraft(grp.effect);
+  _initEffModalLayers(grp.effect, inhEffGrp?.effect || _getGlobalEffectiveEffect());
   effModalTransition = {
     custom: hasCustomTransition(grp.transition),
     on_ms: grp.transition?.on_ms ?? inhOn,
@@ -7618,6 +8084,7 @@ window.openGroupEffectEditor = function (groupId) {
   if (applyLbl) applyLbl.innerHTML = `Also update sub-groups &amp; individual lights <small class="muted">(clears their effect/fade overrides)</small>`;
 
   setEffectModalTab("effect");
+  renderEffPresetsBar(true);
   syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
@@ -7627,7 +8094,7 @@ window.openGlobalEffectEditor = function () {
   _resetEffModalDirty();
   effModalTarget = { kind: "global", name: "Global Default" };
   const gEff = _getGlobalEffectiveEffect();
-  effModalDraft = mergeEffectDraft(gEff.mode === "off" ? { ...gEff, mode: "warm_white_shimmer" } : gEff);
+  _initEffModalLayers(gEff.mode === "off" ? { ...gEff, mode: "warm_white_shimmer" } : gEff, gEff);
   effModalTransition = null;
   effModalWb = null;
   effModalWbStrip = null;
@@ -7648,6 +8115,7 @@ window.openGlobalEffectEditor = function () {
   if (applyLbl) applyLbl.innerHTML = `Also update all groups &amp; individual lights <small class="muted">(clears all custom overrides)</small>`;
 
   setEffectModalTab("effect");
+  renderEffPresetsBar(true);
   syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
@@ -7679,9 +8147,113 @@ document.querySelectorAll("#effModePills .pill").forEach((pill) => {
 
 document.getElementById("btnEffResetGlobal")?.addEventListener("click", () => {
   if (!effModalDraft) return;
-  effModalDraft.mode = "global";
+  _initEffModalLayers(buildDefaultEffectFromGlobal("global"), effModalInheritedBase, true);
   syncEffectModalUi();
   pushEffectModalLive(true);
+});
+
+// Effect stack panel & presets event bindings
+document.getElementById("btnEffStackEdge")?.addEventListener("click", () => {
+  setEffModalStackOpen(!effModalStackOpen);
+});
+document.getElementById("btnEffStackToggle")?.addEventListener("click", () => {
+  setEffModalStackOpen(!effModalStackOpen);
+});
+document.getElementById("effActiveLayerBanner")?.addEventListener("click", () => {
+  setEffModalStackOpen(true);
+});
+document.getElementById("btnEffAddLayer")?.addEventListener("click", () => {
+  if (!effModalTarget || effModalLayers.length >= MAX_EFFECT_STACK_LAYERS) return;
+  if (effModalLayers.length === 1 && effModalLayers[0].mode === "global") {
+    _materializeInheritedBaseLayer();
+    if (effModalLayers.length >= MAX_EFFECT_STACK_LAYERS) return;
+  }
+  const defaultMode = effModalLayers.length === 1 ? "twinkle" : "pattern";
+  const added = _effLayerFromFlat(buildDefaultEffectFromGlobal(defaultMode), effModalLayers.length, {
+    blend_mode: "add",
+    opacity: 1.0,
+    enabled: true,
+  });
+  effModalLayers.push(added);
+  effModalLayerIdx = effModalLayers.length - 1;
+  effModalDraft = effModalLayers[effModalLayerIdx];
+  effModalStackOpen = true;
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+});
+document.getElementById("effLayerBlend")?.addEventListener("change", (e) => {
+  const cur = effModalLayers[effModalLayerIdx];
+  if (!cur || effModalLayerIdx === 0) return;
+  cur.blend_mode = EFFECT_BLEND_LABELS[e.target.value] ? e.target.value : "normal";
+  renderEffStackPanel();
+  pushEffectModalLive(true);
+});
+(() => {
+  const sl = document.getElementById("effLayerOpacity");
+  const vl = document.getElementById("effLayerOpacityVal");
+  if (!sl) return;
+  const handle = (isFinal) => {
+    const cur = effModalLayers[effModalLayerIdx];
+    if (!cur) return;
+    cur.opacity = Math.max(0, Math.min(1, +sl.value / 100));
+    const opPct = Math.round(cur.opacity * 100);
+    if (vl) vl.textContent = `${opPct}%`;
+    const activeMeta = document.querySelector(`#effStackList .eff-stack-row[data-sidx="${effModalLayerIdx}"] .eff-stack-meta`);
+    if (activeMeta) {
+      activeMeta.textContent = effModalLayerIdx === 0
+        ? (opPct < 100 ? `Base · ${opPct}%` : "Base")
+        : `${EFFECT_BLEND_LABELS[cur.blend_mode] || cur.blend_mode} · ${opPct}%`;
+    }
+    if (isFinal) renderEffStackPanel();
+    pushEffectModalLive(isFinal);
+  };
+  sl.addEventListener("input", () => handle(false));
+  sl.addEventListener("change", () => handle(true));
+})();
+(() => {
+  const inp = document.getElementById("effLayerName");
+  if (!inp) return;
+  inp.addEventListener("input", () => {
+    const cur = effModalLayers[effModalLayerIdx];
+    if (!cur) return;
+    cur.name = inp.value.slice(0, 48);
+    const activeName = document.querySelector(`#effStackList .eff-stack-row[data-sidx="${effModalLayerIdx}"] .eff-stack-name`);
+    if (activeName) activeName.textContent = cur.name || describeEffect(_stripEffLayerMeta(cur));
+    pushEffectModalLive(false);
+  });
+  inp.addEventListener("change", () => {
+    renderEffStackPanel();
+    pushEffectModalLive(true);
+  });
+})();
+document.getElementById("btnEffSavePresetOpen")?.addEventListener("click", () => {
+  if (authRole === "guest") return;
+  const form = document.getElementById("effPresetSaveForm");
+  const inp = document.getElementById("effPresetNameInput");
+  if (!form) return;
+  const willOpen = form.classList.contains("hidden");
+  form.classList.toggle("hidden", !willOpen);
+  if (willOpen && inp) {
+    const payload = _buildEffModalPayload();
+    if (!inp.value && payload && payload.mode !== "global") {
+      inp.placeholder = `Preset name (e.g. ${describeEffect(payload)})…`;
+    }
+    inp.focus();
+  }
+});
+document.getElementById("btnEffPresetSaveCancel")?.addEventListener("click", () => {
+  document.getElementById("effPresetSaveForm")?.classList.add("hidden");
+});
+document.getElementById("btnEffPresetSaveConfirm")?.addEventListener("click", () => {
+  _saveCurrentEffPreset();
+});
+document.getElementById("effPresetNameInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    _saveCurrentEffPreset();
+  } else if (e.key === "Escape") {
+    document.getElementById("effPresetSaveForm")?.classList.add("hidden");
+  }
 });
 
 function bindEffSlider(id, applyFn) {

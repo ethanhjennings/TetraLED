@@ -683,7 +683,7 @@ class HuePlugin(LightProviderPlugin):
                 for ch in ent_channels
             ]
             if all(
-                (not ch.power) or eff.mode in ("off", "solid", "warm_white_shimmer")
+                (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
                 for ch, eff in zip(ent_channels, ent_effs)
             ):
                 ent_targets = {}
@@ -903,7 +903,7 @@ class HuePlugin(LightProviderPlugin):
         }
 
         if hue_cfg.native_static_idle and (not is_fading) and all(
-            (not ch.power) or eff.mode in ("off", "solid", "warm_white_shimmer")
+            (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
             for ch, eff in zip(channels, bulb_effs)
         ):
             lut = build_brightness_gamma_lut(native_gb, gamma)
@@ -986,7 +986,7 @@ class HuePlugin(LightProviderPlugin):
 
         if len(unique_effs) == 1:
             sole_eff = next(iter(unique_effs.values()))
-            if sole_eff.mode == "shimmer":
+            if sole_eff.mode == "shimmer" and not sole_eff.has_stack():
                 raw_f = eng.rich_shimmer_effect.render_hue_channels(
                     full_channels,
                     hue_cfg.fseq_start_channel,
@@ -1009,6 +1009,33 @@ class HuePlugin(LightProviderPlugin):
         rendered_tables: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
 
         for eid, eff in unique_effs.items():
+            if eff.has_stack():
+                rgb_f = eng._render_effect_stack_rgb(
+                    eff,
+                    n,
+                    t_sec,
+                    fps=50,
+                    target_ids=self._ent_target_ids or [f"hue:{ch.channel_id}" for ch in channels],
+                )
+                bri_g = float(global_brightness)
+                gam = float(gamma)
+                rows_stk: List[Tuple[int, float, float, float, float, float]] = []
+                for i, (ch, s) in enumerate(zip(channels, bulb_scales)):
+                    if s <= 0.001 or bri_g <= 0.0:
+                        rows_stk.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        continue
+                    rf = float(rgb_f[i, 0])
+                    gf = float(rgb_f[i, 1])
+                    bf = float(rgb_f[i, 2])
+                    if gam > 1.01:
+                        rf = rf ** gam if rf > 0.0 else 0.0
+                        gf = gf ** gam if gf > 0.0 else 0.0
+                        bf = bf ** gam if bf > 0.0 else 0.0
+                    sc = bri_g * s
+                    rows_stk.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
+                rendered_tables[eid] = rows_stk
+                continue
+
             if eff.mode == "shimmer":
                 raw_f = eng.rich_shimmer_effect.render_hue_channels(
                     full_channels,

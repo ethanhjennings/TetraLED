@@ -873,7 +873,7 @@ class KasaPlugin(LightProviderPlugin):
             if (
                 (not is_on)
                 or (not self._can_animate_device(kasa_cfg, eff_dev))
-                or eff.mode in ("off", "solid", "warm_white_shimmer")
+                or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
             ):
                 targets[dev.id] = self._compute_steady_target(eff_dev, eff, native_gb)
             else:
@@ -895,6 +895,23 @@ class KasaPlugin(LightProviderPlugin):
             unique_effs = {id(item[2]): item[2] for item in animated_items}
 
             for eid, eff in unique_effs.items():
+                if eff.has_stack():
+                    rgb_f = eng._render_effect_stack_rgb(
+                        eff, n_anim, t_sec, fps=20, target_ids=[f"kasa:{d.id}" for d in anim_devs]
+                    )
+                    bri_g = float(global_brightness)
+                    rendered[eid] = [
+                        (
+                            float(rgb_f[i, 0]) * bri_g * (d.brightness / 255.0),
+                            float(rgb_f[i, 1]) * bri_g * (d.brightness / 255.0),
+                            float(rgb_f[i, 2]) * bri_g * (d.brightness / 255.0),
+                            0.0,
+                            0.0,
+                        )
+                        for i, d in enumerate(anim_devs)
+                    ]
+                    continue
+
                 if eff.mode == "shimmer":
                     fake_chs = [
                         SimpleNamespace(channel_id=i, name=d.name, power=True, brightness=255)
