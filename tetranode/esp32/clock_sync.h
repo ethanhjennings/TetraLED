@@ -1,5 +1,6 @@
 #pragma once
 
+#ifndef TETRA_HOST_TEST
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_timer.h>
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "security.h"
+#endif
 
 #define SYNC_PORT_DEFAULT   4049
 #define SYNC_MAGIC_REQ      0x53594E43UL  // "SYNC"
@@ -77,6 +79,8 @@ class ClockSyncClient {
         _syncCount(0),
         _lockGeneration(0),
         _fastCyclesRemaining(6),
+        _huntCycles(0),
+        _consecutiveRejects(0),
         _lastSyncLocalUs(0),
         _nextCycleUs(0),
         _burstActive(false),
@@ -122,6 +126,8 @@ class ClockSyncClient {
 
   void forceResync() {
     _fastCyclesRemaining = 6;
+    _huntCycles = 0;
+    _consecutiveRejects = 0;
     _nextCycleUs = esp_timer_get_time() + 100000LL;
   }
 
@@ -157,22 +163,7 @@ class ClockSyncClient {
 
     // 4. Finish burst and apply best (minimum RTT) sample
     if (_burstActive && _burstSent >= 3 && now >= _burstEndUs) {
-      _burstActive = false;
-      if (_burstHasBest) {
-        applyBestSample(_burstBestLocalUs, _burstBestOffsetUs, _burstBestRttUs, _burstBestEpoch);
-      }
-      int64_t intervalUs;
-      if (!_synced) {
-        intervalUs = 2000000LL;  // Retry every 2s until first lock
-      } else if (_fastCyclesRemaining > 0) {
-        _fastCyclesRemaining--;
-        intervalUs = 3000000LL;  // Fast-lock & initial skew phase (every 3s for ~18s)
-      } else {
-        // Steady state: configurable (default 60s) +/- small jitter to stagger 20 nodes
-        int64_t jitterUs = (int64_t)((_nodeId % 2000) * 1000LL);
-        intervalUs = (int64_t)_syncIntervalSec * 1000000LL + jitterUs;
-      }
-      _nextCycleUs = now + intervalUs;
+      finishBurst(now);
     }
   }
 
@@ -255,6 +246,8 @@ class ClockSyncClient {
   uint32_t _syncCount;
   uint32_t _lockGeneration;
   int _fastCyclesRemaining;
+  int _huntCycles;
+  int _consecutiveRejects;
   int64_t _lastSyncLocalUs;
 
   // Burst state (Core 0 only)
@@ -295,7 +288,16 @@ class ClockSyncClient {
     return false;
   }
 
+  static constexpr int64_t MAX_SYNC_RTT_US = 250000LL;       // Hard per-packet RTT cap
+  static constexpr int64_t CLEAN_LOCK_RTT_US = 15000LL;      // Target RTT for a clean LAN lock
+  static constexpr int64_t MIN_SKEW_DT_US = 20000000LL;      // 20s minimum baseline for ppm skew
+  static constexpr int64_t STALE_FALLBACK_US = 300000000LL;  // 5 min before relaxing RTT gate
+  static constexpr int64_t STALE_MAX_RTT_US = 100000LL;      // Max RTT allowed for stale fallback
+  static constexpr double  MAX_SKEW_STEP = 20e-6;            // Max +-20 ppm skew change per update
+  static constexpr double  MAX_SKEW_ABS = 150e-6;            // Max +-150 ppm crystal skew clamp
+
   void openSocket() {
+#ifndef TETRA_HOST_TEST
     if (_sock >= 0) close(_sock);
     _sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (_sock < 0) return;
@@ -308,9 +310,13 @@ class ClockSyncClient {
     addr.sin_port = htons(0);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     bind(_sock, (struct sockaddr*)&addr, sizeof(addr));
+#else
+    _sock = 0;
+#endif
   }
 
   void sendPing() {
+#ifndef TETRA_HOST_TEST
     bool useAuth = (_sec != nullptr && _sec->requiresAuth());
     SyncRequestPacketV2 req2 = {};
     req2.base.magic = SYNC_MAGIC_REQ;
@@ -336,9 +342,11 @@ class ClockSyncClient {
     } else {
       sendto(_sock, &req2.base, sizeof(req2.base), 0, (struct sockaddr*)&dest, sizeof(dest));
     }
+#endif
   }
 
   void receiveResponses() {
+#ifndef TETRA_HOST_TEST
     SyncResponsePacketV2 resp2;
     struct sockaddr_in from;
     socklen_t fromLen = sizeof(from);
@@ -375,7 +383,7 @@ class ClockSyncClient {
       if (!consumeInflight(resp.seq, resp.t1_us)) continue;
 
       int64_t rtt = (t4_us - resp.t1_us) - (resp.t3_us - resp.t2_us);
-      if (rtt < 0 || rtt > 250000LL) continue;  // Reject impossible / >250ms outliers
+      if (rtt < 0 || rtt > MAX_SYNC_RTT_US) continue;  // Reject impossible / >250ms outliers
 
       int64_t offset = ((resp.t2_us - resp.t1_us) + (resp.t3_us - t4_us)) / 2;
 
@@ -387,17 +395,59 @@ class ClockSyncClient {
         _burstBestEpoch = resp.epoch_id;
       }
     }
+#endif
   }
 
-  void applyBestSample(int64_t sampleLocalUs, int64_t sampleOffsetUs,
+  void finishBurst(int64_t now) {
+    _burstActive = false;
+    bool applied = false;
+    if (_burstHasBest) {
+      applied = applyBestSample(_burstBestLocalUs, _burstBestOffsetUs, _burstBestRttUs, _burstBestEpoch);
+    } else if (_consecutiveRejects < 1000000) {
+      _consecutiveRejects++;
+    }
+
+    int64_t intervalUs;
+    if (!_synced) {
+      intervalUs = 2000000LL;  // Retry every 2s until first lock
+    } else if (_minRttUs > CLEAN_LOCK_RTT_US) {
+      // Still on a noisy provisional lock: keep hunting without consuming fast-lock cycles
+      if (_huntCycles < 20) {
+        _huntCycles++;
+        intervalUs = 3000000LL;
+      } else {
+        intervalUs = 10000000LL;  // Gentle backoff if link is genuinely slow
+      }
+    } else if (_fastCyclesRemaining > 0) {
+      if (applied) {
+        _fastCyclesRemaining--;
+      }
+      intervalUs = (_consecutiveRejects >= 10) ? 10000000LL : 3000000LL;
+    } else if (!applied) {
+      // Dropped burst or rejected high-RTT outlier: retry soon instead of waiting 60s
+      int64_t jitterUs = (int64_t)((_nodeId % 1000) * 1000LL);
+      intervalUs = ((_consecutiveRejects >= 6) ? 15000000LL : 5000000LL) + jitterUs;
+    } else {
+      // Steady state: configurable (default 60s) + small jitter to stagger 20 nodes
+      int64_t jitterUs = (int64_t)((_nodeId % 2000) * 1000LL);
+      intervalUs = (int64_t)_syncIntervalSec * 1000000LL + jitterUs;
+    }
+    _nextCycleUs = now + intervalUs;
+  }
+
+  bool applyBestSample(int64_t sampleLocalUs, int64_t sampleOffsetUs,
                        int64_t sampleRttUs, uint64_t epochId) {
+    if (sampleRttUs < 0 || sampleRttUs > MAX_SYNC_RTT_US) {
+      if (_consecutiveRejects < 1000000) _consecutiveRejects++;
+      return false;
+    }
     int64_t samplePiUs = sampleLocalUs + sampleOffsetUs;
+    bool rejected = false;
+    bool usedStaleFallback = false;
+    int64_t rejectedLimit = 0;
 
     portENTER_CRITICAL(&_mux);
     bool epochChanged = (_synced && _epochId != epochId);
-    if (sampleRttUs < _minRttUs) {
-      _minRttUs = sampleRttUs;
-    }
 
     if (!_synced || epochChanged) {
       _synced = true;
@@ -407,41 +457,129 @@ class ClockSyncClient {
       _skew = 0.0;
       _minRttUs = sampleRttUs;
       _fastCyclesRemaining = 6;
+      _huntCycles = 0;
+      _consecutiveRejects = 0;
       _lockGeneration++;
     } else {
-      int64_t dt = sampleLocalUs - _refLocalUs;
-      int64_t predictedPi = _refPiUs + dt + (int64_t)((double)dt * _skew);
-      int64_t err = samplePiUs - predictedPi;
+      const int64_t prevMinRtt = _minRttUs;
+      const int64_t dt = sampleLocalUs - _refLocalUs;
+      const int64_t staleness = sampleLocalUs - _lastSyncLocalUs;
+      const int64_t predictedPi = _refPiUs + dt + (int64_t)((double)dt * _skew);
+      const int64_t err = samplePiUs - predictedPi;
 
-      if (llabs(err) > 25000LL) {
-        // Large step (>25 ms): snap immediately
-        _refLocalUs = sampleLocalUs;
-        _refPiUs = samplePiUs;
-        _fastCyclesRemaining = 4;
-        _lockGeneration++;
-      } else {
-        // Update linear skew rate once we have a clean >= 2s baseline
-        if (dt >= 2000000LL && sampleRttUs <= (_minRttUs * 3 + 5000LL)) {
-          double deltaSkew = (double)err / (double)dt;
-          // Damped update so single-sample Wi-Fi jitter doesn't whip skew
-          double newSkew = _skew + 0.25 * deltaSkew;
-          if (newSkew > 150e-6) newSkew = 150e-6;
-          if (newSkew < -150e-6) newSkew = -150e-6;
-          _skew = newSkew;
+      const int64_t phaseRttLimit = (prevMinRtt <= CLEAN_LOCK_RTT_US)
+          ? (prevMinRtt * 2 + 6000LL)  // e.g. 4.5ms -> 15ms
+          : (prevMinRtt + 6000LL);     // While hunting from a noisy lock, reject worse spikes
+
+      if (sampleRttUs > phaseRttLimit) {
+        if (staleness >= STALE_FALLBACK_US && sampleRttUs <= STALE_MAX_RTT_US) {
+          // Network baseline stayed elevated for >=5 min; adapt gently without starving
+          usedStaleFallback = true;
+          _minRttUs = (prevMinRtt * 3 + sampleRttUs) / 4;
+          if (llabs(err) > 50000LL) {
+            _refLocalUs = sampleLocalUs;
+            _refPiUs = samplePiUs;
+            _lockGeneration++;
+          } else {
+            _refPiUs = predictedPi + (err / 4);
+            _refLocalUs = sampleLocalUs;
+          }
+          _consecutiveRejects = 0;
+        } else {
+          rejected = true;
+          rejectedLimit = phaseRttLimit;
+          if (_consecutiveRejects < 1000000) _consecutiveRejects++;
         }
-        // Damped phase correction (keeps playback smooth without jumps)
-        _refPiUs = predictedPi + (err / 2);
-        _refLocalUs = sampleLocalUs;
+      } else {
+        if (sampleRttUs < _minRttUs) {
+          _minRttUs = sampleRttUs;
+        }
+        _consecutiveRejects = 0;
+        if (_minRttUs <= CLEAN_LOCK_RTT_US) {
+          _huntCycles = 0;
+        }
+
+        // Upgrading from a noisy provisional lock to a much cleaner sample: snap cleanly
+        const bool upgradingNoisyLock =
+            (prevMinRtt > CLEAN_LOCK_RTT_US) &&
+            (sampleRttUs <= CLEAN_LOCK_RTT_US || sampleRttUs * 2 <= prevMinRtt);
+
+        if (upgradingNoisyLock) {
+          _refLocalUs = sampleLocalUs;
+          _refPiUs = samplePiUs;
+          _skew = 0.0;
+          _fastCyclesRemaining = 6;
+          if (llabs(err) > 10000LL) {
+            _lockGeneration++;
+          }
+        } else if (llabs(err) > 25000LL) {
+          // Large step (>25 ms) confirmed by a low-RTT sample: snap immediately
+          _refLocalUs = sampleLocalUs;
+          _refPiUs = samplePiUs;
+          _fastCyclesRemaining = 4;
+          _lockGeneration++;
+        } else {
+          // Update linear skew rate only on clean, low-RTT samples with a >=20s baseline
+          // so short fast-lock jitter (e.g. 1 ms over 3 s = 333 ppm) cannot rail skew.
+          const int64_t skewRttLimit = prevMinRtt + 4000LL;
+          if (dt >= MIN_SKEW_DT_US &&
+              prevMinRtt <= CLEAN_LOCK_RTT_US &&
+              sampleRttUs <= skewRttLimit) {
+            double deltaSkew = (double)err / (double)dt;
+            double step = 0.25 * deltaSkew;
+            if (step > MAX_SKEW_STEP) step = MAX_SKEW_STEP;
+            if (step < -MAX_SKEW_STEP) step = -MAX_SKEW_STEP;
+            double newSkew = _skew + step;
+            if (newSkew > MAX_SKEW_ABS) newSkew = MAX_SKEW_ABS;
+            if (newSkew < -MAX_SKEW_ABS) newSkew = -MAX_SKEW_ABS;
+            _skew = newSkew;
+          }
+          // Damped phase correction (lighter weight for moderately jittery samples)
+          const int64_t divisor = (sampleRttUs <= prevMinRtt + 2000LL) ? 2 : 4;
+          _refPiUs = predictedPi + (err / divisor);
+          _refLocalUs = sampleLocalUs;
+        }
       }
     }
 
-    _lastRttUs = sampleRttUs;
-    _lastOffsetUs = sampleOffsetUs;
-    _lastSyncLocalUs = sampleLocalUs;
-    _syncCount++;
+    if (!rejected) {
+      _lastRttUs = sampleRttUs;
+      _lastOffsetUs = sampleOffsetUs;
+      _lastSyncLocalUs = sampleLocalUs;
+      _syncCount++;
+    }
+    const int64_t logMinRtt = _minRttUs;
+    const double logSkewPpm = _skew * 1e6;
+    const uint32_t logSyncCount = _syncCount;
     portEXIT_CRITICAL(&_mux);
 
-    Serial.printf("[SYNC] rtt=%lldus min=%lldus skew=%.2fppm syncs=%u\n",
-                  (long long)sampleRttUs, (long long)_minRttUs, _skew * 1e6, _syncCount);
+    if (rejected) {
+      Serial.printf("[SYNC] rejected outlier rtt=%lldus > limit=%lldus (min=%lldus)\n",
+                    (long long)sampleRttUs, (long long)rejectedLimit, (long long)logMinRtt);
+      return false;
+    }
+
+    Serial.printf("[SYNC] %srtt=%lldus min=%lldus skew=%.2fppm syncs=%u\n",
+                  usedStaleFallback ? "(stale-fallback) " : "",
+                  (long long)sampleRttUs, (long long)logMinRtt, logSkewPpm, logSyncCount);
+    return true;
   }
+
+#ifdef TETRA_HOST_TEST
+ public:
+  void testInjectBurstAndFinish(bool hasBest, int64_t localUs, int64_t offsetUs,
+                                int64_t rttUs, uint64_t epochId) {
+    _burstActive = true;
+    _burstSent = 3;
+    _burstHasBest = hasBest;
+    _burstBestLocalUs = localUs;
+    _burstBestOffsetUs = offsetUs;
+    _burstBestRttUs = rttUs;
+    _burstBestEpoch = epochId;
+    finishBurst(localUs);
+  }
+  int64_t testNextCycleUs() const { return _nextCycleUs; }
+  int testFastCyclesRemaining() const { return _fastCyclesRemaining; }
+  int testConsecutiveRejects() const { return _consecutiveRejects; }
+#endif
 };

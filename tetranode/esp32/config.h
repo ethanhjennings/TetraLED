@@ -5,7 +5,7 @@
 #include <soc/soc_caps.h>
 #include "pixel_codec.h"
 
-#define TETRANODE_FW_VERSION "1.6.7"
+#define TETRANODE_FW_VERSION "1.6.8"
 
 // Maximum strips supported by this chip's hardware RMT TX channels (capped at 8)
 #if defined(SOC_RMT_TX_CANDIDATES_PER_GROUP) && (SOC_RMT_TX_CANDIDATES_PER_GROUP < 8)

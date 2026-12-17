@@ -35,6 +35,8 @@ jobs:
         run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_ddp_receiver.cpp -o /tmp/test_ddp_receiver && /tmp/test_ddp_receiver
       - name: Build and run relay controller tests
         run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_relay_controller.cpp -o /tmp/test_relay_controller && /tmp/test_relay_controller
+      - name: Build and run clock sync tests
+        run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_clock_sync.cpp -o /tmp/test_clock_sync && /tmp/test_clock_sync
 
   js-syntax:
     runs-on: ubuntu-latest
