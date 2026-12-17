@@ -1182,6 +1182,120 @@ def _system_uptime_sec() -> float:
 # ------------------------------------------------------------------
 # Lookahead Pre-Fire Hue Entertainment Streamer Thread
 # ------------------------------------------------------------------
+def _clip_v2_payload_clusters(payload: Dict[str, Any]) -> int:
+    """Count distinct Zigbee ZCL clusters touched by a CLIP v2 PUT payload (min 1)."""
+    n = 0
+    if "on" in payload:
+        n += 1
+    if "dimming" in payload:
+        n += 1
+    if "color" in payload or "color_temperature" in payload:
+        n += 1
+    return max(1, n)
+
+
+class _HueZigbeePacer:
+    """Thread-safe dual token-bucket + RTT-adaptive pacer for Hue Bridge CLIP v2 slider writes.
+
+    Signify's Hue Bridge BSB002 acknowledges HTTP PUTs with 200 OK as soon as they enter its
+    internal Zigbee TX FIFO (without returning HTTP 429 until saturated), draining Zigbee
+    `grouped_light` broadcasts at ~1/s and `light` unicasts at ~10/s. Pushing faster than the
+    Zigbee drain rate builds a multi-second trailing backlog inside the Bridge. Because
+    `HueEntertainmentStreamer` already coalesces pending slider updates to latest-only in
+    memory, holding on the Pi until the Bridge has headroom keeps bulbs locked to the live
+    slider with zero trailing backlog — while still allowing a short instant burst from idle
+    and smooth `dynamics.duration` interpolation between updates.
+    """
+
+    def __init__(
+        self,
+        group_rate: float = 1.4,
+        group_cap: float = 2.0,
+        min_group_gap: float = 0.25,
+        light_rate: float = 6.0,
+        light_cap: float = 3.0,
+        min_light_gap: float = 0.10,
+        rtt_thresh_s: float = 0.16,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.group_rate = group_rate
+        self.group_cap = group_cap
+        self.min_group_gap = min_group_gap
+        self.light_rate = light_rate
+        self.light_cap = light_cap
+        self.min_light_gap = min_light_gap
+        self.rtt_thresh_s = rtt_thresh_s
+        self._group_tokens = group_cap
+        self._light_tokens = light_cap
+        self._last_refill_mono: Optional[float] = None
+        self._last_group_end: float = 0.0
+        self._last_light_end: float = 0.0
+        self._congestion_until: float = 0.0
+
+    def _refill_unlocked(self, now_m: float) -> None:
+        if self._last_refill_mono is None:
+            self._last_refill_mono = now_m
+            return
+        dt = now_m - self._last_refill_mono
+        if dt <= 0.0:
+            return
+        self._last_refill_mono = now_m
+        self._group_tokens = min(self.group_cap, self._group_tokens + dt * self.group_rate)
+        self._light_tokens = min(self.light_cap, self._light_tokens + dt * self.light_rate)
+
+    def wait_for_slider(self, now_m: float, expect_group: bool = False) -> float:
+        """Seconds to wait before dispatching the next non-power slider sync (0.0 = ready now)."""
+        with self._lock:
+            self._refill_unlocked(now_m)
+            wait = max(0.0, self._congestion_until - now_m)
+            if expect_group:
+                if self._group_tokens < 1.0:
+                    wait = max(wait, (1.0 - self._group_tokens) / self.group_rate)
+                if self._last_group_end > 0.0:
+                    wait = max(wait, (self._last_group_end + self.min_group_gap) - now_m)
+            if self._light_tokens < 1.0:
+                wait = max(wait, (1.0 - self._light_tokens) / self.light_rate)
+            if self._last_light_end > 0.0 and not expect_group:
+                wait = max(wait, (self._last_light_end + self.min_light_gap) - now_m)
+            return wait
+
+    def slider_duration_ms(self, now_m: float, expect_group: bool = False) -> int:
+        """Choose smooth `dynamics.duration` matching instant burst vs sustained drag cadence."""
+        with self._lock:
+            self._refill_unlocked(now_m)
+            if expect_group:
+                return 120 if self._group_tokens >= 1.4 else 380
+            return 90 if self._light_tokens >= 2.0 else 140
+
+    def record_batch(
+        self,
+        now_m: float,
+        group_clusters: int = 0,
+        light_clusters: int = 0,
+        max_put_rtt_s: float = 0.0,
+        had_retry: bool = False,
+    ) -> None:
+        """Debit Zigbee clusters sent in a batch (stamped at completion time) and react to stalls."""
+        gc = max(0, int(group_clusters))
+        lc = max(0, int(light_clusters))
+        with self._lock:
+            self._refill_unlocked(now_m)
+            if gc > 0:
+                self._group_tokens = max(-1.0, self._group_tokens - float(gc))
+                self._light_tokens = max(-2.0, self._light_tokens - float(gc) * 0.5)
+                self._last_group_end = now_m
+            if lc > 0:
+                self._light_tokens = max(-2.5, self._light_tokens - float(lc))
+                self._last_light_end = now_m
+            if had_retry or max_put_rtt_s > self.rtt_thresh_s:
+                rtt_pen = max(0.0, (max_put_rtt_s - 0.10) * 1.8) if max_put_rtt_s > self.rtt_thresh_s else 0.0
+                retry_pen = 0.65 if had_retry else 0.0
+                extra = min(2.2, rtt_pen + retry_pen)
+                self._congestion_until = max(self._congestion_until, now_m + extra)
+                self._group_tokens = min(self._group_tokens, 0.0)
+                self._light_tokens = min(self._light_tokens, 0.0)
+
+
 class HueEntertainmentStreamer:
     """Streams lookahead-scheduled frames over DTLS 1.2 PSK to a Philips Hue Bridge,
     with automatic static-frame deduplication, native CLIP v2 full-brightness idle mode,
@@ -1214,6 +1328,7 @@ class HueEntertainmentStreamer:
         self._last_applied_native: Dict[int, Dict[str, Any]] = {}
         self._last_native_sync_mono: float = 0.0
         self._last_http_keepalive_mono: float = 0.0
+        self._pacer = _HueZigbeePacer()
         self._boot_mono: float = time.monotonic()
         # Only run power-cut Zigbee rejoin resync checkpoints if the host actually just booted
         # (<180s uptime); never fire resync storms after normal service restarts!
@@ -1961,6 +2076,7 @@ class HueEntertainmentStreamer:
         hard_abort_check=None,
         allow_first_op: bool = False,
         complete_committed_batch: bool = False,
+        metrics_out: Optional[Dict[str, float]] = None,
     ) -> Tuple[set[str], str]:
         """Dispatch changed Hue lights via `grouped_light` Zigbee multicasts + retry & unicast fallback."""
         if not changed_lids:
@@ -1995,6 +2111,9 @@ class HueEntertainmentStreamer:
         any_err = ""
         native_calls = 0
         group_calls = 0
+        group_clusters = 0
+        light_clusters = 0
+        max_put_rtt_s = 0.0
         cur_client = client
 
         def _should_abort(attempt: int) -> bool:
@@ -2011,7 +2130,7 @@ class HueEntertainmentStreamer:
             op: Tuple[str, frozenset[str], Optional[Dict[str, Any]], int, bool, str],
             allow_reconnect: bool = True,
         ) -> Tuple[bool, frozenset[str], str]:
-            nonlocal cur_client
+            nonlocal cur_client, group_clusters, max_put_rtt_s
             gid, covered_lids, target, dur_ms, power_only_on, label = op
             members = group_members_by_gid.get(gid, covered_lids)
             any_col = any(caps_map.get(m, (153, 500, True, True, True))[2] for m in members)
@@ -2075,11 +2194,17 @@ class HueEntertainmentStreamer:
                 if _should_abort(attempt):
                     return (False, covered_lids, "")
                 try:
+                    t_put0 = time.monotonic()
                     resp = cur_client.put(
                         f"{base}/clip/v2/resource/grouped_light/{gid}",
                         headers=headers,
                         json=payload,
                     )
+                    put_rtt = time.monotonic() - t_put0
+                    with batch_lock:
+                        group_clusters += _clip_v2_payload_clusters(payload)
+                        if put_rtt > max_put_rtt_s:
+                            max_put_rtt_s = put_rtt
                     resp.raise_for_status()
                     fatal_json = self._clip_v2_fatal_error(resp)
                     if fatal_json:
@@ -2183,7 +2308,7 @@ class HueEntertainmentStreamer:
             return (False, covered_lids, last_err)
 
         def _do_light_put(lid: str, allow_reconnect: bool = True) -> Tuple[bool, str, str]:
-            nonlocal cur_client
+            nonlocal cur_client, light_clusters, max_put_rtt_s
             if _should_abort(0):
                 return (False, lid, "")
             target = all_targets[lid]
@@ -2209,11 +2334,17 @@ class HueEntertainmentStreamer:
                 if _should_abort(attempt):
                     return (False, lid, "")
                 try:
+                    t_put0 = time.monotonic()
                     resp = cur_client.put(
                         f"{base}/clip/v2/resource/light/{lid}",
                         headers=headers,
                         json=payload,
                     )
+                    put_rtt = time.monotonic() - t_put0
+                    with batch_lock:
+                        light_clusters += _clip_v2_payload_clusters(payload)
+                        if put_rtt > max_put_rtt_s:
+                            max_put_rtt_s = put_rtt
                     resp.raise_for_status()
                     if resp.status_code == 200:
                         fatal_json = self._clip_v2_fatal_error(resp)
@@ -2390,6 +2521,10 @@ class HueEntertainmentStreamer:
             self.native_updates_sent += native_calls
         if group_calls:
             self.grouped_updates_sent += group_calls
+        if metrics_out is not None:
+            metrics_out["group_clusters"] = float(group_clusters)
+            metrics_out["light_clusters"] = float(light_clusters)
+            metrics_out["max_put_rtt_s"] = float(max_put_rtt_s)
 
         if succeeded or cleared_lit_lids:
             with self._lock:
@@ -2699,6 +2834,7 @@ class HueEntertainmentStreamer:
             sent_before = self.native_updates_sent
             retries_before = self.retries_sent
             sync_start_mono = time.monotonic()
+            batch_metrics: Dict[str, float] = {}
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -2718,6 +2854,7 @@ class HueEntertainmentStreamer:
                 hard_abort_check=_abort_hard,
                 allow_first_op=allow_first_op,
                 complete_committed_batch=(not power_changed_in_batch),
+                metrics_out=batch_metrics,
             )
             sent_now = self.native_updates_sent - sent_before
 
@@ -2745,17 +2882,23 @@ class HueEntertainmentStreamer:
             self.connected = True
             self.mode = "native_idle"
             self.last_error = any_err
-            # Only advance slider cooldown timestamps when at least one HTTP PUT actually went out!
-            # Stamp start-to-start (`sync_start_mono`) when healthy so 27 ms Bridge RTT doesn't stretch
-            # slider cadence; fall back to `now_m` if retries fired so we naturally ease off on 429s.
-            if sent_now > 0 or not changed_lids:
-                pace_stamp = now_m if self.retries_sent > retries_before else sync_start_mono
-                self._last_native_sync_mono = pace_stamp
+            # Charge the Zigbee pacer using completion time (`now_m`) and actual transmitted
+            # ZCL cluster counts + peak PUT RTT so stalled Bridge responses never erase cooldown!
+            if sent_now > 0 or batch_metrics.get("group_clusters", 0.0) > 0 or batch_metrics.get("light_clusters", 0.0) > 0 or not changed_lids:
+                if batch_metrics:
+                    self._pacer.record_batch(
+                        now_m,
+                        group_clusters=int(batch_metrics.get("group_clusters", 0)),
+                        light_clusters=int(batch_metrics.get("light_clusters", 0)),
+                        max_put_rtt_s=float(batch_metrics.get("max_put_rtt_s", 0.0)),
+                        had_retry=(self.retries_sent > retries_before),
+                    )
+                self._last_native_sync_mono = now_m
                 self._last_http_keepalive_mono = now_m
                 if extra_channels:
                     self.extra_connected = True
                     self.extra_last_error = any_err
-                    self._last_extra_sync_mono = pace_stamp
+                    self._last_extra_sync_mono = now_m
             elif extra_channels:
                 self.extra_connected = True
                 self.extra_last_error = any_err
@@ -3141,6 +3284,7 @@ class HueEntertainmentStreamer:
             sent_before = self.native_updates_sent
             retries_before = self.retries_sent
             sync_start_mono = time.monotonic()
+            extra_metrics: Dict[str, float] = {}
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -3154,6 +3298,7 @@ class HueEntertainmentStreamer:
                 off_dynamics_lids=off_dynamics_lids,
                 defer_unreachable=defer_unreachable,
                 prev_targets_by_lid=prev_extra_by_lid,
+                metrics_out=extra_metrics,
             )
 
             for ch_id, lid in ch_lid_map.items():
@@ -3163,10 +3308,17 @@ class HueEntertainmentStreamer:
 
             self.extra_connected = True
             self.extra_last_error = any_err
-            if (self.native_updates_sent - sent_before) > 0 or not changed_lids:
-                self._last_extra_sync_mono = (
-                    time.monotonic() if self.retries_sent > retries_before else sync_start_mono
-                )
+            if (self.native_updates_sent - sent_before) > 0 or extra_metrics.get("group_clusters", 0.0) > 0 or extra_metrics.get("light_clusters", 0.0) > 0 or not changed_lids:
+                now_ext = time.monotonic()
+                if extra_metrics:
+                    self._pacer.record_batch(
+                        now_ext,
+                        group_clusters=int(extra_metrics.get("group_clusters", 0)),
+                        light_clusters=int(extra_metrics.get("light_clusters", 0)),
+                        max_put_rtt_s=float(extra_metrics.get("max_put_rtt_s", 0.0)),
+                        had_retry=(self.retries_sent > retries_before),
+                    )
+                self._last_extra_sync_mono = now_ext
             return True
         except Exception as exc:
             self.extra_last_error = f"Extra Hue CLIP v2 sync failed: {exc}"
@@ -3275,8 +3427,9 @@ class HueEntertainmentStreamer:
             anim_ids = {k for k in changed_ids if k in anim_chs} - power_ids
 
             to_send: set[int] = set(power_ids)
-            slider_cooldown = 0.060 if len(static_ids) <= 1 else 0.105
-            send_dur = 40 if len(static_ids) <= 1 else 55
+            expect_group_ext = len(static_ids) >= 2
+            slider_wait_ext = self._pacer.wait_for_slider(now_mono, expect_group=expect_group_ext)
+            send_dur = self._pacer.slider_duration_ms(now_mono, expect_group=expect_group_ext)
             with self._lock:
                 recent_submit_age = now_mono - self._last_target_submit_mono
             defer_unreach = bool(
@@ -3291,7 +3444,7 @@ class HueEntertainmentStreamer:
                 to_send = set(targets.keys())
             else:
                 if static_ids:
-                    if power_ids or (now_mono - self._last_extra_sync_mono) >= slider_cooldown:
+                    if power_ids or slider_wait_ext <= 0.0:
                         to_send |= static_ids
                 if anim_ids:
                     # Keep Zigbee healthy when extra lights participate in animated effects (Shimmer/Rainbow)
@@ -3303,7 +3456,7 @@ class HueEntertainmentStreamer:
                         self._last_extra_anim_mono = now_mono
 
             if not to_send:
-                wait_s = max(0.005, slider_cooldown - (now_mono - self._last_extra_sync_mono)) if static_ids else 0.18
+                wait_s = max(0.005, slider_wait_ext) if static_ids else 0.18
                 self._extra_wake.wait(timeout=wait_s)
                 continue
 
@@ -3567,7 +3720,7 @@ class HueEntertainmentStreamer:
                 extra_changed: set[int] = set()
                 extra_static_ids: set[int] = set()
                 defer_unreach: bool = False
-                slider_cooldown: float = 0.060
+                total_static_changed: int = 0
                 if native_targets:
                     extra_chs = [c for c in cfg.channels if (not c.in_entertainment) and c.light_id]
                     now_mono = time.monotonic()
@@ -3610,11 +3763,9 @@ class HueEntertainmentStreamer:
                     any_power_changed = ent_power_changed or bool(conn_extra_power_ids) or force_all or bool(force_chs)
 
                     total_static_changed = len(ent_changed) + len(extra_static_ids)
-                    # Measured on Hue Bridge BSB002: single-cluster light PUTs sustain ~16 Hz (60 ms)
-                    # and single-cluster delta grouped_light multicasts sustain ~9.5 Hz (105 ms) with
-                    # zero HTTP 429s and ~27 ms warm-socket RTT.
-                    slider_cooldown = 0.060 if total_static_changed <= 1 else 0.105
-                    slider_dur = 40 if total_static_changed <= 1 else 55
+                    expect_group = total_static_changed >= 2
+                    slider_wait = self._pacer.wait_for_slider(now_mono, expect_group=expect_group)
+                    slider_dur = self._pacer.slider_duration_ms(now_mono, expect_group=expect_group)
                     with self._lock:
                         recent_submit_age = now_mono - self._last_target_submit_mono
                     # During active slider drags (targets updated within 0.35s), skip unreachable/207
@@ -3637,7 +3788,7 @@ class HueEntertainmentStreamer:
                         if (extra_static_ids or stale_unreach_power_ids) and (
                             any_power_changed
                             or came_from_dtls
-                            or (now_mono - self._last_native_sync_mono) >= slider_cooldown
+                            or slider_wait <= 0.0
                         ):
                             extra_to_send |= extra_static_ids | stale_unreach_power_ids
                         if extra_anim_ids:
@@ -3677,9 +3828,9 @@ class HueEntertainmentStreamer:
                             and not boot_resync_due
                             and not any_power_changed
                             and not extra_to_send
-                            and (now_mono - self._last_native_sync_mono) < slider_cooldown
+                            and slider_wait > 0.0
                         ):
-                            self._wake.wait(timeout=max(0.005, slider_cooldown - (now_mono - self._last_native_sync_mono)))
+                            self._wake.wait(timeout=max(0.005, slider_wait))
                             continue
                         if boot_resync_due:
                             # Force full re-apply after a real host power cut (preserve `_last_lit_by_lid`!)
@@ -3821,7 +3972,7 @@ class HueEntertainmentStreamer:
 
                 # Wake right on slider cooldown, pending groupcast confirmation, or state verify deadline!
                 if extra_static_ids:
-                    wait_s = max(0.005, slider_cooldown - (time.monotonic() - self._last_native_sync_mono))
+                    wait_s = max(0.005, self._pacer.wait_for_slider(time.monotonic(), expect_group=(total_static_changed >= 2)))
                 elif extra_changed and defer_unreach:
                     wait_s = 0.20
                 else:

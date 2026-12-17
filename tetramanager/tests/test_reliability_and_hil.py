@@ -2252,6 +2252,76 @@ def test_home_lights_autopopulate_and_light_move() -> None:
             assert c2.home_lights == [] and c2.home_lights_initialized is True
 
 
+def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
+    """Verify Hue dual token-bucket + RTT-adaptive pacer caps sustained group/light rates while staying burst-snappy."""
+    from tetramanager.plugins.hue.streamer import _HueZigbeePacer, _clip_v2_payload_clusters
+
+    assert _clip_v2_payload_clusters({"on": {"on": True}}) == 1
+    assert _clip_v2_payload_clusters({"dimming": {"brightness": 50}, "color": {"xy": {"x": 0.3, "y": 0.3}}}) == 2
+    assert _clip_v2_payload_clusters({"on": {"on": True}, "dimming": {"brightness": 50}, "color_temperature": {"mirek": 300}}) == 3
+    assert _clip_v2_payload_clusters({}) == 1
+
+    # 1. Fresh idle drag fires immediately with crisp duration, then settles to ~1.4/s sustained for grouped_light
+    p = _HueZigbeePacer()
+    t = 100.0
+    assert p.wait_for_slider(t, expect_group=True) == 0.0
+    assert p.slider_duration_ms(t, expect_group=True) == 120
+    sent_times = []
+    while t < 110.0:
+        w = p.wait_for_slider(t, expect_group=True)
+        if w > 0:
+            t += w
+            if t >= 110.0:
+                break
+        sent_times.append(t)
+        t += 0.035  # healthy 35 ms Bridge HTTP RTT
+        p.record_batch(t, group_clusters=1, max_put_rtt_s=0.035)
+    # 2-token initial burst + ~1.4/s over 10s -> strictly bounded (<= 16, well below old ~95-110!)
+    assert 12 <= len(sent_times) <= 16, f"unexpected group count: {len(sent_times)}"
+    assert sent_times[0] == 100.0
+    assert sent_times[1] - sent_times[0] >= 0.25
+    assert p.slider_duration_ms(t, expect_group=True) == 380
+
+    # 2. Multi-cluster (dimming + color = 2) groupcast doubles spacing automatically
+    p2 = _HueZigbeePacer()
+    t = 200.0
+    multi_cnt = 0
+    while t < 210.0:
+        w = p2.wait_for_slider(t, expect_group=True)
+        if w > 0:
+            t += w
+            if t >= 210.0:
+                break
+        multi_cnt += 1
+        t += 0.035
+        p2.record_batch(t, group_clusters=2, max_put_rtt_s=0.035)
+    assert 6 <= multi_cnt <= 9, f"unexpected 2-cluster group count: {multi_cnt}"
+
+    # 3. Single-bulb unicast sustains ~5-6/s (safely under Hue's 10/s /light limit)
+    p3 = _HueZigbeePacer()
+    t = 300.0
+    uni_cnt = 0
+    while t < 310.0:
+        w = p3.wait_for_slider(t, expect_group=False)
+        if w > 0:
+            t += w
+            if t >= 310.0:
+                break
+        uni_cnt += 1
+        t += 0.030
+        p3.record_batch(t, light_clusters=1, max_put_rtt_s=0.030)
+    assert 48 <= uni_cnt <= 64, f"unexpected unicast count: {uni_cnt}"
+
+    # 4. Elevated Bridge RTT (>160 ms) drains tokens and enforces congestion quiet window
+    p4 = _HueZigbeePacer()
+    p4.record_batch(400.5, group_clusters=1, max_put_rtt_s=0.80)
+    w_cong = p4.wait_for_slider(400.5, expect_group=True)
+    assert w_cong >= 1.2, f"expected RTT backoff, got {w_cong}"
+    # After being idle for 5s, burst tokens refill and next drag is instant again
+    assert p4.wait_for_slider(405.5, expect_group=True) == 0.0
+    assert p4.slider_duration_ms(405.5, expect_group=True) == 120
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -3554,6 +3624,7 @@ def run_all() -> None:
     test_three_tier_visibility_public_private_invisible()
     test_light_disabled_locks_off_and_blocks_controls()
     test_home_lights_autopopulate_and_light_move()
+    test_hue_zigbee_pacer_prevents_bufferbloat()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
