@@ -62,7 +62,6 @@ class ShowPlayerMixin:
             self._command_seq += 1
         self._claim_media_owner()
         self._wake_sleeping_relays_for_show()
-        self._seq_wake.set()
         if need_pre_fade:
             # Arm Hue onset holdoff on lit LEDs so LEDs and Hue fade off in lockstep!
             if hue_native_fade and lit_led_tids:
@@ -74,7 +73,10 @@ class ShowPlayerMixin:
         else:
             for plugin in self.plugins.show_plugins:
                 plugin.prepare_show()
+        # Activate playback static-light policy and submit OFF targets BEFORE waking ShowEngine
+        # so pre-show fade/show threads cannot race ahead with stale `_playback_static_active=False`.
         self._reconcile_playback_static_mode(restore=True)
+        self._seq_wake.set()
         return target
 
     def stop_show(self: ShowEngine, restore_static_lights: bool = True) -> None:

@@ -908,6 +908,186 @@ def test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation():
     assert multi_puts == ["light/l1"]  # Immediately hard-aborted before l2/l3 so Master OFF wins!
 
 
+def test_hue_show_start_handoff_extra_confirm_and_verify():
+    """Verify transitioning native_idle -> entertainment hands off extra-bulb confirm/verify
+    to `_extra_run_loop`, re-plans strictly extra-only Bridge groups (never Home/Living Room),
+    repairs straggler extra bulbs via unicast, and prevents idle ticks from re-enabling
+    static lights during active playback."""
+    import tempfile
+    import time
+    from tetramanager.engine.core import ShowEngine
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+
+    ent_lids = {"e0", "e1"}
+    bed_lids = {"b0", "b1", "b2", "b3"}  # b3 unreachable
+    mud_lid = "m0"
+    home_lids = ent_lids | bed_lids | {mud_lid}
+    living_lids = ent_lids | {mud_lid}
+
+    extra_chs = [
+        HueChannelConfig(channel_id=100, name="Dresser L", light_id="b0", in_entertainment=False),
+        HueChannelConfig(channel_id=101, name="Dresser R", light_id="b1", in_entertainment=False),
+        HueChannelConfig(channel_id=102, name="Night L", light_id="b2", in_entertainment=False),
+        HueChannelConfig(channel_id=103, name="Night R", light_id="b3", in_entertainment=False),
+        HueChannelConfig(channel_id=109, name="Mud", light_id="m0", in_entertainment=False),
+    ]
+    all_chs = [
+        HueChannelConfig(channel_id=0, name="Ent 0", light_id="e0", in_entertainment=True),
+        HueChannelConfig(channel_id=1, name="Ent 1", light_id="e1", in_entertainment=True),
+    ] + extra_chs
+    cfg = HueConfig(
+        enabled=True,
+        bridge_ip="127.0.0.1",
+        username="u",
+        client_key="00" * 16,
+        area_id="area1",
+        native_static_idle=True,
+        channels=all_chs,
+    )
+
+    puts = []
+    class _Resp:
+        def __init__(self, data=None):
+            self.status_code = 200
+            self._data = data or []
+        def raise_for_status(self): pass
+        def json(self): return {"data": self._data}
+
+    class _Client:
+        def put(self, url, **kw):
+            puts.append((url.split("/resource/")[-1], kw.get("json")))
+            return _Resp()
+        def get(self, url, **kw):
+            # Simulate b1 (Dresser R) still ON after a dropped Home groupcast, plus unreachable b3
+            return _Resp([
+                {"id": "b0", "on": {"on": False}},
+                {"id": "b1", "on": {"on": True}},
+                {"id": "b2", "on": {"on": False}},
+                {"id": "b3", "on": {"on": True}},
+                {"id": "m0", "on": {"on": False}},
+                {"id": "e0", "on": {"on": True}},
+            ])
+        def close(self): pass
+
+    streamer = HueEntertainmentStreamer(lambda: cfg)
+    client = _Client()
+    streamer._http = client
+    streamer._extra_http = client
+    streamer._bridge_topo_key = ("127.0.0.1", "u")
+    streamer._bridge_caps = {lid: (153, 500, True, True, True) for lid in home_lids}
+    streamer._bridge_groups = [
+        ("g_home", frozenset(home_lids), "Home"),
+        ("g_living", frozenset(living_lids), "Room:Living Room"),
+        ("g_bedroom", frozenset(bed_lids), "Room:Bedroom"),
+    ]
+    streamer._bridge_unreachable = frozenset({"b3"})
+    streamer._channel_lights_key = ("127.0.0.1", "area1")
+    streamer._channel_lights = {
+        0: [("e0", 153, 500, True, True, True)],
+        1: [("e1", 153, 500, True, True, True)],
+    }
+
+    now_m = time.monotonic()
+    ent_off = {0: {"on": False}, 1: {"on": False}}
+    ext_off = {c.channel_id: {"on": False} for c in extra_chs}
+    streamer._pending_group_confirm = (
+        now_m + 1.15,
+        [("g_home", {"on": {"on": False}}, frozenset(home_lids), "Home")],
+        ent_off,
+        ext_off,
+    )
+    streamer._pending_state_verify = (now_m + 2.40, 2, ent_off, ext_off)
+
+    # 1. Handoff transfers extra-only snapshots with ops=None so Home/Living are never re-sent during DTLS
+    streamer._handoff_pending_extra_verify()
+    assert streamer._pending_extra_group_confirm is not None
+    assert streamer._pending_extra_group_confirm[1] is None
+    assert streamer._pending_extra_state_verify is not None
+    c_ops, indiv_ops = streamer._build_extra_confirm_plan(cfg, extra_chs, ext_off, client)
+    gids = [op[0] for op in c_ops]
+    assert gids == ["g_bedroom"], f"Expected only extra-only g_bedroom, got {gids}"
+    assert [lid for lid, _ in indiv_ops] == ["m0"]
+
+    streamer._run_group_confirm_reassert(cfg, c_ops, client=client, indiv_ops=indiv_ops)
+    assert puts == [
+        ("grouped_light/g_bedroom", {"on": {"on": False}}),
+        ("light/m0", {"on": {"on": False}}),
+    ]
+
+    # 2. Extra-only closed-loop verify repairs b1 (straggler) without touching e0 (ent) or b3 (unreachable)
+    puts.clear()
+    repaired = streamer._verify_and_repair_power_states(cfg, {}, extra_chs, ext_off, client=client)
+    assert repaired == 1
+    assert puts == [("light/b1", {"on": {"on": False}})]
+
+    # 3. _sync_extra_native schedules extra confirm/verify on power transitions during DTLS
+    puts.clear()
+    streamer._pending_extra_group_confirm = None
+    streamer._pending_extra_state_verify = None
+    streamer._desired_mode = "entertainment"
+    streamer._extra_targets = dict(ext_off)
+    streamer._last_applied_extra = {c.channel_id: {"on": True, "brightness": 100.0} for c in extra_chs}
+    ok = streamer._sync_extra_native(cfg, extra_chs, dict(ext_off))
+    assert ok is True
+    assert streamer._pending_extra_group_confirm is not None
+    assert streamer._pending_extra_state_verify is not None
+
+    # 4. Hue _compute_extra_idle_targets & Kasa on_idle_tick respect playback static-light policy
+    with tempfile.TemporaryDirectory() as td:
+        eng = ShowEngine(td)
+        eng.config.show_static_lights_mode = "turn_off"
+        eng.config.show_static_lights_exclude_private = False
+        eng._playback_static_active = True
+        hue_p = eng.plugins.get("hue")
+        assert hue_p is not None
+        bed_ch = HueChannelConfig(
+            channel_id=100, name="Dresser L", light_id="b0",
+            in_entertainment=False, power=True, brightness=255, private=True,
+        )
+        t_map, _ = hue_p._compute_extra_idle_targets(
+            hue_cfg=cfg,
+            extra_channels=[bed_ch],
+            t_sec=0.0,
+            global_eff=eng._global_effect_from_cfg(eng.config),
+            group_map={},
+            global_brightness=255,
+            raw_global_brightness=255,
+            gamma=1.0,
+        )
+        assert t_map[100] == {"on": False}, f"Expected Hue extra OFF during playback, got {t_map[100]}"
+
+        kasa_p = eng.plugins.get("kasa")
+        if kasa_p is not None:
+            from tetramanager.plugins.kasa.models import KasaDeviceConfig
+            kdev = KasaDeviceConfig(id="k1", name="Lava Lamp", ip="127.0.0.2", power=True, brightness=255, private=True)
+            kasa_p.config.enabled = True
+            kasa_p.config.devices = [kdev]
+            kasa_p._active_devs = (kdev,)
+            submitted = []
+            kasa_p.manager.submit_targets = lambda t, **kw: submitted.append(dict(t))
+            # While _mode == "idle" (e.g. DDP bridge active) and _playback_static_active=True -> OFF
+            kasa_p._last_idle_us = 0
+            kasa_p.on_idle_tick(
+                cfg=eng.config, t_sec=1.0, target_us=200_000, fps=60, interactive=False,
+                global_eff=eng._global_effect_from_cfg(eng.config), group_map={}, group_tr_map={},
+                global_brightness=255, raw_global_brightness=255, gamma=1.0, is_fading=False,
+                global_on_ms=650, global_off_ms=800,
+            )
+            assert submitted and submitted[-1]["k1"] == {"on": False}, f"Expected Kasa OFF during playback, got {submitted}"
+            # While _mode == "show" -> idle tick must bail without submitting anything
+            submitted.clear()
+            eng._mode = "show"
+            kasa_p._last_idle_us = 0
+            kasa_p.on_idle_tick(
+                cfg=eng.config, t_sec=2.0, target_us=400_000, fps=60, interactive=False,
+                global_eff=eng._global_effect_from_cfg(eng.config), group_map={}, group_tr_map={},
+                global_brightness=255, raw_global_brightness=255, gamma=1.0, is_fading=False,
+                global_on_ms=650, global_off_ms=800,
+            )
+            assert not submitted, f"Expected Kasa idle tick skipped during show, got {submitted}"
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -919,7 +1099,8 @@ def run_all() -> None:
     test_hue_off_retries_confirm_reassert_and_state_verify()
     test_hue_slider_delta_payloads_and_zero_abort_starvation()
     test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation()
-    print("tests/test_jobs_media_and_sync.py OK (10 tests)")
+    test_hue_show_start_handoff_extra_confirm_and_verify()
+    print("tests/test_jobs_media_and_sync.py OK (11 tests)")
 
 
 if __name__ == "__main__":

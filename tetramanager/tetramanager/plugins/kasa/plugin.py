@@ -842,21 +842,42 @@ class KasaPlugin(LightProviderPlugin):
         if not active_devs:
             return
         eng = self.engine
+        with eng._state_lock:
+            if eng._mode != "idle":
+                return
         native_gb = raw_global_brightness
         targets: Dict[str, Dict[str, Any]] = {}
         animated_items: List[Tuple[int, KasaDeviceConfig, EffectOverride]] = []
 
         for idx, dev in enumerate(active_devs):
-            eff = eng._resolve_effect(dev.effect, f"kasa:{dev.id}", group_map, global_eff)
-            is_on = bool((not dev.disabled) and dev.power and native_gb > 0 and eff.mode != "off")
+            if dev.disabled:
+                targets[dev.id] = {"on": False}
+                continue
+            tid = f"kasa:{dev.id}"
+            eff_power, eff_bri, eff_override, _ = eng.resolve_static_light_playback_state(
+                tid,
+                bool(dev.power),
+                int(dev.brightness),
+                dev.effect,
+                private=bool(dev.private),
+                supports_dimming=bool(dev.supports_dimming),
+                show_behavior=str(dev.show_behavior),
+            )
+            eff_dev = (
+                dev.model_copy(update={"power": eff_power, "brightness": eff_bri})
+                if (eff_power != dev.power or eff_bri != dev.brightness)
+                else dev
+            )
+            eff = eng._resolve_effect(eff_override, tid, group_map, global_eff)
+            is_on = bool((not eff_dev.disabled) and eff_dev.power and native_gb > 0 and eff.mode != "off")
             if (
                 (not is_on)
-                or (not self._can_animate_device(kasa_cfg, dev))
+                or (not self._can_animate_device(kasa_cfg, eff_dev))
                 or eff.mode in ("off", "solid", "warm_white_shimmer")
             ):
-                targets[dev.id] = self._compute_steady_target(dev, eff, native_gb)
+                targets[dev.id] = self._compute_steady_target(eff_dev, eff, native_gb)
             else:
-                animated_items.append((idx, dev, eff))
+                animated_items.append((idx, eff_dev, eff))
 
         animated_ids: set[str] = set()
         if animated_items:
@@ -965,6 +986,9 @@ class KasaPlugin(LightProviderPlugin):
             )
             for dev in active_devs
         }
+        with eng._state_lock:
+            if eng._mode != "idle":
+                return
         self.manager.submit_targets(targets, animated_ids=animated_ids, transitions=transitions)
 
     # ------------------------------------------------------------------

@@ -770,8 +770,26 @@ class HuePlugin(LightProviderPlugin):
         static_lut = build_brightness_gamma_lut(native_gb, gamma)
         targets: Dict[int, Dict[str, Any]] = {}
         for ch in extra_channels:
-            eff = eng._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
-            targets[ch.channel_id] = self._compute_extra_static_target(ch, eff, native_gb, static_lut)
+            if ch.disabled:
+                targets[ch.channel_id] = {"on": False}
+                continue
+            tid = f"hue:{ch.channel_id}"
+            eff_power, eff_bri, eff_override, _ = eng.resolve_static_light_playback_state(
+                tid,
+                bool(ch.power),
+                int(ch.brightness),
+                ch.effect,
+                private=bool(ch.private),
+                supports_dimming=bool(ch.supports_dimming),
+                show_behavior=str(ch.show_behavior),
+            )
+            eff_ch = (
+                ch.model_copy(update={"power": eff_power, "brightness": eff_bri})
+                if (eff_power != ch.power or eff_bri != ch.brightness)
+                else ch
+            )
+            eff = eng._resolve_effect(eff_override, tid, group_map, global_eff)
+            targets[ch.channel_id] = self._compute_extra_static_target(eff_ch, eff, native_gb, static_lut)
         return (targets, set())
 
     def on_idle_tick(
@@ -794,6 +812,10 @@ class HuePlugin(LightProviderPlugin):
         hue_cfg = self.config
         if not hue_cfg.enabled or not hue_cfg.channels:
             return
+        if not is_fading:
+            with self.engine._state_lock:
+                if self.engine._mode != "idle":
+                    return
         hue_due = (
             (self.streamer.mode == "native_idle" or (target_us - self._last_idle_us) >= 19_500)
             if interactive
@@ -845,6 +867,10 @@ class HuePlugin(LightProviderPlugin):
         n = len(channels)
         if n <= 0:
             if extra_targets is not None:
+                if not is_fading:
+                    with eng._state_lock:
+                        if eng._mode != "idle":
+                            return
                 self.streamer.submit_extra_native(
                     extra_targets,
                     animated_channels=extra_animated,
@@ -890,6 +916,9 @@ class HuePlugin(LightProviderPlugin):
                 if eff.mode != "off":
                     eng._last_active_eff[tid] = eff
                 targets[ch.channel_id] = self._compute_static_native_target(ch, eff, native_gb, lut)
+            with eng._state_lock:
+                if eng._mode != "idle":
+                    return
             self.streamer.submit_native_batch(
                 ent_targets=targets,
                 extra_targets=extra_targets,
@@ -907,6 +936,10 @@ class HuePlugin(LightProviderPlugin):
         self._last_static_idle_sig = None
 
         if extra_targets is not None:
+            if not is_fading:
+                with eng._state_lock:
+                    if eng._mode != "idle":
+                        return
             self.streamer.submit_extra_native(
                 extra_targets,
                 animated_channels=extra_animated,
