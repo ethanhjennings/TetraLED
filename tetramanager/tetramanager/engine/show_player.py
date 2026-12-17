@@ -327,7 +327,9 @@ class ShowPlayerMixin:
             self._pending_show_fade_out = need_pre_fade
             self._show_stop_fade_active = False
             self._command_seq += 1
-        self._claim_media_owner()
+        start_media_token = self._claim_media_owner()
+        if not target.media_file:
+            self._stop_media_if_owner(start_media_token)
         self._wake_sleeping_relays_for_show()
         if need_pre_fade:
             # Arm Hue onset holdoff on lit LEDs so LEDs and Hue fade off in lockstep!
@@ -840,6 +842,8 @@ class ShowPlayerMixin:
         media_launched = False
         media_launch_gen = 0
         session_media_token = self._claim_media_owner()
+        if not media_path:
+            self._stop_media_if_owner(session_media_token)
         media_pending_seek: Optional[float] = None
         was_paused = False
         exited_naturally = False
@@ -996,7 +1000,47 @@ class ShowPlayerMixin:
                 lookahead_us = lookahead_ms * 1000
 
                 # Apply live global or per-show A/V offset slider adjustments immediately
-                clock.apply_av_offset(total_av_offset_us, now_us=now_us)
+                had_sent_before = clock.last_sent_frame >= 0
+                prev_origin_us = clock.show_origin_us
+                av_changed = clock.apply_av_offset(total_av_offset_us, now_us=now_us)
+                if av_changed and had_sent_before and (not paused) and pending_seek is None and frame_count > 0:
+                    # Flush any already-queued future frames so old and shifted timestamps never interleave.
+                    cur_show_us = clock.current_show_us(now_us)
+                    if cur_show_us < 0:
+                        re_idx = 0
+                        clock.last_sent_frame = -1
+                        clock._prefilling = True
+                        flush_raw = bytes(reader.header.channel_count)
+                    else:
+                        re_idx = min(frame_count - 1, max(0, int(cur_show_us // clock.frame_step_us)))
+                        if clock.show_origin_us < prev_origin_us:
+                            next_idx = min(
+                                frame_count - 1,
+                                max(0, int((cur_show_us + clock.frame_step_us - 1) // clock.frame_step_us)),
+                            )
+                            clock.last_sent_frame = next_idx - 1
+                            clock._prefilling = True
+                        try:
+                            flush_raw = reader.read_frame(re_idx)
+                        except Exception:
+                            flush_raw = last_sent_raw_frame or bytes(reader.header.channel_count)
+                    try:
+                        last_sent_raw_frame = flush_raw
+                        last_sent_gb = global_brightness
+                        last_sent_gamma = gamma
+                        self._invalidate_show_queue(
+                            flush_raw,
+                            now_us,
+                            flush_hue=True,
+                            clear_targets=True,
+                            is_live_seek=True,
+                            reader=reader,
+                            seek_idx=re_idx,
+                            frame_step_us=clock.frame_step_us,
+                            frame_count=frame_count,
+                        )
+                    except Exception:
+                        pass
 
                 # Process manual seek BEFORE the pause branch so seeking while paused is NEVER discarded!
                 if pending_seek is not None:
@@ -1190,7 +1234,34 @@ class ShowPlayerMixin:
                         last_media_poll = time.monotonic()
                     mpos = self.media.get_position_sec()
                     if mpos is not None:
-                        clock.apply_media_pll(mpos, master_clock_us(), total_av_offset_us)
+                        pll_now_us = master_clock_us()
+                        pll_delta_us = clock.apply_media_pll(mpos, pll_now_us, total_av_offset_us)
+                        if abs(pll_delta_us) >= max(50_000, clock.frame_step_us * 2) and frame_count > 0:
+                            try:
+                                cur_show_us = clock.current_show_us(pll_now_us)
+                                if cur_show_us >= 0:
+                                    re_idx = min(frame_count - 1, max(0, int(cur_show_us // clock.frame_step_us)))
+                                    if pll_delta_us < 0:
+                                        next_idx = min(
+                                            frame_count - 1,
+                                            max(0, int((cur_show_us + clock.frame_step_us - 1) // clock.frame_step_us)),
+                                        )
+                                        clock.last_sent_frame = next_idx - 1
+                                        clock._prefilling = True
+                                    flush_raw = reader.read_frame(re_idx)
+                                    self._invalidate_show_queue(
+                                        flush_raw,
+                                        pll_now_us,
+                                        flush_hue=True,
+                                        clear_targets=True,
+                                        is_live_seek=True,
+                                        reader=reader,
+                                        seek_idx=re_idx,
+                                        frame_step_us=clock.frame_step_us,
+                                        frame_count=frame_count,
+                                    )
+                            except Exception:
+                                pass
                         with self._state_lock:
                             self._media_synced = True
                     elif not self.media.is_running():

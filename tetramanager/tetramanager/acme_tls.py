@@ -1124,17 +1124,21 @@ class TlsCertificateRouter:
             if self._issuing:
                 raise RuntimeError("A certificate request is already in progress")
             self._issuing = True
-        client = AcmeDns01Client(self.config_dir, staging=bool(order.get("staging", False)))
+        client: Optional[AcmeDns01Client] = None
         try:
+            client = AcmeDns01Client(self.config_dir, staging=bool(order.get("staging", False)))
             cert_pem, key_pem = client.finalize_order(order)
             return self.install_custom_certificate(cert_pem, key_pem)
         except Exception as exc:
             self._last_acme_error = str(exc)
             raise
         finally:
-            client.close()
-            with self._lock:
-                self._issuing = False
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                with self._lock:
+                    self._issuing = False
 
     def issue_automated(self) -> Dict[str, Any]:
         """End-to-end automated DNS-01 issuance using the configured DNS provider API."""
@@ -1147,9 +1151,10 @@ class TlsCertificateRouter:
                 raise RuntimeError("A certificate request is already in progress")
             self._issuing = True
 
-        client = AcmeDns01Client(self.config_dir, staging=bool(dcfg.get("staging", False)))
+        client: Optional[AcmeDns01Client] = None
         created_handles: List[Tuple[str, str, Any]] = []
         try:
+            client = AcmeDns01Client(self.config_dir, staging=bool(dcfg.get("staging", False)))
             order = client.create_order(domains, email=str(dcfg.get("email") or ""))
             for ch in order.get("challenges") or []:
                 if ch.get("already_valid"):
@@ -1177,14 +1182,17 @@ class TlsCertificateRouter:
             self._last_acme_error = str(exc)
             raise
         finally:
-            for fqdn, val, h in created_handles:
-                try:
-                    provider.cleanup_txt(fqdn, val, h)
-                except Exception as clean_exc:
-                    logger.warning("DNS-01 TXT cleanup warning for %s: %s", fqdn, clean_exc)
-            client.close()
-            with self._lock:
-                self._issuing = False
+            try:
+                for fqdn, val, h in created_handles:
+                    try:
+                        provider.cleanup_txt(fqdn, val, h)
+                    except Exception as clean_exc:
+                        logger.warning("DNS-01 TXT cleanup warning for %s: %s", fqdn, clean_exc)
+                if client is not None:
+                    client.close()
+            finally:
+                with self._lock:
+                    self._issuing = False
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:

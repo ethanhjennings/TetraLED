@@ -115,6 +115,7 @@ class DdpBridgeReceiver:
         self._sock: Optional[socket.socket] = None
         self._assembler = DdpFrameAssembler()
         self._last_pkt_mono: float = 0.0
+        self._assembly_start_mono: float = 0.0
         self._assembler_source_ip: str = ""
         self._reset_assembler_flag: bool = False
 
@@ -234,15 +235,22 @@ class DdpBridgeReceiver:
             with self._lock:
                 force_reset = self._reset_assembler_flag
                 self._reset_assembler_flag = False
-                last_frame_mono = self._last_rx_mono
             pkt_expired = (self._last_pkt_mono > 0.0) and ((now - self._last_pkt_mono) >= self.idle_timeout_sec)
-            frame_expired = (last_frame_mono > 0.0) and ((now - last_frame_mono) >= self.idle_timeout_sec)
+            assembly_expired = (
+                self._assembly_start_mono > 0.0
+                and ((now - self._assembly_start_mono) >= self.idle_timeout_sec)
+            )
             source_changed = bool(self._assembler_source_ip) and (self._assembler_source_ip != src_ip)
-            if force_reset or pkt_expired or frame_expired or source_changed:
+            if force_reset or pkt_expired or assembly_expired or source_changed:
                 self._assembler.reset()
+                self._assembly_start_mono = 0.0
+            if self._assembly_start_mono <= 0.0:
+                self._assembly_start_mono = now
             self._last_pkt_mono = now
             self._assembler_source_ip = src_ip
             frame = self._assembler.feed(pkt)
+            if frame is not None:
+                self._assembly_start_mono = 0.0
 
             with self._lock:
                 self._rx_packets += 1

@@ -72,6 +72,10 @@ class ClockSyncClient {
         _epochId(0),
         _refLocalUs(0),
         _refPiUs(0),
+        _skewAnchorLocalUs(0),
+        _skewAnchorPiUs(0),
+        _hasSkewAnchor(false),
+        _skewSamples(0),
         _skew(0.0),
         _lastRttUs(0),
         _minRttUs(INT64_MAX),
@@ -239,6 +243,10 @@ class ClockSyncClient {
   uint64_t _epochId;
   int64_t _refLocalUs;
   int64_t _refPiUs;
+  int64_t _skewAnchorLocalUs;
+  int64_t _skewAnchorPiUs;
+  bool _hasSkewAnchor;
+  int _skewSamples;
   double _skew;
   int64_t _lastRttUs;
   int64_t _minRttUs;
@@ -428,9 +436,15 @@ class ClockSyncClient {
       int64_t jitterUs = (int64_t)((_nodeId % 1000) * 1000LL);
       intervalUs = ((_consecutiveRejects >= 6) ? 15000000LL : 5000000LL) + jitterUs;
     } else {
+      // For long configured intervals (>60s), hold a 30s calibration cadence until skew is
+      // learned so crystal drift cannot hit the 25 ms snap threshold before converging.
+      uint16_t effIntervalSec = _syncIntervalSec;
+      if (effIntervalSec > 60 && _skewSamples < 8) {
+        effIntervalSec = 30;
+      }
       // Steady state: configurable (default 60s) + small jitter to stagger 20 nodes
       int64_t jitterUs = (int64_t)((_nodeId % 2000) * 1000LL);
-      intervalUs = (int64_t)_syncIntervalSec * 1000000LL + jitterUs;
+      intervalUs = (int64_t)effIntervalSec * 1000000LL + jitterUs;
     }
     _nextCycleUs = now + intervalUs;
   }
@@ -454,6 +468,10 @@ class ClockSyncClient {
       _epochId = epochId;
       _refLocalUs = sampleLocalUs;
       _refPiUs = samplePiUs;
+      _skewAnchorLocalUs = sampleLocalUs;
+      _skewAnchorPiUs = samplePiUs;
+      _hasSkewAnchor = (sampleRttUs <= CLEAN_LOCK_RTT_US);
+      _skewSamples = 0;
       _skew = 0.0;
       _minRttUs = sampleRttUs;
       _fastCyclesRemaining = 6;
@@ -479,6 +497,8 @@ class ClockSyncClient {
           if (llabs(err) > 50000LL) {
             _refLocalUs = sampleLocalUs;
             _refPiUs = samplePiUs;
+            _hasSkewAnchor = false;
+            _skewSamples = 0;
             _lockGeneration++;
           } else {
             _refPiUs = predictedPi + (err / 4);
@@ -507,6 +527,10 @@ class ClockSyncClient {
         if (upgradingNoisyLock) {
           _refLocalUs = sampleLocalUs;
           _refPiUs = samplePiUs;
+          _skewAnchorLocalUs = sampleLocalUs;
+          _skewAnchorPiUs = samplePiUs;
+          _hasSkewAnchor = (sampleRttUs <= CLEAN_LOCK_RTT_US);
+          _skewSamples = 0;
           _skew = 0.0;
           _fastCyclesRemaining = 6;
           if (llabs(err) > 10000LL) {
@@ -516,23 +540,40 @@ class ClockSyncClient {
           // Large step (>25 ms) confirmed by a low-RTT sample: snap immediately
           _refLocalUs = sampleLocalUs;
           _refPiUs = samplePiUs;
+          _skewAnchorLocalUs = sampleLocalUs;
+          _skewAnchorPiUs = samplePiUs;
+          _hasSkewAnchor = (sampleRttUs <= CLEAN_LOCK_RTT_US);
+          _skewSamples = 0;
           _fastCyclesRemaining = 4;
           _lockGeneration++;
         } else {
-          // Update linear skew rate only on clean, low-RTT samples with a >=20s baseline
-          // so short fast-lock jitter (e.g. 1 ms over 3 s = 333 ppm) cannot rail skew.
+          // Update linear skew rate using a dedicated skew anchor that only advances once
+          // a >=20s baseline accumulates, so short sync intervals (5s/10s) still learn skew.
           const int64_t skewRttLimit = prevMinRtt + 4000LL;
-          if (dt >= MIN_SKEW_DT_US &&
-              prevMinRtt <= CLEAN_LOCK_RTT_US &&
-              sampleRttUs <= skewRttLimit) {
-            double deltaSkew = (double)err / (double)dt;
-            double step = 0.25 * deltaSkew;
-            if (step > MAX_SKEW_STEP) step = MAX_SKEW_STEP;
-            if (step < -MAX_SKEW_STEP) step = -MAX_SKEW_STEP;
-            double newSkew = _skew + step;
-            if (newSkew > MAX_SKEW_ABS) newSkew = MAX_SKEW_ABS;
-            if (newSkew < -MAX_SKEW_ABS) newSkew = -MAX_SKEW_ABS;
-            _skew = newSkew;
+          if (prevMinRtt <= CLEAN_LOCK_RTT_US && sampleRttUs <= skewRttLimit) {
+            if (!_hasSkewAnchor) {
+              _skewAnchorLocalUs = sampleLocalUs;
+              _skewAnchorPiUs = samplePiUs;
+              _hasSkewAnchor = true;
+            } else {
+              const int64_t skewDt = sampleLocalUs - _skewAnchorLocalUs;
+              if (skewDt >= MIN_SKEW_DT_US) {
+                const int64_t skewPredPi =
+                    _skewAnchorPiUs + skewDt + (int64_t)((double)skewDt * _skew);
+                const int64_t skewErr = samplePiUs - skewPredPi;
+                double deltaSkew = (double)skewErr / (double)skewDt;
+                double step = 0.25 * deltaSkew;
+                if (step > MAX_SKEW_STEP) step = MAX_SKEW_STEP;
+                if (step < -MAX_SKEW_STEP) step = -MAX_SKEW_STEP;
+                double newSkew = _skew + step;
+                if (newSkew > MAX_SKEW_ABS) newSkew = MAX_SKEW_ABS;
+                if (newSkew < -MAX_SKEW_ABS) newSkew = -MAX_SKEW_ABS;
+                _skew = newSkew;
+                _skewAnchorLocalUs = sampleLocalUs;
+                _skewAnchorPiUs = samplePiUs;
+                if (_skewSamples < 1000) _skewSamples++;
+              }
+            }
           }
           // Damped phase correction (lighter weight for moderately jittery samples)
           const int64_t divisor = (sampleRttUs <= prevMinRtt + 2000LL) ? 2 : 4;

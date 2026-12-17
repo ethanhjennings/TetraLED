@@ -58,21 +58,27 @@ def test_ws_auth_cswsh_and_admin_guest_rbac():
         eng.upsert_group(LightGroup(id="grp_priv", name="Private Group", members=["strip:ws_priv:0"], private=True))
 
         # 1. Unauthenticated /ws MUST be rejected (code 4401)
+        from starlette.websockets import WebSocketDisconnect
+
         anon = TestClient(app)
+        anon_code = None
         try:
             with anon.websocket_connect("/ws"):
-                assert False, "Unauthenticated /ws must be rejected"
-        except Exception:
-            pass
+                pass
+        except WebSocketDisconnect as exc:
+            anon_code = exc.code
+        assert anon_code == 4401, f"Unauthenticated /ws must be rejected with 4401, got {anon_code}"
 
         # 2. Cross-origin CSWSH attack with valid Admin cookie MUST be rejected (code 4403)!
         admin = TestClient(app)
         assert admin.post("/api/auth/login", json={"password": "WsAdmin!2026"}).status_code == 200
+        cswsh_code = None
         try:
             with admin.websocket_connect("/ws", headers={"origin": "https://evil.example.com"}):
-                assert False, "Cross-origin CSWSH WebSocket must be rejected"
-        except Exception:
-            pass
+                pass
+        except WebSocketDisconnect as exc:
+            cswsh_code = exc.code
+        assert cswsh_code == 4403, f"Cross-origin CSWSH WebSocket must be rejected with 4403, got {cswsh_code}"
 
         # 3. Same-origin Admin /ws connects, receives initial status, and executes full RPC surface
         with admin.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:

@@ -277,17 +277,20 @@ def collect_window(
         drop_full = delta("dropped_full")
         incomp = delta("frames_incomplete")
         sup = delta("frames_superseded")
-        net_drops = drop_late + drop_full + incomp
+        playout_drops = drop_late + drop_full
+        net_drops = playout_drops + incomp
         first_ctrl_tx = first_pi.get("controller_frames_sent")
         last_ctrl_tx = last_pi.get("controller_frames_sent")
         pi_tx_ctrl_d: Optional[int] = None
         if isinstance(first_ctrl_tx, dict) and isinstance(last_ctrl_tx, dict) and nid in last_ctrl_tx:
             pi_tx_ctrl_d = max(0, int(last_ctrl_tx.get(nid, 0)) - int(first_ctrl_tx.get(nid, 0)))
         expected_tx = pi_tx_ctrl_d if pi_tx_ctrl_d is not None else pi_frames_delta
-        missing_d = max(0, expected_tx - (rx_d + net_drops)) if expected_tx > 0 else 0
-        denom = max(1, expected_tx if expected_tx > 0 else (rx_d + net_drops))
-        net_loss_pct = (net_drops / max(1, rx_d + net_drops)) * 100.0
-        total_loss_pct = ((net_drops + missing_d) / denom) * 100.0
+        # Node rx_frames increments on assembly BEFORE queue-full or late discards, so those
+        # playout drops are a subset of rx_d and must NOT be subtracted from missing_d.
+        missing_d = max(0, expected_tx - rx_d) if expected_tx > 0 else 0
+        denom = max(1, expected_tx if expected_tx > 0 else (rx_d + incomp))
+        net_loss_pct = (net_drops / max(1, rx_d + incomp)) * 100.0
+        total_loss_pct = ((max(missing_d, incomp) + playout_drops) / denom) * 100.0
 
         skews = [float(x.get("skew_ppm", 0.0)) for x in series]
         uptimes = [int(x.get("uptime_s", 0)) for x in series]

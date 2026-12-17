@@ -1511,6 +1511,7 @@
       if (res.queued) {
         pendingSeqAiJobs.set(res.job_id, {
           clipId: clip.id,
+          projectId: project?.id || "",
           prompt,
           mode,
           triggerText: res.trigger_text,
@@ -3384,12 +3385,15 @@
     window.TetraWS.on("ai_job_completed", (ev) => {
       if (!ev || ev.kind !== "sequencer_clip" || !ev.result || !project) return;
       const pend = pendingSeqAiJobs.get(ev.job_id);
-      const targetClipId = ev.target_ref?.clip_id || pend?.clipId;
+      if (!pend) return;
+      const expectedPid = pend.projectId || ev.target_ref?.project_id || "";
+      if (expectedPid && project.id && expectedPid !== project.id) return;
+      const targetClipId = pend.clipId || ev.target_ref?.clip_id;
       if (!targetClipId) return;
       const clip = (project.clips || []).find((c) => c.id === targetClipId);
       pendingSeqAiJobs.delete(ev.job_id);
       if (!clip) return;
-      applyAiGenerationResultToClip(clip, ev.result, pend?.prompt || clip.ai_prompt || "");
+      applyAiGenerationResultToClip(clip, ev.result, pend.prompt || clip.ai_prompt || "");
     });
     window.TetraWS.on("state_changed", async ({ scope } = {}) => {
       if (scope === "custom_effects" && seqBooted) {

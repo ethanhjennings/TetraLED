@@ -126,12 +126,13 @@ class DdpStreamer:
 
         bundle = None
         use_encrypt = False
-        if (
-            self._security is not None
-            and controller_id
-            and security_mode in ("auth", "encrypted")
-        ):
+        if security_mode in ("auth", "encrypted"):
+            if self._security is None or not controller_id:
+                return 0
             bundle = self._security.get_node_bundle(controller_id)
+            if bundle is None:
+                # Fail closed: never downgrade a protected controller to plaintext DDP
+                return 0
             use_encrypt = security_mode == "encrypted"
 
         max_payload = DDP_MAX_PAYLOAD_SECURE if bundle is not None else DDP_MAX_PAYLOAD
@@ -144,6 +145,7 @@ class DdpStreamer:
 
         sent = 0
         offset = 0
+        complete = True
         while offset < total_len:
             end = min(offset + max_payload, total_len)
             chunk = data[offset:end]
@@ -182,11 +184,12 @@ class DdpStreamer:
                 sock.sendto(pkt, dest)
                 sent += 1
             except OSError:
+                complete = False
                 break
             offset = end
 
         self.packets_sent += sent
-        if sent > 0 and controller_id:
+        if complete and sent > 0 and controller_id:
             self.controller_frames_sent[controller_id] = self.controller_frames_sent.get(controller_id, 0) + 1
         return sent
 

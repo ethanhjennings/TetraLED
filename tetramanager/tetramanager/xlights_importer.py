@@ -1354,9 +1354,9 @@ def _resolve_start_channels(models: List[XlightsImportedModel]) -> None:
         if raw.isdigit():
             m.start_channel = int(raw)
         elif raw.startswith("!") and ":" in raw:
-            tail = raw.rsplit(":", 1)[1]
-            if tail.isdigit():
-                m.start_channel = int(tail)
+            # Controller-relative StartChannel (`!ControllerName:offset`) cannot be resolved without
+            # `cfg.controllers`; keep `start_channel = 0` so it never collapses to absolute channel 1.
+            pass
         elif raw.startswith("#") and ":" in raw:
             parts = raw[1:].split(":")
             try:
@@ -1722,12 +1722,40 @@ _ALL_LIGHT_SYNONYMS = {
 }
 
 
+def _resolve_controller_relative_channel(raw: str, cfg: AppConfig) -> Optional[int]:
+    """Resolve `!ControllerName:offset` against a unique controller in `cfg`, or return None."""
+    text = (raw or "").strip()
+    if not text.startswith("!") or ":" not in text:
+        return None
+    ctrl_ref, tail = text[1:].rsplit(":", 1)
+    if not tail.isdigit():
+        return None
+    offset = int(tail)
+    if offset <= 0:
+        return None
+    ref_low = ctrl_ref.strip().lower()
+    if not ref_low:
+        return None
+    exact = [c for c in cfg.controllers if c.name.strip().lower() == ref_low or c.id.strip().lower() == ref_low]
+    if len(exact) == 1:
+        return max(1, int(exact[0].fseq_start_channel)) + offset - 1
+    if len(exact) > 1:
+        return None
+    ref_norm = _norm_name(ctrl_ref)
+    if ref_norm:
+        norm_matches = [c for c in cfg.controllers if _norm_name(c.name) == ref_norm or _norm_name(c.id) == ref_norm]
+        if len(norm_matches) == 1:
+            return max(1, int(norm_matches[0].fseq_start_channel)) + offset - 1
+    return None
+
+
 def auto_match_target_id(
     model_name: str,
     cfg: AppConfig,
     layout_targets: Dict[str, Any],
     registry: Optional[XlightsModelRegistry] = None,
     start_channel: int = 0,
+    start_channel_raw: str = "",
 ) -> Tuple[str, str]:
     """Match an xLights model/group name to a TetraManager target_id -> (target_id, reason)."""
     raw_low = (model_name or "").strip().lower()
@@ -1769,13 +1797,17 @@ def auto_match_target_id(
                 return (tid, "submodel_zone")
 
     # 4. Channel range match (if StartChannel provided from rgbeffects.xml / registry)
-    if start_channel > 0:
+    eff_start_channel = start_channel
+    if (start_channel_raw or "").strip().startswith("!"):
+        resolved_rel = _resolve_controller_relative_channel(start_channel_raw, cfg)
+        eff_start_channel = resolved_rel if resolved_rel is not None else 0
+    if eff_start_channel > 0:
         for ctrl in cfg.controllers:
             for si, c_ch, _ in ctrl.strip_fseq_ranges():
-                if c_ch == start_channel and f"strip:{ctrl.id}:{si}" in layout_targets:
+                if c_ch == eff_start_channel and f"strip:{ctrl.id}:{si}" in layout_targets:
                     return (f"strip:{ctrl.id}:{si}", "start_channel")
         for pl in extract_show_layout_lights_from_config(cfg):
-            if pl.fseq_start_channel == start_channel and pl.id in layout_targets:
+            if pl.fseq_start_channel == eff_start_channel and pl.id in layout_targets:
                 return (pl.id, "start_channel")
 
     # 5. Token Jaccard similarity (>= 0.65)
@@ -1831,7 +1863,10 @@ def preview_models_import(
     matched_models: Dict[str, str] = {}
     models_out: List[Dict[str, Any]] = []
     for m in models:
-        tid, reason = auto_match_target_id(m.name, cfg, layout_targets, registry, start_channel=m.start_channel)
+        tid, reason = auto_match_target_id(
+            m.name, cfg, layout_targets, registry,
+            start_channel=m.start_channel, start_channel_raw=m.start_channel_raw,
+        )
         if tid:
             matched_models[m.name.lower()] = tid
         models_out.append({
@@ -1889,7 +1924,10 @@ def apply_models_import(
     for m in models:
         chosen = (model_mappings.get(m.name) or "").strip()
         if not chosen:
-            chosen, _ = auto_match_target_id(m.name, cfg, layout.targets, registry, start_channel=m.start_channel)
+            chosen, _ = auto_match_target_id(
+                m.name, cfg, layout.targets, registry,
+                start_channel=m.start_channel, start_channel_raw=m.start_channel_raw,
+            )
 
         if chosen == "create_virtual" or (not chosen and create_virtual_for_unmatched):
             cid = f"xlights_{re.sub(r'[^a-z0-9]+', '_', m.name.lower()).strip('_')[:20]}_{uuid.uuid4().hex[:4]}"

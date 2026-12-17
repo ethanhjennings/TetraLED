@@ -218,8 +218,8 @@ def create_sequencer_router(
                     "current_revision": exc.current_revision,
                 },
             )
-        active = engine.sequencer.get_active_project()
-        if active is None or active.id == saved.id:
+        active_id = engine.sequencer.get_active_project_id()
+        if not active_id or active_id == saved.id:
             await asyncio.to_thread(engine.sequencer.set_active_project, saved)
         return {"ok": True, "project": saved.model_dump()}
 
@@ -403,14 +403,23 @@ def create_sequencer_router(
                 admin_only=True,
             )
 
+        bake_token = uuid.uuid4().hex[:12]
         try:
-            reserved_name = engine.sequencer.reserve_bake_filename(proj, cfg, req.filename, overwrite=bool(req.overwrite))
+            reserved_name = engine.sequencer.reserve_bake_filename(
+                proj, cfg, req.filename, overwrite=bool(req.overwrite), token=bake_token
+            )
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
         try:
             info = await asyncio.to_thread(
-                engine.sequencer.bake_project_to_fseq, proj, cfg, reserved_name, _prog, req.target_fps
+                engine.sequencer.bake_project_to_fseq,
+                proj,
+                cfg,
+                reserved_name,
+                _prog,
+                req.target_fps,
+                reservation_token=bake_token,
             )
             show_out = None
             updated_rev = None
@@ -455,7 +464,7 @@ def create_sequencer_router(
                 except KeyError:
                     pass
         finally:
-            engine.sequencer.release_bake_filename(reserved_name, proj.id)
+            engine.sequencer.release_bake_filename(reserved_name, proj.id, token=bake_token)
         return {
             "ok": True,
             "file": info,

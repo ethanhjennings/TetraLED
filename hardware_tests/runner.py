@@ -93,7 +93,11 @@ def render_markdown_report(
         for row in sweep_rows:
             s: WindowSummary = row["summary"]
             ev: Dict[str, Any] = row["delivery"]
-            max_loss = max((n.net_loss_pct for n in s.nodes.values()), default=0.0)
+            ev_nodes = ev.get("nodes") or {}
+            max_loss = max(
+                (float(nm.get("effective_loss_pct", 0.0)) for nm in ev_nodes.values()),
+                default=max((n.total_loss_pct for n in s.nodes.values()), default=0.0),
+            )
             worst_p99 = max((n.playout_error_p99_us_max for n in s.nodes.values()), default=0)
             tot_sup = sum(n.frames_superseded_delta for n in s.nodes.values())
             if ev["passed"] and max_loss <= 0.1:

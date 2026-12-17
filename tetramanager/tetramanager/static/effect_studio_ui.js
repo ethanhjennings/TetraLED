@@ -966,7 +966,7 @@
       });
       window.TetraWS.on("ai_job_completed", (ev) => {
         if (!ev || ev.kind !== "studio_effect" || !ev.result) return;
-        if (!activeStudioJobId || ev.job_id === activeStudioJobId) {
+        if (activeStudioJobId && ev.job_id === activeStudioJobId) {
           activeStudioJobId = "";
           document.getElementById("studioAiJobBanner")?.classList.add("hidden");
           applyStudioAiResult(ev.result, document.getElementById("studioAiPrompt")?.value || "");

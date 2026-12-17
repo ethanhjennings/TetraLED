@@ -346,7 +346,7 @@ class SequencerPlayerMixin:
                     if pending_seek is not None:
                         self._seq_seek_ms = None
 
-                active_proj = self.sequencer.get_active_project()
+                active_proj = self.sequencer.get_active_project_readonly()
                 if active_proj is not None and active_proj.id == session_proj_id:
                     pinned_proj = active_proj
                 proj = pinned_proj

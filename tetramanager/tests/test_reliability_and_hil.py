@@ -4964,6 +4964,333 @@ def test_virtual_combo_strips() -> None:
             eng.streamer.close()
 
 
+def test_third_audit_regression_suite():
+    """Permanent regression checks covering the third engineering audit (A3-A4, B1-B5, C3, C5, D1-D6, E1, E3-E7, F2)."""
+    import struct
+    from unittest.mock import patch as _patch, Mock as _Mock
+    from starlette.websockets import WebSocketDisconnect
+    from tetramanager.acme_tls import TlsCertificateRouter
+    from tetramanager.ddp_bridge import DdpBridgeReceiver
+    from tetramanager.ddp_streamer import DdpStreamer
+    from tetramanager.engine import extract_controller_fseq_frame
+    from tetramanager.models import (
+        ControllerTelemetry, EffectOverride, EffectStackLayer, SequenceProject,
+        StripZone, TimelineClip, TimelinePalette, TimelineTrack, VirtualStrip,
+        VirtualStripSegment, WarmWhiteConfig, XlightsModelRegistry,
+    )
+    from tetramanager.security import SecurityManager
+    from tetramanager.xlights_importer import parse_xlights_models_xml, preview_models_import
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        try:
+            # B1: Shared GPIO mismatch rejected with both strip indices
+            bad_ctrl = ControllerConfig(
+                id="b1", name="b1", ip="",
+                strips=[
+                    StripConfig(pin=16, count=10, strip_type="sk6812_rgbw"),
+                    StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=40),
+                ],
+            )
+            try:
+                ShowEngine.validate_controller_channels(bad_ctrl)
+                assert False, "Expected shared-pin mismatch ValueError"
+            except ValueError as exc:
+                assert "0" in str(exc) and "1" in str(exc)
+
+            # A3 & A4: >2048 px virtual canvas + whole-strip zoning respect & privacy inheritance
+            eng.upsert_controller(ControllerConfig(id="L", name="L", ip="", strips=[StripConfig(count=1024)]))
+            eng.upsert_controller(ControllerConfig(id="R", name="R", ip="", strips=[StripConfig(count=1025)]))
+            big_vs = VirtualStrip(
+                id="big", power=True, effect=EffectOverride(mode="shimmer"),
+                segments=[
+                    VirtualStripSegment(target_id="strip:L:0"),
+                    VirtualStripSegment(target_id="strip:R:0"),
+                ],
+            )
+            ov, _ = eng._compute_virtual_strip_overlays(eng.get_config(), [(big_vs, 1.0, 255.0, big_vs.effect)], 1.0, 60, 1, 1, 60.0)
+            assert "L" in ov and "R" in ov
+
+            z_ctrl = ControllerConfig(
+                id="Z", name="Z", ip="",
+                strips=[StripConfig(
+                    count=4,
+                    zones=[
+                        StripZone(start_led=0, stop_led=1, power=True),
+                        StripZone(start_led=1, stop_led=2, disabled=True, power=False, visibility="private"),
+                    ],
+                )],
+            )
+            eng.upsert_controller(z_ctrl)
+            z_vs = VirtualStrip(
+                id="zv", power=True, effect=EffectOverride(mode="solid", solid_color=[255, 0, 0]),
+                segments=[VirtualStripSegment(target_id="strip:Z:0")],
+            )
+            eng.upsert_virtual_strip(z_vs)
+            cfg_z = eng.get_config()
+            assert "virtual:zv" in eng.get_private_member_ids(cfg_z)
+            z_ov, _ = eng._compute_virtual_strip_overlays(cfg_z, [(z_vs, 1.0, 255.0, z_vs.effect)], 1.0, 60, 1, 1, 60.0)
+            raw_z = eng._apply_virtual_overlays_to_frame(
+                z_ctrl, bytes(12), z_ov.get("Z", []), global_brightness=255, gamma=1.0,
+                frame_idx=0, eff_fps=0.0, enable_dither=False, min_lit=0.5,
+            )
+            assert raw_z[:3] == bytes([255, 0, 0]) and raw_z[3:] == bytes(9)
+
+            # E3: Rejected zone/strip/virtual updates do not mutate state
+            before_z = eng.get_config().controllers[-1].strips[0].zones[0].model_dump()
+            try:
+                eng.update_zone_state("Z", 0, 0, disabled=True, brightness=100)
+                assert False
+            except ValueError:
+                pass
+            assert eng.get_config().controllers[-1].strips[0].zones[0].model_dump() == before_z
+            before_vs = next(v for v in eng.get_config().virtual_strips if v.id == "zv").model_dump()
+            try:
+                eng.update_virtual_strip_state("zv", disabled=True, power=True)
+                assert False
+            except ValueError:
+                pass
+            assert next(v for v in eng.get_config().virtual_strips if v.id == "zv").model_dump() == before_vs
+
+            # D2: Muted second layer preserves native WW/CW wire output
+            for stype in ("ws2805", "sk6812_rgbw"):
+                c_ww = ControllerConfig(id="ww", name="ww", ip="", strips=[StripConfig(count=1, strip_type=stype)])
+                base_kw = dict(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(kelvin=2700, brightness=255))
+                e_dir = EffectOverride(**base_kw)
+                e_stk = EffectOverride(**base_kw, layers=[EffectStackLayer(**base_kw), EffectStackLayer(mode="solid", enabled=False)])
+                assert eng._render_effect_wire_buffer(c_ww, e_dir, 1.0, 255, 2.2, None, 1, 1, 60) == \
+                       eng._render_effect_wire_buffer(c_ww, e_stk, 1.0, 255, 2.2, None, 1, 1, 60)
+
+            # D5: Updating idle_mode without effect_layers clears previous stack
+            eng.update_settings({
+                "idle_mode": "solid",
+                "effect_layers": [{"mode": "solid", "solid_color": [255, 0, 0]}, {"mode": "solid", "solid_color": [0, 0, 255]}],
+            })
+            assert len(eng.get_config().effect_layers) == 2
+            eng.update_settings({"idle_mode": "rainbow"})
+            assert eng.get_config().effect_layers == []
+
+            # C3: Wire-aware show lookahead for 2048-px strip @ 200 fps
+            long_c = ControllerConfig(id="long", name="long", ip="", strips=[StripConfig(count=2048)])
+            tmap_long = {"long": ControllerTelemetry(id="long", online=True, buf_cap=12, wire_time_us=59282, last_seen=time.time())}
+            assert eng.scheduler.compute_show_lookahead_ms([long_c], fps=200, requested_lookahead_ms=250, telemetry_map=tmap_long) == 250
+
+            # B3, B2, B4, B5, D1 on clean engine
+            with tempfile.TemporaryDirectory() as tmp2:
+                eng2 = ShowEngine(tmp2)
+                try:
+                    eng2.upsert_controller(ControllerConfig(id="East", name="East", ip="", fseq_start_channel=1, strips=[StripConfig(count=1)]))
+                    eng2.upsert_controller(ControllerConfig(id="West", name="West", ip="", fseq_start_channel=4, strips=[StripConfig(count=1)]))
+                    # B5
+                    ms, gs = parse_xlights_models_xml(
+                        b'<xrgb><models>'
+                        b'<model name="M1" DisplayAs="Single Line" StartChannel="!West:1" parm1="1" parm2="1"/>'
+                        b'<model name="M2" DisplayAs="Single Line" StartChannel="!Ghost:1" parm1="1" parm2="1"/>'
+                        b'</models></xrgb>'
+                    )
+                    cfg2 = eng2.get_config()
+                    prev = preview_models_import(ms, gs, cfg2, eng2.sequencer.get_room_layout(cfg2).targets, XlightsModelRegistry())
+                    sug = {m["name"]: m["suggested_target_id"] for m in prev["models"]}
+                    assert sug["M1"] == "strip:West:0" and sug["M2"] == ""
+
+                    # B2: replace remaps virtual strip & mutes discarded track
+                    proj = SequenceProject(
+                        id="p1", name="Cue", duration_ms=100, fps=40,
+                        tracks=[
+                            TimelineTrack(id="tE", target_id="strip:East:0", target_kind="strip"),
+                            TimelineTrack(id="tW", target_id="strip:West:0", target_kind="strip"),
+                        ],
+                        clips=[
+                            TimelineClip(id="cE", track_id="tE", start_ms=0, end_ms=100, effect_type="solid", palette=TimelinePalette(colors=["#ff0000"] * 8, active=[0])),
+                            TimelineClip(id="cW", track_id="tW", start_ms=0, end_ms=100, effect_type="solid", palette=TimelinePalette(colors=["#0000ff"] * 8, active=[0])),
+                        ],
+                    )
+                    saved_p = eng2.sequencer.save_project(proj)
+                    eng2.sequencer.set_active_project(saved_p)
+                    assert eng2.sequencer.get_active_project_id() == "p1"
+                    assert eng2.sequencer.get_active_project_readonly() is eng2.sequencer.get_active_project_readonly()
+                    eng2.upsert_virtual_strip(VirtualStrip(id="vc", segments=[VirtualStripSegment(target_id="strip:East:0", reversed=True)]))
+                    eng2.swap_or_replace_controller("East", mode="replace", target_id="West")
+                    assert eng2.get_config().virtual_strips[0].segments[0].target_id == "strip:West:0"
+                    reloaded = eng2.sequencer.load_project("p1")
+                    pv_rgb, _, _ = eng2.sequencer.render_frame(reloaded, 50, eng2.get_config())
+                    assert pv_rgb.tolist() == [[255, 0, 0]]
+
+                    # B3: duplicate mirror shares FSEQ channel without zeroing source
+                    eng2.duplicate_controller("West", new_id="Mirror")
+                    cfg_m = eng2.get_config()
+                    _, raw_m, _ = eng2.sequencer.render_frame(reloaded, 50, cfg_m)
+                    assert [extract_controller_fseq_frame(c, raw_m).hex() for c in cfg_m.controllers] == ["ff0000", "ff0000"]
+
+                    # B4: concurrent same-project bake reservation rejected
+                    fn1 = eng2.sequencer.reserve_bake_filename(reloaded, cfg_m)
+                    try:
+                        eng2.sequencer.reserve_bake_filename(reloaded, cfg_m)
+                        assert False, "Expected concurrent same-project reservation conflict"
+                    except FileExistsError:
+                        pass
+                    eng2.sequencer.release_bake_filename(fn1, reloaded.id)
+                finally:
+                    eng2.streamer.close()
+
+            # C5: DDP bridge first multipart frame after idle
+            def _mkpkt(off, data, push):
+                return struct.pack("!BBBBIH", 0x40 | int(push), 0, 1, 1, off, len(data)) + data, ("192.0.2.1", 4048)
+            got_br = []
+            br = DdpBridgeReceiver(lambda f, ip: got_br.append(f), idle_timeout_sec=5.0)
+            pkts = iter([_mkpkt(0, b"AAA", True), _mkpkt(0, b"BB", False), _mkpkt(2, b"CC", True)])
+            def _recv(_):
+                try:
+                    return next(pkts)
+                except StopIteration:
+                    br._stop.set()
+                    raise OSError("done") from None
+            with _patch("tetramanager.ddp_bridge.socket.socket") as bs, \
+                 _patch("tetramanager.ddp_bridge.time.monotonic", side_effect=[1.0, 9.0, 9.001]):
+                bs.return_value.recvfrom.side_effect = _recv
+                br._run_loop()
+            assert got_br == [b"AAA", b"BBCC"]
+
+            # E4: Corrupt security_secrets.json preserved in place & fails closed (no backup) / recovers from .bak
+            with tempfile.TemporaryDirectory() as stmp:
+                sm = SecurityManager(stmp)
+                sm.set_ui_password("Secret!123", enable=True)
+                sm.set_guest_mode_enabled(True)
+                # Write a second time so .bak has the valid auth file
+                sm.set_guest_mode_enabled(False)
+                sec_file = sm.secrets_path
+                bak_file = sec_file + ".bak"
+                assert os.path.isfile(bak_file)
+                bad_bytes = b"{truncated_corrupt"
+                with open(sec_file, "wb") as fh:
+                    fh.write(bad_bytes)
+                sm_rec = SecurityManager(stmp)
+                assert sm_rec.is_ui_auth_enabled() and not sm_rec._secrets_corrupt
+                assert open(sec_file, "rb").read() == bad_bytes
+                os.remove(bak_file)
+                sm_lock = SecurityManager(stmp)
+                assert sm_lock._secrets_corrupt and sm_lock.is_ui_auth_enabled()
+                assert not sm_lock.is_guest_mode_enabled()
+                assert sm_lock.verify_ui_login("Secret!123", "127.0.0.1") == (False, False)
+                assert open(sec_file, "rb").read() == bad_bytes
+
+            # E5 & F2: DDP fails closed without key bundle; partial send doesn't count frame
+            with _patch("tetramanager.ddp_streamer.socket.socket") as ds:
+                tx = DdpStreamer(security=None)
+                assert tx.send_controller_frame("127.0.0.1", b"\x01\x02\x03", 10, controller_id="X", security_mode="encrypted") == 0
+                assert ds.return_value.sendto.call_count == 0
+                ds.return_value.sendto.side_effect = [1454, OSError("fail")]
+                tx.send_controller_frame("127.0.0.1", bytes(1800), 10, controller_id="X")
+                assert tx.controller_frames_sent.get("X", 0) == 0
+
+            # E5 & E6 (discovery): malformed packet doesn't kill loop, eth_off_pin preserved,
+            # and unverified open hello cannot downgrade or redirect a paired controller.
+            from tetramanager.controller_mgr import ControllerManager
+            with tempfile.TemporaryDirectory() as dtmp:
+                dsec = SecurityManager(dtmp)
+                dsec.set_fleet_password("FleetSecret!1")
+                paired_c = ControllerConfig(
+                    id="aabbccddeeff", name="Paired", ip="192.168.0.50",
+                    security_mode="encrypted", strips=[StripConfig(count=10)],
+                )
+                ctrls_ref = [paired_c]
+                discovered: list[ControllerConfig] = []
+                def _on_disc(c):
+                    discovered.append(c)
+                    for i, cur in enumerate(ctrls_ref):
+                        if cur.id == c.id:
+                            ctrls_ref[i] = c
+                            return
+                    ctrls_ref.append(c)
+                cm = ControllerManager(lambda: list(ctrls_ref), _on_disc, epoch_id=1, security=dsec)
+                raw_pkts = iter([
+                    (b'{"type":"node_hello","id":"112233445566","disc_ts":"bad_int"}', ("192.168.0.99", 4049)),
+                    (b'{"type":"node_hello","id":"112233445566","ip":"192.168.0.61","eth_off_pin":12,"sec_mode":"open"}', ("192.168.0.61", 4049)),
+                    (b'{"type":"node_hello","id":"aabbccddeeff","ip":"192.168.0.200","sec_mode":"open","sec_paired":false}', ("192.168.0.200", 4049)),
+                ])
+                def _drecv(_):
+                    try:
+                        return next(raw_pkts)
+                    except StopIteration:
+                        cm._stop.set()
+                        raise OSError("done") from None
+                cm._sock = _Mock()
+                cm._sock.recvfrom.side_effect = _drecv
+                cm._run_loop()
+                assert cm.rejected_discovery_packets == 1
+                new_c = next(c for c in ctrls_ref if c.id == "112233445566")
+                assert new_c.eth_off_pin == 12
+                still_paired = next(c for c in ctrls_ref if c.id == "aabbccddeeff")
+                assert still_paired.security_mode == "encrypted" and still_paired.ip == "192.168.0.50"
+
+            # E7: ACME _issuing resets on client init error
+            with tempfile.TemporaryDirectory() as atmp:
+                router = TlsCertificateRouter(atmp, lambda _: {"domain": "lights.example.org"})
+                with _patch("tetramanager.acme_tls.build_dns_provider"), \
+                     _patch("tetramanager.acme_tls.AcmeDns01Client", side_effect=OSError("io")):
+                    try:
+                        router.issue_automated()
+                        assert False
+                    except OSError:
+                        pass
+                assert router._issuing is False
+
+            # E1, D4, D6, E6 (WS revocation) via TestClient
+            with TestClient(app) as client:
+                # D4: duplicate preset name rejected with 409 unless id passed
+                r1 = client.post("/api/effect-presets", json={"name": "Aurora", "effect": {"mode": "solid"}, "private": True})
+                assert r1.status_code == 200
+                r2 = client.post("/api/effect-presets", json={"name": "  aurora ", "effect": {"mode": "rainbow"}})
+                assert r2.status_code == 409
+
+                # D6: terminal AI job cancellation rejects late complete/fail with 409
+                job = eng.sequencer.ai_jobs.create_job(kind="studio_effect", mode="studio_effect", prompt="x", context={}, target_ref={})
+                assert client.post(f"/api/ai/jobs/{job['id']}/cancel").status_code == 200
+                assert client.post(f"/api/ai/jobs/{job['id']}/complete", json={"result": {"name": "X", "layers": [{"source_kind": "builtin", "effect_type": "solid"}]}}).status_code == 409
+                assert client.post(f"/api/ai/jobs/{job['id']}/fail", json={"error": "late"}).status_code == 409
+
+                # E1: flash_args + ESP32-S3 chip_id detected at 0x0; mixed chip rejected
+                with tempfile.TemporaryDirectory() as ftmp:
+                    bl = bytearray([0xE9, 0x03, 0x02, 0x2F] + [0] * 28)
+                    bl[12], bl[13] = 0x09, 0x00  # ESP32-S3
+                    pt = b"\xaa\x50" + b"\x00" * 62
+                    ba = b"\x01" + b"\xff" * (0x2000 - 1)
+                    ap = bytearray([0xE9, 0x04, 0x02, 0x2F] + [0] * 60)
+                    ap[12], ap[13] = 0x09, 0x00
+                    open(os.path.join(ftmp, "esp32.ino.bootloader.bin"), "wb").write(bl)
+                    open(os.path.join(ftmp, "esp32.ino.partitions.bin"), "wb").write(pt)
+                    open(os.path.join(ftmp, "boot_app0.bin"), "wb").write(ba)
+                    open(os.path.join(ftmp, "esp32.ino.bin"), "wb").write(ap)
+                    open(os.path.join(ftmp, "flash_args"), "w").write(
+                        "0x0 esp32.ino.bootloader.bin\n0x8000 esp32.ino.partitions.bin\n0xe000 boot_app0.bin\n0x10000 esp32.ino.bin\n"
+                    )
+                    with _patch.dict(os.environ, {"TETRALED_FIRMWARE_DIR": ftmp}):
+                        info = client.get("/api/firmware/esp32/info").json()
+                    assert info["available"] is True and info["chip_family"] == "ESP32-S3"
+                    assert next(p["address"] for p in info["parts"] if p["id"] == "bootloader") == 0x0
+                    ap[12] = 0x00  # mismatch: classic ESP32 app with S3 bootloader
+                    open(os.path.join(ftmp, "esp32.ino.bin"), "wb").write(ap)
+                    with _patch.dict(os.environ, {"TETRALED_FIRMWARE_DIR": ftmp}):
+                        assert client.get("/api/firmware/esp32/info").json()["available"] is False
+
+                # E6: WS session re-validated after password change rotates session secret
+                eng.security.set_ui_password("OldPass!1", enable=True)
+                assert client.post("/api/auth/login", json={"password": "OldPass!1"}).status_code == 200
+                with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
+                    _ = ws.receive_json()
+                    eng.security.set_ui_password("NewPass!2", enable=True)
+                    ws.send_json({"id": "1", "type": "ping"})
+                    closed = False
+                    try:
+                        ws.receive_json()
+                    except WebSocketDisconnect as exc:
+                        closed = exc.code == 4401
+                    assert closed, "Expected 4401 disconnect after password rotation"
+        finally:
+            eng.streamer.close()
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -5001,7 +5328,8 @@ def run_all() -> None:
     test_group_and_light_icons_and_show_palette()
     test_effect_stack_layering_and_presets()
     test_virtual_combo_strips()
-    print("tests/test_reliability_and_hil.py OK (23 tests)")
+    test_third_audit_regression_suite()
+    print("tests/test_reliability_and_hil.py OK (37 tests)")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ class ControllerManager:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._sock: Optional[socket.socket] = None
+        self.rejected_discovery_packets: int = 0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -181,244 +182,251 @@ class ControllerManager:
                 break
 
             try:
-                payload = json.loads(data.decode("utf-8", errors="ignore"))
-            except json.JSONDecodeError:
-                continue
-
-            if not isinstance(payload, dict):
-                continue
-
-            decrypted_disc = False
-            if payload.get("type") == "enc_hello":
-                if self._security is None or not self._security.has_fleet_key():
-                    continue
-                enc_id = normalize_mac(str(payload.get("id", "")))
-                enc_fp = str(payload.get("key_fp", "")).strip().lower()
-                if not enc_id:
-                    continue
-                bundle = self._security.get_bundle_for_fingerprint(enc_id, enc_fp)
-                if bundle is None:
-                    continue
                 try:
-                    payload = decrypt_discovery_envelope(bundle, "node_hello", enc_id, payload)
-                    decrypted_disc = True
-                except Exception:
+                    payload = json.loads(data.decode("utf-8", errors="ignore"))
+                except json.JSONDecodeError:
                     continue
 
-            if payload.get("type") != "node_hello":
-                continue
+                if not isinstance(payload, dict):
+                    continue
 
-            node_id = normalize_mac(str(payload.get("id", "")))
-            if not node_id:
-                continue
-
-            node_ip = str(payload.get("ip") or addr[0])
-            sec_mode = str(payload.get("sec_mode", "open")).lower()
-            if sec_mode not in VALID_SEC_MODES:
-                sec_mode = "open"
-            sec_paired = bool(payload.get("sec_paired", False))
-            key_fp = str(payload.get("key_fp", "")).strip().lower()
-            disc_auth = str(payload.get("disc_auth", "")).strip().lower()
-            disc_ts = int(payload.get("disc_ts", 0))
-            hw_sec = payload.get("hw_sec") if isinstance(payload.get("hw_sec"), dict) else {}
-
-            key_match: Optional[bool] = None
-            disc_verified = decrypted_disc
-            if self._security is not None and self._security.has_fleet_key():
-                cur_bundle = self._security.get_node_bundle(node_id)
-                if sec_paired and key_fp:
-                    key_match = bool(cur_bundle and cur_bundle.key_fp == key_fp)
-                    if not disc_verified:
-                        match_bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
-                        if match_bundle is not None and disc_auth:
-                            disc_verified = verify_node_hello(
-                                match_bundle,
-                                node_id,
-                                node_ip,
-                                disc_ts,
-                                sec_mode,
-                                key_fp,
-                                disc_auth,
-                            )
-                elif not sec_paired:
-                    key_match = None
-
-            existing = {c.id: c for c in self._get_controllers()}
-            if (
-                self._security is not None
-                and self._security.strict_discovery()
-                and self._security.has_fleet_key()
-                and node_id not in existing
-                and not disc_verified
-            ):
-                # Strict discovery blocks unknown unauthenticated devices from auto-registering
-                continue
-
-            telem = ControllerTelemetry(
-                id=node_id,
-                online=True,
-                last_seen=time.time(),
-                ip=node_ip,
-                name=str(payload.get("name", f"TetraNode-{node_id[-4:].upper()}")),
-                fw=str(payload.get("fw", "")),
-                rssi=int(payload.get("rssi", 0)),
-                uptime_s=int(payload.get("uptime_s", 0)),
-                free_heap=int(payload.get("free_heap", 0)),
-                min_free_heap=int(payload.get("min_free_heap", 0)),
-                wifi_reconnects=int(payload.get("wifi_reconnects", 0)),
-                reset_reason=str(payload.get("reset_reason", "")),
-                boot_partition=str(payload.get("boot_partition", "")),
-                ota_state=str(payload.get("ota_state", "")),
-                can_rollback=bool(payload.get("can_rollback", False)),
-                total_leds=int(payload.get("total_leds", 0)),
-                total_channels=int(payload.get("total_channels", 0)),
-                max_strips=int(payload.get("max_strips", 8)),
-                synced=bool(payload.get("synced", False)),
-                rtt_us=int(payload.get("rtt_us", 0)),
-                min_rtt_us=int(payload.get("min_rtt_us", 0)),
-                offset_us=int(payload.get("offset_us", 0)),
-                skew_ppm=float(payload.get("skew_ppm", 0.0)),
-                sync_count=int(payload.get("sync_count", 0)),
-                last_sync_age_ms=int(payload.get("last_sync_age_ms", -1)),
-                buf_depth=int(payload.get("buf_depth", 0)),
-                buf_cap=int(payload.get("buf_cap", 0)),
-                lead_ms=int(payload.get("lead_ms", 0)),
-                rx_frames=int(payload.get("rx_frames", 0)),
-                tx_frames=int(payload.get("tx_frames", 0)),
-                frame_interp=bool(payload.get("frame_interp", True)),
-                temporal_dither=bool(payload.get("temporal_dither", False)),
-                white_dither=bool(payload.get("white_dither", False)),
-                interp_frames=int(payload.get("interp_frames", 0)),
-                interp_fps=int(payload.get("interp_fps", 0)),
-                max_interp_fps=int(payload.get("max_interp_fps", 0)),
-                dropped_late=int(payload.get("dropped_late", 0)),
-                dropped_full=int(payload.get("dropped_full", 0)),
-                frames_incomplete=int(payload.get("frames_incomplete", 0)),
-                frames_superseded=int(payload.get("frames_superseded", 0)),
-                playout_error_us=int(payload.get("playout_error_us", 0)),
-                playout_error_p99_us=int(payload.get("playout_error_p99_us", 0)),
-                wire_time_us=int(payload.get("wire_time_us", 0)),
-                rmt_duration_us=int(payload.get("rmt_duration_us", 0)),
-                rmt_errors=int(payload.get("rmt_errors", 0)),
-                last_frame_ts=int(payload.get("last_frame_ts", 0)),
-                sec_mode=sec_mode,
-                sec_paired=sec_paired,
-                key_fp=key_fp,
-                key_match=key_match,
-                disc_verified=disc_verified,
-                sec_http_err=int(payload.get("sec_http_err", 0)),
-                sec_ddp_err=int(payload.get("sec_ddp_err", 0)),
-                sec_replay_drop=int(payload.get("sec_replay_drop", 0)),
-                sec_sync_err=int(payload.get("sec_sync_err", 0)),
-                sec_disc_err=int(payload.get("sec_disc_err", 0)),
-                hw_sec=hw_sec,
-                relay_enabled=bool(payload.get("relay_enabled", False)),
-                relay_pin=int(payload.get("relay_pin", 18)),
-                relay_invert=bool(payload.get("relay_invert", True)),
-                relay_power_save=bool(payload.get("relay_power_save", False)),
-                relay_idle_off_s=max(5, min(86400, int(payload.get("relay_idle_off_s", 300) or 300))),
-                relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
-                relay_on=bool(payload.get("relay_on", False)),
-                relay_state=str(payload.get("relay_state", "disabled") or "disabled"),
-                eth_off_pin=(
-                    max(-1, min(48, int(payload["eth_off_pin"])))
-                    if payload.get("eth_off_pin") is not None
-                    else -1
-                ),
-                strips=[
-                    {
-                        "enabled": bool(s.get("enabled", True)),
-                        "pin": int(s.get("pin", 16)),
-                        "count": int(s.get("count", 0)),
-                        "strip_type": str(s.get("strip_type", "ws281x")),
-                        "color_order": str(s.get("color_order", "GRB")),
-                        "swap_white": str(s.get("swap_white", "none")),
-                        "reversed": bool(s.get("reversed", False)),
-                        "start_channel": int(s.get("start_channel", 0)),
-                    }
-                    for s in (payload.get("strips") or [])
-                    if isinstance(s, dict)
-                ],
-            )
-
-            with self._lock:
-                self._telemetry[node_id] = telem
-
-            # If a USB-paired secured node is unsynced / just appeared, immediately reply with
-            # a signed or encrypted unicast pi_hello so it discovers Pi IP & locks Clock Sync v2 in <100ms!
-            if sec_paired and disc_verified and not telem.synced:
-                self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp, sec_mode=sec_mode)
-
-            # Auto-register newly discovered controllers
-            if node_id not in existing:
-                strips_raw = payload.get("strips") or []
-                strips: List[StripConfig] = []
-                for s in strips_raw:
+                decrypted_disc = False
+                if payload.get("type") == "enc_hello":
+                    if self._security is None or not self._security.has_fleet_key():
+                        continue
+                    enc_id = normalize_mac(str(payload.get("id", "")))
+                    enc_fp = str(payload.get("key_fp", "")).strip().lower()
+                    if not enc_id:
+                        continue
+                    bundle = self._security.get_bundle_for_fingerprint(enc_id, enc_fp)
+                    if bundle is None:
+                        continue
                     try:
-                        strips.append(StripConfig(**s))
+                        payload = decrypt_discovery_envelope(bundle, "node_hello", enc_id, payload)
+                        decrypted_disc = True
                     except Exception:
-                        pass
-                if not strips:
-                    strips = [StripConfig(pin=16, count=300, color_order="GRB")]
+                        continue
 
-                next_start = 1
-                for c in existing.values():
-                    end = max(c.fseq_start_channel + c.total_channels(), c.fseq_end_channel() + 1)
-                    if end > next_start:
-                        next_start = end
+                if payload.get("type") != "node_hello":
+                    continue
 
-                effective_sec_mode = sec_mode if (sec_paired and key_match) else "open"
-                new_ctrl = ControllerConfig(
+                node_id = normalize_mac(str(payload.get("id", "")))
+                if not node_id:
+                    continue
+
+                node_ip = str(payload.get("ip") or addr[0])
+                sec_mode = str(payload.get("sec_mode", "open")).lower()
+                if sec_mode not in VALID_SEC_MODES:
+                    sec_mode = "open"
+                sec_paired = bool(payload.get("sec_paired", False))
+                key_fp = str(payload.get("key_fp", "")).strip().lower()
+                disc_auth = str(payload.get("disc_auth", "")).strip().lower()
+                disc_ts = int(payload.get("disc_ts", 0))
+                hw_sec = payload.get("hw_sec") if isinstance(payload.get("hw_sec"), dict) else {}
+
+                key_match: Optional[bool] = None
+                disc_verified = decrypted_disc
+                if self._security is not None and self._security.has_fleet_key():
+                    cur_bundle = self._security.get_node_bundle(node_id)
+                    if sec_paired and key_fp:
+                        key_match = bool(cur_bundle and cur_bundle.key_fp == key_fp)
+                        if not disc_verified:
+                            match_bundle = self._security.get_bundle_for_fingerprint(node_id, key_fp)
+                            if match_bundle is not None and disc_auth:
+                                disc_verified = verify_node_hello(
+                                    match_bundle,
+                                    node_id,
+                                    node_ip,
+                                    disc_ts,
+                                    sec_mode,
+                                    key_fp,
+                                    disc_auth,
+                                )
+                    elif not sec_paired:
+                        key_match = None
+
+                existing = {c.id: c for c in self._get_controllers()}
+                if (
+                    self._security is not None
+                    and self._security.strict_discovery()
+                    and self._security.has_fleet_key()
+                    and node_id not in existing
+                    and not disc_verified
+                ):
+                    # Strict discovery blocks unknown unauthenticated devices from auto-registering
+                    continue
+
+                telem = ControllerTelemetry(
                     id=node_id,
-                    name=telem.name,
+                    online=True,
+                    last_seen=time.time(),
                     ip=node_ip,
-                    enabled=True,
-                    fseq_start_channel=next_start,
-                    max_brightness=int(payload.get("max_brightness", 255)),
+                    name=str(payload.get("name", f"TetraNode-{node_id[-4:].upper()}")),
+                    fw=str(payload.get("fw", "")),
+                    rssi=int(payload.get("rssi", 0)),
+                    uptime_s=int(payload.get("uptime_s", 0)),
+                    free_heap=int(payload.get("free_heap", 0)),
+                    min_free_heap=int(payload.get("min_free_heap", 0)),
+                    wifi_reconnects=int(payload.get("wifi_reconnects", 0)),
+                    reset_reason=str(payload.get("reset_reason", "")),
+                    boot_partition=str(payload.get("boot_partition", "")),
+                    ota_state=str(payload.get("ota_state", "")),
+                    can_rollback=bool(payload.get("can_rollback", False)),
+                    total_leds=int(payload.get("total_leds", 0)),
+                    total_channels=int(payload.get("total_channels", 0)),
+                    max_strips=int(payload.get("max_strips", 8)),
+                    synced=bool(payload.get("synced", False)),
+                    rtt_us=int(payload.get("rtt_us", 0)),
+                    min_rtt_us=int(payload.get("min_rtt_us", 0)),
+                    offset_us=int(payload.get("offset_us", 0)),
+                    skew_ppm=float(payload.get("skew_ppm", 0.0)),
+                    sync_count=int(payload.get("sync_count", 0)),
+                    last_sync_age_ms=int(payload.get("last_sync_age_ms", -1)),
+                    buf_depth=int(payload.get("buf_depth", 0)),
+                    buf_cap=int(payload.get("buf_cap", 0)),
+                    lead_ms=int(payload.get("lead_ms", 0)),
+                    rx_frames=int(payload.get("rx_frames", 0)),
+                    tx_frames=int(payload.get("tx_frames", 0)),
                     frame_interp=bool(payload.get("frame_interp", True)),
                     temporal_dither=bool(payload.get("temporal_dither", False)),
                     white_dither=bool(payload.get("white_dither", False)),
-                    sync_interval_s=int(payload.get("sync_interval_s", 60)),
+                    interp_frames=int(payload.get("interp_frames", 0)),
+                    interp_fps=int(payload.get("interp_fps", 0)),
+                    max_interp_fps=int(payload.get("max_interp_fps", 0)),
+                    dropped_late=int(payload.get("dropped_late", 0)),
+                    dropped_full=int(payload.get("dropped_full", 0)),
+                    frames_incomplete=int(payload.get("frames_incomplete", 0)),
+                    frames_superseded=int(payload.get("frames_superseded", 0)),
+                    playout_error_us=int(payload.get("playout_error_us", 0)),
+                    playout_error_p99_us=int(payload.get("playout_error_p99_us", 0)),
+                    wire_time_us=int(payload.get("wire_time_us", 0)),
+                    rmt_duration_us=int(payload.get("rmt_duration_us", 0)),
+                    rmt_errors=int(payload.get("rmt_errors", 0)),
+                    last_frame_ts=int(payload.get("last_frame_ts", 0)),
+                    sec_mode=sec_mode,
+                    sec_paired=sec_paired,
+                    key_fp=key_fp,
+                    key_match=key_match,
+                    disc_verified=disc_verified,
+                    sec_http_err=int(payload.get("sec_http_err", 0)),
+                    sec_ddp_err=int(payload.get("sec_ddp_err", 0)),
+                    sec_replay_drop=int(payload.get("sec_replay_drop", 0)),
+                    sec_sync_err=int(payload.get("sec_sync_err", 0)),
+                    sec_disc_err=int(payload.get("sec_disc_err", 0)),
+                    hw_sec=hw_sec,
                     relay_enabled=bool(payload.get("relay_enabled", False)),
-                    relay_pin=max(0, min(48, int(payload.get("relay_pin", 18)))),
+                    relay_pin=int(payload.get("relay_pin", 18)),
                     relay_invert=bool(payload.get("relay_invert", True)),
                     relay_power_save=bool(payload.get("relay_power_save", False)),
                     relay_idle_off_s=max(5, min(86400, int(payload.get("relay_idle_off_s", 300) or 300))),
                     relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
-                    security_mode=effective_sec_mode,
-                    strips=strips,
+                    relay_on=bool(payload.get("relay_on", False)),
+                    relay_state=str(payload.get("relay_state", "disabled") or "disabled"),
+                    eth_off_pin=(
+                        max(-1, min(48, int(payload["eth_off_pin"])))
+                        if payload.get("eth_off_pin") is not None
+                        else -1
+                    ),
+                    strips=[
+                        {
+                            "enabled": bool(s.get("enabled", True)),
+                            "pin": int(s.get("pin", 16)),
+                            "count": int(s.get("count", 0)),
+                            "strip_type": str(s.get("strip_type", "ws281x")),
+                            "color_order": str(s.get("color_order", "GRB")),
+                            "swap_white": str(s.get("swap_white", "none")),
+                            "reversed": bool(s.get("reversed", False)),
+                            "start_channel": int(s.get("start_channel", 0)),
+                        }
+                        for s in (payload.get("strips") or [])
+                        if isinstance(s, dict)
+                    ],
                 )
-                logger.info(
-                    "Auto-discovered TetraNode '%s' (%s) at %s, start_ch=%d, sec=%s",
-                    new_ctrl.name,
-                    new_ctrl.id,
-                    new_ctrl.ip,
-                    new_ctrl.fseq_start_channel,
-                    effective_sec_mode,
-                )
-                self._on_discovered(new_ctrl)
-                if sec_paired and disc_verified:
+
+                with self._lock:
+                    self._telemetry[node_id] = telem
+
+                # If a USB-paired secured node is unsynced / just appeared, immediately reply with
+                # a signed or encrypted unicast pi_hello so it discovers Pi IP & locks Clock Sync v2 in <100ms!
+                if sec_paired and disc_verified and not telem.synced:
                     self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp, sec_mode=sec_mode)
-            else:
-                changed = False
-                ctrl = existing[node_id]
-                if ctrl.ip != node_ip:
-                    ctrl.ip = node_ip
-                    changed = True
-                if ctrl.name.startswith("LIGHTNODE-") and telem.name.startswith("TetraNode-"):
-                    ctrl.name = telem.name
-                    changed = True
-                # Keep persisted security_mode synced whenever verified node reports mode change
-                # (e.g., node paired/reset over USB!)
-                if sec_paired and key_match and disc_verified and ctrl.security_mode != sec_mode:
-                    ctrl.security_mode = sec_mode
-                    changed = True
-                elif not sec_paired and sec_mode == "open" and ctrl.security_mode != "open":
-                    # Node was physically reset to open via USB
-                    ctrl.security_mode = "open"
-                    changed = True
-                if changed:
-                    self._on_discovered(ctrl)
+
+                # Auto-register newly discovered controllers
+                if node_id not in existing:
+                    strips_raw = payload.get("strips") or []
+                    strips: List[StripConfig] = []
+                    for s in strips_raw:
+                        try:
+                            strips.append(StripConfig(**s))
+                        except Exception:
+                            pass
+                    if not strips:
+                        strips = [StripConfig(pin=16, count=300, color_order="GRB")]
+
+                    next_start = 1
+                    for c in existing.values():
+                        end = max(c.fseq_start_channel + c.total_channels(), c.fseq_end_channel() + 1)
+                        if end > next_start:
+                            next_start = end
+
+                    effective_sec_mode = sec_mode if (sec_paired and key_match) else "open"
+                    new_ctrl = ControllerConfig(
+                        id=node_id,
+                        name=telem.name,
+                        ip=node_ip,
+                        enabled=True,
+                        fseq_start_channel=next_start,
+                        max_brightness=int(payload.get("max_brightness", 255)),
+                        frame_interp=bool(payload.get("frame_interp", True)),
+                        temporal_dither=bool(payload.get("temporal_dither", False)),
+                        white_dither=bool(payload.get("white_dither", False)),
+                        sync_interval_s=int(payload.get("sync_interval_s", 60)),
+                        relay_enabled=bool(payload.get("relay_enabled", False)),
+                        relay_pin=max(0, min(48, int(payload.get("relay_pin", 18)))),
+                        relay_invert=bool(payload.get("relay_invert", True)),
+                        relay_power_save=bool(payload.get("relay_power_save", False)),
+                        relay_idle_off_s=max(5, min(86400, int(payload.get("relay_idle_off_s", 300) or 300))),
+                        relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
+                        eth_off_pin=telem.eth_off_pin,
+                        security_mode=effective_sec_mode,
+                        strips=strips,
+                    )
+                    logger.info(
+                        "Auto-discovered TetraNode '%s' (%s) at %s, start_ch=%d, sec=%s",
+                        new_ctrl.name,
+                        new_ctrl.id,
+                        new_ctrl.ip,
+                        new_ctrl.fseq_start_channel,
+                        effective_sec_mode,
+                    )
+                    self._on_discovered(new_ctrl)
+                    if sec_paired and disc_verified:
+                        self._send_unicast_pi_hello(node_ip, node_id, key_fp=key_fp, sec_mode=sec_mode)
+                else:
+                    changed = False
+                    ctrl = existing[node_id]
+                    is_protected = ctrl.security_mode in ("auth", "encrypted")
+                    if ctrl.ip != node_ip and (not is_protected or disc_verified):
+                        ctrl.ip = node_ip
+                        changed = True
+                    if (
+                        ctrl.name.startswith("LIGHTNODE-")
+                        and telem.name.startswith("TetraNode-")
+                        and (not is_protected or disc_verified)
+                    ):
+                        ctrl.name = telem.name
+                        changed = True
+                    # Keep persisted security_mode synced ONLY on verified discovery reports; an
+                    # unverified packet claiming open mode is visible in telemetry but must not
+                    # silently downgrade a paired controller's configured protection.
+                    if sec_paired and key_match and disc_verified and ctrl.security_mode != sec_mode:
+                        ctrl.security_mode = sec_mode
+                        changed = True
+                    if changed:
+                        self._on_discovered(ctrl)
+            except Exception as exc:
+                self.rejected_discovery_packets += 1
+                logger.debug("Ignored malformed discovery packet from %s: %s", addr[0] if addr else "?", exc)
 
     # ------------------------------------------------------------------
     # Authenticated & Hardware-Encrypted HTTP Control / OTA Client
@@ -511,6 +519,12 @@ class ControllerManager:
         async with httpx.AsyncClient(timeout=timeout) as client:
             ch = await self._fetch_challenge(client, ip)
             if ch is None:
+                if node_id:
+                    cfg_ctrl = next((c for c in self._get_controllers() if c.id == node_id), None)
+                    if cfg_ctrl is not None and cfg_ctrl.security_mode in ("auth", "encrypted"):
+                        raise RuntimeError(
+                            f"Refusing unsigned HTTP fallback for protected controller '{cfg_ctrl.name}'"
+                        )
                 # Legacy v1.4.1 node (no challenge endpoint)
                 resp = await client.post(url, json=json_body) if json_body is not None else await client.post(url)
                 resp.raise_for_status()
@@ -548,8 +562,10 @@ class ControllerManager:
             )
 
     async def push_config(self, ctrl: ControllerConfig) -> dict:
+        from .engine.core import ShowEngine
         from .models import MAX_NODE_DDP_CHANNELS
 
+        ShowEngine.validate_shared_pins(ctrl)
         req_ch = max(ctrl.total_channels(), ctrl.hardware_total_channels())
         if req_ch > MAX_NODE_DDP_CHANNELS:
             raise ValueError(

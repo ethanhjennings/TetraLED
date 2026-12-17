@@ -200,6 +200,7 @@ class DdpReceiver {
       _immPending = false;
       _immHasNonPush = false;
       _immHadFullFrame = false;
+      _immLastSeq = 0;
       _lastFrameValid = false;
       _interpSubIdx = 0;
       _interpFps = 0;
@@ -325,6 +326,11 @@ class DdpReceiver {
         }
         commitTimestampedFrameLocked(targetMs, rs.buf);
         _rxFrames++;
+        _immHadFullFrame = true;
+        _immReasm.rangeCount = 0;
+        _immReasm.overflowed = false;
+        _immHasNonPush = false;
+        _immLastSeq = 0;
         rs.valid = false;
         rs.pushSeen = false;
         rs.rangeCount = 0;
@@ -336,6 +342,22 @@ class DdpReceiver {
       // full frames while preserving compatibility with legitimate single-packet partial updates!)
       if (!_mutex || xSemaphoreTake(_mutex, pdMS_TO_TICKS(5)) != pdTRUE) return;
 
+      const uint8_t seq = (uint8_t)(ddpPtr[1] & 0x0F);
+
+      // If a DDP sequence number (1..15) skips ahead mid-assembly, a fragment (including
+      // possibly a prior frame's PUSH) was lost. Discard the stale partial frame first so two
+      // frames can never be stitched together into a torn output.
+      if (_immHasNonPush && _immLastSeq != 0 && seq != 0) {
+        const uint8_t expectedSeq = (uint8_t)((_immLastSeq >= 15) ? 1 : (_immLastSeq + 1));
+        if (seq != expectedSeq) {
+          _framesIncomplete++;
+          _immReasm.rangeCount = 0;
+          _immReasm.overflowed = false;
+          _immHasNonPush = false;
+          _immLastSeq = 0;
+        }
+      }
+
       // If a previous multi-packet immediate frame lost its PUSH packet and a new frame starts at offset 0,
       // count it as incomplete and reset the staging coverage tracker cleanly.
       if (_immHasNonPush && offset == 0 && _immReasm.rangeCount > 0 && _immReasm.ranges[0].start == 0) {
@@ -343,6 +365,7 @@ class DdpReceiver {
         _immReasm.rangeCount = 0;
         _immReasm.overflowed = false;
         _immHasNonPush = false;
+        _immLastSeq = 0;
       }
 
       size_t copyLen = 0;
@@ -355,6 +378,7 @@ class DdpReceiver {
 
       if (!isPush) {
         _immHasNonPush = true;
+        _immLastSeq = seq;
         xSemaphoreGive(_mutex);
         return;
       }
@@ -378,7 +402,8 @@ class DdpReceiver {
         // tail packet of a dropped multi-packet full frame (>1440B frame ending at _expectedFrameBytes);
         // otherwise honor legitimate single-packet partial DDP update cleanly.
         bool orphanedTail =
-            (_immHadFullFrame && _expectedFrameBytes > 1440 && offset > 0 && (offset + copyLen) >= _expectedFrameBytes);
+            ((_immHadFullFrame || _lastFrameValid || seq != 0) &&
+             _expectedFrameBytes > 1440 && offset > 0 && (offset + copyLen) >= _expectedFrameBytes);
         if (orphanedTail) {
           _framesIncomplete++;
         } else {
@@ -414,6 +439,7 @@ class DdpReceiver {
       _immReasm.rangeCount = 0;
       _immReasm.overflowed = false;
       _immHasNonPush = false;
+      _immLastSeq = 0;
       xSemaphoreGive(_mutex);
     }
   }
@@ -742,6 +768,10 @@ class DdpReceiver {
         _reasm[i].overflowed = false;
       }
       _immPending = false;
+      _immReasm.rangeCount = 0;
+      _immReasm.overflowed = false;
+      _immHasNonPush = false;
+      _immLastSeq = 0;
       _lastFrameValid = false;
       _interpSubIdx = 0;
       _interpFps = 0;
@@ -763,6 +793,10 @@ class DdpReceiver {
         _reasm[i].overflowed = false;
       }
       _immPending = false;
+      _immReasm.rangeCount = 0;
+      _immReasm.overflowed = false;
+      _immHasNonPush = false;
+      _immLastSeq = 0;
       _lastFrameValid = false;
       _interpSubIdx = 0;
       _interpFps = 0;
@@ -810,6 +844,7 @@ class DdpReceiver {
   bool _immPending;
   bool _immHasNonPush;
   bool _immHadFullFrame;
+  uint8_t _immLastSeq = 0;
   uint8_t* _isWhiteCh;
   uint8_t* _lastFrame;
   uint32_t _lastFrameTargetMs;

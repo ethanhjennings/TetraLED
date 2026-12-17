@@ -517,6 +517,19 @@ def merge_kasa_devices(
     return merged
 
 
+def _resolve_kasa_target_device(dev: Any, dev_cfg: KasaDeviceConfig) -> Tuple[Optional[Any], str]:
+    """Resolve the physical Kasa device/outlet handle without falling back to the parent strip."""
+    cidx = int(getattr(dev_cfg, "child_index", -1))
+    if cidx == -1:
+        return dev, ""
+    if cidx < 0:
+        return None, f"Invalid outlet index {cidx}"
+    children = list(getattr(dev, "children", None) or [])
+    if cidx < len(children):
+        return children[cidx], ""
+    return None, f"Outlet index {cidx} unavailable ({len(children)} reported)"
+
+
 def extract_kasa_physical_state(target_dev: Any, dev_cfg: KasaDeviceConfig) -> Dict[str, Any]:
     """Read normalized physical LAN state `{"on": bool, "brightness": Optional[int]}` from a python-kasa handle."""
     is_on = bool(getattr(target_dev, "is_on", False))
@@ -820,11 +833,17 @@ class KasaManager:
                             dev = upgraded
                             handles[hkey] = dev
                     ts_now = time.time()
-                    children = list(getattr(dev, "children", None) or [])
                     for d_cfg in devs_for_ip:
-                        target_dev = dev
-                        if d_cfg.child_index >= 0 and d_cfg.child_index < len(children):
-                            target_dev = children[d_cfg.child_index]
+                        target_dev, child_err = _resolve_kasa_target_device(dev, d_cfg)
+                        if target_dev is None:
+                            poll_retry_after[d_cfg.id] = time.monotonic() + backoff_s
+                            with self._lock:
+                                self._device_status[d_cfg.id] = {
+                                    "online": False,
+                                    "last_error": child_err,
+                                    "last_sync": ts_now,
+                                }
+                            continue
                         local_obs[d_cfg.id] = extract_kasa_physical_state(target_dev, d_cfg)
                         poll_retry_after.pop(d_cfg.id, None)
                         with self._lock:
@@ -1125,11 +1144,9 @@ class KasaManager:
                                     dev = upgraded
                                     handles[hkey] = dev
 
-                            target_dev = dev
-                            if dev_cfg.child_index >= 0:
-                                children = list(getattr(dev, "children", None) or [])
-                                if dev_cfg.child_index < len(children):
-                                    target_dev = children[dev_cfg.child_index]
+                            target_dev, child_err = _resolve_kasa_target_device(dev, dev_cfg)
+                            if target_dev is None:
+                                raise LookupError(child_err)
 
                             await self._execute_action(target_dev, action)
                             with self._lock:

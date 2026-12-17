@@ -196,8 +196,16 @@ class WebSocketHub:
         client.close_writer()
 
     async def disconnect_guests(self, code: int = 4401, reason: str = "Guest Mode disabled") -> None:
-        guests = [c for c in list(self._clients) if c.role == "guest"]
-        for c in guests:
+        await self.disconnect_matching(lambda c: c.role == "guest", code=code, reason=reason)
+
+    async def disconnect_matching(
+        self,
+        predicate: Callable[[WsClient], bool],
+        code: int = 4401,
+        reason: str = "Session expired",
+    ) -> None:
+        targets = [c for c in list(self._clients) if predicate(c)]
+        for c in targets:
             self._clients.discard(c)
             c.close_writer()
             try:

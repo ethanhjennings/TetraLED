@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
@@ -48,6 +49,9 @@ from .transition_engine import auto_group_specificity, compute_group_depths, gro
 
 if TYPE_CHECKING:
     from .core import ShowEngine
+
+logger = logging.getLogger(__name__)
+MAX_VIRTUAL_CANVAS_LEDS = 16384
 
 
 class AmbientRendererMixin:
@@ -555,14 +559,32 @@ class AmbientRendererMixin:
         hit = cache.get(ck)
         if hit is not None:
             return hit
+        if count > MAX_VIRTUAL_CANVAS_LEDS:
+            raise ValueError(
+                f"Virtual strip canvas ({count} LEDs) exceeds maximum of {MAX_VIRTUAL_CANVAS_LEDS}"
+            )
         if len(cache) > 64:
             cache.clear()
-        vc = ControllerConfig(
-            id=f"v_{key}"[:24],
-            name="Virtual",
-            ip="127.0.0.1",
-            strips=[StripConfig(pin=16, count=count, strip_type="ws281x", color_order="RGB", start_channel=0)],
-        )
+        if count <= 2048:
+            vc = ControllerConfig(
+                id=f"v_{key}"[:24],
+                name="Virtual",
+                ip="127.0.0.1",
+                strips=[StripConfig(pin=16, count=count, strip_type="ws281x", color_order="RGB", start_channel=0)],
+            )
+        else:
+            # Physical StripConfig caps at 2048 LEDs; bypass only the physical count validator
+            # via model_copy so multi-strip virtual canvases stay renderable without relaxing
+            # real controller validation.
+            base_strip = StripConfig(pin=16, count=1, strip_type="ws281x", color_order="RGB", start_channel=0)
+            v_strip = base_strip.model_copy(update={"count": int(count)})
+            base_ctrl = ControllerConfig(
+                id=f"v_{key}"[:24],
+                name="Virtual",
+                ip="127.0.0.1",
+                strips=[base_strip],
+            )
+            vc = base_ctrl.model_copy(update={"strips": [v_strip]})
         cache[ck] = vc
         return vc
 
@@ -853,6 +875,26 @@ class AmbientRendererMixin:
                     seg_len = sub_e - sub_s
                     if seg_len <= 0:
                         continue
+                    if strip.zones:
+                        # Compile saved whole-strip bindings into defined zone slices so zoning a
+                        # strip later never bypasses disabled zones or lights unmapped pixels.
+                        for zone in strip.zones:
+                            zs = max(sub_s, max(0, min(base_len, int(zone.start_led))))
+                            ze = min(sub_e, max(0, min(base_len, int(zone.stop_led))))
+                            if ze <= zs:
+                                continue
+                            z_disabled = bool(strip.disabled or zone.disabled)
+                            if seg.reversed:
+                                v_s = cursor + (sub_e - ze)
+                                v_e = cursor + (sub_e - zs)
+                                z_rev = True
+                            else:
+                                v_s = cursor + (zs - sub_s)
+                                v_e = cursor + (ze - sub_s)
+                                z_rev = False
+                            entries.append(("led", ctrl.id, si, zs, ze, z_rev, z_disabled, v_s, v_e))
+                        cursor += seg_len + int(seg.gap_after or 0)
+                        continue
                     p_start = sub_s
                     p_stop = sub_e
                     phys_rev = bool(seg.reversed)
@@ -1000,16 +1042,27 @@ class AmbientRendererMixin:
         """Render each active virtual strip once and split into per-controller and per-plugin slices."""
         ctrl_overlays: Dict[str, List[Tuple[Any, ...]]] = {}
         plugin_overrides: Dict[str, Tuple[float, float, float, float]] = {}
+        cfg_rev = getattr(self, "_cfg_rev", 0)
+        err_seen: Dict[str, int] = getattr(self, "_vs_err_logged_rev", None)
+        if err_seen is None:
+            err_seen = {}
+            self._vs_err_logged_rev = err_seen
         for vs, pwr_gain, smooth_bri, eff in active_vs:
-            total_leds, entries = self._get_cached_virtual_strip_plan(cfg, vs)
-            if total_leds <= 0:
+            try:
+                total_leds, entries = self._get_cached_virtual_strip_plan(cfg, vs)
+                if total_leds <= 0:
+                    continue
+                vs_alpha = max(0.0, min(1.0, float(pwr_gain)))
+                vs_scale = max(0.0, min(1.0, (pwr_gain * smooth_bri) / 255.0))
+                rgb_all = self._render_effect_to_rgb(
+                    eff, total_leds, t_sec, fps,
+                    current_tick=current_tick, shimmer_frame=shimmer_frame, node_fps=node_fps,
+                )
+            except Exception as exc:
+                if err_seen.get(vs.id) != cfg_rev:
+                    err_seen[vs.id] = cfg_rev
+                    logger.warning("Skipping virtual strip '%s' due to render error: %s", vs.id, exc)
                 continue
-            vs_alpha = max(0.0, min(1.0, float(pwr_gain)))
-            vs_scale = max(0.0, min(1.0, (pwr_gain * smooth_bri) / 255.0))
-            rgb_all = self._render_effect_to_rgb(
-                eff, total_leds, t_sec, fps,
-                current_tick=current_tick, shimmer_frame=shimmer_frame, node_fps=node_fps,
-            )
             for ent in entries:
                 if ent[0] == "led":
                     _, cid, si, p_start, p_stop, phys_rev, disabled, v_s, v_e = ent
@@ -1136,7 +1189,26 @@ class AmbientRendererMixin:
         dither_on = bool(getattr(self.config, "enable_dithering", False))
         dither_fps = node_fps if dither_on else 0.0
         min_lit = float(getattr(self.config, "black_floor", 0.5))
-        if eff.has_stack():
+        if eff.layers:
+            enabled_layers = [ly for ly in eff.layers if ly.enabled and float(ly.opacity) > 1e-4]
+            if not enabled_layers:
+                return bytes(ctrl.total_channels())
+            if len(enabled_layers) == 1:
+                only = enabled_layers[0]
+                if float(only.opacity) >= 0.999 and only.blend_mode in ("normal", ""):
+                    return self._render_effect_wire_buffer(
+                        ctrl,
+                        only.as_effect_override(),
+                        t_sec,
+                        global_brightness,
+                        gamma,
+                        wire_lut,
+                        shimmer_frame,
+                        current_tick,
+                        fps,
+                        ctrl_eff_fps=ctrl_eff_fps,
+                        strip_scales=strip_scales,
+                    )
             return self._render_stacked_effect_wire_buffer(
                 ctrl,
                 eff,
@@ -1899,17 +1971,31 @@ class AmbientRendererMixin:
                 c_overlays = vs_ctrl_overlays.get(ctrl.id)
                 if c_overlays:
                     dither_on = bool(getattr(cfg, "enable_dithering", False))
-                    data = self._apply_virtual_overlays_to_frame(
-                        ctrl_render,
-                        data,
-                        c_overlays,
-                        global_brightness=global_brightness,
-                        gamma=gamma,
-                        frame_idx=ctrl_fidx,
-                        eff_fps=ctrl_eff_fps if dither_on else 0.0,
-                        enable_dither=dither_on,
-                        min_lit=black_floor,
-                    )
+                    try:
+                        data = self._apply_virtual_overlays_to_frame(
+                            ctrl_render,
+                            data,
+                            c_overlays,
+                            global_brightness=global_brightness,
+                            gamma=gamma,
+                            frame_idx=ctrl_fidx,
+                            eff_fps=ctrl_eff_fps if dither_on else 0.0,
+                            enable_dither=dither_on,
+                            min_lit=black_floor,
+                        )
+                    except Exception as exc:
+                        err_seen = getattr(self, "_vs_overlay_err_rev", None)
+                        if err_seen is None:
+                            err_seen = {}
+                            self._vs_overlay_err_rev = err_seen
+                        cfg_rev = getattr(self, "_cfg_rev", 0)
+                        if err_seen.get(ctrl.id) != cfg_rev:
+                            err_seen[ctrl.id] = cfg_rev
+                            logger.warning(
+                                "Skipping virtual overlay on controller '%s' due to error: %s",
+                                ctrl.id,
+                                exc,
+                            )
                 if data:
                     if ctrl.relay_enabled and ctrl.relay_power_save and any(data):
                         self._note_ctrl_lit(ctrl.id, now_mono)

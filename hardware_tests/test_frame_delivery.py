@@ -152,13 +152,16 @@ def evaluate_frame_delivery(
             if n.pi_tx_frames_delta is not None
             else (float(summary.pi_frames_delta) * node_eff_ratio)
         )
-        explicit_drops = n.dropped_late_delta + n.dropped_full_delta + n.frames_incomplete_delta
-        missing_frames = max(0.0, expected_rx - float(n.rx_frames_delta + explicit_drops)) if expected_rx > 0.0 else 0.0
-        denom_total = max(expected_rx, float(n.rx_frames_delta + explicit_drops), 1.0)
+        playout_drops = n.dropped_late_delta + n.dropped_full_delta
+        explicit_drops = playout_drops + n.frames_incomplete_delta
+        # rx_frames_delta counts all assembled frames (including later late/full drops).
+        missing_frames = max(0.0, expected_rx - float(n.rx_frames_delta)) if expected_rx > 0.0 else 0.0
+        denom_total = max(expected_rx, float(n.rx_frames_delta + n.frames_incomplete_delta), 1.0)
         missing_loss_pct = (missing_frames / denom_total) * 100.0
+        total_lost = max(missing_frames, float(n.frames_incomplete_delta)) + float(playout_drops)
         effective_loss_pct = max(
             float(n.net_loss_pct),
-            ((float(explicit_drops) + missing_frames) / denom_total) * 100.0,
+            (total_lost / denom_total) * 100.0,
         )
         rx_pct = (float(n.rx_frames_delta) / expected_rx * 100.0) if expected_rx > 0.0 else 100.0
         tx_pct = (float(n.tx_frames_delta) / float(max(1, n.rx_frames_delta)) * 100.0) if n.rx_frames_delta > 0 else 0.0

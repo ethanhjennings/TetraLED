@@ -32,7 +32,12 @@ import httpx
 logger = logging.getLogger(__name__)
 
 VALID_ANTIGRAVITY_TIERS = ("flash_lite", "flash", "pro")
+TERMINAL_AI_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _JOB_ID_RE = re.compile(r"^job_[a-f0-9]{8,16}$")
+
+
+class AiJobConflictError(RuntimeError):
+    """Raised when attempting to transition an AI job out of a conflicting terminal state."""
 
 
 def sanitize_job_id(job_id: str) -> str:
@@ -163,6 +168,8 @@ class AiJobQueue:
     def mark_dispatched(self, job_id: str, relay_status: str, conversation_id: str = "") -> Dict[str, Any]:
         with self._lock:
             job = self.get_job(job_id)
+            if job.get("status") in TERMINAL_AI_JOB_STATUSES:
+                return job
             if job.get("status") == "pending":
                 job["status"] = "dispatched"
             job["relay_status"] = relay_status
@@ -175,6 +182,9 @@ class AiJobQueue:
     def complete_job(self, job_id: str, result: Dict[str, Any], provider: str = "antigravity_chat") -> Dict[str, Any]:
         with self._lock:
             job = self.get_job(job_id)
+            cur = str(job.get("status") or "")
+            if cur in TERMINAL_AI_JOB_STATUSES:
+                raise AiJobConflictError(f"AI job '{job_id}' is already {cur}")
             job["status"] = "completed"
             res = dict(result or {})
             res.setdefault("provider", provider)
@@ -187,6 +197,9 @@ class AiJobQueue:
     def fail_job(self, job_id: str, error: str) -> Dict[str, Any]:
         with self._lock:
             job = self.get_job(job_id)
+            cur = str(job.get("status") or "")
+            if cur in TERMINAL_AI_JOB_STATUSES:
+                raise AiJobConflictError(f"AI job '{job_id}' is already {cur}")
             job["status"] = "failed"
             job["error"] = str(error or "Unknown error")
             job["updated_at"] = time.time()
@@ -196,6 +209,11 @@ class AiJobQueue:
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
         with self._lock:
             job = self.get_job(job_id)
+            cur = str(job.get("status") or "")
+            if cur == "cancelled":
+                return job
+            if cur in TERMINAL_AI_JOB_STATUSES:
+                raise AiJobConflictError(f"AI job '{job_id}' is already {cur}")
             job["status"] = "cancelled"
             job["updated_at"] = time.time()
             self._write_locked(job)

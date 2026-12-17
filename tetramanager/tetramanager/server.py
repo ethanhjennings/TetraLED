@@ -877,7 +877,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.post("/api/security/ui-auth")
     async def update_ui_auth(req: UiAuthConfigRequest, request: Request, response: Response):
         try:
-            if req.password is not None and req.password != "":
+            password_changed = req.password is not None and req.password != ""
+            if password_changed:
                 engine.security.set_ui_password(req.password, enable=req.enabled)
             else:
                 engine.security.set_ui_auth_enabled(req.enabled)
@@ -885,6 +886,12 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 engine.security.set_guest_mode_enabled(req.guest_mode_enabled)
                 if not req.guest_mode_enabled:
                     await ws_hub.disconnect_guests()
+            if password_changed or req.enabled:
+                await ws_hub.disconnect_matching(
+                    lambda c: _get_ws_role(c.ws) != c.role,
+                    code=4401,
+                    reason="Authentication updated",
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         if engine.security.is_ui_auth_enabled():
@@ -1093,6 +1100,39 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     _FW_FLASH_MODES = {0: "qio", 1: "qout", 2: "dio", 3: "dout"}
     _FW_FLASH_FREQS = {0: "40m", 1: "26m", 2: "20m", 15: "80m"}
     _FW_FLASH_SIZES = {0: "1MB", 1: "2MB", 2: "4MB", 3: "8MB", 4: "16MB", 5: "32MB", 6: "64MB", 7: "128MB"}
+    _FW_CHIP_ID_MAP = {
+        0x0000: "ESP32",
+        0x0002: "ESP32-S2",
+        0x0005: "ESP32-C3",
+        0x0009: "ESP32-S3",
+        0x000C: "ESP32-C2",
+        0x000D: "ESP32-C6",
+        0x0010: "ESP32-H2",
+    }
+    _FW_CHIP_NAME_MAP = {
+        "esp32": "ESP32",
+        "esp32s2": "ESP32-S2",
+        "esp32-s2": "ESP32-S2",
+        "esp32s3": "ESP32-S3",
+        "esp32-s3": "ESP32-S3",
+        "esp32c2": "ESP32-C2",
+        "esp32-c2": "ESP32-C2",
+        "esp32c3": "ESP32-C3",
+        "esp32-c3": "ESP32-C3",
+        "esp32c6": "ESP32-C6",
+        "esp32-c6": "ESP32-C6",
+        "esp32h2": "ESP32-H2",
+        "esp32-h2": "ESP32-H2",
+    }
+    _FW_CHIP_BL_ADDR = {
+        "ESP32": 0x1000,
+        "ESP32-S2": 0x1000,
+        "ESP32-S3": 0x0,
+        "ESP32-C2": 0x0,
+        "ESP32-C3": 0x0,
+        "ESP32-C6": 0x0,
+        "ESP32-H2": 0x0,
+    }
 
     def _read_fw_version() -> str:
         repo_root = os.path.dirname(os.path.abspath(engine.base_dir))
@@ -1156,6 +1196,74 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if ba_raw is not None and len(ba_raw) != 0x2000:
             ba_raw = None
 
+        # Parse Arduino/esptool flash_args & ESP-IDF extended image header when present so
+        # non-classic targets (e.g. ESP32-S3 bootloader at 0x0) are never advertised as ESP32 @ 0x1000.
+        bl_addr, pt_addr, ba_addr, app_addr = 0x1000, 0x8000, 0xE000, 0x10000
+        args_chip: Optional[str] = None
+        has_flash_args = False
+        p_flash_args = os.path.join(fw_dir, "flash_args")
+        if os.path.isfile(p_flash_args):
+            try:
+                with open(p_flash_args, "r", encoding="utf-8", errors="ignore") as fh:
+                    fa_tokens = fh.read(16384).split()
+                has_flash_args = True
+                ti = 0
+                while ti < len(fa_tokens):
+                    tok = fa_tokens[ti]
+                    if tok == "--chip" and ti + 1 < len(fa_tokens):
+                        args_chip = _FW_CHIP_NAME_MAP.get(fa_tokens[ti + 1].strip().lower(), args_chip)
+                        ti += 2
+                        continue
+                    if tok.lower().startswith("0x") and ti + 1 < len(fa_tokens):
+                        try:
+                            addr_val = int(tok, 16)
+                        except ValueError:
+                            addr_val = -1
+                        fname = os.path.basename(fa_tokens[ti + 1]).lower()
+                        if addr_val >= 0:
+                            if fname.endswith(".bootloader.bin"):
+                                bl_addr = addr_val
+                            elif fname.endswith(".partitions.bin"):
+                                pt_addr = addr_val
+                            elif fname == "boot_app0.bin":
+                                ba_addr = addr_val
+                            elif fname.endswith(".ino.bin"):
+                                app_addr = addr_val
+                        ti += 2
+                        continue
+                    ti += 1
+            except OSError:
+                pass
+
+        def _detect_img_chip(raw: Optional[bytes]) -> Optional[str]:
+            if raw is None or len(raw) < 24 or raw[0] != 0xE9:
+                return None
+            if raw[23] not in (0, 1):
+                return None
+            cid = raw[12] | (raw[13] << 8)
+            return _FW_CHIP_ID_MAP.get(cid)
+
+        bl_chip = _detect_img_chip(bl_raw)
+        app_chip = _detect_img_chip(app_raw)
+        detected_chip = args_chip or bl_chip or app_chip
+        if not has_flash_args and detected_chip in _FW_CHIP_BL_ADDR:
+            bl_addr = _FW_CHIP_BL_ADDR[detected_chip]
+        chip_mismatch = False
+        if bl_chip and app_chip and bl_chip != app_chip:
+            chip_mismatch = True
+        if args_chip and bl_chip and args_chip != bl_chip:
+            chip_mismatch = True
+        if args_chip and app_chip and args_chip != app_chip:
+            chip_mismatch = True
+        if has_flash_args and detected_chip in _FW_CHIP_BL_ADDR and bl_addr != _FW_CHIP_BL_ADDR[detected_chip]:
+            chip_mismatch = True
+        if has_flash_args and bl_addr != 0x1000 and detected_chip is None:
+            chip_mismatch = True
+        if chip_mismatch:
+            return empty_meta, blobs
+        if detected_chip:
+            empty_meta["chip_family"] = detected_chip
+
         mtimes: List[float] = []
         for p, raw in ((p_bl, bl_raw), (p_pt, pt_raw), (p_ba, ba_raw), (p_app, app_raw)):
             if raw is not None:
@@ -1168,15 +1276,19 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if os.path.isfile(p_merged):
             try:
                 mst = os.stat(p_merged)
-                if 0x11000 <= mst.st_size <= _FW_MAX_BYTES:
+                if max(bl_addr + 4, pt_addr + 2, 0x11000) <= mst.st_size <= _FW_MAX_BYTES:
                     with open(p_merged, "rb") as fh:
-                        fh.seek(0x1000)
-                        hdr_bl = fh.read(4)
-                        fh.seek(0x8000)
+                        fh.seek(bl_addr)
+                        hdr_bl = fh.read(24)
+                        fh.seek(pt_addr)
                         hdr_pt = fh.read(2)
-                        merged_valid = (len(hdr_bl) == 4 and hdr_bl[0] == 0xE9 and hdr_pt == b"\xaa\x50")
-                        if merged_valid and ba_raw is None:
-                            fh.seek(0xE000)
+                        merged_valid = (len(hdr_bl) >= 4 and hdr_bl[0] == 0xE9 and hdr_pt == b"\xaa\x50")
+                        if merged_valid and not detected_chip:
+                            mc = _detect_img_chip(hdr_bl)
+                            if mc:
+                                empty_meta["chip_family"] = mc
+                        if merged_valid and ba_raw is None and mst.st_size >= ba_addr + 0x2000:
+                            fh.seek(ba_addr)
                             cand_ba = fh.read(0x2000)
                             if len(cand_ba) == 0x2000 and cand_ba.rstrip(b"\xff"):
                                 ba_raw = cand_ba
@@ -1208,10 +1320,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if bl_raw is not None and pt_raw is not None and ba_raw is not None and app_raw is not None:
             _decode_header(bl_raw[:4])
             parts = [
-                _make_part("bootloader", "Bootloader", 0x1000, bl_raw),
-                _make_part("partitions", "Partition Table", 0x8000, pt_raw),
-                _make_part("boot_app0", "OTA Boot Data", 0xE000, ba_raw),
-                _make_part("app", "TetraNode App", 0x10000, app_raw),
+                _make_part("bootloader", "Bootloader", bl_addr, bl_raw),
+                _make_part("partitions", "Partition Table", pt_addr, pt_raw),
+                _make_part("boot_app0", "OTA Boot Data", ba_addr, ba_raw),
+                _make_part("app", "TetraNode App", app_addr, app_raw),
             ]
             empty_meta.update(
                 available=True,
@@ -1231,7 +1343,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if trimmed_len > 0:
                     rounded = min(len(merged_raw), (trimmed_len + 4095) & ~4095)
                     trimmed = merged_raw[:rounded]
-                    _decode_header(trimmed[0x1000:0x1004])
+                    _decode_header(trimmed[bl_addr : bl_addr + 4])
                     parts = [_make_part("merged", "Merged Factory Image", 0x0, trimmed)]
                     try:
                         mt = os.path.getmtime(p_merged)
@@ -1250,7 +1362,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         if app_raw is not None:
             _decode_header(app_raw[:4])
-            parts = [_make_part("app", "TetraNode App (OTA-only)", 0x10000, app_raw)]
+            parts = [_make_part("app", "TetraNode App (OTA-only)", app_addr, app_raw)]
             empty_meta.update(
                 available=True,
                 has_factory_image=False,
@@ -2440,6 +2552,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 accent_color=req.accent_color,
                 private=req.private,
             )
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
@@ -3284,6 +3398,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             )
             while True:
                 raw = await ws.receive_text()
+                cur_role = _get_ws_role(ws)
+                if cur_role is None or cur_role != role:
+                    await ws.close(
+                        code=4401 if cur_role is None else 4403,
+                        reason="Session expired or role changed",
+                    )
+                    return
                 try:
                     msg = json.loads(raw)
                 except Exception:

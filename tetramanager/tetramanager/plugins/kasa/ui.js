@@ -650,6 +650,10 @@
           playbackStatus: kd.playback_status || "",
           showBehavior: kd.show_behavior || "global",
           animateBehavior: kd.animate_behavior || "global",
+          canAnimate: !!kd.supports_dimming && (
+            (kd.animate_behavior || "global") === "animate" ||
+            ((kd.animate_behavior || "global") === "global" && !!kasaState.config.allow_animations)
+          ),
         });
       }
       return out;

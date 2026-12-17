@@ -80,6 +80,7 @@ class RoomLayout:
     is_hue: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     led_model_idx: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     models_info: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    fseq_has_overlap: bool = False
 
 
 def build_room_layout(
@@ -307,42 +308,73 @@ def build_room_layout(
                 "bounds_max": [round(float(v), 3) for v in pts_m.max(axis=0)],
             }
 
+    rgb_led_idx_arr = np.concatenate(rgb_led_idx_list) if rgb_led_idx_list else np.zeros(0, dtype=np.int32)
+    rgb_ch_off_arr = np.concatenate(rgb_ch_off_list) if rgb_ch_off_list else np.zeros(0, dtype=np.int32)
+    ch5_led_idx_arr = np.concatenate(ch5_led_idx_list) if ch5_led_idx_list else np.zeros(0, dtype=np.int32)
+    ch5_ch_off_arr = np.concatenate(ch5_ch_off_list) if ch5_ch_off_list else np.zeros(0, dtype=np.int32)
+    fseq_has_overlap = False
+    if rgb_ch_off_arr.size > 0 and ch5_ch_off_arr.size > 0:
+        all_bytes = np.concatenate([
+            (rgb_ch_off_arr[:, None] + np.arange(3, dtype=np.int32)).ravel(),
+            (ch5_ch_off_arr[:, None] + np.arange(5, dtype=np.int32)).ravel(),
+        ])
+        fseq_has_overlap = bool(np.unique(all_bytes).size != all_bytes.size)
+    elif rgb_ch_off_arr.size > 1:
+        fseq_has_overlap = bool(np.unique(rgb_ch_off_arr).size != rgb_ch_off_arr.size)
+    elif ch5_ch_off_arr.size > 1:
+        fseq_has_overlap = bool(np.unique(ch5_ch_off_arr).size != ch5_ch_off_arr.size)
+
     return RoomLayout(
         total_leds=total_leds,
         fseq_channel_count=fseq_ch,
         xyz=xyz,
         led_meta=led_meta,
         targets=targets,
-        fseq_rgb_led_idx=np.concatenate(rgb_led_idx_list) if rgb_led_idx_list else np.zeros(0, dtype=np.int32),
-        fseq_rgb_ch_off=np.concatenate(rgb_ch_off_list) if rgb_ch_off_list else np.zeros(0, dtype=np.int32),
-        fseq_5ch_led_idx=np.concatenate(ch5_led_idx_list) if ch5_led_idx_list else np.zeros(0, dtype=np.int32),
-        fseq_5ch_ch_off=np.concatenate(ch5_ch_off_list) if ch5_ch_off_list else np.zeros(0, dtype=np.int32),
+        fseq_rgb_led_idx=rgb_led_idx_arr,
+        fseq_rgb_ch_off=rgb_ch_off_arr,
+        fseq_5ch_led_idx=ch5_led_idx_arr,
+        fseq_5ch_ch_off=ch5_ch_off_arr,
         has_calibrated_3d=has_cal,
         strip_ranges=strip_ranges,
         is_hue=is_hue_arr,
         led_model_idx=led_model_idx_arr,
         models_info=models_info,
+        fseq_has_overlap=fseq_has_overlap,
     )
 
 
 def pack_rgb_to_fseq_frame(rgb_u8: np.ndarray, layout: RoomLayout) -> bytes:
-    """Pack (total_leds, 3) uint8 RGB into xLights channel buffer bytes (vectorized)."""
+    """Pack (total_leds, 3) uint8 RGB into xLights channel buffer bytes (vectorized, HTP on shared channels)."""
     buf = np.zeros(layout.fseq_channel_count, dtype=np.uint8)
+    htp = bool(getattr(layout, "fseq_has_overlap", False))
     if layout.fseq_rgb_led_idx.size > 0:
         cols = rgb_u8[layout.fseq_rgb_led_idx]
         offs = layout.fseq_rgb_ch_off
-        buf[offs] = cols[:, 0]
-        buf[offs + 1] = cols[:, 1]
-        buf[offs + 2] = cols[:, 2]
+        if htp:
+            np.maximum.at(buf, offs, cols[:, 0])
+            np.maximum.at(buf, offs + 1, cols[:, 1])
+            np.maximum.at(buf, offs + 2, cols[:, 2])
+        else:
+            buf[offs] = cols[:, 0]
+            buf[offs + 1] = cols[:, 1]
+            buf[offs + 2] = cols[:, 2]
     if layout.fseq_5ch_led_idx.size > 0:
         cols = rgb_u8[layout.fseq_5ch_led_idx]
         offs = layout.fseq_5ch_ch_off
         w = np.minimum(np.minimum(cols[:, 0], cols[:, 1]), cols[:, 2])
-        buf[offs] = cols[:, 0] - w
-        buf[offs + 1] = cols[:, 1] - w
-        buf[offs + 2] = cols[:, 2] - w
-        buf[offs + 3] = w
-        buf[offs + 4] = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
+        cw = (w.astype(np.uint16) * 165 // 255).astype(np.uint8)
+        if htp:
+            np.maximum.at(buf, offs, cols[:, 0] - w)
+            np.maximum.at(buf, offs + 1, cols[:, 1] - w)
+            np.maximum.at(buf, offs + 2, cols[:, 2] - w)
+            np.maximum.at(buf, offs + 3, w)
+            np.maximum.at(buf, offs + 4, cw)
+        else:
+            buf[offs] = cols[:, 0] - w
+            buf[offs + 1] = cols[:, 1] - w
+            buf[offs + 2] = cols[:, 2] - w
+            buf[offs + 3] = w
+            buf[offs + 4] = cw
     return buf.tobytes()
 
 
@@ -512,7 +544,8 @@ class SequencerManager:
 
         self._lock = threading.RLock()
         self._bake_lock = threading.Lock()
-        self._active_bake_files: Dict[str, str] = {}
+        self._active_bake_files: Dict[str, Tuple[str, str]] = {}
+        self._active_bake_running: set[str] = set()
         self._spatial_map: SpatialMapConfig = self._load_spatial_map()
         self.xlights_rules: XlightsRulesStore = XlightsRulesStore(base_dir)
         self.custom_effects: CustomEffectStore = CustomEffectStore(base_dir)
@@ -813,8 +846,9 @@ class SequencerManager:
                 self._active_project.media_file == old_name
                 or os.path.basename(self._active_project.media_file) == old_name
             ):
-                self._active_project.media_file = new_name
-                self._active_project.media_type = new_type
+                self._active_project = self._active_project.model_copy(
+                    update={"media_file": new_name, "media_type": new_type}
+                )
                 self._refresh_active_audio_locked()
         return updated
 
@@ -846,6 +880,16 @@ class SequencerManager:
     def get_active_project(self) -> Optional[SequenceProject]:
         with self._lock:
             return self._active_project.model_copy(deep=True) if self._active_project else None
+
+    def get_active_project_readonly(self) -> Optional[SequenceProject]:
+        """Return a shared read-only snapshot reference without deep-copying clips on hot paths."""
+        with self._lock:
+            return self._active_project
+
+    def get_active_project_id(self) -> str:
+        """Return the active project's ID without copying the project graph."""
+        with self._lock:
+            return self._active_project.id if self._active_project else ""
 
     def get_active_analysis(self) -> Dict[str, Any]:
         with self._lock:
@@ -1191,8 +1235,9 @@ class SequencerManager:
         cfg: AppConfig,
         requested_filename: Optional[str] = None,
         overwrite: bool = False,
+        token: Optional[str] = None,
     ) -> str:
-        """Reserve a unique `.fseq` destination for `proj`, preventing cross-project overwrites & races."""
+        """Reserve a unique `.fseq` destination for `proj`, preventing same- and cross-project races."""
         owner_show_id = proj.linked_show_id or f"show_{proj.id}"
         explicit = bool(requested_filename and requested_filename.strip())
         if explicit:
@@ -1205,18 +1250,26 @@ class SequencerManager:
                 candidate = self._sanitize_bake_filename(proj.name or "sequence")
 
         short_id = re.sub(r"[^a-zA-Z0-9_-]", "", proj.id or "")[-8:] or "proj"
+        tok = token or uuid.uuid4().hex[:12]
         with self._bake_lock:
+            for active_key, (h_pid, h_tok) in self._active_bake_files.items():
+                if h_pid == proj.id and h_tok != tok:
+                    raise FileExistsError(
+                        f"A bake for project '{proj.name or proj.id}' is already in progress "
+                        f"({active_key}); wait for it to finish"
+                    )
+
             def _conflict_reason(name: str) -> Optional[str]:
                 key = name.lower()
                 holder = self._active_bake_files.get(key)
-                if holder is not None and holder != proj.id:
-                    return f"'{name}' is currently being baked by another project ({holder})"
+                if holder is not None and holder != (proj.id, tok):
+                    return f"'{name}' is currently being baked ({holder[0]})"
                 other_show = next((s for s in cfg.shows if s.fseq_file.lower() == key and s.id != owner_show_id), None)
                 if other_show is not None:
                     return f"'{name}' belongs to another show ('{other_show.name}')"
                 own_show = next((s for s in cfg.shows if s.id == owner_show_id and s.fseq_file.lower() == key), None)
                 dest_path = os.path.join(self.fseq_dir, name)
-                if os.path.exists(dest_path) and own_show is None and holder != proj.id:
+                if os.path.exists(dest_path) and own_show is None and holder != (proj.id, tok):
                     return f"'{name}' already exists on disk and is not linked to this project"
                 return None
 
@@ -1226,7 +1279,7 @@ class SequencerManager:
                     if not overwrite:
                         raise FileExistsError(f"{reason}; choose another filename or set overwrite=true")
                     holder = self._active_bake_files.get(candidate.lower())
-                    if holder is not None and holder != proj.id:
+                    if holder is not None and holder != (proj.id, tok):
                         raise FileExistsError(f"{reason}; wait for it to finish")
                 else:
                     stem = candidate[:-5]
@@ -1236,13 +1289,14 @@ class SequencerManager:
                         candidate = f"{stem}_{short_id}_{suffix}.fseq"
                         suffix += 1
 
-            self._active_bake_files[candidate.lower()] = proj.id
+            self._active_bake_files[candidate.lower()] = (proj.id, tok)
             return candidate
 
-    def release_bake_filename(self, filename: str, project_id: str) -> None:
+    def release_bake_filename(self, filename: str, project_id: str, token: Optional[str] = None) -> None:
         key = (filename or "").lower()
         with self._bake_lock:
-            if self._active_bake_files.get(key) == project_id:
+            holder = self._active_bake_files.get(key)
+            if holder is not None and holder[0] == project_id and (token is None or holder[1] == token):
                 self._active_bake_files.pop(key, None)
 
     def bake_project_to_fseq(
@@ -1253,6 +1307,7 @@ class SequencerManager:
         progress_cb: Optional[Callable[[int, int], None]] = None,
         target_fps: Optional[int] = None,
         overwrite: bool = False,
+        reservation_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Bake full SequenceProject to standard xLights .fseq v2 zlib file at `target_fps` (or project.fps)."""
         # Freeze complete room layout & isolated per-export render state upfront so live config edits
@@ -1273,14 +1328,28 @@ class SequencerManager:
         bake_states: Dict[str, ShaderStateBox] = {}
         bake_last_rgb: Dict[str, np.ndarray] = {}
 
+        already_reserved = False
+        active_tok = reservation_token or uuid.uuid4().hex[:12]
         with self._bake_lock:
             own_key = self._sanitize_bake_filename(output_filename).lower() if (output_filename and output_filename.strip()) else ""
-            already_reserved = bool(own_key) and self._active_bake_files.get(own_key) == proj.id
-        safe_base = (
-            self._sanitize_bake_filename(output_filename or "")
-            if already_reserved
-            else self.reserve_bake_filename(proj, cfg, output_filename, overwrite=overwrite)
-        )
+            holder = self._active_bake_files.get(own_key) if own_key else None
+            if (
+                holder is not None
+                and holder[0] == proj.id
+                and own_key not in self._active_bake_running
+                and (reservation_token is None or holder[1] == reservation_token)
+            ):
+                already_reserved = True
+                active_tok = holder[1]
+                self._active_bake_running.add(own_key)
+        if already_reserved:
+            safe_base = self._sanitize_bake_filename(output_filename or "")
+        else:
+            safe_base = self.reserve_bake_filename(
+                proj, cfg, output_filename, overwrite=overwrite, token=active_tok
+            )
+            with self._bake_lock:
+                self._active_bake_running.add(safe_base.lower())
         dest = os.path.join(self.fseq_dir, safe_base)
         os.makedirs(self.fseq_dir, exist_ok=True)
 
@@ -1313,5 +1382,7 @@ class SequencerManager:
                 dest, frozen_layout.fseq_channel_count, fps, _gen, total_frames, step_ms=actual_step_ms
             )
         finally:
+            with self._bake_lock:
+                self._active_bake_running.discard(safe_base.lower())
             if not already_reserved:
-                self.release_bake_filename(safe_base, proj.id)
+                self.release_bake_filename(safe_base, proj.id, token=active_tok)

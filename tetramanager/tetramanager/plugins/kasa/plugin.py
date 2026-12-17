@@ -1003,7 +1003,7 @@ class KasaPlugin(LightProviderPlugin):
         if virt_ov:
             bri_v = float(global_brightness)
             for dev in active_devs:
-                if dev.disabled:
+                if dev.disabled or not self._can_animate_device(kasa_cfg, dev):
                     continue
                 v_pix = virt_ov.get(f"kasa:{dev.id}")
                 if v_pix is None:

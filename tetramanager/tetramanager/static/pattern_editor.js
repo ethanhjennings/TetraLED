@@ -248,8 +248,95 @@
     return ((x >>> 16) ^ x) >>> 0;
   }
 
-  function sampleSourceRgb(stops, u, blend) {
-    const c = tc();
+  function srgbToLin(c) {
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+
+  function linToSrgb(c) {
+    if (c <= 0) return 0;
+    if (c >= 1) return 1;
+    return c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  }
+
+  function srgbToOklab(r, g, b) {
+    const rl = srgbToLin(r), gl = srgbToLin(g), bl = srgbToLin(b);
+    const l_ = Math.cbrt(0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl);
+    const m_ = Math.cbrt(0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl);
+    const s_ = Math.cbrt(0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl);
+    return [
+      0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+      1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+      0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    ];
+  }
+
+  function oklabToSrgb(L, a, b) {
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    const l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+    return [
+      linToSrgb(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3),
+      linToSrgb(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3),
+      linToSrgb(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3),
+    ];
+  }
+
+  function rgb01ToHsv(r, g, b) {
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+    let h = 0;
+    if (d > 0) {
+      if (mx === r) h = ((g - b) / d) % 6;
+      else if (mx === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h = ((h / 6) % 1 + 1) % 1;
+    }
+    return [h, mx <= 0 ? 0 : d / mx, mx];
+  }
+
+  function hsvToRgb01(h, s, v) {
+    const h6 = (((h % 1) + 1) % 1) * 6;
+    const i = Math.floor(h6) % 6;
+    const f = h6 - Math.floor(h6);
+    const p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
+    if (i === 0) return [v, t, p];
+    if (i === 1) return [q, v, p];
+    if (i === 2) return [p, v, t];
+    if (i === 3) return [p, q, v];
+    if (i === 4) return [t, p, v];
+    return [v, p, q];
+  }
+
+  function lerpColorRgb(c0, c1, f, space) {
+    if (f <= 0) return c0;
+    if (f >= 1) return c1;
+    if (space === "oklab") {
+      const o0 = srgbToOklab(c0[0] / 255, c0[1] / 255, c0[2] / 255);
+      const o1 = srgbToOklab(c1[0] / 255, c1[1] / 255, c1[2] / 255);
+      const rgb = oklabToSrgb(o0[0] + (o1[0] - o0[0]) * f, o0[1] + (o1[1] - o0[1]) * f, o0[2] + (o1[2] - o0[2]) * f);
+      return [rgb[0] * 255, rgb[1] * 255, rgb[2] * 255];
+    }
+    if (space === "hsv") {
+      const [h0, s0, v0] = rgb01ToHsv(c0[0] / 255, c0[1] / 255, c0[2] / 255);
+      const [h1, s1, v1] = rgb01ToHsv(c1[0] / 255, c1[1] / 255, c1[2] / 255);
+      let h;
+      if (s0 < 1e-4) h = h1;
+      else if (s1 < 1e-4) h = h0;
+      else {
+        const dh = ((((h1 - h0 + 0.5) % 1) + 1) % 1) - 0.5;
+        h = (((h0 + dh * f) % 1) + 1) % 1;
+      }
+      const rgb = hsvToRgb01(h, s0 + (s1 - s0) * f, v0 + (v1 - v0) * f);
+      return [rgb[0] * 255, rgb[1] * 255, rgb[2] * 255];
+    }
+    return [
+      c0[0] + (c1[0] - c0[0]) * f,
+      c0[1] + (c1[1] - c0[1]) * f,
+      c0[2] + (c1[2] - c0[2]) * f,
+    ];
+  }
+
+  function sampleSourceRgb(stops, u, blend, colorSpace = "rgb") {
     if (!stops.length) return [255, 190, 100];
     if (stops.length === 1) return stops[0].color;
     const x = clamp(u, 0, 1);
@@ -262,11 +349,7 @@
     let f = span <= 1e-6 ? 0 : (x - a.pos) / span;
     if (blend === "hard") f = f < 0.5 ? 0 : 1;
     else if (blend === "smooth") f = 0.5 - 0.5 * Math.cos(f * Math.PI);
-    return [
-      a.color[0] + (b.color[0] - a.color[0]) * f,
-      a.color[1] + (b.color[1] - a.color[1]) * f,
-      a.color[2] + (b.color[2] - a.color[2]) * f,
-    ];
+    return lerpColorRgb(a.color, b.color, f, colorSpace);
   }
 
   function sampleGradMap(gm, u, blend) {
@@ -294,7 +377,7 @@
     for (let i = 0; i <= steps; i++) {
       const u = i / steps;
       const [sv, sa] = sampleGradMap(gm, u, layer.map_blend);
-      const rgb = sampleSourceRgb(src.stops, sv, layer.blend);
+      const rgb = sampleSourceRgb(src.stops, sv, layer.blend, layer.color_space);
       parts.push(`rgba(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])},${sa.toFixed(2)}) ${((u * 100)).toFixed(1)}%`);
     }
     return `linear-gradient(90deg,${parts.join(",")})`;
@@ -497,7 +580,7 @@
             const cw = (((sv + cycShift) % 1) + 1) % 1;
             sv = srcFold ? 1 - Math.abs(2 * cw - 1) : cw;
           }
-          const rgb = sampleSourceRgb(stops, sv, ly.blend);
+          const rgb = sampleSourceRgb(stops, sv, ly.blend, ly.color_space);
           const bm = animBri(anim, ub, tSec, speed, depth, dir, p);
           composite(acc, p * 3, rgb[0] * bm, rgb[1] * bm, rgb[2] * bm, sa * opacity, ly.blend_mode);
         }
@@ -1316,7 +1399,7 @@
       mapBar.style.background = css;
       mapBar.innerHTML = gm
         .map((st, idx) => {
-          const rgb = sampleSourceRgb(src.stops, st.val, ly.blend);
+          const rgb = sampleSourceRgb(src.stops, st.val, ly.blend, ly.color_space);
           const bg = `rgba(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])},${st.alpha.toFixed(2)})`;
           return `<button type="button" class="tgfx-pin ${idx === selectedMapIdx ? "selected" : ""}" data-mi="${idx}" style="left:${(st.pos * 100).toFixed(2)}%; background:${bg};" title="Stop ${idx + 1}: at ${Math.round(st.pos * 100)}% -> source ${Math.round(st.val * 100)}% (opacity ${Math.round(st.alpha * 100)}%)"></button>`;
         })
@@ -1734,7 +1817,7 @@
       mapBar.style.background = gradMapToCss(ly);
       if (cur) {
         const src = tc().resolveSourceForConfig(ly);
-        const rgb = sampleSourceRgb(src.stops, cur.val, ly.blend);
+        const rgb = sampleSourceRgb(src.stops, cur.val, ly.blend, ly.color_space);
         const pin = mapBar.querySelector(`.tgfx-pin[data-mi="${selectedMapIdx}"]`);
         if (pin) pin.style.background = `rgba(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])},${cur.alpha.toFixed(2)})`;
         mapInfo.textContent = `Stop ${selectedMapIdx + 1}/${ly.grad_map.length} · pos ${Math.round(cur.pos * 100)}% → src ${Math.round(cur.val * 100)}%`;
@@ -1786,7 +1869,7 @@
 
     selMblend.addEventListener("change", () => { curLayer().map_blend = selMblend.value; renderGradientPatternEditor(); renderLayersList(); emit(true); });
     selSblend.addEventListener("change", () => { curLayer().blend = selSblend.value; renderGradientSourceEditor(); renderGradientPatternEditor(); renderLayersList(); emit(true); });
-    selCspace.addEventListener("change", () => { curLayer().color_space = selCspace.value; emit(true); });
+    selCspace.addEventListener("change", () => { curLayer().color_space = selCspace.value; renderGradientSourceEditor(); renderGradientPatternEditor(); renderLayersList(); emit(true); });
     selAnim.addEventListener("change", () => {
       const ly = curLayer();
       ly.anim = selAnim.value;

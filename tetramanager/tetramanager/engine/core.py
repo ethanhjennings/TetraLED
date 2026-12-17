@@ -900,6 +900,8 @@ class ShowEngine(
                         merged[key].update(val)
                     else:
                         merged[key] = val
+            if "idle_mode" in updates and "effect_layers" not in updates:
+                merged["effect_layers"] = []
             if "slider_match_power_fade" in updates and "slider_fade_mode" not in updates:
                 merged["slider_fade_mode"] = "match" if updates["slider_match_power_fade"] else "instant"
             self.config = AppConfig(**merged)
@@ -970,9 +972,34 @@ class ShowEngine(
         return saved
 
     @staticmethod
+    def validate_shared_pins(ctrl: ControllerConfig) -> None:
+        """Reject enabled logical strips sharing a GPIO pin with mismatched wire formats."""
+        by_pin: Dict[int, Tuple[int, StripConfig]] = {}
+        for si, s in enumerate(ctrl.strips):
+            if not s.enabled or s.count <= 0:
+                continue
+            pin = int(s.pin)
+            prev = by_pin.get(pin)
+            if prev is None:
+                by_pin[pin] = (si, s)
+                continue
+            p_idx, p_strip = prev
+            if (
+                s.strip_type != p_strip.strip_type
+                or s.color_order != p_strip.color_order
+                or bool(s.swap_white) != bool(p_strip.swap_white)
+            ):
+                raise ValueError(
+                    f"Strips {p_idx} and {si} share GPIO {pin} with incompatible wire settings "
+                    f"({p_strip.strip_type}/{p_strip.color_order}/swap_white={bool(p_strip.swap_white)} vs "
+                    f"{s.strip_type}/{s.color_order}/swap_white={bool(s.swap_white)})"
+                )
+
+    @staticmethod
     def validate_controller_channels(ctrl: ControllerConfig, max_channels: Optional[int] = None) -> None:
         from ..models import MAX_NODE_DDP_CHANNELS
 
+        ShowEngine.validate_shared_pins(ctrl)
         limit = int(max_channels) if (max_channels and int(max_channels) > 0) else MAX_NODE_DDP_CHANNELS
         logical_end = ctrl.total_channels()
         hw_end = ctrl.hardware_total_channels()
@@ -1196,6 +1223,43 @@ class ShowEngine(
             self._save_config_obj(self.config)
             return target.model_copy(deep=True)
 
+    @staticmethod
+    def _virtual_strip_touches_flagged_zone(
+        cfg: AppConfig, vs: VirtualStrip, flagged: set[str]
+    ) -> bool:
+        ctrl_by_id = {c.id: c for c in cfg.controllers}
+        for seg in vs.segments:
+            tid = seg.target_id
+            if tid in flagged:
+                return True
+            if tid.startswith("strip:"):
+                parts = tid.split(":")
+                if len(parts) != 3:
+                    continue
+                ctrl = ctrl_by_id.get(parts[1])
+                if ctrl is None:
+                    continue
+                try:
+                    si = int(parts[2])
+                except ValueError:
+                    continue
+                if si < 0 or si >= len(ctrl.strips):
+                    continue
+                strip = ctrl.strips[si]
+                if not strip.zones:
+                    continue
+                base_len = int(strip.count)
+                sub_s = max(0, min(base_len, int(seg.start_led))) if seg.start_led is not None else 0
+                sub_e = max(sub_s, min(base_len, int(seg.stop_led))) if seg.stop_led is not None else base_len
+                for zi, z in enumerate(strip.zones):
+                    if f"zone:{ctrl.id}:{si}:{zi}" not in flagged:
+                        continue
+                    zs = max(sub_s, max(0, min(base_len, int(z.start_led))))
+                    ze = min(sub_e, max(0, min(base_len, int(z.stop_led))))
+                    if ze > zs:
+                        return True
+        return False
+
     def get_private_member_ids(self, cfg: AppConfig) -> set[str]:
         """Return canonical IDs of every light (strip/zone/plugin) marked private directly or via parent."""
         priv: set[str] = set()
@@ -1213,7 +1277,7 @@ class ShowEngine(
         for plugin in self.plugins.active_plugins:
             priv.update(plugin.get_private_member_ids())
         for vs in (cfg.virtual_strips or []):
-            if vs.private or any(seg.target_id in priv for seg in vs.segments):
+            if vs.private or self._virtual_strip_touches_flagged_zone(cfg, vs, priv):
                 priv.add(f"virtual:{vs.id}")
         return priv
 
@@ -1235,7 +1299,7 @@ class ShowEngine(
         for plugin in self.plugins.active_plugins:
             inv.update(plugin.get_invisible_member_ids())
         for vs in (cfg.virtual_strips or []):
-            if vs.visibility == "invisible" or any(seg.target_id in inv for seg in vs.segments):
+            if vs.visibility == "invisible" or self._virtual_strip_touches_flagged_zone(cfg, vs, inv):
                 inv.add(f"virtual:{vs.id}")
         return inv
 
@@ -1404,15 +1468,27 @@ class ShowEngine(
             if zone_index < 0 or zone_index >= len(strip.zones):
                 raise IndexError(f"Zone index {zone_index} out of range")
             zone = strip.zones[zone_index]
+            next_disabled = bool(disabled) if disabled is not None else bool(zone.disabled)
+            is_locked_off = bool(strip.disabled or next_disabled)
+            if is_locked_off and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
+            norm_eff = None
+            if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
+                norm_eff = self._normalize_effect(effect, clear_effect)
+            norm_tr = None
+            if clear_transition or transition is not None:
+                norm_tr = self._normalize_transition(transition, clear_transition)
+            if visibility is not None or private is not None:
+                apply_visibility_update(zone.model_copy(), visibility, private)
+
             if strip.brightness < 255:
                 strip.brightness = 255
             if disabled is not None:
-                zone.disabled = bool(disabled)
+                zone.disabled = next_disabled
                 if zone.disabled:
                     zone.power = False
-            is_locked_off = bool(strip.disabled or zone.disabled)
-            if is_locked_off and (power is True or brightness is not None):
-                raise ValueError("This light is disabled")
             if power is not None:
                 zone.power = False if is_locked_off else bool(power)
             if brightness is not None:
@@ -1420,11 +1496,9 @@ class ShowEngine(
             if name is not None:
                 zone.name = str(name).strip() or zone.name
             if clear_effect or effect is not None:
-                if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
-                zone.effect = self._normalize_effect(effect, clear_effect)
+                zone.effect = norm_eff
             if clear_transition or transition is not None:
-                zone.transition = self._normalize_transition(transition, clear_transition)
+                zone.transition = norm_tr
             apply_visibility_update(zone, visibility, private)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = target.model_copy(deep=True)
@@ -1473,11 +1547,16 @@ class ShowEngine(
                     # Mixed private + public zones on this GPIO: never let guest affect private or disabled zones
                     if strip.disabled and (power is True or brightness is not None):
                         raise ValueError("This light is disabled")
+                    pub_zones = [z for z in strip.zones if not z.private]
+                    if (power is True or brightness is not None) and pub_zones and all(z.disabled for z in pub_zones):
+                        raise ValueError("This light is disabled")
+                    norm_eff = None
+                    if clear_effect or effect is not None:
+                        if not clear_effect:
+                            self._ensure_guest_effect_allowed(effect)
+                        norm_eff = self._normalize_effect(effect, clear_effect)
                     if power is not None:
                         if power:
-                            pub_zones = [z for z in strip.zones if not z.private]
-                            if pub_zones and all(z.disabled for z in pub_zones):
-                                raise ValueError("This light is disabled")
                             if not strip.power:
                                 for z in strip.zones:
                                     if z.private or z.disabled:
@@ -1493,17 +1572,11 @@ class ShowEngine(
                                     z.power = False
                             strip.power = any(z.power and not z.disabled for z in strip.zones)
                     if brightness is not None:
-                        pub_zones = [z for z in strip.zones if not z.private]
-                        if pub_zones and all(z.disabled for z in pub_zones):
-                            raise ValueError("This light is disabled")
                         bri = max(0, min(255, int(brightness)))
                         for z in strip.zones:
                             if not z.private and not z.disabled:
                                 z.brightness = bri
                     if clear_effect or effect is not None:
-                        if not clear_effect:
-                            self._ensure_guest_effect_allowed(effect)
-                        norm_eff = self._normalize_effect(effect, clear_effect)
                         for z in strip.zones:
                             if not z.private:
                                 z.effect = norm_eff.model_copy(deep=True) if norm_eff else None
@@ -1515,14 +1588,26 @@ class ShowEngine(
                         self._idle_wake.set()
                     self._persist_config_payload(rev, payload, defer_save=defer_save)
                     return saved
+            next_disabled = bool(disabled) if (disabled is not None and not guest_mode) else bool(strip.disabled)
+            if next_disabled and (power is True or brightness is not None):
+                raise ValueError("This light is disabled")
+            norm_eff = None
+            if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
+                norm_eff = self._normalize_effect(effect, clear_effect)
+            norm_tr = None
+            if clear_transition or transition is not None:
+                norm_tr = self._normalize_transition(transition, clear_transition)
+            if visibility is not None or private is not None:
+                apply_visibility_update(strip.model_copy(), visibility, private)
+
             if disabled is not None and not guest_mode:
-                strip.disabled = bool(disabled)
+                strip.disabled = next_disabled
                 if strip.disabled:
                     strip.power = False
                     for z in strip.zones:
                         z.power = False
-            if strip.disabled and (power is True or brightness is not None):
-                raise ValueError("This light is disabled")
             if power is not None:
                 strip.power = False if strip.disabled else bool(power)
             if brightness is not None:
@@ -1537,11 +1622,9 @@ class ShowEngine(
             if name is not None:
                 strip.name = str(name).strip()
             if clear_effect or effect is not None:
-                if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
-                strip.effect = self._normalize_effect(effect, clear_effect)
+                strip.effect = norm_eff
             if clear_transition or transition is not None:
-                strip.transition = self._normalize_transition(transition, clear_transition)
+                strip.transition = norm_tr
             apply_visibility_update(strip, visibility, private)
             if white_balance is not None and not guest_mode:
                 strip.white_balance = white_balance.model_copy(deep=True)
@@ -3131,24 +3214,34 @@ class ShowEngine(
                 priv_ids = self.get_private_member_ids(cfg)
                 if f"virtual:{vs.id}" in priv_ids:
                     raise PermissionError("This combo strip is private")
+            next_disabled = bool(disabled) if (disabled is not None and not guest_mode) else bool(vs.disabled)
+            if next_disabled and (power is True or brightness is not None):
+                raise ValueError("This combo strip is disabled")
+            norm_eff = None
+            if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
+                norm_eff = self._normalize_effect(effect, clear_effect)
+            norm_tr = None
+            if (clear_transition or transition is not None) and not guest_mode:
+                norm_tr = self._normalize_transition(transition, clear_transition)
+            if not guest_mode and (visibility is not None or private is not None):
+                apply_visibility_update(vs.model_copy(), visibility, private)
+
             if disabled is not None and not guest_mode:
-                vs.disabled = bool(disabled)
+                vs.disabled = next_disabled
                 if vs.disabled:
                     vs.power = False
-            if vs.disabled and (power is True or brightness is not None):
-                raise ValueError("This combo strip is disabled")
             if power is not None:
-                vs.power = bool(power)
+                vs.power = False if vs.disabled else bool(power)
             if brightness is not None:
                 vs.brightness = max(0, min(255, int(brightness)))
             if name is not None and not guest_mode:
                 vs.name = str(name).strip()[:80] or vs.name
             if clear_effect or effect is not None:
-                if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
-                vs.effect = self._normalize_effect(effect, clear_effect)
+                vs.effect = norm_eff
             if (clear_transition or transition is not None) and not guest_mode:
-                vs.transition = self._normalize_transition(transition, clear_transition)
+                vs.transition = norm_tr
             if not guest_mode:
                 apply_visibility_update(vs, visibility, private)
             rev, payload = self._next_config_payload_unlocked(cfg, defer_save=defer_save)
@@ -3320,8 +3413,23 @@ class ShowEngine(
             eff_copy.mode = "warm_white_shimmer"
         with self._cfg_lock:
             cfg = self.config
-            pid = (preset_id or "").strip() or f"ep_{uuid.uuid4().hex[:10]}"
+            raw_pid = (preset_id or "").strip()
+            pid = raw_pid or f"ep_{uuid.uuid4().hex[:10]}"
             existing = next((p for p in cfg.effect_presets if p.id == pid), None)
+            norm_name = clean_name.lower()
+            clash = next(
+                (
+                    p
+                    for p in cfg.effect_presets
+                    if (p.name or "").strip().lower() == norm_name
+                    and (not raw_pid or p.id != pid)
+                ),
+                None,
+            )
+            if clash is not None:
+                raise FileExistsError(
+                    f"A preset named '{clash.name}' already exists; confirm overwrite with its ID"
+                )
             preset = EffectPreset(
                 id=pid,
                 name=clean_name,
@@ -3697,8 +3805,7 @@ class ShowEngine(
                 logger.warning("Spatial map remap skipped during controller swap: %s", exc)
 
             try:
-                active_proj = self.sequencer.get_active_project()
-                active_id = active_proj.id if active_proj is not None else ""
+                active_id = self.sequencer.get_active_project_id()
                 for meta in self.sequencer.list_projects():
                     pid = str(meta.get("id") or "")
                     if not pid:
@@ -3710,7 +3817,13 @@ class ShowEngine(
                     p_changed = False
                     for tr in proj.tracks:
                         nt = self._remap_target_ref(tr.target_id, id_map)
-                        if nt is not None and nt != tr.target_id:
+                        if nt is None:
+                            if tr.target_id != "" or not tr.muted:
+                                tr.target_id = ""
+                                tr.muted = True
+                                p_changed = True
+                                stats["tracks"] += 1
+                        elif nt != tr.target_id:
                             tr.target_id = nt
                             p_changed = True
                             stats["tracks"] += 1
@@ -3998,6 +4111,23 @@ class ShowEngine(
                         self.config.home_order = new_ho
                         cfg_stats["home_order"] = 1
 
+                if self.config.virtual_strips:
+                    vs_remapped = 0
+                    for vs in self.config.virtual_strips:
+                        new_segs: List[VirtualStripSegment] = []
+                        v_changed = False
+                        for seg in vs.segments:
+                            nt = self._remap_target_ref(seg.target_id, id_map)
+                            if nt != seg.target_id:
+                                v_changed = True
+                            if nt is not None:
+                                new_segs.append(seg.model_copy(update={"target_id": nt}))
+                        if v_changed or len(new_segs) != len(vs.segments):
+                            vs.segments = new_segs
+                            vs_remapped += 1
+                    if vs_remapped:
+                        cfg_stats["virtual_strips"] = vs_remapped
+
                 new_last_eff: Dict[str, EffectOverride] = {}
                 for k, v in self._last_active_eff.items():
                     nk = self._remap_target_ref(k, id_map)
@@ -4202,7 +4332,7 @@ class ShowEngine(
             "sequencer": {
                 "active": mode == "sequencer",
                 "paused": bool(mode == "sequencer" and paused),
-                "project_id": (self.sequencer.get_active_project().id if self.sequencer.get_active_project() else ""),
+                "project_id": self.sequencer.get_active_project_id(),
                 "pos_ms": round(self._seq_pos_ms, 1),
                 "live_output": self._seq_live_output,
                 "loop": self._seq_loop,

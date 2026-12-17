@@ -10,7 +10,12 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .ai_jobs import GuestAiRateLimiter, dispatch_antigravity_relay
+from .ai_jobs import (
+    TERMINAL_AI_JOB_STATUSES,
+    AiJobConflictError,
+    GuestAiRateLimiter,
+    dispatch_antigravity_relay,
+)
 from .ai_shader_gen import (
     _dry_run_validate_shader,
     generate_ai_shader,
@@ -133,6 +138,10 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+        cur_status = str(job.get("status") or "")
+        if cur_status in TERMINAL_AI_JOB_STATUSES:
+            raise HTTPException(status_code=409, detail=f"AI job '{job_id}' is already {cur_status}")
+
         ctx = job.get("context") or {}
         timing = ctx.get("clip_timing") or {}
         target_ref = job.get("target_ref") or {}
@@ -149,7 +158,12 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"AI result failed AST/dry-run validation: {exc}")
 
-        completed = engine.sequencer.ai_jobs.complete_job(job_id, validated, provider=req.provider or "antigravity_chat")
+        try:
+            completed = engine.sequencer.ai_jobs.complete_job(job_id, validated, provider=req.provider or "antigravity_chat")
+        except AiJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         await ws_hub.broadcast_event(
             "ai_job_completed",
             {
@@ -169,6 +183,8 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
             job = engine.sequencer.ai_jobs.fail_job(job_id, req.error)
             await ws_hub.broadcast_event("ai_job_failed", {"job_id": job["id"], "error": req.error}, admin_only=True)
             return {"ok": True, "job": job}
+        except AiJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -177,6 +193,8 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
         try:
             job = engine.sequencer.ai_jobs.cancel_job(job_id)
             return {"ok": True, "job": job}
+        except AiJobConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -374,6 +392,7 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
                     "idle_mode": "custom_effect",
                     "custom_effect_id": saved_eff.id,
                     "custom_effect_params": dict(saved_eff.slider_values),
+                    "effect_layers": [],
                 },
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})

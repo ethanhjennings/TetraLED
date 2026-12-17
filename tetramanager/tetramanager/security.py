@@ -699,75 +699,171 @@ class SecurityManager:
 
         # Per-IP login rate limiter: ip -> list of failure monotonic timestamps
         self._login_failures: Dict[str, List[float]] = {}
+        self._secrets_corrupt: bool = False
+        self._secrets_load_error: str = ""
 
         self._load()
 
+    def _parse_secrets_file(self, path: str) -> Dict[str, Any]:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("security_secrets.json root must be a JSON object")
+        fk = str(raw.get("fleet_key_hex", "")).strip()
+        if fk and len(fk) != 64:
+            raise ValueError("fleet_key_hex must be 64 hex characters")
+        fleet_key = bytes.fromhex(fk) if len(fk) == 64 else None
+        pfk = str(raw.get("prev_fleet_key_hex", "")).strip()
+        if pfk and len(pfk) != 64:
+            raise ValueError("prev_fleet_key_hex must be 64 hex characters")
+        prev_fleet_key = bytes.fromhex(pfk) if len(pfk) == 64 else None
+        mode = str(raw.get("fleet_default_mode", "encrypted")).lower()
+        fleet_default_mode = mode if mode in VALID_SEC_MODES else "encrypted"
+        raw_ips = raw.get("ddp_bridge_allowed_ips")
+        bridge_ips = [str(x).strip() for x in raw_ips if str(x).strip()] if isinstance(raw_ips, list) else []
+        ss = str(raw.get("session_secret_hex", "")).strip()
+        if ss and len(ss) != 64:
+            raise ValueError("session_secret_hex must be 64 hex characters")
+        session_secret = bytes.fromhex(ss) if len(ss) == 64 else self._session_secret
+        tok = str(raw.get("api_token", "")).strip() or self._api_token
+        tier = str(raw.get("ai_antigravity_tier", "flash")).strip().lower()
+        gp = str(raw.get("guest_ai_provider", "ollama_local")).strip().lower()
+        per_min = max(1, min(30, int(raw.get("guest_ai_per_min", 3) or 3)))
+        per_hr = max(per_min, min(200, int(raw.get("guest_ai_per_hour", 15) or 15)))
+        raw_psec = raw.get("plugin_secrets")
+        plugin_secrets: Dict[str, Dict[str, str]] = {}
+        if isinstance(raw_psec, dict):
+            plugin_secrets = {
+                str(pid): {str(k): str(v) for k, v in vals.items() if v is not None}
+                for pid, vals in raw_psec.items()
+                if isinstance(vals, dict)
+            }
+        leg_ku = str(raw.get("kasa_username", "")).strip()
+        leg_kp = str(raw.get("kasa_password", ""))
+        if (leg_ku or leg_kp) and "kasa" not in plugin_secrets:
+            plugin_secrets["kasa"] = {"username": leg_ku, "password": leg_kp}
+        domain_cfg = dict(self._domain_cfg)
+        raw_dom = raw.get("custom_domain")
+        if isinstance(raw_dom, dict):
+            for k in list(domain_cfg.keys()):
+                if k in raw_dom:
+                    domain_cfg[k] = raw_dom[k]
+        ui_auth = bool(raw.get("ui_auth_enabled", False))
+        ui_hash = str(raw.get("ui_password_hash", ""))
+        if ui_auth and not ui_hash:
+            raise ValueError("ui_auth_enabled is true but ui_password_hash is missing")
+        return {
+            "fleet_key": fleet_key,
+            "prev_fleet_key": prev_fleet_key,
+            "fleet_default_mode": fleet_default_mode,
+            "strict_discovery": bool(raw.get("strict_discovery", False)),
+            "ddp_bridge_enabled": bool(raw.get("ddp_bridge_enabled", not ui_auth)),
+            "ddp_bridge_allowed_ips": bridge_ips,
+            "ui_auth_enabled": ui_auth,
+            "guest_mode_enabled": bool(raw.get("guest_mode_enabled", True)),
+            "ui_password_hash": ui_hash,
+            "session_secret": session_secret,
+            "api_token": tok,
+            "ai_provider": str(raw.get("ai_provider", "builtin")).strip().lower() or "builtin",
+            "ai_model": str(raw.get("ai_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash",
+            "ai_base_url": str(raw.get("ai_base_url", "")).strip(),
+            "ai_api_key": str(raw.get("ai_api_key", "")).strip(),
+            "ai_ollama_url": str(raw.get("ai_ollama_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434",
+            "ai_ollama_model": str(raw.get("ai_ollama_model", "qwen2.5-coder:1.5b")).strip() or "qwen2.5-coder:1.5b",
+            "ai_relay_url": str(raw.get("ai_relay_url", "")).strip(),
+            "ai_relay_secret": str(raw.get("ai_relay_secret", "")).strip(),
+            "ai_antigravity_tier": tier if tier in ("flash_lite", "flash", "pro") else "flash",
+            "guest_ai_enabled": bool(raw.get("guest_ai_enabled", True)),
+            "guest_ai_provider": gp if gp in ("ollama_local", "gemini_flash_lite", "builtin") else "ollama_local",
+            "guest_ai_per_min": per_min,
+            "guest_ai_per_hour": per_hr,
+            "plugin_secrets": plugin_secrets,
+            "domain_cfg": domain_cfg,
+        }
+
+    def _apply_secrets_candidate(self, cand: Dict[str, Any]) -> None:
+        self._fleet_key = cand["fleet_key"]
+        self._prev_fleet_key = cand["prev_fleet_key"]
+        self._fleet_default_mode = cand["fleet_default_mode"]
+        self._strict_discovery = cand["strict_discovery"]
+        self._ddp_bridge_enabled = cand["ddp_bridge_enabled"]
+        self._ddp_bridge_allowed_ips = cand["ddp_bridge_allowed_ips"]
+        self._ui_auth_enabled = cand["ui_auth_enabled"]
+        self._guest_mode_enabled = cand["guest_mode_enabled"]
+        self._ui_password_hash = cand["ui_password_hash"]
+        self._session_secret = cand["session_secret"]
+        self._api_token = cand["api_token"]
+        self._ai_provider = cand["ai_provider"]
+        self._ai_model = cand["ai_model"]
+        self._ai_base_url = cand["ai_base_url"]
+        self._ai_api_key = cand["ai_api_key"]
+        self._ai_ollama_url = cand["ai_ollama_url"]
+        self._ai_ollama_model = cand["ai_ollama_model"]
+        self._ai_relay_url = cand["ai_relay_url"]
+        self._ai_relay_secret = cand["ai_relay_secret"]
+        self._ai_antigravity_tier = cand["ai_antigravity_tier"]
+        self._guest_ai_enabled = cand["guest_ai_enabled"]
+        self._guest_ai_provider = cand["guest_ai_provider"]
+        self._guest_ai_per_min = cand["guest_ai_per_min"]
+        self._guest_ai_per_hour = cand["guest_ai_per_hour"]
+        self._plugin_secrets = cand["plugin_secrets"]
+        self._domain_cfg = cand["domain_cfg"]
+
     def _load(self) -> None:
-        if not os.path.isfile(self.secrets_path):
+        bak_path = self.secrets_path + ".bak"
+        primary_exists = os.path.exists(self.secrets_path)
+        bak_exists = os.path.isfile(bak_path)
+        if not primary_exists and not bak_exists:
             self._save()
             return
-        try:
-            with open(self.secrets_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            fk = str(raw.get("fleet_key_hex", "")).strip()
-            self._fleet_key = bytes.fromhex(fk) if len(fk) == 64 else None
-            pfk = str(raw.get("prev_fleet_key_hex", "")).strip()
-            self._prev_fleet_key = bytes.fromhex(pfk) if len(pfk) == 64 else None
-            mode = str(raw.get("fleet_default_mode", "encrypted")).lower()
-            self._fleet_default_mode = mode if mode in VALID_SEC_MODES else "encrypted"
-            self._strict_discovery = bool(raw.get("strict_discovery", False))
-            self._ddp_bridge_enabled = bool(raw.get("ddp_bridge_enabled", not bool(raw.get("ui_auth_enabled", False))))
-            raw_ips = raw.get("ddp_bridge_allowed_ips")
-            if isinstance(raw_ips, list):
-                self._ddp_bridge_allowed_ips = [str(x).strip() for x in raw_ips if str(x).strip()]
-            self._ui_auth_enabled = bool(raw.get("ui_auth_enabled", False))
-            self._guest_mode_enabled = bool(raw.get("guest_mode_enabled", True))
-            self._ui_password_hash = str(raw.get("ui_password_hash", ""))
-            ss = str(raw.get("session_secret_hex", "")).strip()
-            if len(ss) == 64:
-                self._session_secret = bytes.fromhex(ss)
-            tok = str(raw.get("api_token", "")).strip()
-            if tok:
-                self._api_token = tok
-            self._ai_provider = str(raw.get("ai_provider", "builtin")).strip().lower() or "builtin"
-            self._ai_model = str(raw.get("ai_model", "gemini-2.5-flash")).strip() or "gemini-2.5-flash"
-            self._ai_base_url = str(raw.get("ai_base_url", "")).strip()
-            self._ai_api_key = str(raw.get("ai_api_key", "")).strip()
-            self._ai_ollama_url = str(raw.get("ai_ollama_url", "http://127.0.0.1:11434")).strip() or "http://127.0.0.1:11434"
-            self._ai_ollama_model = str(raw.get("ai_ollama_model", "qwen2.5-coder:1.5b")).strip() or "qwen2.5-coder:1.5b"
-            self._ai_relay_url = str(raw.get("ai_relay_url", "")).strip()
-            self._ai_relay_secret = str(raw.get("ai_relay_secret", "")).strip()
-            tier = str(raw.get("ai_antigravity_tier", "flash")).strip().lower()
-            self._ai_antigravity_tier = tier if tier in ("flash_lite", "flash", "pro") else "flash"
-            self._guest_ai_enabled = bool(raw.get("guest_ai_enabled", True))
-            gp = str(raw.get("guest_ai_provider", "ollama_local")).strip().lower()
-            self._guest_ai_provider = gp if gp in ("ollama_local", "gemini_flash_lite", "builtin") else "ollama_local"
-            self._guest_ai_per_min = max(1, min(30, int(raw.get("guest_ai_per_min", 3) or 3)))
-            self._guest_ai_per_hour = max(self._guest_ai_per_min, min(200, int(raw.get("guest_ai_per_hour", 15) or 15)))
-            raw_psec = raw.get("plugin_secrets")
-            if isinstance(raw_psec, dict):
-                self._plugin_secrets = {
-                    str(pid): {str(k): str(v) for k, v in vals.items() if v is not None}
-                    for pid, vals in raw_psec.items()
-                    if isinstance(vals, dict)
-                }
-            # Auto-migrate legacy top-level Kasa credentials into plugin_secrets["kasa"]
-            leg_ku = str(raw.get("kasa_username", "")).strip()
-            leg_kp = str(raw.get("kasa_password", ""))
-            if (leg_ku or leg_kp) and "kasa" not in self._plugin_secrets:
-                self._plugin_secrets["kasa"] = {"username": leg_ku, "password": leg_kp}
-            raw_dom = raw.get("custom_domain")
-            if isinstance(raw_dom, dict):
-                for k in list(self._domain_cfg.keys()):
-                    if k in raw_dom:
-                        self._domain_cfg[k] = raw_dom[k]
-            if self._ui_auth_enabled and not self._ui_password_hash:
-                self._ui_auth_enabled = False
-        except Exception as exc:
-            logger.warning("Failed loading security_secrets.json (%s); initializing fresh secrets", exc)
-            self._save()
+        primary_err: Optional[Exception] = None
+        if primary_exists:
+            try:
+                cand = self._parse_secrets_file(self.secrets_path)
+                self._apply_secrets_candidate(cand)
+                self._secrets_corrupt = False
+                self._secrets_load_error = ""
+                return
+            except Exception as exc:
+                primary_err = exc
+                logger.error(
+                    "Failed loading security_secrets.json (%s); preserving damaged file in place",
+                    exc,
+                )
+        if bak_exists:
+            try:
+                cand = self._parse_secrets_file(bak_path)
+                self._apply_secrets_candidate(cand)
+                self._secrets_corrupt = False
+                self._secrets_load_error = (
+                    f"Recovered from security_secrets.json.bak after primary error: {primary_err}"
+                    if primary_err is not None
+                    else "Recovered from security_secrets.json.bak"
+                )
+                logger.warning("%s", self._secrets_load_error)
+                if not primary_exists:
+                    self._save()
+                return
+            except Exception as bak_exc:
+                logger.error("Failed loading security_secrets.json.bak (%s)", bak_exc)
+        # Never overwrite an existing damaged secrets file with open-admin defaults: fail closed.
+        self._secrets_corrupt = True
+        self._secrets_load_error = str(primary_err or "security_secrets.json unreadable")
+        self._ui_auth_enabled = True
+        self._guest_mode_enabled = False
+        self._ddp_bridge_enabled = False
+        self._strict_discovery = True
+        self._ui_password_hash = "LOCKED_CORRUPT_SECRETS"
+        logger.critical(
+            "Entering fail-closed lock mode because security_secrets.json could not be loaded; "
+            "original file preserved unchanged at %s",
+            self.secrets_path,
+        )
 
-    def _save(self) -> None:
+    def _save(self, *, force: bool = False) -> None:
+        if self._secrets_corrupt and not force:
+            logger.error("Refusing to overwrite damaged security_secrets.json; repair or restore backup first")
+            return
         data = {
             "fleet_key_hex": self._fleet_key.hex() if self._fleet_key else "",
             "prev_fleet_key_hex": self._prev_fleet_key.hex() if self._prev_fleet_key else "",
@@ -806,11 +902,27 @@ class SecurityManager:
             os.chmod(tmp, 0o600)
         except OSError:
             pass
+        if os.path.isfile(self.secrets_path) and not self._secrets_corrupt:
+            try:
+                bak_tmp = self.secrets_path + ".bak.tmp"
+                with open(self.secrets_path, "rb") as src, open(bak_tmp, "wb") as dst:
+                    dst.write(src.read())
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                try:
+                    os.chmod(bak_tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(bak_tmp, self.secrets_path + ".bak")
+            except OSError as exc:
+                logger.warning("Could not refresh security_secrets.json.bak: %s", exc)
         os.replace(tmp, self.secrets_path)
         try:
             os.chmod(self.secrets_path, 0o600)
         except OSError:
             pass
+        if force:
+            self._secrets_corrupt = False
 
     # ------------------------------------------------------------------
     # Fleet & Per-Node Key Management

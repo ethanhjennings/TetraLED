@@ -13,7 +13,7 @@ jobs:
       run:
         working-directory: tetramanager
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -30,7 +30,7 @@ jobs:
       run:
         working-directory: tetranode/tests
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - name: Build and run DDP receiver tests
         run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_ddp_receiver.cpp -o /tmp/test_ddp_receiver && /tmp/test_ddp_receiver
       - name: Build and run relay controller tests
@@ -41,7 +41,7 @@ jobs:
   js-syntax:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

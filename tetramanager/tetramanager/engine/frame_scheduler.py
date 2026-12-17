@@ -244,6 +244,7 @@ class FrameScheduler:
         fps: float,
         requested_lookahead_ms: int,
         telemetry_map: Optional[Mapping[str, Any]] = None,
+        decimate_to_wire: bool = False,
     ) -> int:
         """Compute fleet-safe lookahead (ms) bounded by every controller's real `buf_cap`, FPS & wire time."""
         eff_fps = max(1.0, float(fps))
@@ -265,7 +266,12 @@ class FrameScheduler:
                 cap = est_cap
             # Reserve 2 slots + 15% jitter headroom so ESP32 ring buffers NEVER overflow
             safe_slots = max(3, int((cap - 2) * 0.85))
-            ctrl_max_ms = int(safe_slots * step_ms)
+            if decimate_to_wire:
+                emit_fps = min(eff_fps, max_controller_fps(ctrl, telemetry=t))
+                ctrl_step_ms = 1000.0 / max(1.0, emit_fps)
+            else:
+                ctrl_step_ms = step_ms
+            ctrl_max_ms = int(safe_slots * ctrl_step_ms)
             if ctrl_max_ms < fleet_max_ms:
                 fleet_max_ms = ctrl_max_ms
 
@@ -320,9 +326,16 @@ class FrameScheduler:
         requested_lookahead_ms: int,
         telemetry_map: Optional[Mapping[str, Any]] = None,
     ) -> int:
-        return self.compute_safe_lookahead_ms(
-            controllers, fps=fps, requested_lookahead_ms=requested_lookahead_ms, telemetry_map=telemetry_map
+        req = max(20, int(requested_lookahead_ms))
+        safe = self.compute_safe_lookahead_ms(
+            controllers,
+            fps=fps,
+            requested_lookahead_ms=req,
+            telemetry_map=telemetry_map,
+            decimate_to_wire=True,
         )
+        wire_floor = self.compute_wire_floor_ms(controllers, telemetry_map=telemetry_map)
+        return max(safe, min(req, wire_floor))
 
     def compute_bridge_lookahead_ms(
         self,

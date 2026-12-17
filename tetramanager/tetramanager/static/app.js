@@ -3139,7 +3139,27 @@ function getAllHomeLights() {
           const s0 = seg.start_led != null ? Math.max(0, Math.min(baseLen, Number(seg.start_led) || 0)) : 0;
           const s1 = seg.stop_led != null ? Math.max(s0, Math.min(baseLen, Number(seg.stop_led) || baseLen)) : baseLen;
           totalLeds += (s1 - s0) + Math.max(0, Number(seg.gap_after) || 0);
-        } else if (seg.target_id && !seg.target_id.startsWith("strip:") && !seg.target_id.startsWith("zone:")) {
+        } else if (seg.target_id && seg.target_id.startsWith("strip:")) {
+          const zPrefix = "zone:" + seg.target_id.slice(6) + ":";
+          const matchedZones = lights.filter((l) => l.kind === "zone" && l.id.startsWith(zPrefix));
+          if (matchedZones.length) {
+            foundAny = true;
+            for (const zm of matchedZones) {
+              if (zm.online) anyOnline = true;
+              parentVisibility = _maxVis(parentVisibility, zm.visibility || "public");
+            }
+          }
+          const parts = seg.target_id.split(":");
+          const ci = controllersCache.find((x) => x.config && x.config.id === parts[1]);
+          const si = Number(parts[2]);
+          const st = ci && ci.config && Array.isArray(ci.config.strips) ? ci.config.strips[si] : null;
+          if (st && st.enabled && st.count > 0) {
+            const baseLen = Number(st.count) || 0;
+            const s0 = seg.start_led != null ? Math.max(0, Math.min(baseLen, Number(seg.start_led) || 0)) : 0;
+            const s1 = seg.stop_led != null ? Math.max(s0, Math.min(baseLen, Number(seg.stop_led) || baseLen)) : baseLen;
+            totalLeds += (s1 - s0) + Math.max(0, Number(seg.gap_after) || 0);
+          }
+        } else if (seg.target_id && !seg.target_id.startsWith("zone:")) {
           totalLeds += 1 + Math.max(0, Number(seg.gap_after) || 0);
         }
       }
@@ -6959,7 +6979,19 @@ async function _saveCurrentEffPreset() {
     payload = { ...mergeEffectDraft(inh), layers: Array.isArray(inh?.layers) ? inh.layers : [] };
     if (!payload.mode || payload.mode === "global") payload.mode = "warm_white_shimmer";
   }
-  const existing = (appConfig?.effect_presets || []).find((p) => p.name.toLowerCase() === name.toLowerCase());
+  const normName = name.toLowerCase();
+  const existing = (appConfig?.effect_presets || []).find(
+    (p) => String(p.name || "").trim().toLowerCase() === normName
+  );
+  const wantPrivate = !!privCb?.checked;
+  if (existing) {
+    const privNote = existing.private
+      ? (wantPrivate ? " (private preset)" : " (private preset — overwriting will make it public)")
+      : "";
+    if (!window.confirm(`Overwrite existing preset "${existing.name}"${privNote}?`)) {
+      return;
+    }
+  }
   try {
     const res = await api("/api/effect-presets", {
       method: "POST",
@@ -8865,6 +8897,17 @@ window.homeBriVirtual = function (virtualId, brightness, isFinal = false) {
   );
 };
 
+function _virtualStripMemberNote(m) {
+  if (!m) return "";
+  if (m.kind === "kasa" && !m.canAnimate) {
+    return m.supportsDimming ? "static only (enable Kasa animation)" : "relay/switch (static only)";
+  }
+  if (m.kind === "hue" && m.inEntertainment === false) {
+    return "non-Entertainment (static only)";
+  }
+  return "";
+}
+
 function _renderVirtualStripEditorLists() {
   const segWrap = document.getElementById("vsSegmentsList");
   const pickWrap = document.getElementById("vsPickerList");
@@ -8885,8 +8928,9 @@ function _renderVirtualStripEditorLists() {
           const len = m ? (isLed ? Math.max(0, Number(m.ledCount) || 0) : 1) : 0;
           const gap = Math.max(0, Number(seg.gap_after) || 0);
           totalLeds += len + gap;
+          const note = _virtualStripMemberNote(m);
           const meta = m
-            ? `${m.parent || m.kind} · ${isLed ? `${len} LEDs` : "1 px"}${m.online ? "" : " · offline"}`
+            ? `${m.parent || m.kind} · ${isLed ? `${len} LEDs` : "1 px"}${m.online ? "" : " · offline"}${note ? ` · ${note}` : ""}`
             : "Missing light (will be skipped)";
           return `
             <div class="vs-seg-row" draggable="true" data-vsi="${idx}">
@@ -8993,11 +9037,12 @@ function _renderVirtualStripEditorLists() {
           const c = counts.get(l.id) || 0;
           const isLed = l.kind === "strip" || l.kind === "zone";
           const sz = isLed ? `${l.ledCount || 0} LEDs` : "1 px";
+          const note = _virtualStripMemberNote(l);
           return `
-            <div class="vs-pick-row ${c > 0 ? "is-added" : ""}" data-lid="${esc(l.id)}" role="button" tabindex="0">
+            <div class="vs-pick-row ${c > 0 ? "is-added" : ""}${note ? " is-static-note" : ""}" data-lid="${esc(l.id)}" role="button" tabindex="0"${note ? ` title="Preserved as a spacer; ${esc(note)}"` : ""}>
               <span class="vs-seg-info">
                 <span class="vs-seg-name">${esc(l.name)}</span>
-                <span class="muted vs-seg-meta">${esc(l.parent || l.kind)} · ${sz}${l.online ? "" : " · offline"}</span>
+                <span class="muted vs-seg-meta">${esc(l.parent || l.kind)} · ${sz}${l.online ? "" : " · offline"}${note ? ` · ${esc(note)}` : ""}</span>
               </span>
               <span class="btn btn-sm btn-subtle" style="pointer-events:none;">${c > 0 ? `Added (${c}) +` : "+ Add"}</span>
             </div>`;
@@ -9882,7 +9927,7 @@ function computeNodeConfigDiffs(c, t) {
   return { diffs, livePinByCfgPin };
 }
 
-async function waitForNodeOnline(id, { prevUptime = null, prevPart = "", waitForReboot = true, timeoutMs = 60000, onStage = null } = {}) {
+async function waitForNodeOnline(id, { prevUptime = null, prevPart = "", waitForReboot = true, requireNewPartition = !!prevPart, timeoutMs = 60000, onStage = null } = {}) {
   const deadline = Date.now() + timeoutMs;
   let sawOffline = false;
   let sawRebooted = !waitForReboot;
@@ -9917,6 +9962,10 @@ async function waitForNodeOnline(id, { prevUptime = null, prevPart = "", waitFor
       if (sawRebooted) {
         if (t.ota_state === "pending_verify") {
           onStage?.("Verifying…");
+        } else if (t.ota_state === "invalid" || t.ota_state === "aborted") {
+          return { ok: false, rolledBack: true, item, telemetry: t, pendingVerify: false };
+        } else if (requireNewPartition && prevPart && t.boot_partition && t.boot_partition === prevPart) {
+          return { ok: false, rolledBack: true, unchangedPartition: true, item, telemetry: t, pendingVerify: false };
         } else {
           return { ok: true, item, telemetry: t, pendingVerify: false };
         }
@@ -9926,10 +9975,10 @@ async function waitForNodeOnline(id, { prevUptime = null, prevPart = "", waitFor
   }
   const last = findItem();
   const lt = last && last.telemetry;
-  if (lt && lt.online && sawRebooted) {
-    return { ok: true, item: last, telemetry: lt, pendingVerify: lt.ota_state === "pending_verify" };
+  if (lt && lt.online && sawRebooted && lt.ota_state === "pending_verify") {
+    return { ok: false, timedOut: true, item: last, telemetry: lt, pendingVerify: true };
   }
-  return { ok: false, timedOut: true, item: last, telemetry: lt };
+  return { ok: false, timedOut: true, item: last, telemetry: lt, pendingVerify: false };
 }
 
 window.pushControllerConfig = async function (id, name) {
@@ -10011,6 +10060,7 @@ window.ctrlAction = async function (id, action) {
         prevUptime,
         prevPart,
         waitForReboot: true,
+        requireNewPartition: action === "rollback",
         timeoutMs: 45000,
         onStage: (s) => setNodeOpBusy(id, action, s),
       });
@@ -11231,13 +11281,16 @@ document.getElementById("otaSingleInput").addEventListener("change", async (e) =
       prevUptime,
       prevPart,
       waitForReboot: true,
-      timeoutMs: 60000,
+      timeoutMs: 105000,
       onStage: (s) => setNodeOpBusy(id, "ota", s),
     });
     if (wr.ok) {
       const liveFw = wr.telemetry?.fw || targetFw;
-      const suffix = wr.pendingVerify ? " (verifying)" : "";
-      toast(`${name} updated${liveFw ? ` to v${liveFw}` : ""} and back online${suffix}`, 4800);
+      toast(`${name} updated${liveFw ? ` to v${liveFw}` : ""} and verified online`, 4800);
+    } else if (wr.rolledBack) {
+      toast(`OTA warning: ${name} booted back into its previous partition (${wr.telemetry?.boot_partition || prevPart})`, 6000);
+    } else if (wr.pendingVerify) {
+      toast(`OTA uploaded to ${name} — still pending self-test verification`, 5500);
     } else {
       toast(`OTA uploaded to ${name} — still rebooting (check status shortly)`, 5200);
     }
@@ -11285,7 +11338,7 @@ document.getElementById("otaAllInput").addEventListener("change", async (e) => {
               prevUptime: pre.uptime ?? null,
               prevPart: pre.part || "",
               waitForReboot: true,
-              timeoutMs: 65000,
+              timeoutMs: 105000,
               onStage: (s) => setNodeOpBusy(r.id, "ota", s),
             });
             return { r, wr };
@@ -11297,9 +11350,17 @@ document.getElementById("otaAllInput").addEventListener("change", async (e) => {
         })
       );
       const backOk = waits.filter((w) => w.wr.ok).length;
+      const pending = waits.filter((w) => !w.wr.ok && w.wr.pendingVerify).length;
+      const rolled = waits.filter((w) => !w.wr.ok && w.wr.rolledBack).length;
+      const timed = waits.filter((w) => !w.wr.ok && !w.wr.pendingVerify && !w.wr.rolledBack).length;
       const failedUpload = (res.total || 0) - okTargets.length;
-      const extra = failedUpload > 0 ? ` (${failedUpload} failed upload)` : "";
-      toast(`Fleet OTA complete: ${backOk}/${res.total} updated & back online${extra}`, 5200);
+      const notes = [];
+      if (pending > 0) notes.push(`${pending} pending verify`);
+      if (rolled > 0) notes.push(`${rolled} rolled back`);
+      if (timed > 0) notes.push(`${timed} timed out`);
+      if (failedUpload > 0) notes.push(`${failedUpload} failed upload`);
+      const extra = notes.length ? ` (${notes.join(", ")})` : "";
+      toast(`Fleet OTA complete: ${backOk}/${res.total} verified${extra}`, 5600);
     } catch (err) {
       toast("Fleet OTA failed: " + err.message, 5200);
     }
