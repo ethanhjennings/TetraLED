@@ -223,7 +223,14 @@
   let _hooks = {
     releaseWebSerialPort: async () => null,
     connectAndProvision: async () => {},
-    toast: (msg) => { if (typeof globalScope.toast === "function") globalScope.toast(msg); },
+    toast: (msg, dur) => { if (typeof globalScope.toast === "function") globalScope.toast(msg, dur); },
+    setButtonBusy: (btn, busy, lbl) => { globalScope.TetraUI?.setButtonBusy?.(btn, busy, lbl); },
+    withButtonSpinner: (btn, lbl, fn) =>
+      globalScope.TetraUI?.withButtonSpinner
+        ? globalScope.TetraUI.withButtonSpinner(btn, lbl, fn)
+        : fn(() => {}),
+    waitForNodeOnlineByMac: null,
+    isKnownNodeMac: () => false,
   };
 
   function $(id) {
@@ -678,9 +685,11 @@
     if (_busy) return;
     clearResult();
     _lastFlashed = null;
+    const activeBtn = $(useWebUsb ? "btnUsbFlashWebUsb" : "btnUsbFlashStart");
     const terminal = makeTerminal();
     terminal.clean();
     setBusy(true);
+    _hooks.setButtonBusy(activeBtn, true, "Connecting…");
 
     let transport = null;
     let port = null;
@@ -710,6 +719,7 @@
       }
 
       if (eraseAll) {
+        _hooks.setButtonBusy(activeBtn, true, "Erasing…");
         setProgress(true, {
           stage: "Erasing flash",
           indeterminate: true,
@@ -726,6 +736,7 @@
       }
 
       const t0 = performance.now();
+      let lastBtnPct = -1;
       await conn.loader.writeFlash({
         fileArray: plan.fileArray,
         flashSize: flashSizeOpt,
@@ -736,6 +747,11 @@
         reportProgress(fileIndex, written, total) {
           const frac = total > 0 ? Math.min(1, written / total) : 1;
           const pct = totalWeight > 0 ? ((prefix[fileIndex] + weights[fileIndex] * frac) / totalWeight) * 100 : 0;
+          const rPct = Math.round(pct);
+          if (rPct !== lastBtnPct) {
+            lastBtnPct = rPct;
+            _hooks.setButtonBusy(activeBtn, true, `Flashing ${rPct}%…`);
+          }
           setProgress(true, {
             stage: `Flashing (${fileIndex + 1}/${plan.fileArray.length})`,
             pct,
@@ -745,12 +761,18 @@
         calculateMD5Hash: verifyMd5 ? (image) => md5Bytes(image) : undefined,
       });
 
+      _hooks.setButtonBusy(activeBtn, true, "Resetting…");
       setProgress(true, {
         stage: "Resetting ESP32",
         pct: 100,
         detail: `Applying ${afterReset}…`,
       });
       await conn.loader.after(afterReset);
+      try {
+        await transport.disconnect();
+      } catch (_) {}
+      transport = null;
+
       const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
       terminal.writeLine(`Done in ${elapsed}s.`);
       setProgress(true, { stage: "Flash complete", pct: 100, detail: `Finished in ${elapsed}s` });
@@ -765,16 +787,70 @@
         `${elapsed}s`,
       ].filter(Boolean);
 
-      showResult(
-        true,
-        "ESP32 Flashed Successfully",
-        metaBits.join(" · ") +
-          (plan.isTetraNode
-            ? `<div class="muted" style="margin-top:4px;">The board is rebooting into TetraNode. Click below to set its Name, Wi-Fi, and Fleet Security Key over the same cable.</div>`
-            : ""),
-        { showProvisionBtn: plan.isTetraNode && afterReset !== "no_reset" && afterReset !== "no_reset_stub" }
-      );
-      _hooks.toast(`Flashed ${plan.summary} to ${conn.chipName} in ${elapsed}s!`);
+      const canWaitOnline =
+        plan.isTetraNode &&
+        afterReset !== "no_reset" &&
+        afterReset !== "no_reset_stub" &&
+        !eraseAll &&
+        conn.mac &&
+        typeof _hooks.waitForNodeOnlineByMac === "function" &&
+        _hooks.isKnownNodeMac(conn.mac);
+
+      if (canWaitOnline) {
+        _hooks.setButtonBusy(activeBtn, true, "Waiting for Wi-Fi…");
+        setProgress(true, {
+          stage: "Waiting for node to reconnect",
+          indeterminate: true,
+          detail: "Watching TetraManager for heartbeat after reboot…",
+        });
+        showResult(
+          true,
+          "Flashed — Waiting for Node to Come Online",
+          metaBits.join(" · ") +
+            `<div class="muted" style="margin-top:4px;">Waiting up to 35 s for the rebooted node to report back online with its new firmware…</div>`,
+          { showProvisionBtn: true }
+        );
+        const wr = await _hooks.waitForNodeOnlineByMac(conn.mac, {
+          timeoutMs: 35000,
+          onStage: (s) => {
+            _hooks.setButtonBusy(activeBtn, true, s);
+            setProgress(true, { stage: s, indeterminate: true, detail: "Confirming new firmware boot…" });
+          },
+        });
+        setProgress(true, { stage: wr && wr.ok ? "Online & updated" : "Flash complete", pct: 100, detail: `Flashed in ${elapsed}s` });
+        if (wr && wr.ok) {
+          const nodeName = wr.item?.config?.name || conn.chipName;
+          const liveFw = wr.telemetry?.fw ? `v${wr.telemetry.fw}` : "";
+          showResult(
+            true,
+            `${nodeName} Flashed & Online${liveFw ? ` (${liveFw})` : ""}`,
+            metaBits.join(" · ") +
+              `<div class="muted" style="margin-top:4px;">Reconnected at <code>${escHtml(wr.telemetry?.ip || "")}</code>${liveFw ? ` running <strong>${escHtml(liveFw)}</strong>` : ""}.</div>`,
+            { showProvisionBtn: true }
+          );
+          _hooks.toast(`${nodeName} flashed & back online${liveFw ? ` (${liveFw})` : ""}!`, 4800);
+        } else {
+          showResult(
+            true,
+            "ESP32 Flashed Successfully",
+            metaBits.join(" · ") +
+              `<div class="muted" style="margin-top:4px;">Still waiting for Wi-Fi. Plug it back in near Wi-Fi or click below to check/provision its settings over USB.</div>`,
+            { showProvisionBtn: true }
+          );
+          _hooks.toast(`Flashed ${plan.summary} in ${elapsed}s — waiting for Wi-Fi`, 4800);
+        }
+      } else {
+        showResult(
+          true,
+          "ESP32 Flashed Successfully",
+          metaBits.join(" · ") +
+            (plan.isTetraNode
+              ? `<div class="muted" style="margin-top:4px;">The board is rebooting into TetraNode. Click below to set its Name, Wi-Fi, and Fleet Security Key over the same cable.</div>`
+              : ""),
+          { showProvisionBtn: plan.isTetraNode && afterReset !== "no_reset" && afterReset !== "no_reset_stub" }
+        );
+        _hooks.toast(`Flashed ${plan.summary} to ${conn.chipName} in ${elapsed}s!`, 4500);
+      }
     } catch (err) {
       setProgress(false);
       if (isUserCancelError(err)) {
@@ -784,7 +860,7 @@
         const msg = err && err.message ? err.message : String(err);
         terminal.writeLine(`ERROR: ${msg}`);
         showResult(false, "Flash Failed", escHtml(msg) + formatBootHintIfNeeded(msg));
-        _hooks.toast("Flash failed: " + msg);
+        _hooks.toast("Flash failed: " + msg, 5200);
       }
     } finally {
       if (transport) {
@@ -792,6 +868,7 @@
           await transport.disconnect();
         } catch (_) {}
       }
+      _hooks.setButtonBusy(activeBtn, false);
       setBusy(false);
     }
   }
@@ -799,9 +876,11 @@
   async function runDetect({ useWebUsb = false } = {}) {
     if (_busy) return;
     clearResult();
+    const activeBtn = $(useWebUsb ? "btnUsbFlashDetectWebUsb" : "btnUsbFlashDetect");
     const terminal = makeTerminal();
     terminal.clean();
     setBusy(true);
+    _hooks.setButtonBusy(activeBtn, true, "Detecting…");
     let transport = null;
     try {
       const mod = await loadEsptool();
@@ -817,6 +896,7 @@
         conn.mac ? `MAC: <code>${escHtml(conn.mac)}</code>` : "",
       ].filter(Boolean);
       showResult(true, "ESP32 Detected", bits.join(" · "));
+      _hooks.toast(`Detected ${conn.chipDesc}`);
     } catch (err) {
       setProgress(false);
       if (isUserCancelError(err)) {
@@ -825,11 +905,13 @@
         const msg = err && err.message ? err.message : String(err);
         terminal.writeLine(`ERROR: ${msg}`);
         showResult(false, "Detection Failed", escHtml(msg) + formatBootHintIfNeeded(msg));
+        _hooks.toast("Detection failed: " + msg, 4500);
       }
     } finally {
       if (transport) {
         try { await transport.disconnect(); } catch (_) {}
       }
+      _hooks.setButtonBusy(activeBtn, false);
       setBusy(false);
     }
   }
@@ -840,9 +922,11 @@
       return;
     }
     clearResult();
+    const activeBtn = $("btnUsbFlashEraseOnly");
     const terminal = makeTerminal();
     terminal.clean();
     setBusy(true);
+    _hooks.setButtonBusy(activeBtn, true, "Erasing…");
     let transport = null;
     try {
       const mod = await loadEsptool();
@@ -856,7 +940,7 @@
       await conn.loader.after("hard_reset");
       setProgress(false);
       showResult(true, "Flash Erased", `Wiped ${escHtml(conn.flashSize || "all")} flash on <strong>${escHtml(conn.chipDesc)}</strong>${conn.mac ? ` (MAC <code>${escHtml(conn.mac)}</code>)` : ""}.`);
-      _hooks.toast("ESP32 flash erased");
+      _hooks.toast("ESP32 flash erased", 3800);
     } catch (err) {
       setProgress(false);
       if (isUserCancelError(err)) {
@@ -865,11 +949,13 @@
         const msg = err && err.message ? err.message : String(err);
         terminal.writeLine(`ERROR: ${msg}`);
         showResult(false, "Erase Failed", escHtml(msg) + formatBootHintIfNeeded(msg));
+        _hooks.toast("Erase failed: " + msg, 4500);
       }
     } finally {
       if (transport) {
         try { await transport.disconnect(); } catch (_) {}
       }
+      _hooks.setButtonBusy(activeBtn, false);
       setBusy(false);
     }
   }
@@ -888,7 +974,9 @@
       });
     });
 
-    $("btnUsbFlashRefreshFw")?.addEventListener("click", () => refreshServerFirmware());
+    $("btnUsbFlashRefreshFw")?.addEventListener("click", (ev) =>
+      _hooks.withButtonSpinner(ev.currentTarget, "Checking…", () => refreshServerFirmware())
+    );
 
     $("usbFlashFile")?.addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];

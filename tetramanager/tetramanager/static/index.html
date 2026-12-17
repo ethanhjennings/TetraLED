@@ -441,12 +441,12 @@
                 <button id="btnOpenUsbWizard" type="button" class="btn btn-sm">USB Node Setup</button>
                 <button id="btnOpenUsbFlasher" type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);">Flash ESP32 (USB)</button>
                 <button id="btnQuickPairFleet" type="button" class="btn btn-sm">Pair &amp; Lock Fleet</button>
-                <label class="btn btn-sm">
-                  Fleet OTA (.bin)
+                <label id="btnOtaAllLabel" class="btn btn-sm">
+                  <span class="btn-label">Fleet OTA (.bin)</span>
                   <input id="otaAllInput" type="file" accept=".bin" hidden />
                 </label>
-                <label class="btn btn-sm" title="Import xlights_networks.xml controller IP &amp; channel assignments">
-                  Import Networks XML
+                <label id="btnImportXmlLabel" class="btn btn-sm" title="Import xlights_networks.xml controller IP &amp; channel assignments">
+                  <span class="btn-label">Import Networks XML</span>
                   <input id="importXmlInput" type="file" accept=".xml" hidden />
                 </label>
                 <button type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" onclick="window.openXlightsImportModal && window.openXlightsImportModal('models')">Import xLights Models</button>
@@ -1452,6 +1452,7 @@
       </div>
       <form id="controllerForm">
         <input type="hidden" id="ctrlId" />
+        <div id="ctrlSyncWarningBanner" class="ctrl-sync-banner hidden"></div>
 
         <div class="editor-section">
           <div class="editor-section-label">1 · Node (ESP32)</div>
@@ -1557,7 +1558,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('controllerModal')">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save &amp; Push to TetraNode</button>
+          <button type="submit" id="btnSaveController" class="btn btn-primary">Save &amp; Push to TetraNode</button>
         </div>
       </form>
     </div>

@@ -1838,6 +1838,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-primary { background: var(--accent); color: #16120c; border-color: var(--accent); font-weight: 600; }
 .btn-danger { border-color: rgba(255, 92, 108, 0.45); color: #ff8b96; }
+.btn-warn { background: rgba(245, 185, 91, 0.16); border-color: rgba(245, 185, 91, 0.55); color: #f5b95b; }
 .btn-subtle { background: transparent; color: var(--muted); }
 .btn-sm { padding: 4px 10px; font-size: 0.78rem; }
 .btn-icon { background: none; border: none; color: var(--muted); font-size: 1.5rem; cursor: pointer; transition: color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out); }
@@ -1846,6 +1847,7 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   .btn:hover:not(:disabled) { border-color: var(--accent); }
   .btn-primary:hover:not(:disabled) { background: var(--accent-strong); }
   .btn-danger:hover:not(:disabled) { background: rgba(255, 92, 108, 0.14); }
+  .btn-warn:hover:not(:disabled) { background: rgba(245, 185, 91, 0.26); border-color: #f5b95b; }
   .btn-subtle:hover { color: var(--text); }
   .btn-icon:hover { color: var(--text); transform: scale(1.08); }
 }
@@ -3952,4 +3954,46 @@ input[type="range"].kelvin-slider {
 }
 @media (max-width: 680px) {
   .tcp-main { grid-template-columns: minmax(0, 1fr); }
+}
+
+@keyframes tetraSpin {
+  to { transform: rotate(360deg); }
+}
+.btn-spinner {
+  display: inline-block;
+  width: 0.92em;
+  height: 0.92em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: tetraSpin 0.65s linear infinite;
+  vertical-align: -0.15em;
+  margin-right: 0.45em;
+  flex-shrink: 0;
+}
+.btn.is-busy {
+  opacity: 0.86;
+  cursor: progress;
+  pointer-events: none;
+}
+.ctrl-sync-banner {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 185, 91, 0.5);
+  background: rgba(245, 185, 91, 0.1);
+  color: var(--text);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.ctrl-sync-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ctrl-sync-banner ul {
+  margin: 6px 0 0 18px;
+  padding: 0;
 }

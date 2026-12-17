@@ -220,38 +220,44 @@
   function wireCardEvents() {
     if (!settingsCardRoot) return;
     wiredCard = true;
-    settingsCardRoot.querySelector("#btnHueDiscover")?.addEventListener("click", async () => {
-      host.toast("Searching for Hue Bridge...");
-      try {
-        const res = await host.api("/api/hue/discover", { method: "POST" });
-        if (res.bridges && res.bridges.length) {
-          settingsCardRoot.querySelector("#hueBridgeIp").value = res.bridges[0].ip;
-          host.toast(`Found Hue Bridge at ${res.bridges[0].ip}`);
-        } else {
-          host.toast("No Hue Bridge found via cloud discovery — enter its LAN IP directly");
-        }
-      } catch (e) {
-        host.toast("Discovery error: " + e.message);
-      }
-    });
+    const spin = (btn, lbl, fn) =>
+      host.withButtonSpinner ? host.withButtonSpinner(btn, lbl, fn) : fn(() => {});
 
-    settingsCardRoot.querySelector("#btnHuePair")?.addEventListener("click", async () => {
+    settingsCardRoot.querySelector("#btnHueDiscover")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Discovering…", async () => {
+        try {
+          const res = await host.api("/api/hue/discover", { method: "POST" });
+          if (res.bridges && res.bridges.length) {
+            settingsCardRoot.querySelector("#hueBridgeIp").value = res.bridges[0].ip;
+            host.toast(`Found Hue Bridge at ${res.bridges[0].ip}`);
+          } else {
+            host.toast("No Hue Bridge found via cloud discovery — enter its LAN IP directly");
+          }
+        } catch (e) {
+          host.toast("Discovery error: " + e.message);
+        }
+      })
+    );
+
+    settingsCardRoot.querySelector("#btnHuePair")?.addEventListener("click", async (ev) => {
       const bridge_ip = settingsCardRoot.querySelector("#hueBridgeIp").value.trim();
       if (!bridge_ip) return host.toast("Enter your Hue Bridge IP first");
-      try {
-        const res = await host.api("/api/hue/pair", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ bridge_ip }),
-        });
-        hueAreasCache = res.areas || [];
-        hueLightsCache = res.lights || [];
-        host.toast(`Paired with Hue Bridge! (${hueAreasCache.length} area(s), ${hueLightsCache.length} light(s))`);
-        await loadState();
-        host.refreshHomeViews();
-      } catch (e) {
-        host.toast("Pair failed: " + e.message);
-      }
+      await spin(ev.currentTarget, "Pairing…", async () => {
+        try {
+          const res = await host.api("/api/hue/pair", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ bridge_ip }),
+          });
+          hueAreasCache = res.areas || [];
+          hueLightsCache = res.lights || [];
+          host.toast(`Paired with Hue Bridge! (${hueAreasCache.length} area(s), ${hueLightsCache.length} light(s))`);
+          await loadState();
+          host.refreshHomeViews();
+        } catch (e) {
+          host.toast("Pair failed: " + e.message);
+        }
+      });
     });
 
     for (const id of DIRTY_FIELD_IDS) {
@@ -283,9 +289,15 @@
       });
     }
 
-    settingsCardRoot.querySelector("#btnHueRefreshAreas")?.addEventListener("click", () => syncAllHueLights(false));
-    settingsCardRoot.querySelector("#btnHueSyncZones")?.addEventListener("click", syncHueZones);
-    settingsCardRoot.querySelector("#btnHueSave")?.addEventListener("click", saveHueConfig);
+    settingsCardRoot.querySelector("#btnHueRefreshAreas")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Syncing lights…", () => syncAllHueLights(false))
+    );
+    settingsCardRoot.querySelector("#btnHueSyncZones")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Syncing zones…", () => syncHueZones())
+    );
+    settingsCardRoot.querySelector("#btnHueSave")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Saving…", () => saveHueConfig())
+    );
     settingsCardRoot.querySelector("#hueEnabledToggle")?.addEventListener("change", saveHueConfig);
     settingsCardRoot.querySelector("#hueNativeStaticIdle")?.addEventListener("change", saveHueConfig);
     settingsCardRoot.querySelector("#hueIncludeExtraLights")?.addEventListener("change", async () => {
@@ -294,16 +306,18 @@
       if (checked) await syncAllHueLights(false);
     });
     settingsCardRoot.querySelector("#btnHueRunProbe")?.addEventListener("click", runNetworkProbe);
-    settingsCardRoot.querySelector("#btnHueResetDtls")?.addEventListener("click", async () => {
-      try {
-        const res = await host.api("/api/hue/dtls-stats/reset", { method: "POST" });
-        if (hueState && res?.status) hueState.status = res.status;
-        renderDtlsDiagnostics();
-        host.toast("Hue DTLS diagnostic counters reset");
-      } catch (e) {
-        host.toast("Reset failed: " + e.message);
-      }
-    });
+    settingsCardRoot.querySelector("#btnHueResetDtls")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Resetting…", async () => {
+        try {
+          const res = await host.api("/api/hue/dtls-stats/reset", { method: "POST" });
+          if (hueState && res?.status) hueState.status = res.status;
+          renderDtlsDiagnostics();
+          host.toast("Hue DTLS diagnostic counters reset");
+        } catch (e) {
+          host.toast("Reset failed: " + e.message);
+        }
+      })
+    );
     ensureDiagPollTimer();
   }
 
@@ -323,8 +337,11 @@
     const btn = settingsCardRoot.querySelector("#btnHueRunProbe");
     const outEl = settingsCardRoot.querySelector("#hueProbeOutput");
     if (btn) {
-      btn.disabled = true;
-      btn.textContent = "Probing LAN & Hue (~1s)...";
+      if (host.setButtonBusy) host.setButtonBusy(btn, true, "Probing (~1s)…");
+      else {
+        btn.disabled = true;
+        btn.textContent = "Probing LAN & Hue (~1s)...";
+      }
     }
     if (outEl) {
       outEl.innerHTML = `<div class="muted" style="font-size:0.8rem;">Running 20-packet concurrent latency probes to Router, Hue Bridge, and ESP32 nodes + reading Bridge Zigbee status...</div>`;
@@ -336,6 +353,7 @@
       }
       renderDtlsDiagnostics();
       renderProbeReport();
+      host.toast("Network probe complete");
     } catch (e) {
       if (outEl) {
         outEl.innerHTML = `<div style="color:#ff8c9d; font-size:0.82rem;">Probe failed: ${host.esc(e.message || String(e))}</div>`;
@@ -344,8 +362,11 @@
     } finally {
       probeBusy = false;
       if (btn) {
-        btn.disabled = false;
-        btn.textContent = "Run Network & Hue Probe";
+        if (host.setButtonBusy) host.setButtonBusy(btn, false);
+        else {
+          btn.disabled = false;
+          btn.textContent = "Run Network & Hue Probe";
+        }
       }
     }
   }

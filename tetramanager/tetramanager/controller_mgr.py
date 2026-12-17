@@ -320,6 +320,25 @@ class ControllerManager:
                 relay_boot_delay_ms=max(0, min(5000, int(payload.get("relay_boot_delay_ms", 250) or 0))),
                 relay_on=bool(payload.get("relay_on", False)),
                 relay_state=str(payload.get("relay_state", "disabled") or "disabled"),
+                eth_off_pin=(
+                    max(-1, min(48, int(payload["eth_off_pin"])))
+                    if payload.get("eth_off_pin") is not None
+                    else -1
+                ),
+                strips=[
+                    {
+                        "enabled": bool(s.get("enabled", True)),
+                        "pin": int(s.get("pin", 16)),
+                        "count": int(s.get("count", 0)),
+                        "strip_type": str(s.get("strip_type", "ws281x")),
+                        "color_order": str(s.get("color_order", "GRB")),
+                        "swap_white": str(s.get("swap_white", "none")),
+                        "reversed": bool(s.get("reversed", False)),
+                        "start_channel": int(s.get("start_channel", 0)),
+                    }
+                    for s in (payload.get("strips") or [])
+                    if isinstance(s, dict)
+                ],
             )
 
             with self._lock:
@@ -552,7 +571,57 @@ class ControllerManager:
             "eth_off_pin": int(ctrl.eth_off_pin),
             "strips": ctrl.hardware_strips(),
         }
-        return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
+        resp = await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
+        applied = resp if (isinstance(resp, dict) and ("strips" in resp or "relay_enabled" in resp)) else body
+        self._apply_pushed_config_to_telemetry(ctrl.id, applied)
+        return resp
+
+    def _apply_pushed_config_to_telemetry(self, node_id: str, data: dict) -> None:
+        """Immediately reflect a confirmed /api/config push in cached telemetry so drift clears."""
+        if not node_id or not isinstance(data, dict):
+            return
+        with self._lock:
+            t = self._telemetry.get(node_id)
+            if t is None:
+                return
+            if "relay_enabled" in data:
+                t.relay_enabled = bool(data.get("relay_enabled"))
+            if "relay_pin" in data:
+                t.relay_pin = max(0, min(48, int(data.get("relay_pin", t.relay_pin))))
+            if "relay_invert" in data:
+                t.relay_invert = bool(data.get("relay_invert"))
+            if "relay_power_save" in data:
+                t.relay_power_save = bool(data.get("relay_power_save"))
+            if "relay_idle_off_s" in data:
+                t.relay_idle_off_s = max(5, min(86400, int(data.get("relay_idle_off_s") or 300)))
+            if "relay_boot_delay_ms" in data:
+                t.relay_boot_delay_ms = max(0, min(5000, int(data.get("relay_boot_delay_ms") or 0)))
+            if "relay_state" in data and data.get("relay_state"):
+                t.relay_state = str(data.get("relay_state"))
+                t.relay_on = t.relay_state in ("on", "warming")
+            if "eth_off_pin" in data and data.get("eth_off_pin") is not None:
+                t.eth_off_pin = max(-1, min(48, int(data.get("eth_off_pin"))))
+            if isinstance(data.get("strips"), list):
+                t.strips = [
+                    {
+                        "enabled": bool(s.get("enabled", True)),
+                        "pin": int(s.get("pin", 16)),
+                        "count": int(s.get("count", 0)),
+                        "strip_type": str(s.get("strip_type", "ws281x")),
+                        "color_order": str(s.get("color_order", "GRB")),
+                        "swap_white": str(s.get("swap_white", "none")),
+                        "reversed": bool(s.get("reversed", False)),
+                        "start_channel": int(s.get("start_channel", 0)),
+                    }
+                    for s in data["strips"]
+                    if isinstance(s, dict)
+                ]
+            if "frame_interp" in data:
+                t.frame_interp = bool(data.get("frame_interp"))
+            if "temporal_dither" in data:
+                t.temporal_dither = bool(data.get("temporal_dither"))
+            if "white_dither" in data:
+                t.white_dither = bool(data.get("white_dither"))
 
     async def push_frame_interp(self, ctrl: ControllerConfig, enabled: bool) -> dict:
         """Glitch-free toggle of on-node frame interpolation (omits strips so RMT does not reset)."""
@@ -595,7 +664,10 @@ class ControllerManager:
             "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
             "eth_off_pin": int(ctrl.eth_off_pin),
         }
-        return await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=3.5)
+        resp = await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=3.5)
+        applied = resp if (isinstance(resp, dict) and ("strips" in resp or "relay_enabled" in resp)) else body
+        self._apply_pushed_config_to_telemetry(ctrl.id, applied)
+        return resp
 
     async def push_wake(self, ctrl: ControllerConfig) -> dict:
         """Energize a sleeping power-relay node immediately so its strip begins booting."""

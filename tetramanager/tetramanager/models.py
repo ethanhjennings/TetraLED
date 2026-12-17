@@ -748,6 +748,9 @@ class ControllerTelemetry(BaseModel):
     relay_boot_delay_ms: int = 250
     relay_on: bool = False
     relay_state: str = "disabled"
+    # Optional Ethernet PHY power-off GPIO (TetraNode v1.6.7+, -1=off) & live hardware strips
+    eth_off_pin: int = -1
+    strips: List[Dict[str, object]] = Field(default_factory=list)
 
 
 SHOW_PROGRESS_STAGES = (

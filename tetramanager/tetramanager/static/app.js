@@ -218,13 +218,62 @@ function cleanNodeDisplayName(name) {
   return String(name || "Node").replace(/^TetraNode[-_ ]?/i, "") || name;
 }
 
-function toast(msg) {
+function toast(msg, durationMs = 2800) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.add("hidden"), 2800);
+  el._t = setTimeout(() => el.classList.add("hidden"), durationMs);
 }
+
+function setButtonBusy(btn, busy, busyLabel = "Working…") {
+  if (!btn) return;
+  const target = btn.querySelector?.(".btn-label") || btn;
+  if (busy) {
+    if (btn.dataset._tetraBusy !== "1") {
+      btn.dataset._tetraBusy = "1";
+      target.dataset._origHtml = target.innerHTML;
+      if ("disabled" in btn) btn.dataset._origDisabled = btn.disabled ? "1" : "0";
+    }
+    btn.classList?.add("is-busy");
+    btn.setAttribute?.("aria-busy", "true");
+    if ("disabled" in btn) btn.disabled = true;
+    const nestedInput = target !== btn ? btn.querySelector?.("input") : null;
+    if (nestedInput) nestedInput.disabled = true;
+    target.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span>${esc(busyLabel)}`;
+  } else if (btn.dataset._tetraBusy === "1") {
+    if (target.dataset._origHtml !== undefined) {
+      target.innerHTML = target.dataset._origHtml;
+      delete target.dataset._origHtml;
+    }
+    if ("disabled" in btn && btn.dataset._origDisabled !== undefined) {
+      btn.disabled = btn.dataset._origDisabled === "1";
+      delete btn.dataset._origDisabled;
+    }
+    const nestedInput = target !== btn ? btn.querySelector?.("input") : null;
+    if (nestedInput) nestedInput.disabled = false;
+    btn.classList?.remove("is-busy");
+    btn.removeAttribute?.("aria-busy");
+    delete btn.dataset._tetraBusy;
+  }
+}
+
+async function withButtonSpinner(btn, busyLabel, fn) {
+  const el = typeof btn === "string" ? document.getElementById(btn) : btn;
+  if (el && el.dataset._tetraBusy === "1") return undefined;
+  setButtonBusy(el, true, busyLabel);
+  const setLabel = (nextLabel) => {
+    if (el && el.dataset._tetraBusy === "1") setButtonBusy(el, true, nextLabel);
+  };
+  try {
+    return await fn(setLabel);
+  } finally {
+    setButtonBusy(el, false);
+  }
+}
+
+window.TetraUI = { setButtonBusy, withButtonSpinner };
 
 function _matchWsRoute(url, method, bodyObj) {
   const m = (method || "GET").toUpperCase();
@@ -783,7 +832,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
               <div>${savedNote}</div>
               <div class="btn-row">
                 ${m.enabled ? `<button type="button" class="btn btn-sm btn-primary" data-pid="${esc(m.id)}" onclick="openSettingsSubtab('plugin:' + this.dataset.pid)">Configure &rarr;</button>` : ""}
-                ${m.has_saved_config ? `<button type="button" class="btn btn-sm btn-danger" data-pid="${esc(m.id)}" data-pname="${esc(m.name)}" onclick="window.clearPluginSavedData(this.dataset.pid, this.dataset.pname)">Reset Data</button>` : ""}
+                ${m.has_saved_config ? `<button type="button" class="btn btn-sm btn-danger" data-pid="${esc(m.id)}" data-pname="${esc(m.name)}" onclick="window.clearPluginSavedData(this.dataset.pid, this.dataset.pname, this)">Reset Data</button>` : ""}
               </div>
             </div>
           </div>`;
@@ -807,17 +856,19 @@ document.querySelectorAll(".tab").forEach((btn) => {
     }
   };
 
-  window.clearPluginSavedData = async function (pluginId, name) {
+  window.clearPluginSavedData = async function (pluginId, name, btn) {
     if (!window.confirm(`Reset all saved settings, paired bridges/devices, and credentials for "${name}"?`)) return;
-    try {
-      await api(`/api/plugins/${encodeURIComponent(pluginId)}/data`, { method: "DELETE" });
-      await window.TetraPlugins.syncWithServer();
-      await loadConfig();
-      if (authRole !== "guest") loadAutoGroupsStatus();
-      toast(`Cleared saved data for ${name}`);
-    } catch (e) {
-      toast("Reset plugin data failed: " + e.message);
-    }
+    await withButtonSpinner(btn, "Resetting…", async () => {
+      try {
+        await api(`/api/plugins/${encodeURIComponent(pluginId)}/data`, { method: "DELETE" });
+        await window.TetraPlugins.syncWithServer();
+        await loadConfig();
+        if (authRole !== "guest") loadAutoGroupsStatus();
+        toast(`Cleared saved data for ${name}`);
+      } catch (e) {
+        toast("Reset plugin data failed: " + e.message);
+      }
+    });
   };
 
   window.TetraPlugins = {
@@ -825,6 +876,8 @@ document.querySelectorAll(".tab").forEach((btn) => {
     esc,
     pct,
     toast,
+    setButtonBusy,
+    withButtonSpinner,
     liveDispatch,
     setSliderIfIdle,
     scheduleSettingsPatch,
@@ -5915,25 +5968,27 @@ window.restoreSingleAutoGroup = async function (autoType, name) {
   }
 };
 
-document.getElementById("btnRegenAutoGroups")?.addEventListener("click", async () => {
-  try {
-    const res = await api("/api/groups/auto/regenerate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ restore_deleted: true }),
-    });
-    await Promise.all([loadConfig(), loadAutoGroupsStatus()]);
-    const createdN = (res.created || []).length;
-    const updatedN = (res.updated || []).length;
-    if (createdN > 0 || updatedN > 0) {
-      toast(`Auto groups synced · ${createdN} created, ${updatedN} updated (${res.active_count} active)`);
-    } else {
-      toast(`All ${res.active_count} automatic groups are already up to date`);
+document.getElementById("btnRegenAutoGroups")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Regenerating…", async () => {
+    try {
+      const res = await api("/api/groups/auto/regenerate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restore_deleted: true }),
+      });
+      await Promise.all([loadConfig(), loadAutoGroupsStatus()]);
+      const createdN = (res.created || []).length;
+      const updatedN = (res.updated || []).length;
+      if (createdN > 0 || updatedN > 0) {
+        toast(`Auto groups synced · ${createdN} created, ${updatedN} updated (${res.active_count} active)`);
+      } else {
+        toast(`All ${res.active_count} automatic groups are already up to date`);
+      }
+    } catch (err) {
+      toast("Regenerate auto groups failed: " + err.message);
     }
-  } catch (err) {
-    toast("Regenerate auto groups failed: " + err.message);
-  }
-});
+  })
+);
 
 async function _runHomeLightsAction(action, label) {
   try {
@@ -5955,19 +6010,27 @@ async function _runHomeLightsAction(action, label) {
   }
 }
 
-document.getElementById("btnHomeLightsPopAll")?.addEventListener("click", () => _runHomeLightsAction("populate_all", "Populated all Home lights"));
-document.getElementById("btnHomeLightsPopUngrouped")?.addEventListener("click", () => _runHomeLightsAction("populate_ungrouped", "Added ungrouped Home lights"));
-document.getElementById("btnHomeLightsClear")?.addEventListener("click", () => _runHomeLightsAction("clear", "Cleared Home standalone lights"));
+document.getElementById("btnHomeLightsPopAll")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Populating…", () => _runHomeLightsAction("populate_all", "Populated all Home lights"))
+);
+document.getElementById("btnHomeLightsPopUngrouped")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Adding…", () => _runHomeLightsAction("populate_ungrouped", "Added ungrouped Home lights"))
+);
+document.getElementById("btnHomeLightsClear")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Clearing…", () => _runHomeLightsAction("clear", "Cleared Home standalone lights"))
+);
 
-document.getElementById("btnDeleteAllAutoGroups")?.addEventListener("click", async () => {
-  try {
-    const res = await api("/api/groups/auto", { method: "DELETE" });
-    await Promise.all([loadConfig(), loadAutoGroupsStatus()]);
-    toast(`Deleted ${res.deleted_count || 0} automatic group${res.deleted_count === 1 ? "" : "s"} (custom groups kept)`);
-  } catch (err) {
-    toast("Delete all auto groups failed: " + err.message);
-  }
-});
+document.getElementById("btnDeleteAllAutoGroups")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Deleting…", async () => {
+    try {
+      const res = await api("/api/groups/auto", { method: "DELETE" });
+      await Promise.all([loadConfig(), loadAutoGroupsStatus()]);
+      toast(`Deleted ${res.deleted_count || 0} automatic group${res.deleted_count === 1 ? "" : "s"} (custom groups kept)`);
+    } catch (err) {
+      toast("Delete all auto groups failed: " + err.message);
+    }
+  })
+);
 
 window.homeToggleGroup = async function (groupId, power) {
   const desired = !!power;
@@ -8288,10 +8351,11 @@ function renderNodesTree() {
         : 0;
 
       const ctrlRangesInfo = rangesByCtrl.get(c.id) || computeControllerStripRanges(c);
+      const { diffs: configDiffs, livePinByCfgPin } = computeNodeConfigDiffs(c, t);
       const gpiosHtml = (c.strips || [])
         .map((s, si) => ({ s, si, r: ctrlRangesInfo.ranges[si] }))
         .filter(({ s }) => s.enabled)
-        .map(({ s, si, r }) => {
+        .map(({ s, si, r }, enabledIdx) => {
           const meta = stripTypeMeta(s.strip_type);
           const swapTxt = s.swap_white === "ww_cw" ? " · WW↔CW" : s.swap_white === "w_first" ? " · W-first" : "";
           const wbTxt = formatWhiteBalanceSummary(s);
@@ -8350,11 +8414,17 @@ function renderNodesTree() {
             }
           }
 
+          const livePin = (+s.count || 0) > 0 ? livePinByCfgPin.get(Math.floor(+s.pin)) : undefined;
+          const pinMismatchBadge =
+            livePin != null && livePin !== Math.floor(+s.pin)
+              ? `<span class="badge badge-warn" title="ESP32 is currently outputting on GPIO ${livePin} (Pi saved GPIO ${s.pin}) — click Push Config">Node: IO${livePin}</span>`
+              : "";
           return `
             <div class="gpio-branch">
               <div class="gpio-branch-head">
                 <div class="btn-row">
                   <span class="gpio-pill">GPIO ${s.pin}</span>
+                  ${pinMismatchBadge}
                   <strong>${s.count} LEDs</strong>
                   ${zones.length > 0 && s.disabled ? `<span class="badge badge-disabled" title="Disabled — locked off">Disabled</span>` : ""}
                   ${zones.length > 0 ? _visBadgeHtml(_normVis(s.visibility, s.private), { mini: false }) : ""}
@@ -8417,6 +8487,17 @@ function renderNodesTree() {
         ? `ON (max ${t.max_interp_fps} Hz)`
         : "ON";
 
+      const driftBadge = configDiffs.length
+        ? `<span class="badge badge-warn" title="Node settings differ from Pi:&#10;${esc(configDiffs.join("\n"))}">OUT OF SYNC</span>`
+        : "";
+      const _opBusy = (op) => _nodeBusyOps.get(`${c.id}:${op}`) || "";
+      const _opBtn = (op, idle, attrs, extraCls = "") => {
+        const lbl = _opBusy(op);
+        if (lbl) {
+          return `<button class="btn btn-sm ${extraCls} is-busy" disabled aria-busy="true"><span class="btn-spinner" aria-hidden="true"></span>${esc(lbl)}</button>`;
+        }
+        return `<button class="btn btn-sm ${extraCls}" ${attrs}>${idle}</button>`;
+      };
       return {
         id: String(c.id || ""),
         html: `
@@ -8429,6 +8510,7 @@ function renderNodesTree() {
                 ${syncBadge}
                 ${secBadge}
                 ${relayBadge}
+                ${driftBadge}
                 ${sharedBadge}
                 ${_visBadgeHtml(_normVis(c.visibility, c.private), { mini: false, title: _normVis(c.visibility, c.private) === "invisible" ? "All lights on this node are hidden from Guest Mode" : "All lights on this node are read-only in Guest Mode" })}
                 ${fw ? `<span class="badge">${fw}</span>` : ""}
@@ -8440,16 +8522,17 @@ function renderNodesTree() {
             </div>
 
             <div class="btn-row">
+              ${configDiffs.length && hasIp ? _opBtn("push", "Push Config", `title="Push Pi's saved settings to this ESP32" onclick="pushControllerConfig('${esc(c.id)}', '${esc(c.name)}')"`, "btn-warn") : ""}
               <button class="btn btn-primary btn-sm" onclick="openControllerEditor('${esc(c.id)}')">Configure</button>
               <button class="btn btn-sm" title="Swap or replace hardware IP/MAC while preserving channels &amp; settings" onclick="openControllerTransferModal('${esc(c.id)}', 'replace')">Swap</button>
               <button class="btn btn-sm" title="Duplicate this node preserving channels &amp; settings with a new IP" onclick="openControllerTransferModal('${esc(c.id)}', 'duplicate')">Duplicate</button>
               <button class="btn btn-sm" onclick="openNodeSecurityModal('${esc(c.id)}')">Security</button>
-              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'identify')">Identify</button>
-              ${online && hasIp && relayState === "off" ? `<button class="btn btn-sm" title="Energize power relay immediately" onclick="ctrlAction('${esc(c.id)}', 'wake')">Wake</button>` : ""}
-              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="startSingleOta('${esc(c.id)}', '${esc(c.name)}')">OTA</button>
-              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'resync')">Resync</button>
-              <button class="btn btn-sm" ${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'reboot')">Reboot</button>
-              <button class="btn btn-danger btn-sm" onclick="removeController('${esc(c.id)}')">Remove</button>
+              ${_opBtn("identify", "Identify", `${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'identify')"`)}
+              ${online && hasIp && relayState === "off" ? _opBtn("wake", "Wake", `title="Energize power relay immediately" onclick="ctrlAction('${esc(c.id)}', 'wake')"`) : ""}
+              ${_opBtn("ota", "OTA", `${!hasIp ? "disabled" : ""} onclick="startSingleOta('${esc(c.id)}', '${esc(c.name)}')"`)}
+              ${_opBtn("resync", "Resync", `${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'resync')"`)}
+              ${_opBtn("reboot", "Reboot", `${!hasIp ? "disabled" : ""} onclick="ctrlAction('${esc(c.id)}', 'reboot')"`)}
+              ${_opBtn("remove", "Remove", `onclick="removeController('${esc(c.id)}')"`, "btn-danger")}
               <label class="power-switch" title="Node power">
                 <input type="checkbox" ${c.enabled ? "checked" : ""} onchange="toggleControllerPower('${esc(c.id)}', '${esc(c.name)}', this.checked)" />
                 <span class="power-slider"></span>
@@ -8514,19 +8597,262 @@ window.toggleControllerPower = async function (id, name, enabled) {
   }
 };
 
-window.ctrlAction = async function (id, action) {
+const _nodeBusyOps = new Map();
+function setNodeOpBusy(id, op, label) {
+  const key = `${id}:${op}`;
+  if (label) _nodeBusyOps.set(key, label);
+  else _nodeBusyOps.delete(key);
+  renderControllers();
+  if (op === "push" || op === "wake") renderSettingsRelayPanel();
+}
+
+function computeNodeConfigDiffs(c, t) {
+  const diffs = [];
+  const livePinByCfgPin = new Map();
+  if (!c || !t || !t.online) return { diffs, livePinByCfgPin };
+
+  if (Array.isArray(t.strips) && (t.strips.length > 0 || (t.total_leds || 0) === 0)) {
+    // Mirror ControllerConfig.hardware_strips(): merge logical strips sharing a GPIO pin.
+    const grouped = new Map();
+    const pinOrder = [];
+    for (const s of c.strips || []) {
+      if (!s || s.enabled === false || (+s.count || 0) <= 0) continue;
+      const pin = Math.floor(+s.pin);
+      if (!grouped.has(pin)) {
+        pinOrder.push(pin);
+        grouped.set(pin, {
+          pin,
+          count: Math.floor(+s.count),
+          strip_type: String(s.strip_type || "ws281x"),
+          color_order: String(s.color_order || "GRB"),
+          swap_white: String(s.swap_white || "none"),
+          reversed: !!s.reversed,
+        });
+      } else {
+        const g = grouped.get(pin);
+        g.count += Math.floor(+s.count);
+        g.reversed = false;
+      }
+    }
+    const cfgStrips = pinOrder.map((p) => grouped.get(p));
+    const liveStrips = t.strips.filter((s) => s && s.enabled !== false && (+s.count || 0) > 0);
+    if (liveStrips.length !== cfgStrips.length) {
+      diffs.push(`Enabled outputs: node has ${liveStrips.length}, Pi has ${cfgStrips.length}`);
+    }
+    const n = Math.min(cfgStrips.length, liveStrips.length);
+    for (let i = 0; i < n; i++) {
+      const cs = cfgStrips[i];
+      const ls = liveStrips[i];
+      const cPin = cs.pin;
+      const lPin = Math.floor(+ls.pin);
+      livePinByCfgPin.set(cPin, lPin);
+      if (cPin !== lPin) {
+        diffs.push(`Strip ${i + 1} pin: node has IO${lPin}, Pi has IO${cPin}`);
+      }
+      if (cs.count !== Math.floor(+ls.count)) {
+        diffs.push(`Strip ${i + 1} count: node has ${ls.count}, Pi has ${cs.count}`);
+      }
+      if (cs.strip_type !== String(ls.strip_type || "ws281x")) {
+        diffs.push(`Strip ${i + 1} type: node has ${ls.strip_type}, Pi has ${cs.strip_type}`);
+      }
+      if (cs.color_order !== String(ls.color_order || "GRB")) {
+        diffs.push(`Strip ${i + 1} order: node has ${ls.color_order}, Pi has ${cs.color_order}`);
+      }
+      if (cs.swap_white !== String(ls.swap_white || "none")) {
+        diffs.push(`Strip ${i + 1} white swap: node has ${ls.swap_white || "none"}, Pi has ${cs.swap_white}`);
+      }
+      if (cs.reversed !== !!ls.reversed) {
+        diffs.push(`Strip ${i + 1} reversed: node has ${ls.reversed ? "yes" : "no"}, Pi has ${cs.reversed ? "yes" : "no"}`);
+      }
+    }
+  }
+
+  const cRelay = !!c.relay_enabled;
+  const lRelay = !!t.relay_enabled;
+  if (cRelay !== lRelay) {
+    diffs.push(`Relay: node has ${lRelay ? "ON" : "OFF"}, Pi has ${cRelay ? "ON" : "OFF"}`);
+  } else if (cRelay && lRelay) {
+    if (Math.floor(c.relay_pin ?? 18) !== Math.floor(t.relay_pin ?? 18)) {
+      diffs.push(`Relay pin: node has IO${t.relay_pin}, Pi has IO${c.relay_pin}`);
+    }
+    if ((c.relay_invert !== false) !== (t.relay_invert !== false)) {
+      diffs.push(`Relay invert: node has ${t.relay_invert !== false ? "Active-Low" : "Active-High"}, Pi has ${c.relay_invert !== false ? "Active-Low" : "Active-High"}`);
+    }
+    if (!!c.relay_power_save !== !!t.relay_power_save) {
+      diffs.push(`Relay power save: node has ${t.relay_power_save ? "ON" : "OFF"}, Pi has ${c.relay_power_save ? "ON" : "OFF"}`);
+    }
+  }
+
+  const cEth = Math.trunc(c.eth_off_pin ?? -1);
+  const lEth = Math.trunc(t.eth_off_pin ?? -1);
+  if ((cEth >= 0 || lEth >= 0) && cEth !== lEth) {
+    diffs.push(`Eth PHY off pin: node has ${lEth >= 0 ? "IO" + lEth : "off"}, Pi has ${cEth >= 0 ? "IO" + cEth : "off"}`);
+  }
+
+  return { diffs, livePinByCfgPin };
+}
+
+async function waitForNodeOnline(id, { prevUptime = null, prevPart = "", waitForReboot = true, timeoutMs = 60000, onStage = null } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let sawOffline = false;
+  let sawRebooted = !waitForReboot;
+  const normId = String(id || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+  const findItem = () =>
+    (controllersCache || []).find((x) => {
+      const cid = String(x.config?.id || "").toLowerCase();
+      return cid === String(id || "").toLowerCase() || (normId && cid.replace(/[^0-9a-f]/g, "") === normId);
+    });
+
+  await new Promise((r) => setTimeout(r, waitForReboot ? 2500 : 1200));
+  while (Date.now() < deadline) {
+    try {
+      await loadControllers();
+    } catch (_) {}
+    const item = findItem();
+    const t = item && item.telemetry;
+    const online = !!(t && t.online);
+    if (!online) {
+      sawOffline = true;
+    } else {
+      const up = Number(t.uptime_s ?? 0);
+      if (
+        !sawRebooted &&
+        (sawOffline ||
+          (prevUptime != null && up < prevUptime) ||
+          (prevPart && t.boot_partition && t.boot_partition !== prevPart) ||
+          (prevUptime == null && up < 30))
+      ) {
+        sawRebooted = true;
+      }
+      if (sawRebooted) {
+        if (t.ota_state === "pending_verify") {
+          onStage?.("Verifying…");
+        } else {
+          return { ok: true, item, telemetry: t, pendingVerify: false };
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  const last = findItem();
+  const lt = last && last.telemetry;
+  if (lt && lt.online && sawRebooted) {
+    return { ok: true, item: last, telemetry: lt, pendingVerify: lt.ota_state === "pending_verify" };
+  }
+  return { ok: false, timedOut: true, item: last, telemetry: lt };
+}
+
+window.pushControllerConfig = async function (id, name) {
+  const key = `${id}:push`;
+  if (_nodeBusyOps.has(key)) return;
+  setNodeOpBusy(id, "push", "Pushing…");
   try {
-    await api(`/api/controllers/${id}/${action}`, { method: "POST" });
-    toast(`Sent '${action}'`);
+    await api(`/api/controllers/${encodeURIComponent(id)}/push`, { method: "POST" });
+    await loadControllers();
+    toast(`Pushed config to ${name || "TetraNode"} — in sync`, 3600);
   } catch (e) {
-    toast("Failed: " + e.message);
+    toast(`Push to ${name || "node"} failed: ${e.message}`, 4500);
+  } finally {
+    setNodeOpBusy(id, "push", "");
+  }
+};
+
+window.applyNodeLiveConfigToEditor = function () {
+  const id = document.getElementById("ctrlId")?.value;
+  const found = (controllersCache || []).find((x) => x.config.id === id);
+  const t = found && found.telemetry;
+  if (!t || !t.online) return;
+  if (Array.isArray(t.strips) && t.strips.length) {
+    editingStrips = t.strips.map((ls, i) => {
+      const prev = editingStrips[i] || {};
+      return {
+        ...prev,
+        id: prev.id || ("st_" + Math.random().toString(16).slice(2, 10)),
+        name: prev.name || "",
+        enabled: ls.enabled !== false,
+        power: prev.power !== false,
+        brightness: prev.brightness ?? 255,
+        pin: ls.pin ?? 16,
+        count: ls.count ?? 100,
+        strip_type: ls.strip_type || "ws281x",
+        color_order: ls.color_order || "GRB",
+        swap_white: ls.swap_white || "none",
+        fseq_mode: prev.fseq_mode || "rgb_auto_white",
+        reversed: !!ls.reversed,
+        start_channel: ls.start_channel ?? 0,
+        white_balance: prev.white_balance || normalizeWhiteBalance(null),
+        zones: Array.isArray(prev.zones) ? prev.zones : [],
+      };
+    });
+    renderStripsEditor();
+  }
+  const enEl = document.getElementById("ctrlRelayEnabled");
+  if (enEl) enEl.checked = !!t.relay_enabled;
+  const pinEl = document.getElementById("ctrlRelayPin");
+  if (pinEl) pinEl.value = t.relay_pin ?? 18;
+  const invEl = document.getElementById("ctrlRelayInvert");
+  if (invEl) invEl.checked = t.relay_invert !== false;
+  const psEl = document.getElementById("ctrlRelayPowerSave");
+  if (psEl) psEl.checked = !!t.relay_power_save;
+  const ethEl = document.getElementById("ctrlEthOffPin");
+  if (ethEl) ethEl.value = t.eth_off_pin ?? -1;
+  updateControllerRelayUi();
+  toast("Loaded live values from ESP32 — click Save & Push to confirm");
+};
+
+window.ctrlAction = async function (id, action) {
+  if (_nodeBusyOps.has(`${id}:${action}`)) return;
+  const found = (controllersCache || []).find((x) => x.config.id === id);
+  const name = found?.config?.name || "node";
+  const prevUptime = found?.telemetry?.uptime_s ?? null;
+  const prevPart = found?.telemetry?.boot_partition || "";
+  const busyLabels = {
+    identify: "Blinking…",
+    resync: "Resyncing…",
+    reboot: "Rebooting…",
+    rollback: "Rolling back…",
+    wake: "Waking…",
+  };
+  setNodeOpBusy(id, action, busyLabels[action] || "Working…");
+  try {
+    await api(`/api/controllers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+    if (action === "reboot" || action === "rollback") {
+      const wr = await waitForNodeOnline(id, {
+        prevUptime,
+        prevPart,
+        waitForReboot: true,
+        timeoutMs: 45000,
+        onStage: (s) => setNodeOpBusy(id, action, s),
+      });
+      if (wr.ok) {
+        const fwStr = wr.telemetry?.fw ? ` (v${wr.telemetry.fw})` : "";
+        toast(`${name} is back online${fwStr}`, 3800);
+      } else {
+        toast(`${name} ${action} sent — still coming back online`, 4500);
+      }
+    } else {
+      await loadControllers();
+      toast(`${name}: '${action}' succeeded`);
+    }
+  } catch (e) {
+    toast(`${name} ${action} failed: ${e.message}`, 4500);
+  } finally {
+    setNodeOpBusy(id, action, "");
   }
 };
 
 window.removeController = async function (id) {
-  await api(`/api/controllers/${id}`, { method: "DELETE" });
-  await loadControllers();
-  toast("Node removed");
+  if (_nodeBusyOps.has(`${id}:remove`)) return;
+  setNodeOpBusy(id, "remove", "Removing…");
+  try {
+    await api(`/api/controllers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await loadControllers();
+    toast("Node removed");
+  } catch (e) {
+    toast("Remove failed: " + e.message, 4500);
+  } finally {
+    setNodeOpBusy(id, "remove", "");
+  }
 };
 
 // ---------------- NODE -> GPIO -> STRIPS MODAL EDITOR ----------------
@@ -8624,6 +8950,23 @@ window.openControllerEditor = function (id) {
   editorPreview = { active: false, ctrlId: c.id || "", stripIdx: -1, zoneIdx: -1 };
   updatePreviewBanner();
   renderStripsEditor();
+  const syncBanner = document.getElementById("ctrlSyncWarningBanner");
+  if (syncBanner) {
+    const { diffs } = found ? computeNodeConfigDiffs(c, found.telemetry) : { diffs: [] };
+    if (diffs.length) {
+      syncBanner.innerHTML = `
+        <div class="ctrl-sync-banner-head">
+          <strong>ESP32 config differs from Pi's saved settings</strong>
+          <button type="button" class="btn btn-sm btn-subtle" onclick="applyNodeLiveConfigToEditor()">Load Live Values from Node</button>
+        </div>
+        <ul>${diffs.map((d) => `<li>${esc(d)}</li>`).join("")}</ul>
+        <div class="muted" style="margin-top:4px;">Click <strong>Save &amp; Push to TetraNode</strong> below to send Pi's settings to the ESP32, or load the node's live values first.</div>`;
+      syncBanner.classList.remove("hidden");
+    } else {
+      syncBanner.innerHTML = "";
+      syncBanner.classList.add("hidden");
+    }
+  }
   document.getElementById("controllerModal").classList.remove("hidden");
 };
 
@@ -9326,20 +9669,23 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     eth_off_pin,
     strips: cleanStrips,
   };
-  try {
-    const res = await api("/api/controllers?push=true", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    closeModal("controllerModal");
-    await loadControllers();
-    if (!payload.ip) toast("Saved (no IP set — not pushed)");
-    else if (res.pushed) toast("Saved & pushed to TetraNode");
-    else toast("Saved (TetraNode offline: " + (res.push_error || "unreachable") + ")");
-  } catch (err) {
-    toast("Save error: " + err.message);
-  }
+  const saveBtn = document.getElementById("btnSaveController");
+  await withButtonSpinner(saveBtn, payload.ip ? "Saving & pushing…" : "Saving…", async () => {
+    try {
+      const res = await api("/api/controllers?push=true", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await loadControllers();
+      closeModal("controllerModal");
+      if (!payload.ip) toast("Saved (no IP set — not pushed)", 3400);
+      else if (res.pushed) toast(`Saved & pushed to ${payload.name || "TetraNode"}`, 3600);
+      else toast(`Saved on Pi — push failed (${res.push_error || "offline"}). Click Push Config when online.`, 5200);
+    } catch (err) {
+      toast("Save error: " + err.message, 4500);
+    }
+  });
 });
 
 // ---------------- POWER RELAY & IDLE POWER-SAVING HELPERS ----------------
@@ -9425,10 +9771,17 @@ function renderSettingsRelayPanel() {
           const t = item.telemetry;
           const online = !!(t && t.online);
           const st = String((t && t.relay_state) || "disabled").toLowerCase();
+          const relayDrift =
+            online &&
+            t.relay_enabled &&
+            (Math.floor(t.relay_pin ?? 18) !== Math.floor(c.relay_pin ?? 18) ||
+              (t.relay_invert !== false) !== (c.relay_invert !== false));
           const stBadge = !online
             ? `<span class="badge">OFFLINE</span>`
             : !t.relay_enabled
             ? `<span class="badge badge-warn">PENDING</span>`
+            : relayDrift
+            ? `<span class="badge badge-warn" title="ESP32 has IO${t.relay_pin} (${t.relay_invert !== false ? "active-low" : "active-high"}) — click Push Config">OUT OF SYNC</span>`
             : st === "on"
             ? `<span class="badge badge-ok">ON</span>`
             : st === "warming"
@@ -9470,7 +9823,8 @@ function renderSettingsRelayPanel() {
                   <span class="muted">Boot (ms)</span>
                   <input type="number" min="0" max="5000" step="10" value="${bootMs}" style="width:72px; padding:4px 6px;" onchange="saveNodeRelayPatch('${esc(c.id)}', { relay_boot_delay_ms: Math.max(0, Math.min(5000, Math.floor(+this.value || 0))) })" />
                 </label>
-                ${online && c.ip && st === "off" ? `<button type="button" class="btn btn-sm" onclick="ctrlAction('${esc(c.id)}', 'wake')">Wake</button>` : ""}
+                ${c.ip && (relayDrift || (online && !t.relay_enabled)) ? (_nodeBusyOps.get(`${c.id}:push`) ? `<button type="button" class="btn btn-sm btn-warn is-busy" disabled aria-busy="true"><span class="btn-spinner" aria-hidden="true"></span>${esc(_nodeBusyOps.get(`${c.id}:push`))}</button>` : `<button type="button" class="btn btn-sm btn-warn" onclick="pushControllerConfig('${esc(c.id)}', '${esc(c.name)}')">Push Config</button>`) : ""}
+                ${online && c.ip && st === "off" ? (_nodeBusyOps.get(`${c.id}:wake`) ? `<button type="button" class="btn btn-sm is-busy" disabled aria-busy="true"><span class="btn-spinner" aria-hidden="true"></span>${esc(_nodeBusyOps.get(`${c.id}:wake`))}</button>` : `<button type="button" class="btn btn-sm" onclick="ctrlAction('${esc(c.id)}', 'wake')">Wake</button>`) : ""}
                 <button type="button" class="btn btn-sm btn-subtle" onclick="openControllerEditor('${esc(c.id)}')">Configure</button>
               </div>
             </div>`;
@@ -9600,10 +9954,8 @@ document.getElementById("controllerTransferForm")?.addEventListener("submit", as
 
   const setBusy = (busy) => {
     _ctrlTransferBusy = busy;
-    if (submitBtn) {
-      submitBtn.disabled = busy;
-      submitBtn.textContent = busy ? busyLabel : origLabel;
-    }
+    setButtonBusy(submitBtn, busy, busyLabel);
+    if (!busy && submitBtn) submitBtn.textContent = origLabel;
   };
 
   try {
@@ -9672,49 +10024,113 @@ document.getElementById("otaSingleInput").addEventListener("change", async (e) =
   const file = e.target.files[0];
   if (!file || !pendingOtaTarget) return;
   const { id, name } = pendingOtaTarget;
-  const fd = new FormData();
-  fd.append("file", file);
-  toast(`Pushing OTA to ${name}...`);
-  try {
-    await api(`/api/controllers/${id}/ota`, { method: "POST", body: fd });
-    toast(`OTA succeeded for ${name} — rebooting`);
-    setTimeout(loadControllers, 4500);
-  } catch (err) {
-    toast("OTA failed: " + err.message);
-  }
   pendingOtaTarget = null;
   e.target.value = "";
+  if (_nodeBusyOps.has(`${id}:ota`)) return;
+  const found = (controllersCache || []).find((x) => x.config.id === id);
+  const prevUptime = found?.telemetry?.uptime_s ?? null;
+  const prevPart = found?.telemetry?.boot_partition || "";
+  const fd = new FormData();
+  fd.append("file", file);
+  setNodeOpBusy(id, "ota", "Uploading…");
+  try {
+    const res = await api(`/api/controllers/${encodeURIComponent(id)}/ota`, { method: "POST", body: fd });
+    const targetFw = res?.response?.fw || "";
+    setNodeOpBusy(id, "ota", "Rebooting…");
+    const wr = await waitForNodeOnline(id, {
+      prevUptime,
+      prevPart,
+      waitForReboot: true,
+      timeoutMs: 60000,
+      onStage: (s) => setNodeOpBusy(id, "ota", s),
+    });
+    if (wr.ok) {
+      const liveFw = wr.telemetry?.fw || targetFw;
+      const suffix = wr.pendingVerify ? " (verifying)" : "";
+      toast(`${name} updated${liveFw ? ` to v${liveFw}` : ""} and back online${suffix}`, 4800);
+    } else {
+      toast(`OTA uploaded to ${name} — still rebooting (check status shortly)`, 5200);
+    }
+  } catch (err) {
+    toast(`OTA failed for ${name}: ${err.message}`, 5200);
+  } finally {
+    setNodeOpBusy(id, "ota", "");
+  }
 });
 
 document.getElementById("otaAllInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
+  e.target.value = "";
   const fd = new FormData();
   fd.append("file", file);
-  toast("Pushing Fleet OTA to all online TetraNodes...");
-  try {
-    const res = await api("/api/controllers/ota-all", { method: "POST", body: fd });
-    toast(`Fleet OTA complete: ${res.succeeded}/${res.total} updated`);
-    setTimeout(loadControllers, 4500);
-  } catch (err) {
-    toast("Fleet OTA failed: " + err.message);
+  const preById = new Map();
+  for (const x of controllersCache || []) {
+    if (x.config?.id && x.telemetry?.online) {
+      preById.set(x.config.id, {
+        name: x.config.name || x.config.id,
+        uptime: x.telemetry.uptime_s ?? null,
+        part: x.telemetry.boot_partition || "",
+      });
+    }
   }
-  e.target.value = "";
+  await withButtonSpinner("btnOtaAllLabel", "Uploading OTA…", async (setLabel) => {
+    try {
+      const res = await api("/api/controllers/ota-all", { method: "POST", body: fd });
+      const okTargets = (res.results || []).filter((r) => r.ok && r.id);
+      if (!okTargets.length) {
+        toast(`Fleet OTA finished: ${res.succeeded || 0}/${res.total || 0} updated`, 4800);
+        await loadControllers();
+        return;
+      }
+      let done = 0;
+      const updateLbl = () => setLabel(`Rebooting ${done}/${okTargets.length}…`);
+      updateLbl();
+      okTargets.forEach((r) => setNodeOpBusy(r.id, "ota", "Rebooting…"));
+      const waits = await Promise.all(
+        okTargets.map(async (r) => {
+          const pre = preById.get(r.id) || {};
+          try {
+            const wr = await waitForNodeOnline(r.id, {
+              prevUptime: pre.uptime ?? null,
+              prevPart: pre.part || "",
+              waitForReboot: true,
+              timeoutMs: 65000,
+              onStage: (s) => setNodeOpBusy(r.id, "ota", s),
+            });
+            return { r, wr };
+          } finally {
+            done++;
+            updateLbl();
+            setNodeOpBusy(r.id, "ota", "");
+          }
+        })
+      );
+      const backOk = waits.filter((w) => w.wr.ok).length;
+      const failedUpload = (res.total || 0) - okTargets.length;
+      const extra = failedUpload > 0 ? ` (${failedUpload} failed upload)` : "";
+      toast(`Fleet OTA complete: ${backOk}/${res.total} updated & back online${extra}`, 5200);
+    } catch (err) {
+      toast("Fleet OTA failed: " + err.message, 5200);
+    }
+  });
 });
 
 document.getElementById("importXmlInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
+  e.target.value = "";
   const fd = new FormData();
   fd.append("file", file);
-  try {
-    const res = await api("/api/import/xlights-networks", { method: "POST", body: fd });
-    toast(`Imported ${res.imported} nodes from xLights`);
-    await loadControllers();
-  } catch (err) {
-    toast("Import failed: " + err.message);
-  }
-  e.target.value = "";
+  await withButtonSpinner("btnImportXmlLabel", "Importing…", async () => {
+    try {
+      const res = await api("/api/import/xlights-networks", { method: "POST", body: fd });
+      await loadControllers();
+      toast(`Imported ${res.imported} nodes from xLights`, 3600);
+    } catch (err) {
+      toast("Import failed: " + err.message, 4500);
+    }
+  });
 });
 
 const SHOW_PROGRESS_STAGES = [
@@ -10380,7 +10796,7 @@ document.getElementById("btnUseMyIpBridge")?.addEventListener("click", () => {
   toast(`Filled your IP (${myIp}) — click Save Fleet Security to apply`);
 });
 
-document.getElementById("btnSaveFleetSec")?.addEventListener("click", async () => {
+document.getElementById("btnSaveFleetSec")?.addEventListener("click", async (ev) => {
   const pw = document.getElementById("secFleetPass").value;
   const default_mode = document.getElementById("secDefaultMode").value;
   const strict_discovery = document.getElementById("secStrictDisc").checked;
@@ -10391,70 +10807,73 @@ document.getElementById("btnSaveFleetSec")?.addEventListener("click", async () =
     .map((x) => x.trim())
     .filter(Boolean);
   const rotate_online_nodes = document.getElementById("secRotateOnline").checked;
-  try {
-    const res = await api("/api/security/fleet", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        password: pw || null,
-        default_mode,
-        strict_discovery,
-        ddp_bridge_enabled,
-        ddp_bridge_allowed_ips,
-        rotate_online_nodes,
-      }),
-    });
-    securityState = res.security;
-    document.getElementById("secFleetPass").value = "";
-    renderSecuritySettings();
-    await loadControllers();
-    const rotOk = (res.rotated || []).filter((r) => r.ok).length;
-    const rotTot = (res.rotated || []).length;
-    if (rotTot > 0) {
-      toast(`Fleet Security saved & rotated ${rotOk}/${rotTot} paired node(s)`);
-    } else {
-      toast("Fleet Security saved");
+  await withButtonSpinner(ev.currentTarget, rotate_online_nodes ? "Saving & rotating…" : "Saving…", async () => {
+    try {
+      const res = await api("/api/security/fleet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          password: pw || null,
+          default_mode,
+          strict_discovery,
+          ddp_bridge_enabled,
+          ddp_bridge_allowed_ips,
+          rotate_online_nodes,
+        }),
+      });
+      securityState = res.security;
+      document.getElementById("secFleetPass").value = "";
+      renderSecuritySettings();
+      await loadControllers();
+      const rotOk = (res.rotated || []).filter((r) => r.ok).length;
+      const rotTot = (res.rotated || []).length;
+      if (rotTot > 0) {
+        toast(`Fleet Security saved & rotated ${rotOk}/${rotTot} paired node(s)`, 4000);
+      } else {
+        toast("Fleet Security saved", 3200);
+      }
+    } catch (e) {
+      toast("Save failed: " + e.message, 4500);
     }
-  } catch (e) {
-    toast("Save failed: " + e.message);
-  }
+  });
 });
 
-async function runPairAllNodes(onlyUnpaired) {
+async function runPairAllNodes(onlyUnpaired, triggerBtn = null) {
   if (!securityState || !securityState.fleet_configured) {
     toast("Set and save a Fleet Security Password in Settings first");
     document.querySelector('.tab[data-tab="settings"]')?.click();
     return;
   }
   const sec_mode = document.getElementById("secDefaultMode")?.value || securityState.fleet_default_mode || "encrypted";
-  toast(onlyUnpaired ? "Pairing unpaired online nodes..." : `Applying ${sec_mode} security to all online nodes...`);
-  try {
-    const res = await api("/api/security/pair-all", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sec_mode, only_unpaired: onlyUnpaired }),
-    });
-    securityState = res.security;
-    renderSecuritySettings();
-    await loadControllers();
-    if (res.total === 0) {
-      toast("No eligible online nodes needed pairing");
-    } else {
-      const fails = (res.results || []).filter((r) => !r.ok);
-      if (fails.length) {
-        toast(`Secured ${res.succeeded}/${res.total} nodes (${fails[0].name}: ${fails[0].error})`);
+  await withButtonSpinner(triggerBtn, onlyUnpaired ? "Pairing…" : "Updating fleet…", async () => {
+    try {
+      const res = await api("/api/security/pair-all", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sec_mode, only_unpaired: onlyUnpaired }),
+      });
+      securityState = res.security;
+      renderSecuritySettings();
+      await loadControllers();
+      if (res.total === 0) {
+        toast("No eligible online nodes needed pairing");
       } else {
-        toast(`Secured ${res.succeeded}/${res.total} nodes (${sec_mode})`);
+        const fails = (res.results || []).filter((r) => !r.ok);
+        if (fails.length) {
+          toast(`Secured ${res.succeeded}/${res.total} nodes (${fails[0].name}: ${fails[0].error})`, 4800);
+        } else {
+          toast(`Secured ${res.succeeded}/${res.total} nodes (${sec_mode})`, 4000);
+        }
       }
+    } catch (e) {
+      toast("Fleet pairing failed: " + e.message, 4500);
     }
-  } catch (e) {
-    toast("Fleet pairing failed: " + e.message);
-  }
+  });
 }
 
-document.getElementById("btnPairUnpaired")?.addEventListener("click", () => runPairAllNodes(true));
-document.getElementById("btnLockAllNodes")?.addEventListener("click", () => runPairAllNodes(false));
-document.getElementById("btnQuickPairFleet")?.addEventListener("click", () => runPairAllNodes(false));
+document.getElementById("btnPairUnpaired")?.addEventListener("click", (ev) => runPairAllNodes(true, ev.currentTarget));
+document.getElementById("btnLockAllNodes")?.addEventListener("click", (ev) => runPairAllNodes(false, ev.currentTarget));
+document.getElementById("btnQuickPairFleet")?.addEventListener("click", (ev) => runPairAllNodes(false, ev.currentTarget));
 
 document.getElementById("btnCopyFleetToUiPass")?.addEventListener("click", () => {
   const fp = document.getElementById("secFleetPass").value;
@@ -10464,23 +10883,25 @@ document.getElementById("btnCopyFleetToUiPass")?.addEventListener("click", () =>
   toast("Copied Fleet Password to Web UI password field — click Save Web UI Lock");
 });
 
-document.getElementById("btnSaveUiAuth")?.addEventListener("click", async () => {
+document.getElementById("btnSaveUiAuth")?.addEventListener("click", async (ev) => {
   const enabled = document.getElementById("secUiAuthEnabled").checked;
   const guest_mode_enabled = document.getElementById("secGuestModeEnabled")?.checked ?? true;
   const password = document.getElementById("secUiPassword").value;
-  try {
-    const res = await api("/api/security/ui-auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled, guest_mode_enabled, password: password || null }),
-    });
-    securityState = res.security;
-    document.getElementById("secUiPassword").value = "";
-    renderSecuritySettings();
-    toast(enabled ? "Web UI lock settings saved" : "TetraManager Web UI lock disabled");
-  } catch (e) {
-    toast("Web UI lock failed: " + e.message);
-  }
+  await withButtonSpinner(ev.currentTarget, "Saving…", async () => {
+    try {
+      const res = await api("/api/security/ui-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, guest_mode_enabled, password: password || null }),
+      });
+      securityState = res.security;
+      document.getElementById("secUiPassword").value = "";
+      renderSecuritySettings();
+      toast(enabled ? "Web UI lock settings saved" : "TetraManager Web UI lock disabled", 3200);
+    } catch (e) {
+      toast("Web UI lock failed: " + e.message, 4500);
+    }
+  });
 });
 
 document.getElementById("btnRevealApiToken")?.addEventListener("click", async () => {
@@ -10511,17 +10932,19 @@ document.getElementById("btnCopyApiToken")?.addEventListener("click", async () =
   }
 });
 
-document.getElementById("btnRotateApiToken")?.addEventListener("click", async () => {
+document.getElementById("btnRotateApiToken")?.addEventListener("click", async (ev) => {
   if (!confirm("Rotate the Bearer API token? Existing scripts using the old token will need updating.")) return;
-  try {
-    const res = await api("/api/security/api-token/rotate", { method: "POST" });
-    revealedApiToken = res.api_token || "";
-    document.getElementById("secApiTokenVal").textContent = revealedApiToken;
-    document.getElementById("btnRevealApiToken").textContent = "Hide";
-    toast("API token rotated");
-  } catch (e) {
-    toast("Rotate failed: " + e.message);
-  }
+  await withButtonSpinner(ev.currentTarget, "Rotating…", async () => {
+    try {
+      const res = await api("/api/security/api-token/rotate", { method: "POST" });
+      revealedApiToken = res.api_token || "";
+      document.getElementById("secApiTokenVal").textContent = revealedApiToken;
+      document.getElementById("btnRevealApiToken").textContent = "Hide";
+      toast("API token rotated", 3200);
+    } catch (e) {
+      toast("Rotate failed: " + e.message, 4500);
+    }
+  });
 });
 
 // ---------------- PER-NODE SECURITY & HARDWARE INSPECTOR MODAL ----------------
@@ -10611,40 +11034,44 @@ document.getElementById("nodeSecForm")?.addEventListener("submit", async (e) => 
     toast("Set and save a Fleet Security Password in Settings first");
     return;
   }
-  try {
-    const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sec_mode, reset: false, old_password }),
-    });
-    securityState = res.security;
-    renderSecuritySettings();
-    await loadControllers();
-    closeModal("nodeSecModal");
-    toast(`Node paired & switched to ${sec_mode.toUpperCase()} (fp ${res.node_security?.key_fp || ""})`);
-  } catch (err) {
-    toast("Security update failed: " + err.message);
-  }
+  await withButtonSpinner("btnNodeSecApply", "Applying…", async () => {
+    try {
+      const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sec_mode, reset: false, old_password }),
+      });
+      securityState = res.security;
+      renderSecuritySettings();
+      await loadControllers();
+      closeModal("nodeSecModal");
+      toast(`Node paired & switched to ${sec_mode.toUpperCase()} (fp ${res.node_security?.key_fp || ""})`, 4000);
+    } catch (err) {
+      toast("Security update failed: " + err.message, 4500);
+    }
+  });
 });
 
-document.getElementById("btnNodeSecReset")?.addEventListener("click", async () => {
+document.getElementById("btnNodeSecReset")?.addEventListener("click", async (ev) => {
   const id = document.getElementById("nodeSecId").value;
   const old_password = document.getElementById("nodeSecOldPass").value || null;
   if (!confirm("Unpair this node and return it to OPEN unauthenticated mode?")) return;
-  try {
-    const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sec_mode: "open", reset: true, old_password }),
-    });
-    securityState = res.security;
-    renderSecuritySettings();
-    await loadControllers();
-    closeModal("nodeSecModal");
-    toast("Node unpaired and reset to OPEN");
-  } catch (err) {
-    toast("Reset failed: " + err.message);
-  }
+  await withButtonSpinner(ev.currentTarget, "Resetting…", async () => {
+    try {
+      const res = await api(`/api/security/nodes/${encodeURIComponent(id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sec_mode: "open", reset: true, old_password }),
+      });
+      securityState = res.security;
+      renderSecuritySettings();
+      await loadControllers();
+      closeModal("nodeSecModal");
+      toast("Node unpaired and reset to OPEN", 3600);
+    } catch (err) {
+      toast("Reset failed: " + err.message, 4500);
+    }
+  });
 });
 
 // ---------------- USB NODE SETUP WIZARD (Pi USB Serial + Web Serial) ----------------
@@ -10706,6 +11133,28 @@ async function openUsbSetupWizard(initialTab = null) {
         }
       },
       toast,
+      setButtonBusy,
+      withButtonSpinner,
+      waitForNodeOnlineByMac: async (mac, opts = {}) => {
+        const norm = String(mac || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+        if (!norm) return { ok: false, timedOut: true };
+        const found = (controllersCache || []).find(
+          (x) => String(x.config?.id || "").toLowerCase().replace(/[^0-9a-f]/g, "") === norm
+        );
+        return waitForNodeOnline(norm, {
+          prevUptime: found?.telemetry?.uptime_s ?? null,
+          prevPart: found?.telemetry?.boot_partition || "",
+          waitForReboot: true,
+          timeoutMs: opts.timeoutMs ?? 30000,
+          onStage: opts.onStage,
+        });
+      },
+      isKnownNodeMac: (mac) => {
+        const norm = String(mac || "").toLowerCase().replace(/[^0-9a-f]/g, "");
+        return !!norm && (controllersCache || []).some(
+          (x) => String(x.config?.id || "").toLowerCase().replace(/[^0-9a-f]/g, "") === norm
+        );
+      },
     });
   }
 
@@ -10773,23 +11222,26 @@ async function scanPiUsbPorts() {
   }
 }
 
-document.getElementById("btnUsbScanPi")?.addEventListener("click", scanPiUsbPorts);
+document.getElementById("btnUsbScanPi")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Scanning…", () => scanPiUsbPorts())
+);
 
-document.getElementById("btnUsbProbePi")?.addEventListener("click", async () => {
+document.getElementById("btnUsbProbePi")?.addEventListener("click", async (ev) => {
   const port = document.getElementById("usbPiPortSelect").value;
   if (!port) return toast("Plug an ESP32 into a Pi USB port and click Scan Pi USB");
-  toast(`Reading TetraNode on ${port}...`);
-  try {
-    const res = await api("/api/usb/probe", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ port }),
-    });
-    renderUsbDetectedNode(res.info, res.log);
-    toast(res.info ? `Detected ${res.info.name} (${res.info.id})` : "Serial responded (legacy firmware)");
-  } catch (e) {
-    toast(e.message);
-  }
+  await withButtonSpinner(ev.currentTarget, "Reading…", async () => {
+    try {
+      const res = await api("/api/usb/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ port }),
+      });
+      renderUsbDetectedNode(res.info, res.log);
+      toast(res.info ? `Detected ${res.info.name} (${res.info.id})` : "Serial responded (legacy firmware)");
+    } catch (e) {
+      toast(e.message, 4500);
+    }
+  });
 });
 
 // ---- Browser Web Serial Transport ----
@@ -10990,37 +11442,49 @@ async function connectWebSerialWithPort(
   }
 }
 
-document.getElementById("btnWebSerialConnect")?.addEventListener("click", async () => {
-  try {
-    const port = await navigator.serial.requestPort();
-    await connectWebSerialWithPort(port, { isWebUsb: false, bootDelayMs: 300, probeRetries: 2, resetIfSilent: false });
-  } catch (e) {
-    toast("Web Serial connect failed: " + e.message);
-  }
-});
+document.getElementById("btnWebSerialConnect")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Connecting…", async () => {
+    try {
+      const port = await navigator.serial.requestPort();
+      await connectWebSerialWithPort(port, { isWebUsb: false, bootDelayMs: 300, probeRetries: 2, resetIfSilent: false });
+    } catch (e) {
+      toast("Web Serial connect failed: " + e.message, 4500);
+    }
+  })
+);
 
 document.getElementById("btnWebSerialDisconnect")?.addEventListener("click", async () => {
   await releaseWebSerialPort();
 });
 
-document.getElementById("btnWebSerialProbe")?.addEventListener("click", async () => {
-  try {
-    const info = await wsProbeNode({ showEmptyLog: true });
-    toast(info ? `Read ${info.name}` : "No TETRA_INFO response — click Reset Board or check serial log below");
-  } catch (e) {
-    toast(e.message);
-  }
-});
+document.getElementById("btnWebSerialProbe")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Reading…", async () => {
+    try {
+      const info = await wsProbeNode({ showEmptyLog: true });
+      toast(info ? `Read ${info.name}` : "No TETRA_INFO response — click Reset Board or check serial log below");
+    } catch (e) {
+      toast(e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnWebSerialReset")?.addEventListener("click", async () => {
-  try {
-    await wsResetAndProbe();
-  } catch (e) {
-    toast("Reset failed: " + e.message);
-  }
-});
+document.getElementById("btnWebSerialReset")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Resetting…", async () => {
+    try {
+      await wsResetAndProbe();
+    } catch (e) {
+      toast("Reset failed: " + e.message, 4500);
+    }
+  })
+);
 
 async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}) {
+  const triggerBtn = identifyOnly
+    ? document.getElementById("btnUsbIdentify")
+    : resetSecurity
+    ? document.getElementById("btnUsbResetSec")
+    : document.getElementById("btnUsbProvision");
+  const busyText = identifyOnly ? "Blinking…" : resetSecurity ? "Resetting…" : "Provisioning…";
   const node_name = document.getElementById("usbNodeName").value.trim();
   const pi_host = document.getElementById("usbPiHost").value.trim();
   const wifi_ssid = document.getElementById("usbWifiSsid").value.trim();
@@ -11031,30 +11495,42 @@ async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}
   if (usbActiveTab === "pi") {
     const port = document.getElementById("usbPiPortSelect").value;
     if (!port) return toast("Select a Pi USB serial port first");
-    toast(identifyOnly ? "Blinking USB node..." : resetSecurity ? "Resetting node security over USB..." : "Provisioning node over Pi USB...");
-    try {
-      const res = await api("/api/usb/provision", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          port,
-          node_name: identifyOnly || resetSecurity ? "" : node_name,
-          wifi_ssid: identifyOnly || resetSecurity ? "" : wifi_ssid,
-          wifi_pass: identifyOnly || resetSecurity ? "" : wifi_pass,
-          pi_host: identifyOnly || resetSecurity ? "" : pi_host,
-          apply_fleet_security: !identifyOnly && !resetSecurity && apply_fleet_security,
-          sec_mode,
-          reset_security: resetSecurity,
-          identify: identifyOnly,
-        }),
-      });
-      renderUsbDetectedNode(res.info, res.log);
-      document.getElementById("usbWifiPass").value = "";
-      await loadControllers();
-      toast(identifyOnly ? "Identify triggered!" : resetSecurity ? "Node security reset to OPEN" : "USB node provisioned!");
-    } catch (e) {
-      toast("USB provisioning failed: " + e.message);
-    }
+    await withButtonSpinner(triggerBtn, busyText, async (setLabel) => {
+      try {
+        const res = await api("/api/usb/provision", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            port,
+            node_name: identifyOnly || resetSecurity ? "" : node_name,
+            wifi_ssid: identifyOnly || resetSecurity ? "" : wifi_ssid,
+            wifi_pass: identifyOnly || resetSecurity ? "" : wifi_pass,
+            pi_host: identifyOnly || resetSecurity ? "" : pi_host,
+            apply_fleet_security: !identifyOnly && !resetSecurity && apply_fleet_security,
+            sec_mode,
+            reset_security: resetSecurity,
+            identify: identifyOnly,
+          }),
+        });
+        renderUsbDetectedNode(res.info, res.log);
+        document.getElementById("usbWifiPass").value = "";
+        await loadControllers();
+        if (identifyOnly) {
+          toast("Identify triggered!");
+        } else if (resetSecurity) {
+          toast("Node security reset to OPEN");
+        } else if (res.info?.id && (wifi_ssid || res.info?.wifi_connected)) {
+          setLabel("Waiting for node…");
+          const wr = await waitForNodeOnline(res.info.id, { waitForReboot: false, timeoutMs: 25000 });
+          const label = node_name || res.info.name || "USB node";
+          toast(wr.ok ? `${label} provisioned & online!` : `${label} provisioned — waiting for Wi-Fi connection`, 4500);
+        } else {
+          toast("USB node provisioned!", 3600);
+        }
+      } catch (e) {
+        toast("USB provisioning failed: " + e.message, 4800);
+      }
+    });
     return;
   }
 
@@ -11062,66 +11538,76 @@ async function runUsbAction({ resetSecurity = false, identifyOnly = false } = {}
     if (!wsPort) return toast("Click Connect USB ESP32 first");
     const cleanQ = (s) => `"${String(s || "").replace(/["\r\n]/g, "")}"`;
     const logs = [];
-    try {
-      if (identifyOnly) {
-        await wsSendLine("identify");
-        logs.push((await wsWaitOutput(350)).trim());
-        renderUsbDetectedNode(usbDetectedInfo, logs.join("\n"));
-        toast("Identify blink sent!");
-        return;
-      }
-      if (resetSecurity) {
-        await wsSendLine("security reset");
-        logs.push((await wsWaitOutput(500)).trim());
-        const info = await wsProbeNode();
-        renderUsbDetectedNode(info, logs.join("\n"));
-        toast("Node security reset to OPEN over USB");
-        return;
-      }
-      let info = usbDetectedInfo || (await wsProbeNode({ showEmptyLog: true }));
-      if (apply_fleet_security) {
-        if (!securityState?.fleet_configured) {
-          toast("Set a Fleet Security Password in Settings first");
+    await withButtonSpinner(triggerBtn, busyText, async (setLabel) => {
+      try {
+        if (identifyOnly) {
+          await wsSendLine("identify");
+          logs.push((await wsWaitOutput(350)).trim());
+          renderUsbDetectedNode(usbDetectedInfo, logs.join("\n"));
+          toast("Identify blink sent!");
           return;
         }
-        if (!info || !info.id) {
-          const hasAnyText = wsReadBuffer.trim().length > 0 && !/waiting for download|DOWNLOAD_BOOT/i.test(wsReadBuffer);
-          throw new Error(
-            hasAnyText
-              ? "Could not read node MAC (ensure node runs v1.5.0+; see serial log below)"
-              : "Could not read node MAC — ESP32 did not respond (it may still be in flasher/bootloader mode). Click Reset Board or unplug/replug USB, then retry."
-          );
+        if (resetSecurity) {
+          await wsSendLine("security reset");
+          logs.push((await wsWaitOutput(500)).trim());
+          const info = await wsProbeNode();
+          renderUsbDetectedNode(info, logs.join("\n"));
+          toast("Node security reset to OPEN over USB");
+          return;
         }
+        let info = usbDetectedInfo || (await wsProbeNode({ showEmptyLog: true }));
+        if (apply_fleet_security) {
+          if (!securityState?.fleet_configured) {
+            toast("Set a Fleet Security Password in Settings first");
+            return;
+          }
+          if (!info || !info.id) {
+            const hasAnyText = wsReadBuffer.trim().length > 0 && !/waiting for download|DOWNLOAD_BOOT/i.test(wsReadBuffer);
+            throw new Error(
+              hasAnyText
+                ? "Could not read node MAC (ensure node runs v1.5.0+; see serial log below)"
+                : "Could not read node MAC — ESP32 did not respond (it may still be in flasher/bootloader mode). Click Reset Board or unplug/replug USB, then retry."
+            );
+          }
+        }
+        if (node_name) {
+          await wsSendLine(`name ${cleanQ(node_name)}`);
+          logs.push((await wsWaitOutput(350)).trim());
+        }
+        if (pi_host) {
+          await wsSendLine(`pi ${cleanQ(pi_host)}`);
+          logs.push((await wsWaitOutput(350)).trim());
+        }
+        if (apply_fleet_security) {
+          const derived = await api("/api/security/derive-node-key", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mac: info.id }),
+          });
+          await wsSendLine(`key ${derived.node_key} ${sec_mode}`);
+          logs.push((await wsWaitOutput(600)).trim());
+        }
+        if (wifi_ssid) {
+          setLabel("Connecting Wi-Fi…");
+          await wsSendLine(`wifi ${cleanQ(wifi_ssid)} ${cleanQ(wifi_pass)}`);
+          logs.push((await wsWaitOutput(6500, "[WIFI] Connected!")).trim());
+        }
+        document.getElementById("usbWifiPass").value = "";
+        info = await wsProbeNode();
+        renderUsbDetectedNode(info, logs.filter(Boolean).join("\n"));
+        await loadControllers();
+        if (info?.id && (wifi_ssid || info?.wifi_connected)) {
+          setLabel("Waiting for node…");
+          const wr = await waitForNodeOnline(info.id, { waitForReboot: false, timeoutMs: 25000 });
+          const label = node_name || info.name || "Node";
+          toast(wr.ok ? `${label} provisioned & online!` : `${label} provisioned — waiting for Wi-Fi connection`, 4500);
+        } else {
+          toast("Provisioned over Browser Web Serial!", 3600);
+        }
+      } catch (e) {
+        toast("Web Serial provisioning failed: " + e.message, 4800);
       }
-      if (node_name) {
-        await wsSendLine(`name ${cleanQ(node_name)}`);
-        logs.push((await wsWaitOutput(350)).trim());
-      }
-      if (pi_host) {
-        await wsSendLine(`pi ${cleanQ(pi_host)}`);
-        logs.push((await wsWaitOutput(350)).trim());
-      }
-      if (apply_fleet_security) {
-        const derived = await api("/api/security/derive-node-key", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mac: info.id }),
-        });
-        await wsSendLine(`key ${derived.node_key} ${sec_mode}`);
-        logs.push((await wsWaitOutput(600)).trim());
-      }
-      if (wifi_ssid) {
-        await wsSendLine(`wifi ${cleanQ(wifi_ssid)} ${cleanQ(wifi_pass)}`);
-        logs.push((await wsWaitOutput(6500, "[WIFI] Connected!")).trim());
-      }
-      document.getElementById("usbWifiPass").value = "";
-      info = await wsProbeNode();
-      renderUsbDetectedNode(info, logs.filter(Boolean).join("\n"));
-      await loadControllers();
-      toast("Provisioned over Browser Web Serial!");
-    } catch (e) {
-      toast("Web Serial provisioning failed: " + e.message);
-    }
+    });
   }
 }
 
@@ -11292,77 +11778,87 @@ async function loadAiConfig() {
   } catch (_) {}
 }
 
-document.getElementById("btnRefreshOllama")?.addEventListener("click", loadOllamaStatus);
+document.getElementById("btnRefreshOllama")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Checking…", () => loadOllamaStatus())
+);
 
-document.getElementById("btnSaveAiConfig")?.addEventListener("click", async () => {
-  try {
-    const body = {
-      provider: document.getElementById("aiProviderSelect")?.value || "builtin",
-      model: document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash",
-      base_url: document.getElementById("aiBaseUrlInput")?.value.trim() || "",
-      api_key: document.getElementById("aiApiKeyInput")?.value.trim() || undefined,
-      ollama_url: document.getElementById("aiOllamaUrlInput")?.value.trim() || "http://127.0.0.1:11434",
-      ollama_model: document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b",
-      antigravity_relay_url: document.getElementById("aiRelayUrlInput")?.value.trim() || "",
-      antigravity_relay_secret: document.getElementById("aiRelaySecretInput")?.value.trim() || undefined,
-      antigravity_model_tier: document.getElementById("aiAntigravityTierSelect")?.value || "flash",
-      guest_ai_enabled: !!document.getElementById("guestAiEnabledToggle")?.checked,
-      guest_ai_provider: document.getElementById("guestAiProviderSelect")?.value || "ollama_local",
-      guest_ai_per_min: Math.max(1, parseInt(document.getElementById("guestAiPerMinInput")?.value || "3", 10)),
-      guest_ai_per_hour: Math.max(1, parseInt(document.getElementById("guestAiPerHourInput")?.value || "15", 10)),
-    };
-    await api("/api/ai/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const keyIn = document.getElementById("aiApiKeyInput");
-    if (keyIn) keyIn.value = "";
-    const secIn = document.getElementById("aiRelaySecretInput");
-    if (secIn) secIn.value = "";
-    await loadAiConfig();
-    toast("AI Engine settings saved");
-  } catch (e) {
-    toast("Save AI config failed: " + e.message);
-  }
-});
+document.getElementById("btnSaveAiConfig")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Saving…", async () => {
+    try {
+      const body = {
+        provider: document.getElementById("aiProviderSelect")?.value || "builtin",
+        model: document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash",
+        base_url: document.getElementById("aiBaseUrlInput")?.value.trim() || "",
+        api_key: document.getElementById("aiApiKeyInput")?.value.trim() || undefined,
+        ollama_url: document.getElementById("aiOllamaUrlInput")?.value.trim() || "http://127.0.0.1:11434",
+        ollama_model: document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b",
+        antigravity_relay_url: document.getElementById("aiRelayUrlInput")?.value.trim() || "",
+        antigravity_relay_secret: document.getElementById("aiRelaySecretInput")?.value.trim() || undefined,
+        antigravity_model_tier: document.getElementById("aiAntigravityTierSelect")?.value || "flash",
+        guest_ai_enabled: !!document.getElementById("guestAiEnabledToggle")?.checked,
+        guest_ai_provider: document.getElementById("guestAiProviderSelect")?.value || "ollama_local",
+        guest_ai_per_min: Math.max(1, parseInt(document.getElementById("guestAiPerMinInput")?.value || "3", 10)),
+        guest_ai_per_hour: Math.max(1, parseInt(document.getElementById("guestAiPerHourInput")?.value || "15", 10)),
+      };
+      await api("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const keyIn = document.getElementById("aiApiKeyInput");
+      if (keyIn) keyIn.value = "";
+      const secIn = document.getElementById("aiRelaySecretInput");
+      if (secIn) secIn.value = "";
+      await loadAiConfig();
+      toast("AI Engine settings saved", 3200);
+    } catch (e) {
+      toast("Save AI config failed: " + e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnClearAiKey")?.addEventListener("click", async () => {
-  try {
-    await api("/api/ai/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_api_key: true }),
-    });
-    await loadAiConfig();
-    toast("Cleared stored Cloud AI API key");
-  } catch (e) {
-    toast("Clear failed: " + e.message);
-  }
-});
+document.getElementById("btnClearAiKey")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Clearing…", async () => {
+    try {
+      await api("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_api_key: true }),
+      });
+      await loadAiConfig();
+      toast("Cleared stored Cloud AI API key");
+    } catch (e) {
+      toast("Clear failed: " + e.message);
+    }
+  })
+);
 
-document.getElementById("btnClearAiRelaySecret")?.addEventListener("click", async () => {
-  try {
-    await api("/api/ai/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_relay_secret: true }),
-    });
-    await loadAiConfig();
-    toast("Cleared PC Relay secret");
-  } catch (e) {
-    toast("Clear failed: " + e.message);
-  }
-});
+document.getElementById("btnClearAiRelaySecret")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Clearing…", async () => {
+    try {
+      await api("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_relay_secret: true }),
+      });
+      await loadAiConfig();
+      toast("Cleared PC Relay secret");
+    } catch (e) {
+      toast("Clear failed: " + e.message);
+    }
+  })
+);
 
-document.getElementById("btnTestAiRelay")?.addEventListener("click", async () => {
-  try {
-    const res = await api("/api/ai/relay/test", { method: "POST" });
-    toast("PC Relay connected: " + (res.relay?.status || "OK"));
-  } catch (e) {
-    toast("PC Relay test failed: " + e.message);
-  }
-});
+document.getElementById("btnTestAiRelay")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Testing…", async () => {
+    try {
+      const res = await api("/api/ai/relay/test", { method: "POST" });
+      toast("PC Relay connected: " + (res.relay?.status || "OK"), 3600);
+    } catch (e) {
+      toast("PC Relay test failed: " + e.message, 4500);
+    }
+  })
+);
 
 function syncAiProviderFields() {
   const prov = document.getElementById("aiProviderSelect")?.value || "builtin";
@@ -11606,145 +12102,159 @@ async function saveDomainSettings(silent = false) {
   if (!silent) toast("Custom domain settings saved");
 }
 
-document.getElementById("btnSaveDomain")?.addEventListener("click", async () => {
-  try {
-    await saveDomainSettings(false);
-  } catch (e) {
-    toast("Save domain failed: " + e.message);
-  }
-});
-
-document.getElementById("btnCheckDomainDns")?.addEventListener("click", async () => {
-  const box = document.getElementById("domDnsResultBox");
-  const txt = document.getElementById("domDnsResultText");
-  const dom = (document.getElementById("domNameInput")?.value || "").trim();
-  try {
-    toast("Checking public DoH & local DNS...");
-    const res = await api("/api/domain/check-dns", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domain: dom || undefined }),
-    });
-    if (box && txt) {
-      box.classList.remove("hidden");
-      const pubA = (res.public_a || []).join(", ") || "none yet";
-      const locA = (res.local_a || []).join(", ") || "none";
-      const aBadge = res.a_matches_lan
-        ? `<span class="badge badge-ok">A RECORD OK (${esc(res.lan_ip)})</span>`
-        : `<span class="badge badge-warn">A RECORD NOT POINTING TO ${esc(res.lan_ip)}</span>`;
-      let html = `<div>${aBadge} &nbsp; Public DoH: <code>${esc(pubA)}</code> · Local Pi DNS: <code>${esc(locA)}</code></div>`;
-      if (res.rebinding_suspected) {
-        html += `<div style="margin-top:4px; color:var(--warn);"><strong>Router DNS Rebinding Protection Detected:</strong> Public DNS sees <code>${esc(pubA)}</code>, but your router blocked local resolution of a private IP. Whitelist your domain in your router's DNS rebinding settings or add a local DNS entry.</div>`;
-      }
-      if (res.txt_fqdn) {
-        const tBadge = res.txt_matched
-          ? `<span class="badge badge-ok">ACME TXT PROPAGATED!</span>`
-          : `<span class="badge badge-warn">ACME TXT NOT SEEN YET</span>`;
-        const tVals = (res.txt_records || []).join(", ") || "none";
-        html += `<div style="margin-top:4px;">${tBadge} &nbsp; <code>${esc(res.txt_fqdn)}</code> &rarr; <code>${esc(tVals)}</code></div>`;
-      }
-      txt.innerHTML = html;
+document.getElementById("btnSaveDomain")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Saving…", async () => {
+    try {
+      await saveDomainSettings(false);
+    } catch (e) {
+      toast("Save domain failed: " + e.message, 4500);
     }
-  } catch (e) {
-    toast("DNS check failed: " + e.message);
-  }
-});
+  })
+);
 
-document.getElementById("btnSetDomainARecord")?.addEventListener("click", async () => {
-  try {
-    await saveDomainSettings(true);
-    toast("Updating DNS A record to Pi LAN IP...");
-    const res = await api("/api/domain/set-a-record", { method: "POST" });
-    toast(`Set ${res.domain} → ${res.ip} in ${res.zone}!`);
-  } catch (e) {
-    toast("Set A record failed: " + e.message);
-  }
-});
+document.getElementById("btnCheckDomainDns")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Checking DNS…", async () => {
+    const box = document.getElementById("domDnsResultBox");
+    const txt = document.getElementById("domDnsResultText");
+    const dom = (document.getElementById("domNameInput")?.value || "").trim();
+    try {
+      const res = await api("/api/domain/check-dns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ domain: dom || undefined }),
+      });
+      if (box && txt) {
+        box.classList.remove("hidden");
+        const pubA = (res.public_a || []).join(", ") || "none yet";
+        const locA = (res.local_a || []).join(", ") || "none";
+        const aBadge = res.a_matches_lan
+          ? `<span class="badge badge-ok">A RECORD OK (${esc(res.lan_ip)})</span>`
+          : `<span class="badge badge-warn">A RECORD NOT POINTING TO ${esc(res.lan_ip)}</span>`;
+        let html = `<div>${aBadge} &nbsp; Public DoH: <code>${esc(pubA)}</code> · Local Pi DNS: <code>${esc(locA)}</code></div>`;
+        if (res.rebinding_suspected) {
+          html += `<div style="margin-top:4px; color:var(--warn);"><strong>Router DNS Rebinding Protection Detected:</strong> Public DNS sees <code>${esc(pubA)}</code>, but your router blocked local resolution of a private IP. Whitelist your domain in your router's DNS rebinding settings or add a local DNS entry.</div>`;
+        }
+        if (res.txt_fqdn) {
+          const tBadge = res.txt_matched
+            ? `<span class="badge badge-ok">ACME TXT PROPAGATED!</span>`
+            : `<span class="badge badge-warn">ACME TXT NOT SEEN YET</span>`;
+          const tVals = (res.txt_records || []).join(", ") || "none";
+          html += `<div style="margin-top:4px;">${tBadge} &nbsp; <code>${esc(res.txt_fqdn)}</code> &rarr; <code>${esc(tVals)}</code></div>`;
+        }
+        txt.innerHTML = html;
+      }
+      toast(res.a_matches_lan ? "DNS check complete — A record matches Pi" : "DNS check complete", 3200);
+    } catch (e) {
+      toast("DNS check failed: " + e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnDomStartManual")?.addEventListener("click", async () => {
-  try {
-    await saveDomainSettings(true);
-    toast("Contacting Let's Encrypt ACME v2...");
-    domainState = await api("/api/domain/acme/start-manual", { method: "POST" });
-    renderDomainStatus();
-    toast("Challenge ready! Add the TXT record shown below, then click Step 2.");
-  } catch (e) {
-    toast("ACME start failed: " + e.message);
-  }
-});
+document.getElementById("btnSetDomainARecord")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Updating DNS…", async () => {
+    try {
+      await saveDomainSettings(true);
+      const res = await api("/api/domain/set-a-record", { method: "POST" });
+      toast(`Set ${res.domain} → ${res.ip} in ${res.zone}!`, 4000);
+    } catch (e) {
+      toast("Set A record failed: " + e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnDomCompleteManual")?.addEventListener("click", async () => {
-  try {
-    toast("Validating DNS-01 TXT & issuing certificate (may take ~10–25s)...");
-    domainState = await api("/api/domain/acme/complete-manual", { method: "POST" });
-    renderDomainStatus();
-    await loadSecurityStatus();
-    toast("Trusted Let's Encrypt certificate issued & hot-reloaded!");
-  } catch (e) {
-    toast("Certificate validation failed: " + e.message);
-    await loadDomainStatus();
-  }
-});
+document.getElementById("btnDomStartManual")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Starting ACME…", async () => {
+    try {
+      await saveDomainSettings(true);
+      domainState = await api("/api/domain/acme/start-manual", { method: "POST" });
+      renderDomainStatus();
+      toast("Challenge ready! Add the TXT record shown below, then click Step 2.", 4800);
+    } catch (e) {
+      toast("ACME start failed: " + e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnDomIssueAuto")?.addEventListener("click", async () => {
-  try {
-    await saveDomainSettings(true);
-    toast("Running automated Let's Encrypt DNS-01 (typically 20–60s)...");
-    domainState = await api("/api/domain/acme/issue", { method: "POST" });
-    renderDomainStatus();
-    await loadSecurityStatus();
-    toast("Trusted Let's Encrypt certificate issued & hot-reloaded!");
-  } catch (e) {
-    toast("Automated ACME issuance failed: " + e.message);
-    await loadDomainStatus();
-  }
-});
+document.getElementById("btnDomCompleteManual")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Verifying & issuing…", async () => {
+    try {
+      domainState = await api("/api/domain/acme/complete-manual", { method: "POST" });
+      renderDomainStatus();
+      await loadSecurityStatus();
+      toast("Trusted Let's Encrypt certificate issued & hot-reloaded!", 4800);
+    } catch (e) {
+      toast("Certificate validation failed: " + e.message, 4800);
+      await loadDomainStatus();
+    }
+  })
+);
 
-document.getElementById("btnDomUploadCert")?.addEventListener("click", async () => {
+document.getElementById("btnDomIssueAuto")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Issuing cert…", async () => {
+    try {
+      await saveDomainSettings(true);
+      domainState = await api("/api/domain/acme/issue", { method: "POST" });
+      renderDomainStatus();
+      await loadSecurityStatus();
+      toast("Trusted Let's Encrypt certificate issued & hot-reloaded!", 4800);
+    } catch (e) {
+      toast("Automated ACME issuance failed: " + e.message, 4800);
+      await loadDomainStatus();
+    }
+  })
+);
+
+document.getElementById("btnDomUploadCert")?.addEventListener("click", async (ev) => {
   const cert_pem = (document.getElementById("domCertPemInput")?.value || "").trim();
   const key_pem = (document.getElementById("domKeyPemInput")?.value || "").trim();
   if (!cert_pem || !key_pem) return toast("Paste both Certificate PEM and Private Key PEM");
-  try {
-    await saveDomainSettings(true);
-    domainState = await api("/api/domain/cert/upload", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cert_pem, key_pem }),
-    });
-    document.getElementById("domCertPemInput").value = "";
-    document.getElementById("domKeyPemInput").value = "";
-    renderDomainStatus();
-    await loadSecurityStatus();
-    toast("Custom certificate installed & hot-reloaded!");
-  } catch (e) {
-    toast("Cert upload failed: " + e.message);
-  }
+  await withButtonSpinner(ev.currentTarget, "Uploading…", async () => {
+    try {
+      await saveDomainSettings(true);
+      domainState = await api("/api/domain/cert/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cert_pem, key_pem }),
+      });
+      document.getElementById("domCertPemInput").value = "";
+      document.getElementById("domKeyPemInput").value = "";
+      renderDomainStatus();
+      await loadSecurityStatus();
+      toast("Custom certificate installed & hot-reloaded!", 4500);
+    } catch (e) {
+      toast("Cert upload failed: " + e.message, 4500);
+    }
+  });
 });
 
-document.getElementById("btnDomRemoveCert")?.addEventListener("click", async () => {
-  try {
-    domainState = await api("/api/domain/cert", { method: "DELETE" });
-    renderDomainStatus();
-    await loadSecurityStatus();
-    toast("Custom certificate removed (reverted to local CA)");
-  } catch (e) {
-    toast("Remove cert failed: " + e.message);
-  }
-});
+document.getElementById("btnDomRemoveCert")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Removing…", async () => {
+    try {
+      domainState = await api("/api/domain/cert", { method: "DELETE" });
+      renderDomainStatus();
+      await loadSecurityStatus();
+      toast("Custom certificate removed (reverted to local CA)", 3800);
+    } catch (e) {
+      toast("Remove cert failed: " + e.message, 4500);
+    }
+  })
+);
 
-document.getElementById("btnDomClearSecrets")?.addEventListener("click", async () => {
-  try {
-    domainState = await api("/api/domain/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear_secrets: true }),
-    });
-    renderDomainStatus();
-    toast("Cleared stored DNS API secrets");
-  } catch (e) {
-    toast("Clear secrets failed: " + e.message);
-  }
-});
+document.getElementById("btnDomClearSecrets")?.addEventListener("click", (ev) =>
+  withButtonSpinner(ev.currentTarget, "Clearing…", async () => {
+    try {
+      domainState = await api("/api/domain/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_secrets: true }),
+      });
+      renderDomainStatus();
+      toast("Cleared stored DNS API secrets");
+    } catch (e) {
+      toast("Clear secrets failed: " + e.message);
+    }
+  })
+);
 
 // ---------------- WebSocket Real-Time State Sync Wiring ----------------
 let _wsSyncTimer = null;

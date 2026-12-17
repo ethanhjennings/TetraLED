@@ -123,57 +123,66 @@
       }
     });
 
-    settingsCardRoot.querySelector("#btnKasaSaveCreds")?.addEventListener("click", async () => {
-      const username = settingsCardRoot.querySelector("#kasaUsername").value.trim();
-      const password = settingsCardRoot.querySelector("#kasaPassword").value;
-      try {
-        kasaState = await host.api("/api/kasa/config", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password: password || undefined }),
-        });
-        settingsCardRoot.querySelector("#kasaPassword").value = "";
-        renderCard();
-        host.toast("Saved TP-Link credentials (0600 secrets) — re-scanning LAN...");
-        settingsCardRoot.querySelector("#btnKasaDiscover")?.click();
-      } catch (e) {
-        host.toast("Save Kasa login failed: " + e.message);
-      }
-    });
+    const spin = (btn, lbl, fn) =>
+      host.withButtonSpinner ? host.withButtonSpinner(btn, lbl, fn) : fn(() => {});
 
-    settingsCardRoot.querySelector("#btnKasaClearCreds")?.addEventListener("click", async () => {
-      try {
-        kasaState = await host.api("/api/kasa/config", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clear_credentials: true }),
-        });
-        settingsCardRoot.querySelector("#kasaUsername").value = "";
-        settingsCardRoot.querySelector("#kasaPassword").value = "";
-        renderCard();
-        host.toast("Cleared TP-Link credentials");
-      } catch (e) {
-        host.toast("Clear failed: " + e.message);
-      }
-    });
+    settingsCardRoot.querySelector("#btnKasaSaveCreds")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Saving…", async () => {
+        const username = settingsCardRoot.querySelector("#kasaUsername").value.trim();
+        const password = settingsCardRoot.querySelector("#kasaPassword").value;
+        try {
+          kasaState = await host.api("/api/kasa/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username, password: password || undefined }),
+          });
+          settingsCardRoot.querySelector("#kasaPassword").value = "";
+          renderCard();
+          host.toast("Saved TP-Link credentials (0600 secrets) — re-scanning LAN...");
+          settingsCardRoot.querySelector("#btnKasaDiscover")?.click();
+        } catch (e) {
+          host.toast("Save Kasa login failed: " + e.message);
+        }
+      })
+    );
 
-    settingsCardRoot.querySelector("#btnKasaDiscover")?.addEventListener("click", async () => {
-      await discoverKasa();
-    });
+    settingsCardRoot.querySelector("#btnKasaClearCreds")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Clearing…", async () => {
+        try {
+          kasaState = await host.api("/api/kasa/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ clear_credentials: true }),
+          });
+          settingsCardRoot.querySelector("#kasaUsername").value = "";
+          settingsCardRoot.querySelector("#kasaPassword").value = "";
+          renderCard();
+          host.toast("Cleared TP-Link credentials");
+        } catch (e) {
+          host.toast("Clear failed: " + e.message);
+        }
+      })
+    );
 
-    settingsCardRoot.querySelector("#btnKasaPollNow")?.addEventListener("click", async () => {
-      try {
-        const res = await host.api("/api/kasa/poll-now", { method: "POST" });
-        kasaState = res;
-        renderCard();
-        renderNodesList();
-        host.refreshHomeViews();
-        const n = res.updated_count || 0;
-        host.toast(n ? `Synced ${n} Kasa state change(s) from LAN` : "All Kasa devices already in sync");
-      } catch (e) {
-        host.toast("Kasa state sync failed: " + e.message);
-      }
-    });
+    settingsCardRoot.querySelector("#btnKasaDiscover")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Discovering…", () => discoverKasa())
+    );
+
+    settingsCardRoot.querySelector("#btnKasaPollNow")?.addEventListener("click", (ev) =>
+      spin(ev.currentTarget, "Syncing…", async () => {
+        try {
+          const res = await host.api("/api/kasa/poll-now", { method: "POST" });
+          kasaState = res;
+          renderCard();
+          renderNodesList();
+          host.refreshHomeViews();
+          const n = res.updated_count || 0;
+          host.toast(n ? `Synced ${n} Kasa state change(s) from LAN` : "All Kasa devices already in sync");
+        } catch (e) {
+          host.toast("Kasa state sync failed: " + e.message);
+        }
+      })
+    );
 
     async function saveSyncSettings(patch, toastMsg) {
       try {
@@ -226,25 +235,27 @@
       );
     });
 
-    settingsCardRoot.querySelector("#btnKasaAddIp")?.addEventListener("click", async () => {
+    settingsCardRoot.querySelector("#btnKasaAddIp")?.addEventListener("click", async (ev) => {
       const ipEl = settingsCardRoot.querySelector("#kasaAddIp");
       const ip = ipEl.value.trim();
       if (!ip) return host.toast("Enter a Kasa device IP first");
-      try {
-        const res = await host.api("/api/kasa/add-ip", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ip }),
-        });
-        kasaState = res;
-        ipEl.value = "";
-        renderCard();
-        renderNodesList();
-        host.refreshHomeViews();
-        host.toast(`Added Kasa device at ${ip}`);
-      } catch (e) {
-        host.toast("Add Kasa IP failed: " + e.message);
-      }
+      await spin(ev.currentTarget, "Adding…", async () => {
+        try {
+          const res = await host.api("/api/kasa/add-ip", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ip }),
+          });
+          kasaState = res;
+          ipEl.value = "";
+          renderCard();
+          renderNodesList();
+          host.refreshHomeViews();
+          host.toast(`Added Kasa device at ${ip}`);
+        } catch (e) {
+          host.toast("Add Kasa IP failed: " + e.message);
+        }
+      });
     });
   }
 
