@@ -413,7 +413,7 @@ class MpvMediaPlayer:
         ]
 
         if is_video:
-            cmd.extend(["--fs", "--no-osd-bar", "--osd-level=0"])
+            cmd.extend(["--fs", "--no-osd-bar", "--osd-level=0", "--cursor-autohide=always"])
             if self.video_output and self.video_output != "auto":
                 cmd.append(f"--vo={self.video_output}")
             elif not self._is_windows and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
@@ -676,13 +676,16 @@ def _load_libvlc(libvlc_path: str):
 
 
 class _X11CursorHider:
-    """Applies a 1x1 blank X11 cursor (+ XFixesHideCursor) to a window and all libvlc child windows."""
+    """Applies a 1x1 blank X11 cursor (+ XFixesHideCursor) to the full WM wrapper and child tree."""
 
     def __init__(self) -> None:
         self._x11 = None
         self._xfixes = None
         self._dpy = None
         self._blank_cursor = 0
+        self._blank_cursors: Tuple[int, ...] = ()
+        self._cursor_idx = 0
+        self._xfixes_hidden: set[int] = set()
         self._err_cb = None
         try:
             x11_name = ctypes.util.find_library("X11") or "libX11.so.6"
@@ -702,6 +705,8 @@ class _X11CursorHider:
             ]
             x11.XCreatePixmapCursor.restype = ctypes.c_ulong
             x11.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            if hasattr(x11, "XFreeCursor"):
+                x11.XFreeCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
             x11.XDefineCursor.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
             x11.XQueryTree.argtypes = [
                 ctypes.c_void_p, ctypes.c_ulong,
@@ -724,12 +729,16 @@ class _X11CursorHider:
             root_win = x11.XDefaultRootWindow(dpy)
             pm = x11.XCreateBitmapFromData(dpy, root_win, b"\x00", 1, 1)
             xcolor = ctypes.create_string_buffer(16)  # Zeroed XColor struct
-            cursor = x11.XCreatePixmapCursor(dpy, pm, pm, xcolor, xcolor, 0, 0)
+            # Keep two distinct 1x1 transparent cursor handles so alternating them
+            # advances the X11 cursor serial and forces XWayland to re-send a hidden cursor.
+            c0 = int(x11.XCreatePixmapCursor(dpy, pm, pm, xcolor, xcolor, 0, 0))
+            c1 = int(x11.XCreatePixmapCursor(dpy, pm, pm, xcolor, xcolor, 0, 0))
             x11.XFreePixmap(dpy, pm)
 
             self._x11 = x11
             self._dpy = dpy
-            self._blank_cursor = cursor
+            self._blank_cursor = c0
+            self._blank_cursors = tuple(c for c in (c0, c1) if c)
 
             try:
                 xf_name = ctypes.util.find_library("Xfixes") or "libXfixes.so.3"
@@ -742,20 +751,51 @@ class _X11CursorHider:
             self._x11 = None
             self._dpy = None
 
-    def hide_tree(self, win_id: int) -> None:
+    def _top_wrapper(self, win_id: int) -> int:
+        """Climb X11 ancestors to the outer WM/Tk wrapper (direct child of root)."""
+        cur = int(win_id)
+        seen: set[int] = set()
+        while cur > 0 and cur not in seen:
+            seen.add(cur)
+            r_win = ctypes.c_ulong(0)
+            p_win = ctypes.c_ulong(0)
+            children = ctypes.POINTER(ctypes.c_ulong)()
+            n_children = ctypes.c_uint(0)
+            if not self._x11.XQueryTree(
+                self._dpy, cur, ctypes.byref(r_win), ctypes.byref(p_win),
+                ctypes.byref(children), ctypes.byref(n_children),
+            ):
+                break
+            if children:
+                self._x11.XFree(children)
+            parent = int(p_win.value)
+            root = int(r_win.value)
+            if parent <= 0 or parent == root or parent == cur:
+                break
+            cur = parent
+        return cur
+
+    def hide_tree(self, win_id: int, force_refresh: bool = False) -> None:
         if not self._x11 or not self._dpy or not win_id:
             return
         try:
-            stack = [int(win_id)]
-            visited = set()
+            if force_refresh and len(self._blank_cursors) > 1:
+                self._cursor_idx ^= 1
+            cursor = self._blank_cursors[self._cursor_idx] if self._blank_cursors else self._blank_cursor
+            if not cursor:
+                return
+            top = self._top_wrapper(int(win_id))
+            stack = [top]
+            visited: set[int] = set()
             while stack:
                 w = stack.pop()
                 if w in visited or w <= 0:
                     continue
                 visited.add(w)
-                self._x11.XDefineCursor(self._dpy, w, self._blank_cursor)
-                if self._xfixes is not None:
+                self._x11.XDefineCursor(self._dpy, w, cursor)
+                if self._xfixes is not None and w not in self._xfixes_hidden:
                     self._xfixes.XFixesHideCursor(self._dpy, w)
+                    self._xfixes_hidden.add(w)
                 r_win = ctypes.c_ulong(0)
                 p_win = ctypes.c_ulong(0)
                 children = ctypes.POINTER(ctypes.c_ulong)()
@@ -768,6 +808,8 @@ class _X11CursorHider:
                         stack.append(int(children[i]))
                     if children:
                         self._x11.XFree(children)
+            if self._xfixes_hidden:
+                self._xfixes_hidden.intersection_update(visited)
             self._x11.XFlush(self._dpy)
         except Exception:
             pass
@@ -775,10 +817,17 @@ class _X11CursorHider:
     def close(self) -> None:
         if self._x11 and self._dpy:
             try:
+                if hasattr(self._x11, "XFreeCursor"):
+                    for c in self._blank_cursors:
+                        if c:
+                            self._x11.XFreeCursor(self._dpy, c)
                 self._x11.XCloseDisplay(self._dpy)
             except Exception:
                 pass
             self._dpy = None
+            self._blank_cursor = 0
+            self._blank_cursors = ()
+            self._xfixes_hidden.clear()
 
 
 def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: bool) -> int:
@@ -808,14 +857,40 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
     root = None
     video_frame = None
     screen_visible = False
+    cursor_hider: Optional[_X11CursorHider] = None
+    last_cursor_hide_mono = 0.0
+    last_cursor_refresh_mono = 0.0
+    cursor_burst_until = 0.0
+
+    def hide_cursor(force_refresh: bool = False) -> None:
+        nonlocal last_cursor_hide_mono, last_cursor_refresh_mono
+        if cursor_hider is None or root is None:
+            return
+        try:
+            wid = int(root.winfo_id())
+        except Exception:
+            return
+        now_m = time.monotonic()
+        cursor_hider.hide_tree(wid, force_refresh=force_refresh)
+        last_cursor_hide_mono = now_m
+        if force_refresh:
+            last_cursor_refresh_mono = now_m
+
+    def _on_cursor_event(force_refresh: bool = False) -> None:
+        if not screen_visible:
+            return
+        if not force_refresh and (time.monotonic() - last_cursor_hide_mono) < 0.05:
+            return
+        hide_cursor(force_refresh=force_refresh)
 
     if not headless:
         try:
             import tkinter as tk
 
             root = tk.Tk()
+            root.withdraw()
             root.title("TetraLED Display")
-            root.configure(bg="#000000", cursor="none")
+            root.configure(bg="#000000", cursor="none", highlightthickness=0, bd=0)
             root.attributes("-fullscreen", True)
             video_frame = tk.Frame(root, bg="#000000", cursor="none", highlightthickness=0, bd=0)
             video_frame.pack(fill="both", expand=True)
@@ -828,20 +903,33 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                     screen_visible = False
 
             root.bind("<Escape>", _on_escape)
+            root.bind("<Map>", lambda _e: _on_cursor_event(True))
+            root.bind("<Enter>", lambda _e: _on_cursor_event(True))
+            root.bind("<FocusIn>", lambda _e: _on_cursor_event(True))
+            root.bind("<Motion>", lambda _e: _on_cursor_event(False))
+            video_frame.bind("<Map>", lambda _e: _on_cursor_event(True))
+            video_frame.bind("<Enter>", lambda _e: _on_cursor_event(True))
+
+            # Create cursor hider before mapping so the outer wrapper is blank immediately
+            cursor_hider = _X11CursorHider()
+            root.update_idletasks()
+            hide_cursor(force_refresh=True)
             if show_black:
                 root.deiconify()
                 root.attributes("-fullscreen", True)
                 root.update()
                 screen_visible = True
+                cursor_burst_until = time.monotonic() + 2.0
+                hide_cursor(force_refresh=True)
             else:
                 root.withdraw()
                 screen_visible = False
         except Exception:
+            if cursor_hider is not None:
+                cursor_hider.close()
+                cursor_hider = None
             root = None
             video_frame = None
-
-    cursor_hider = _X11CursorHider() if root is not None else None
-    last_cursor_hide_mono = 0.0
 
     def recreate_black_frame() -> Optional[int]:
         """Destroy & recreate inner pure-black frame so no stale video frame ever lingers."""
@@ -857,21 +945,34 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                 pass
         video_frame = tk.Frame(root, bg="#000000", cursor="none", highlightthickness=0, bd=0)
         video_frame.pack(fill="both", expand=True)
+        video_frame.bind("<Map>", lambda _e: _on_cursor_event(True))
+        video_frame.bind("<Enter>", lambda _e: _on_cursor_event(True))
         root.update()
+        if screen_visible:
+            hide_cursor(force_refresh=True)
         return int(video_frame.winfo_id())
 
     def set_screen_visible(vis: bool) -> None:
-        nonlocal screen_visible
+        nonlocal screen_visible, cursor_burst_until
         if root is None:
             return
         if vis:
-            root.deiconify()
-            root.attributes("-fullscreen", True)
-            root.lift()
+            was_visible = screen_visible
+            if not was_visible:
+                root.deiconify()
+                root.attributes("-fullscreen", True)
+                root.lift()
+            else:
+                try:
+                    if not bool(root.attributes("-fullscreen")):
+                        root.attributes("-fullscreen", True)
+                except Exception:
+                    root.attributes("-fullscreen", True)
             root.update()
-            if cursor_hider is not None:
-                cursor_hider.hide_tree(int(root.winfo_id()))
             screen_visible = True
+            if not was_visible:
+                cursor_burst_until = max(cursor_burst_until, time.monotonic() + 2.0)
+            hide_cursor(force_refresh=True)
         else:
             root.withdraw()
             root.update()
@@ -881,6 +982,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
         b"--no-osd",
         b"--no-video-title-show",
         b"--no-video-deco",
+        b"--no-mouse-events",
+        b"--no-keyboard-events",
         b"--mouse-hide-timeout=1",
         b"--quiet",
     ]
@@ -903,8 +1006,8 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
     if hasattr(lib, "libvlc_audio_set_mute"):
         lib.libvlc_audio_set_mute(mp, 0)
     lib.libvlc_audio_set_volume(mp, max(0, min(100, int(volume))))
-    if cursor_hider is not None and root is not None:
-        cursor_hider.hide_tree(int(root.winfo_id()))
+    if screen_visible:
+        hide_cursor(force_refresh=True)
 
     # Read JSON commands from stdin in a background thread so Tk stays 100% on main thread
     cmd_q: queue.Queue[Optional[dict[str, Any]]] = queue.Queue()
@@ -976,7 +1079,7 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
 
     def handle_cmd(req: Optional[dict[str, Any]]) -> None:
         nonlocal should_quit, keep_black_after_stop, active_video, is_playing_media
-        nonlocal desired_audio_delay_us, audio_delay_applied, last_cursor_hide_mono
+        nonlocal desired_audio_delay_us, audio_delay_applied, cursor_burst_until
         if req is None:
             should_quit = True
             return
@@ -1028,7 +1131,9 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             rc = int(lib.libvlc_media_player_play(mp))
             is_playing_media = (rc == 0)
             active_video = (rc == 0) and is_video
-            last_cursor_hide_mono = 0.0
+            cursor_burst_until = max(cursor_burst_until, time.monotonic() + 3.0)
+            if screen_visible:
+                hide_cursor(force_refresh=True)
             reply({"ok": rc == 0, "rc": rc})
         elif cmd == "stop":
             keep_black_after_stop = bool(req.get("keep_black", keep_black_after_stop))
@@ -1108,12 +1213,6 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                 if not audio_delay_applied and st_now in (3, 4):
                     if int(lib.libvlc_audio_set_delay(mp, desired_audio_delay_us)) == 0:
                         audio_delay_applied = True
-                # Keep cursor hidden on any X11 child windows libvlc spawns for video output
-                if active_video and cursor_hider is not None and root is not None:
-                    now_c = time.monotonic()
-                    if now_c - last_cursor_hide_mono >= 0.25:
-                        last_cursor_hide_mono = now_c
-                        cursor_hider.hide_tree(int(root.winfo_id()))
                 # Auto-return to pure black if media finished naturally
                 if st_now in (6, 7):
                     is_playing_media = False
@@ -1123,6 +1222,16 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                         active_video = False
                         recreate_black_frame()
                         set_screen_visible(keep_black_after_stop)
+
+            # Keep cursor hidden across the WM wrapper, root, and any libvlc child windows
+            # whenever the fullscreen display is visible (video, audio-only, or idle black).
+            if screen_visible and cursor_hider is not None and root is not None:
+                now_c = time.monotonic()
+                in_burst = now_c < cursor_burst_until
+                interval = 0.05 if in_burst else 0.5
+                if now_c - last_cursor_hide_mono >= interval:
+                    need_refresh = in_burst or (now_c - last_cursor_refresh_mono >= 1.0)
+                    hide_cursor(force_refresh=need_refresh)
 
             if root is not None:
                 try:

@@ -9,7 +9,7 @@ import time
 from tetramanager.ai_jobs import AiJobQueue, GuestAiRateLimiter, sanitize_job_id
 from tetramanager.controller_mgr import NODE_OFFLINE_SEC, ControllerManager
 from tetramanager.engine import IncandescentFader, ShowEngine
-from tetramanager.media_player import MpvMediaPlayer, detect_media_type
+from tetramanager.media_player import MpvMediaPlayer, _X11CursorHider, detect_media_type
 from tetramanager.models import (
     ControllerConfig,
     ControllerTelemetry,
@@ -116,6 +116,113 @@ def test_media_player_detection_and_state_clamping():
     assert mp2._audio_delay_ms == -2000
     assert mp.is_running() is False
     assert mp.get_position_sec() is None
+
+
+def test_x11_cursor_hider_wrapper_climb_refresh_and_xfixes_dedup():
+    """Verify _X11CursorHider climbs to the outer WM wrapper, deduplicates XFixesHideCursor, and alternates blank cursors."""
+    import ctypes
+
+    ROOT = 0x232
+    WRAPPER = 0x400009
+    INNER = 0x400008
+    FRAME = 0x40000A
+    CHILD = 0x40000B
+
+    tree = {
+        ROOT: (0, [WRAPPER]),
+        WRAPPER: (ROOT, [INNER]),
+        INNER: (WRAPPER, [FRAME]),
+        FRAME: (INNER, [CHILD]),
+        CHILD: (FRAME, []),
+    }
+    defined = []
+    hidden = []
+    freed_cursors = []
+    flushed = []
+    closed = []
+    bufs = []
+
+    class FakeX11:
+        def XQueryTree(self, _dpy, w, r_ptr, p_ptr, ch_ptr, nc_ptr):
+            if w not in tree:
+                return 0
+            parent, children = tree[w]
+            r_ptr._obj.value = ROOT
+            p_ptr._obj.value = parent
+            nc_ptr._obj.value = len(children)
+            if children:
+                arr = (ctypes.c_ulong * len(children))(*children)
+                bufs.append(arr)
+                ch_ptr._obj.contents = ctypes.c_ulong.from_buffer(arr)
+            return 1
+
+        def XFree(self, _ptr):
+            pass
+
+        def XDefineCursor(self, _dpy, w, c):
+            defined.append((w, c))
+
+        def XFlush(self, _dpy):
+            flushed.append(1)
+
+        def XFreeCursor(self, _dpy, c):
+            freed_cursors.append(c)
+
+        def XCloseDisplay(self, _dpy):
+            closed.append(1)
+
+    class FakeXFixes:
+        def XFixesHideCursor(self, _dpy, w):
+            hidden.append(w)
+
+    h = _X11CursorHider.__new__(_X11CursorHider)
+    h._x11 = FakeX11()
+    h._xfixes = FakeXFixes()
+    h._dpy = 1
+    h._blank_cursor = 101
+    h._blank_cursors = (101, 102)
+    h._cursor_idx = 0
+    h._xfixes_hidden = set()
+    h._err_cb = None
+
+    # 1. Passing INNER climbs to WRAPPER (never mutates ROOT) and covers all descendants
+    h.hide_tree(INNER, force_refresh=False)
+    assert {w for w, _ in defined} == {WRAPPER, INNER, FRAME, CHILD}
+    assert ROOT not in {w for w, _ in defined}
+    assert {c for _, c in defined} == {101}
+    assert set(hidden) == {WRAPPER, INNER, FRAME, CHILD}
+    assert len(flushed) == 1
+
+    # 2. Second call with force_refresh=True alternates to 102 without duplicating XFixesHideCursor
+    defined.clear()
+    hidden.clear()
+    h.hide_tree(INNER, force_refresh=True)
+    assert {c for _, c in defined} == {102}
+    assert hidden == []
+
+    # 3. Third call with force_refresh=False stays on 102; removing CHILD prunes it
+    del tree[CHILD]
+    tree[FRAME] = (INNER, [])
+    defined.clear()
+    h.hide_tree(INNER, force_refresh=False)
+    assert {w for w, _ in defined} == {WRAPPER, INNER, FRAME}
+    assert {c for _, c in defined} == {102}
+    assert CHILD not in h._xfixes_hidden
+
+    # 4. Recreated CHILD gets XFixesHideCursor again and force_refresh=True flips back to 101
+    tree[CHILD] = (FRAME, [])
+    tree[FRAME] = (INNER, [CHILD])
+    defined.clear()
+    hidden.clear()
+    h.hide_tree(INNER, force_refresh=True)
+    assert {c for _, c in defined} == {101}
+    assert hidden == [CHILD]
+
+    # 5. close() frees both cursors and closes display once
+    h.close()
+    assert freed_cursors == [101, 102]
+    assert closed == [1]
+    assert h._dpy is None
 
 
 def test_security_envelopes_ota_and_controller_telemetry():
@@ -1092,6 +1199,7 @@ def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
     test_media_player_detection_and_state_clamping()
+    test_x11_cursor_hider_wrapper_climb_refresh_and_xfixes_dedup()
     test_security_envelopes_ota_and_controller_telemetry()
     test_fader_reversal_continuity_and_mixed_scene_hue_sync()
     test_hue_multicast_and_offline_bulb_stall_prevention()
@@ -1100,7 +1208,7 @@ def run_all() -> None:
     test_hue_slider_delta_payloads_and_zero_abort_starvation()
     test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation()
     test_hue_show_start_handoff_extra_confirm_and_verify()
-    print("tests/test_jobs_media_and_sync.py OK (11 tests)")
+    print("tests/test_jobs_media_and_sync.py OK (12 tests)")
 
 
 if __name__ == "__main__":
