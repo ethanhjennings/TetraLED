@@ -188,7 +188,9 @@ class ColorFxConfig(BaseModel):
     stops: List[GradientStop] = Field(default_factory=list)
     speed: float = Field(default=0.8, ge=0.0, le=8.0)       # 0.0 = static / frozen
     scale: float = Field(default=1.0, ge=0.1, le=8.0)       # Repeats / zoom / count
-    intensity: float = Field(default=0.75, ge=0.05, le=1.0) # Depth / tail / density / contrast
+    intensity: float = Field(default=0.75, ge=0.01, le=1.0) # Depth / tail / density / contrast
+    on_speed: float = Field(default=1.0, ge=0.1, le=20.0)   # Twinkle fade-in speed multiplier
+    off_speed: float = Field(default=1.0, ge=0.1, le=20.0)  # Twinkle fade-out speed multiplier
     reverse: bool = False
     mirror: bool = False
     blend: Literal["smooth", "linear", "hard"] = "smooth"

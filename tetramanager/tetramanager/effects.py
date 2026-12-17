@@ -1781,7 +1781,8 @@ def render_color_fx_samples(
 
     speed = max(0.0, float(cfg.speed))
     scale = max(0.1, float(cfg.scale))
-    intensity = max(0.05, min(1.0, float(cfg.intensity)))
+    raw_intensity = max(0.01, min(1.0, float(cfg.intensity)))
+    intensity = max(0.05, raw_intensity)
     offset = float(cfg.offset) % 1.0
     mirror = bool(cfg.mirror)
     dir_sign = -1.0 if cfg.reverse else 1.0
@@ -1843,17 +1844,44 @@ def render_color_fx_samples(
 
     if mode == "twinkle":
         hashes = _color_fx_pixel_hashes(count)
-        exp_pow = 4.6 - 3.1 * intensity
+        on_speed = max(0.1, min(20.0, float(getattr(cfg, "on_speed", 1.0))))
+        off_speed = max(0.1, min(20.0, float(getattr(cfg, "off_speed", 1.0))))
+        t_on = 0.75 / on_speed
+        t_off = 0.75 / off_speed
+        t_active = t_on + t_off
+        t_slot = t_active + 0.50
+        inv_slot = 1.0 / t_slot
+        inv_on = 1.0 / t_on
+        inv_off = 1.0 / t_off
+        # Per-cycle activation probability with perceptual low-end curve:
+        # 1% -> ~0.16% of slots, 5% -> ~1.5%, 50% -> ~38%, 100% -> 100%.
+        prob = raw_intensity ** 1.4
         h_spread = 0.35 + 0.65 / max(0.5, scale)
-        t_base = t_sec * speed * 2.4
-        t_drift = t_sec * speed * 0.05 * dir_sign + offset
+        t_scaled = t_sec * speed
+        t_drift = t_scaled * 0.05 * dir_sign + offset
         for p in range(count):
+            h1, h2, h3 = hashes[p]
+            ph = (t_scaled * (0.65 + 0.70 * h2)) * inv_slot + h1 * 17.0
+            slot = math.floor(ph)
+            if prob < 1.0:
+                sv = (((slot & 0xFFFFFFFF) * 2654435761) ^ ((p + 1) * 374761393)) & 0xFFFFFFFF
+                sv = (((sv >> 16) ^ sv) * 0x45D9F3B) & 0xFFFFFFFF
+                if ((sv >> 16) ^ sv) / 4294967295.0 >= prob:
+                    continue
+            local_t = (ph - slot) * t_slot
+            if local_t >= t_active:
+                continue
+            if local_t < t_on:
+                x = local_t * inv_on
+            else:
+                x = 1.0 - (local_t - t_on) * inv_off
+            # C2 quintic smootherstep for smooth, zero-jerk high-FPS transitions
+            lum = x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
+            if lum <= 1e-4:
+                continue
             ub = (p / denom) if count > 1 else 0.5
             if mirror:
                 ub = 1.0 - abs(2.0 * ub - 1.0)
-            h1, h2, h3 = hashes[p]
-            s = 0.5 + 0.5 * math.sin(t_base * (0.45 + 0.9 * h2) + h1 * tau)
-            lum = s ** exp_pow
             u = _fold_or_wrap(h3 * h_spread + ub * 0.25 * scale + t_drift, seamless_fold)
             r, g, b = _sample_lut_clamped(lut, u)
             out[p] = (r * lum, g * lum, b * lum)

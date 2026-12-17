@@ -33,8 +33,10 @@
       label: "Twinkle",
       scaleLabel: "Cluster",
       intensityLabel: "Density",
+      intensityMin: 1,
       showOffset: false,
       showStaticBtn: false,
+      showOnOffSpeed: true,
       defaultSpeed: 1.0,
     },
     meteor: {
@@ -997,6 +999,14 @@
           <span><span class="tgfx-lbl-intensity">Intensity</span> <strong class="tgfx-val-intensity">75%</strong></span>
           <input type="range" class="tgfx-sl-intensity" min="5" max="100" step="1" value="75" />
         </label>
+        <label class="tgfx-wrap-on-speed hidden" title="How fast each twinkling light fades in (left = slow, right = fast)">
+          <span>On Speed <strong class="tgfx-val-on-speed">1.00x</strong></span>
+          <input type="range" class="tgfx-sl-on-speed" min="0" max="100" step="1" value="50" />
+        </label>
+        <label class="tgfx-wrap-off-speed hidden" title="How fast each twinkling light fades out (left = slow, right = fast)">
+          <span>Off Speed <strong class="tgfx-val-off-speed">1.00x</strong></span>
+          <input type="range" class="tgfx-sl-off-speed" min="0" max="100" step="1" value="50" />
+        </label>
         <label class="tgfx-wrap-offset">
           <span>Offset <strong class="tgfx-val-offset">0%</strong></span>
           <input type="range" class="tgfx-sl-offset" min="0" max="100" step="1" value="0" />
@@ -1044,6 +1054,12 @@
     const slInt = root.querySelector(".tgfx-sl-intensity");
     const lblInt = root.querySelector(".tgfx-lbl-intensity");
     const valInt = root.querySelector(".tgfx-val-intensity");
+    const wrapOnSpeed = root.querySelector(".tgfx-wrap-on-speed");
+    const slOnSpeed = root.querySelector(".tgfx-sl-on-speed");
+    const valOnSpeed = root.querySelector(".tgfx-val-on-speed");
+    const wrapOffSpeed = root.querySelector(".tgfx-wrap-off-speed");
+    const slOffSpeed = root.querySelector(".tgfx-sl-off-speed");
+    const valOffSpeed = root.querySelector(".tgfx-val-off-speed");
     const wrapOff = root.querySelector(".tgfx-wrap-offset");
     const slOff = root.querySelector(".tgfx-sl-offset");
     const valOff = root.querySelector(".tgfx-val-offset");
@@ -1181,21 +1197,30 @@
 
     function syncControls() {
       const meta = COLOR_FX_META[mode] || COLOR_FX_META.gradient;
+      const intMin = meta.intensityMin != null ? meta.intensityMin : 5;
       lblScale.textContent = meta.scaleLabel || "Scale";
       wrapInt.classList.toggle("hidden", !meta.intensityLabel);
       if (meta.intensityLabel) lblInt.textContent = meta.intensityLabel;
+      slInt.min = String(intMin);
+      wrapOnSpeed.classList.toggle("hidden", !meta.showOnOffSpeed);
+      wrapOffSpeed.classList.toggle("hidden", !meta.showOnOffSpeed);
       wrapOff.classList.toggle("hidden", !meta.showOffset);
       btnStatic.classList.toggle("hidden", !meta.showStaticBtn);
 
+      const effInt = Math.max(intMin / 100, cfg.intensity);
       if (!draggingSlider) {
         slSpeed.value = Math.round(cfg.speed * 100);
         slScale.value = Math.round(cfg.scale * 100);
-        slInt.value = Math.round(cfg.intensity * 100);
+        slInt.value = Math.round(effInt * 100);
+        slOnSpeed.value = twinkleSpeedToSlider(cfg.on_speed);
+        slOffSpeed.value = twinkleSpeedToSlider(cfg.off_speed);
         slOff.value = Math.round(cfg.offset * 100);
       }
       valSpeed.textContent = cfg.speed <= 0.005 ? "Static" : `${cfg.speed.toFixed(2)}x`;
       valScale.textContent = `${cfg.scale.toFixed(2)}x`;
-      valInt.textContent = `${Math.round(cfg.intensity * 100)}%`;
+      valInt.textContent = `${Math.round(effInt * 100)}%`;
+      valOnSpeed.textContent = fmtTwinkleSpeed(cfg.on_speed);
+      valOffSpeed.textContent = fmtTwinkleSpeed(cfg.off_speed);
       valOff.textContent = `${Math.round(cfg.offset * 100)}%`;
       selBlend.value = cfg.blend || "smooth";
       selSpace.value = cfg.color_space || "rgb";
@@ -1289,6 +1314,8 @@
     bindRange(slSpeed, (v) => { cfg.speed = v / 100; });
     bindRange(slScale, (v) => { cfg.scale = v / 100; });
     bindRange(slInt, (v) => { cfg.intensity = v / 100; });
+    bindRange(slOnSpeed, (v) => { cfg.on_speed = twinkleSpeedFromSlider(v); });
+    bindRange(slOffSpeed, (v) => { cfg.off_speed = twinkleSpeedFromSlider(v); });
     bindRange(slOff, (v) => { cfg.offset = v / 100; });
 
     btnStatic.addEventListener("click", () => {
@@ -1333,6 +1360,24 @@
     };
   }
 
+  function twinkleSpeedFromSlider(v) {
+    const t = clamp(Number(v) || 0, 0, 100);
+    const raw = t <= 50 ? 0.1 * Math.pow(10, t / 50) : Math.pow(20, (t - 50) / 50);
+    if (raw < 1) return Math.round(raw * 100) / 100;
+    if (raw < 10) return Math.round(raw * 20) / 20;
+    return Math.round(raw * 2) / 2;
+  }
+
+  function twinkleSpeedToSlider(spd) {
+    const s = clamp(Number(spd) || 1.0, 0.1, 20.0);
+    return Math.round(s <= 1 ? Math.log10(s / 0.1) * 50 : 50 + (Math.log(s) / Math.log(20)) * 50);
+  }
+
+  function fmtTwinkleSpeed(spd) {
+    const s = clamp(Number(spd) || 1.0, 0.1, 20.0);
+    return s >= 10 ? `${s.toFixed(1)}x` : `${s.toFixed(2)}x`;
+  }
+
   function normalizeColorFx(raw) {
     const r = raw || {};
     const palette_id = String(r.palette_id || "sunset");
@@ -1342,7 +1387,9 @@
       stops,
       speed: clamp(r.speed != null ? Number(r.speed) : 0.8, 0, 8),
       scale: clamp(r.scale != null ? Number(r.scale) : 1.0, 0.1, 8),
-      intensity: clamp(r.intensity != null ? Number(r.intensity) : 0.75, 0.05, 1.0),
+      intensity: clamp(r.intensity != null ? Number(r.intensity) : 0.75, 0.01, 1.0),
+      on_speed: clamp(r.on_speed != null ? Number(r.on_speed) : 1.0, 0.1, 20.0),
+      off_speed: clamp(r.off_speed != null ? Number(r.off_speed) : 1.0, 0.1, 20.0),
       reverse: !!r.reverse,
       mirror: !!r.mirror,
       blend: ["smooth", "linear", "hard"].includes(r.blend) ? r.blend : "smooth",

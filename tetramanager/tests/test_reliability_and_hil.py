@@ -3532,6 +3532,51 @@ def test_color_fx_builtin_modes_palettes_spaces_and_scenes() -> None:
             restored = eng.activate_scene(sc.id)
             assert restored.idle_mode == "gradient" and restored.color_fx.palette_id == "cyberpunk" and restored.color_fx.mirror is True
 
+            # 6. Twinkle sparse density (down to 1%) + independent on_speed / off_speed persistence
+            rt = client.patch(
+                "/api/settings",
+                json={"idle_mode": "twinkle", "color_fx": {"intensity": 0.01, "on_speed": 10.0, "off_speed": 0.25}},
+            )
+            assert rt.status_code == 200
+            dt = rt.json()["color_fx"]
+            assert dt["intensity"] == 0.01 and dt["on_speed"] == 10.0 and dt["off_speed"] == 0.25
+
+    # Verify twinkle sparsity (1% << 5% << 75%) and asymmetric rise/fall durations
+    white_stops = [GradientStop(pos=0.0, color=[255, 255, 255]), GradientStop(pos=1.0, color=[255, 255, 255])]
+    def _lit_frac(dens: float) -> float:
+        c = ColorFxConfig(stops=white_stops, speed=1.0, intensity=dens, on_speed=1.0, off_speed=1.0)
+        tot = 0
+        for step in range(20):
+            s = render_color_fx_samples(500, "twinkle", step * 0.37, c)
+            tot += sum(1 for r, g, b in s if r > 0.02)
+        return tot / (20 * 500)
+
+    f_01, f_05, f_75 = _lit_frac(0.01), _lit_frac(0.05), _lit_frac(0.75)
+    assert f_01 < 0.01, f"1% twinkle density too dense: {f_01:.4f}"
+    assert f_01 < f_05 < f_75, f"twinkle density not monotonic: {f_01:.4f}, {f_05:.4f}, {f_75:.4f}"
+    assert f_75 > 0.30, f"75% twinkle density too sparse: {f_75:.4f}"
+
+    # Fast on (10x -> 0.075s) / slow off (0.2x -> 3.75s): pixel spends far more time falling than rising
+    def _rise_fall_ratio(on_s: float, off_s: float) -> tuple[int, int]:
+        c = ColorFxConfig(stops=white_stops, speed=1.0, intensity=1.0, on_speed=on_s, off_speed=off_s)
+        rising = falling = 0
+        prev = [render_color_fx_samples(200, "twinkle", 0.0, c)[i][0] for i in range(200)]
+        for step in range(1, 200):
+            cur = render_color_fx_samples(200, "twinkle", step * 0.025, c)
+            for i in range(200):
+                d = cur[i][0] - prev[i]
+                if d > 1e-4:
+                    rising += 1
+                elif d < -1e-4:
+                    falling += 1
+                prev[i] = cur[i][0]
+        return rising, falling
+
+    r_snap, f_snap = _rise_fall_ratio(10.0, 0.25)
+    r_bloom, f_bloom = _rise_fall_ratio(0.25, 10.0)
+    assert f_snap > r_snap * 8, f"expected slow fall >> fast rise, got rise={r_snap} fall={f_snap}"
+    assert r_bloom > f_bloom * 8, f"expected slow rise >> fast fall, got rise={r_bloom} fall={f_bloom}"
+
 
 def test_esp32_browser_flasher_firmware_api():
     """Verify admin-only ESP32 firmware manifest/part serving, merged trimming, and auth gates."""
