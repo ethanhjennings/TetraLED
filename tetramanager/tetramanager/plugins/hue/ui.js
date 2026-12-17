@@ -12,8 +12,45 @@
   let wiredCard = false;
   let wiredFade = false;
   let diagPollTimer = null;
+  let intervalSaveTimer = null;
+  let hueSaveInFlight = false;
   let lastProbeReport = null;
   let probeBusy = false;
+
+  const DIRTY_FIELD_IDS = [
+    "hueBridgeIp",
+    "hueAreaSelect",
+    "hueStartCh",
+    "hueFseqMode",
+    "hueLatencyMs",
+    "hueMaxFps",
+    "hueSmoothingMs",
+    "hueSliderGroupIntervalMs",
+  ];
+
+  function setInputIfClean(el, val) {
+    if (!el || el.matches(":focus") || el.dataset.dirty === "1") return;
+    el.value = val;
+  }
+
+  function readSliderGroupIntervalMs() {
+    const rawStr = settingsCardRoot?.querySelector("#hueSliderGroupIntervalMs")?.value;
+    const raw = rawStr === "" || rawStr == null ? NaN : Number(rawStr);
+    const fallback = Number(hueState?.config?.slider_group_interval_ms ?? 1100);
+    const base = Number.isFinite(raw) && raw > 0 ? raw : (Number.isFinite(fallback) ? fallback : 1100);
+    return Math.max(250, Math.min(3000, Math.round(base)));
+  }
+
+  function clearDirtyIfUnchanged(snapshot) {
+    if (!settingsCardRoot) return;
+    for (const [id, expected] of Object.entries(snapshot)) {
+      const el = settingsCardRoot.querySelector(`#${id}`);
+      if (!el) continue;
+      if (String(el.value) === String(expected)) {
+        delete el.dataset.dirty;
+      }
+    }
+  }
 
   function ensureSettingsPaneDom(mountEl) {
     if (!mountEl) return null;
@@ -216,6 +253,35 @@
         host.toast("Pair failed: " + e.message);
       }
     });
+
+    for (const id of DIRTY_FIELD_IDS) {
+      const el = settingsCardRoot.querySelector(`#${id}`);
+      if (!el) continue;
+      const markDirty = () => { el.dataset.dirty = "1"; };
+      el.addEventListener("input", markDirty);
+      el.addEventListener("change", markDirty);
+    }
+
+    const sgEl = settingsCardRoot.querySelector("#hueSliderGroupIntervalMs");
+    if (sgEl) {
+      sgEl.addEventListener("change", () => {
+        if (intervalSaveTimer) window.clearTimeout(intervalSaveTimer);
+        intervalSaveTimer = window.setTimeout(() => {
+          intervalSaveTimer = null;
+          saveHueIntervalOnly();
+        }, 250);
+      });
+      sgEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (intervalSaveTimer) {
+            window.clearTimeout(intervalSaveTimer);
+            intervalSaveTimer = null;
+          }
+          saveHueIntervalOnly();
+        }
+      });
+    }
 
     settingsCardRoot.querySelector("#btnHueRefreshAreas")?.addEventListener("click", () => syncAllHueLights(false));
     settingsCardRoot.querySelector("#btnHueSyncZones")?.addEventListener("click", syncHueZones);
@@ -466,8 +532,49 @@
     }
   }
 
+  async function saveHueIntervalOnly() {
+    if (!settingsCardRoot || hueSaveInFlight) return;
+    const sgEl = settingsCardRoot.querySelector("#hueSliderGroupIntervalMs");
+    if (!sgEl) return;
+    const rawBefore = String(sgEl.value);
+    const val = readSliderGroupIntervalMs();
+    const curServer = Number(hueState?.config?.slider_group_interval_ms ?? 1100);
+    if (val === curServer) {
+      sgEl.value = val;
+      delete sgEl.dataset.dirty;
+      return;
+    }
+    hueSaveInFlight = true;
+    try {
+      const res = await host.api("/api/hue/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slider_group_interval_ms: val }),
+      });
+      if (res && res.config) {
+        _hueLoadSeq++;
+        hueState = { config: res.config, status: res.status || hueState?.status || {} };
+      }
+      const savedVal = Number(res?.config?.slider_group_interval_ms ?? val);
+      if (String(sgEl.value) === rawBefore || Number(sgEl.value) === val) {
+        sgEl.value = savedVal;
+        delete sgEl.dataset.dirty;
+      }
+      renderCard();
+      host.toast(`Group slider interval saved (${savedVal} ms)`);
+    } catch (e) {
+      host.toast("Hue save failed: " + e.message);
+    } finally {
+      hueSaveInFlight = false;
+    }
+  }
+
   async function saveHueConfig() {
     if (!settingsCardRoot) return;
+    if (intervalSaveTimer) {
+      window.clearTimeout(intervalSaveTimer);
+      intervalSaveTimer = null;
+    }
     const selEl = settingsCardRoot.querySelector("#hueAreaSelect");
     const areaId = selEl ? selEl.value : (hueState?.config?.area_id || "");
     const areaObj = hueAreasCache.find((a) => a.id === areaId);
@@ -563,8 +670,21 @@
 
     const channels = sortHueChannels([...entChannels, ...extraChannels]);
 
+    const snapshot = {};
+    for (const id of DIRTY_FIELD_IDS) {
+      const el = settingsCardRoot.querySelector(`#${id}`);
+      if (el) snapshot[id] = String(el.value);
+    }
+    const sliderGroupIntervalMs = readSliderGroupIntervalMs();
+    const startChRaw = +settingsCardRoot.querySelector("#hueStartCh").value || 2601;
+    const fseqModeRaw = settingsCardRoot.querySelector("#hueFseqMode").value || "rgb_auto_white";
+    const latencyRaw = +settingsCardRoot.querySelector("#hueLatencyMs").value || 0;
+    const maxFpsRaw = Math.min(50, +settingsCardRoot.querySelector("#hueMaxFps").value || 40);
+    const smoothingRaw = Math.max(0, +settingsCardRoot.querySelector("#hueSmoothingMs").value || 0);
+
+    hueSaveInFlight = true;
     try {
-      await host.api("/api/hue/config", {
+      const res = await host.api("/api/hue/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -572,22 +692,33 @@
           bridge_ip: settingsCardRoot.querySelector("#hueBridgeIp").value.trim() || undefined,
           area_id: areaId,
           area_name: areaName,
-          fseq_start_channel: +settingsCardRoot.querySelector("#hueStartCh").value || 2601,
-          fseq_mode: settingsCardRoot.querySelector("#hueFseqMode").value || "rgb_auto_white",
-          latency_offset_ms: +settingsCardRoot.querySelector("#hueLatencyMs").value || 0,
-          max_fps: Math.min(50, +settingsCardRoot.querySelector("#hueMaxFps").value || 40),
-          smoothing_ms: Math.max(0, +settingsCardRoot.querySelector("#hueSmoothingMs").value || 0),
-          slider_group_interval_ms: Math.max(250, Math.min(3000, Math.round(+(settingsCardRoot.querySelector("#hueSliderGroupIntervalMs")?.value || 1100)))),
+          fseq_start_channel: startChRaw,
+          fseq_mode: fseqModeRaw,
+          latency_offset_ms: latencyRaw,
+          max_fps: maxFpsRaw,
+          smoothing_ms: smoothingRaw,
+          slider_group_interval_ms: sliderGroupIntervalMs,
           native_static_idle: settingsCardRoot.querySelector("#hueNativeStaticIdle").checked,
           include_extra_lights: includeExtra,
           channels,
         }),
       });
+      if (res && res.config) {
+        _hueLoadSeq++;
+        hueState = { config: res.config, status: res.status || hueState?.status || {} };
+        clearDirtyIfUnchanged(snapshot);
+        renderCard();
+        renderNodesList();
+      } else {
+        clearDirtyIfUnchanged(snapshot);
+        await loadState();
+      }
       host.toast("Hue config saved");
-      await loadState();
       host.refreshHomeViews();
     } catch (e) {
       host.toast("Hue save failed: " + e.message);
+    } finally {
+      hueSaveInFlight = false;
     }
   }
 
@@ -605,7 +736,7 @@
     if (!dot || !badge) return;
 
     toggle.checked = !!c.enabled;
-    if (!ipEl.matches(":focus") && c.bridge_ip) ipEl.value = c.bridge_ip;
+    if (c.bridge_ip) setInputIfClean(ipEl, c.bridge_ip);
 
     const chsAll = c.channels || [];
     const entChs = chsAll.filter((ch) => ch.in_entertainment !== false);
@@ -652,26 +783,28 @@
       const nativeCb = settingsCardRoot.querySelector("#hueNativeStaticIdle");
       const extraCb = settingsCardRoot.querySelector("#hueIncludeExtraLights");
 
-      if (startChEl && !startChEl.matches(":focus")) startChEl.value = c.fseq_start_channel || 2601;
-      if (modeEl && !modeEl.matches(":focus")) modeEl.value = c.fseq_mode || "rgb_auto_white";
-      if (latEl && !latEl.matches(":focus")) latEl.value = c.latency_offset_ms ?? 40;
-      if (fpsEl && !fpsEl.matches(":focus")) fpsEl.value = c.max_fps || 40;
-      if (smEl && !smEl.matches(":focus")) smEl.value = c.smoothing_ms ?? 35;
-      if (sgEl && !sgEl.matches(":focus")) sgEl.value = c.slider_group_interval_ms ?? 1100;
+      setInputIfClean(startChEl, c.fseq_start_channel || 2601);
+      setInputIfClean(modeEl, c.fseq_mode || "rgb_auto_white");
+      setInputIfClean(latEl, c.latency_offset_ms ?? 40);
+      setInputIfClean(fpsEl, c.max_fps || 40);
+      setInputIfClean(smEl, c.smoothing_ms ?? 35);
+      setInputIfClean(sgEl, c.slider_group_interval_ms ?? 1100);
       if (nativeCb && !nativeCb.matches(":focus")) nativeCb.checked = c.native_static_idle !== false;
       if (extraCb && !extraCb.matches(":focus")) extraCb.checked = c.include_extra_lights !== false;
 
       const sel = settingsCardRoot.querySelector("#hueAreaSelect");
-      if (!hueAreasCache.length && c.area_id) {
-        sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option><option value="">-- None (Extra Lights Only) --</option>`;
-      } else if (hueAreasCache.length) {
-        sel.innerHTML =
-          `<option value="">-- None (Extra Lights Only · No Shows) --</option>` +
-          hueAreasCache
-            .map((a) => `<option value="${esc(a.id)}" ${a.id === c.area_id ? "selected" : ""}>${esc(a.name)} (${a.channels.length} bulbs)</option>`)
-            .join("");
-      } else {
-        sel.innerHTML = `<option value="">-- Click Sync All Hue Lights --</option>`;
+      if (sel && !sel.matches(":focus") && sel.dataset.dirty !== "1") {
+        if (!hueAreasCache.length && c.area_id) {
+          sel.innerHTML = `<option value="${esc(c.area_id)}">${esc(c.area_name || c.area_id)}</option><option value="">-- None (Extra Lights Only) --</option>`;
+        } else if (hueAreasCache.length) {
+          sel.innerHTML =
+            `<option value="">-- None (Extra Lights Only · No Shows) --</option>` +
+            hueAreasCache
+              .map((a) => `<option value="${esc(a.id)}" ${a.id === c.area_id ? "selected" : ""}>${esc(a.name)} (${a.channels.length} bulbs)</option>`)
+              .join("");
+        } else {
+          sel.innerHTML = `<option value="">-- Click Sync All Hue Lights --</option>`;
+        }
       }
 
       const startBase = c.fseq_start_channel || 2601;
