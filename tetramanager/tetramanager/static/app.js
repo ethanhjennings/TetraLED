@@ -9373,10 +9373,10 @@ document.getElementById("btnCtrlRelayPresetElite4d")?.addEventListener("click", 
   const boot = document.getElementById("ctrlRelayBootDelayMs");
   if (en) en.checked = true;
   if (pin) pin.value = 18;
-  if (inv) inv.checked = true;
+  if (inv) inv.checked = false;
   if (boot && (!boot.value || +boot.value === 0)) boot.value = 250;
   updateControllerRelayUi();
-  toast("Applied Elite 4D-EXMU preset (GPIO 18, Active-Low) — click Save & Push");
+  toast("Applied Elite 4D-EXMU preset (GPIO 18, Active-High) — click Save & Push");
 });
 
 window.saveNodeRelayPatch = async function (id, patch) {

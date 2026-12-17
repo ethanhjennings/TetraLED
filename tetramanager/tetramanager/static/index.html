@@ -420,7 +420,7 @@
               <div class="card-head">
                 <div>
                   <h2>Hardware Power Relay &amp; Idle Power Saving</h2>
-                  <p class="muted" style="margin-top:2px;">Control ESP32 switched-power relays (e.g. Gledopto Elite 4D-EXMU: GPIO 18, Active-Low) and optionally cut strip power when idle, waking instantly on demand after a configurable strip boot delay.</p>
+                  <p class="muted" style="margin-top:2px;">Control ESP32 switched-power relays (e.g. Gledopto Elite 4D-EXMU: GPIO 18, Active-High) and optionally cut strip power when idle, waking instantly on demand after a configurable strip boot delay.</p>
                 </div>
                 <span class="badge">FW v1.6.5+</span>
               </div>
@@ -1500,7 +1500,7 @@
                 <input id="ctrlRelayEnabled" type="checkbox" />
                 <span><strong>Enable Power Relay</strong> <small class="muted">(switched LED V+ output)</small></span>
               </label>
-              <button type="button" id="btnCtrlRelayPresetElite4d" class="btn btn-sm btn-subtle" title="Set GPIO 18, Active-Low for Gledopto Elite 4D-EXMU (GL-C-618WL)">Preset: Elite 4D-EXMU</button>
+              <button type="button" id="btnCtrlRelayPresetElite4d" class="btn btn-sm btn-subtle" title="Set GPIO 18, Active-High for Gledopto Elite 4D-EXMU (GL-C-618WL)">Preset: Elite 4D-EXMU</button>
             </div>
             <div id="ctrlRelayFieldsWrap" class="hidden">
               <div class="form-grid-3">

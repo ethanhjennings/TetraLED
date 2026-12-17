@@ -6,6 +6,7 @@
 
 #if !defined(TETRA_HOST_TEST)
 #include <Arduino.h>
+#include <driver/gpio.h>
 #endif
 
 enum RelayState : uint8_t {
@@ -53,11 +54,15 @@ static inline bool relayPinCanDrive(uint8_t pin) {
 }
 
 static inline void relayPinDrive(uint8_t pin, bool high, bool firstClaim) {
-  // Always write output latch BEFORE pinMode(OUTPUT) on first claim so an active-LOW
-  // relay configured to start OFF never glitches ON at boot.
+  // On ESP32 Arduino Core 3.x, digitalWrite() BEFORE pinMode() is silently dropped by
+  // periman ("IO X is not set as GPIO"), leaving OUTPUT enabled at its reset latch (LOW).
+  // Pre-load the hardware output latch directly via ESP-IDF gpio_set_level() before
+  // pinMode(OUTPUT) for a glitch-free initial edge, then write again via digitalWrite()
+  // once periman owns the pin as GPIO.
   if (firstClaim) {
-    digitalWrite(pin, high ? HIGH : LOW);
+    gpio_set_level(static_cast<gpio_num_t>(pin), high ? 1 : 0);
     pinMode(pin, OUTPUT);
+    digitalWrite(pin, high ? HIGH : LOW);
   } else {
     digitalWrite(pin, high ? HIGH : LOW);
   }

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <Update.h>
 #include <lwip/sockets.h>
@@ -254,6 +255,19 @@ class NodeControlApi {
     j += ",\"ip\":\"" + ipStr + "\"";
     j += ",\"fw\":\"" TETRANODE_FW_VERSION "\"";
     j += ",\"rssi\":" + String(WiFi.RSSI());
+    if (!includeDiscAuth) {
+      wifi_ps_type_t psType = WIFI_PS_NONE;
+      int8_t txQdbm = 0;
+      wifi_bandwidth_t bw = WIFI_BW_HT20;
+      esp_wifi_get_ps(&psType);
+      esp_wifi_get_max_tx_power(&txQdbm);
+      esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+      j += ",\"wifi_bssid\":\"" + WiFi.BSSIDstr() + "\"";
+      j += ",\"wifi_ch\":" + String(WiFi.channel());
+      j += ",\"wifi_ps\":" + String((int)psType);
+      j += ",\"wifi_tx_qdbm\":" + String((int)txQdbm);
+      j += ",\"wifi_bw\":" + String(bw == WIFI_BW_HT40 ? 40 : 20);
+    }
     j += ",\"uptime_s\":" + String(uptimeMs / 1000);
     j += ",\"free_heap\":" + String(ESP.getFreeHeap());
     j += ",\"min_free_heap\":" + String(ESP.getMinFreeHeap());
