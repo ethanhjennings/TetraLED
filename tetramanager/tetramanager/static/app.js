@@ -3576,9 +3576,17 @@ function _getDirectGroupLights(g, childrenByParent, lightMap) {
   return out;
 }
 
+function _dragHandleSvg() {
+  return `<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><circle cx="4.5" cy="3" r="1.2"/><circle cx="9.5" cy="3" r="1.2"/><circle cx="4.5" cy="7" r="1.2"/><circle cx="9.5" cy="7" r="1.2"/><circle cx="4.5" cy="11" r="1.2"/><circle cx="9.5" cy="11" r="1.2"/></svg>`;
+}
+
 function renderHueLightRow(l, opts = {}) {
   const inGroup = !!opts.inGroup;
-  const sig = opts.sig != null ? opts.sig : _lightTileSig(l);
+  const isTopLevel = !!opts.isTopLevel;
+  const omitDomId = inGroup || isTopLevel;
+  const arr = opts.arrange || null;
+  const arranging = !!arr;
+  const sig = opts.sig != null ? opts.sig : _lightTileSig(l, opts);
   const ti = window.TetraIcons;
   const iconId = (appConfig && appConfig.light_icons && appConfig.light_icons[l.id]) || "";
   const iconKind = l.pluginId || l.kind;
@@ -3633,39 +3641,58 @@ function renderHueLightRow(l, opts = {}) {
   const offlineBadge = isOffline
     ? `<span class="badge hue-pill-mini hue-offline-pill" title="Disconnected / unreachable — click to edit effect &amp; settings">Disconnected</span>`
     : "";
-  const subHint = !inGroup && l.parentHint ? `<span class="hue-sub-hint">${esc(l.parentHint)}</span>` : "";
+  const subHint = !inGroup && !arranging && l.parentHint ? `<span class="hue-sub-hint">${esc(l.parentHint)}</span>` : "";
   const fillStyle = `--bri-pct:${_briPctStr(shownBri)}`;
 
-  let briHtml = "";
-  let toggleHtml = "";
-  if (l.pluginId) {
-    if (l.supportsDimming !== false) {
-      const idAttr = inGroup ? "" : ` id="pbri-${esc(l.id)}"`;
+  let rightControlsHtml = "";
+  if (arranging) {
+    const srcGid = arr.groupId || "";
+    const outTitle = arr.parentGroupName ? `Move out to ${arr.parentGroupName}` : "Move to top level";
+    const inTitle = arr.indentGroupName ? `Move into ${arr.indentGroupName}` : "No group to move into";
+    const leftOrRemoveBtn = arr.isTop
+      ? `<button type="button" class="group-arrange-btn is-remove" title="Remove from Home list" aria-label="Remove ${esc(l.name)} from Home" data-lid="${esc(l.id)}" onclick="removeHomeTopLight(this.dataset.lid, event)">&times;</button>`
+      : `<button type="button" class="group-arrange-btn" title="${esc(outTitle)}" aria-label="${esc(outTitle)}" data-lid="${esc(l.id)}" data-gid="${esc(srcGid)}" onclick="moveLightStep(this.dataset.lid, this.dataset.gid, 'outdent', event)">&#8592;</button>`;
+    rightControlsHtml = `<div class="group-arrange-actions">
+      <button type="button" class="group-arrange-btn" title="Move up" aria-label="Move ${esc(l.name)} up" ${arr.idx <= 0 ? "disabled" : ""} data-lid="${esc(l.id)}" data-gid="${esc(srcGid)}" onclick="moveLightStep(this.dataset.lid, this.dataset.gid, 'up', event)">&#8593;</button>
+      <button type="button" class="group-arrange-btn" title="Move down" aria-label="Move ${esc(l.name)} down" ${arr.idx >= arr.len - 1 ? "disabled" : ""} data-lid="${esc(l.id)}" data-gid="${esc(srcGid)}" onclick="moveLightStep(this.dataset.lid, this.dataset.gid, 'down', event)">&#8595;</button>
+      ${leftOrRemoveBtn}
+      <button type="button" class="group-arrange-btn" title="${esc(inTitle)}" aria-label="${esc(inTitle)}" ${!arr.canIndent ? "disabled" : ""} data-lid="${esc(l.id)}" data-gid="${esc(srcGid)}" onclick="moveLightStep(this.dataset.lid, this.dataset.gid, 'indent', event)">&#8594;</button>
+    </div>`;
+  } else {
+    let briHtml = "";
+    let toggleHtml = "";
+    if (l.pluginId) {
+      if (l.supportsDimming !== false) {
+        const idAttr = omitDomId ? "" : ` id="pbri-${esc(l.id)}"`;
+        briHtml = `<div class="strip-tile-bri">
+          <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+          <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
+        </div>`;
+      } else {
+        briHtml = `<div class="hue-bri-spacer">Switch</div>`;
+      }
+      toggleHtml = `<label class="power-switch">
+        <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
+        <span class="power-slider"></span>
+      </label>`;
+    } else {
+      const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
+      const idAttr = omitDomId ? "" : ` id="${esc(briId)}"`;
       briHtml = `<div class="strip-tile-bri">
-        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} oninput="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, false)" onchange="homeBriPluginLight(this.dataset.pid, this.dataset.lid, +this.value, true)" />
+        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}"${disAttr} oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
         <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
       </div>`;
-    } else {
-      briHtml = `<div class="hue-bri-spacer">Switch</div>`;
+      toggleHtml = `<label class="power-switch">
+        <input type="checkbox" ${isOn ? "checked" : ""}${disAttr} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
+        <span class="power-slider"></span>
+      </label>`;
     }
-    toggleHtml = `<label class="power-switch">
-      <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
-      <span class="power-slider"></span>
-    </label>`;
-  } else {
-    const briId = l.zoneIdx >= 0 ? `hbri-${l.ctrlId}-${l.stripIdx}-${l.zoneIdx}` : `hbri-${l.ctrlId}-${l.stripIdx}`;
-    const idAttr = inGroup ? "" : ` id="${esc(briId)}"`;
-    briHtml = `<div class="strip-tile-bri">
-      <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}"${disAttr} oninput="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, false)" onchange="homeBriStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, +this.value, true)" />
-      <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
-    </div>`;
-    toggleHtml = `<label class="power-switch">
-      <input type="checkbox" ${isOn ? "checked" : ""}${disAttr} onchange="homeToggleStrip('${esc(l.ctrlId)}', ${l.stripIdx}, ${l.zoneIdx}, ${l.isSingle}, this.checked)" />
-      <span class="power-slider"></span>
-    </label>`;
+    rightControlsHtml = `${briHtml}<div class="hue-actions">${toggleHtml}</div>`;
   }
 
-  const editTitle = isDisabled
+  const editTitle = arranging
+    ? "Drag handle to reorder or move to another group, or use arrows"
+    : isDisabled
     ? (authRole === "guest"
       ? "Disabled light — locked off"
       : l.parentDisabled && !l.ownDisabled
@@ -3677,10 +3704,18 @@ function renderHueLightRow(l, opts = {}) {
   const showCls = inShow ? (activeShowPaused ? "is-in-show is-show-paused" : "is-in-show") : "";
   const visCls = vis === "invisible" ? "is-invisible-tile" : vis === "private" ? "is-private-tile" : "";
   const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
+  const arrangeAttrs = inGroup || isTopLevel
+    ? ` data-arrange-group="${esc(opts.groupId || (arr ? arr.groupId : "") || "")}" data-top-light="${isTopLevel ? "1" : "0"}"`
+    : "";
+  const dragHandleHtml = arranging
+    ? `<button type="button" class="group-drag-handle" data-drag-light="${esc(l.id)}" data-drag-src-group="${esc(arr.groupId || "")}" title="Drag to reorder or move" aria-label="Drag ${esc(l.name)}">${_dragHandleSvg()}</button>`
+    : "";
+  const topCls = isTopLevel ? "is-top-light" : "";
   return `
-    <div class="strip-tile hue-card hue-light-row ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${isDisabled ? "is-disabled-light" : ""} ${isGuestLocked ? "is-guest-locked" : ""} ${fade ? "is-fading" : ""} ${showCls} ${visCls}" data-light-id="${esc(l.id)}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
+    <div class="strip-tile hue-card hue-light-row ${topCls} ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${isDisabled ? "is-disabled-light" : ""} ${isGuestLocked ? "is-guest-locked" : ""} ${fade ? "is-fading" : ""} ${showCls} ${visCls}" data-light-id="${esc(l.id)}"${arrangeAttrs} data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
       <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
       <div class="hue-row">
+        ${dragHandleHtml}
         <span class="hue-icon-badge" aria-hidden="true">${iconSvg}${offlineDot}</span>
         <div class="hue-title-wrap">
           <div class="hue-name-row">
@@ -3689,10 +3724,7 @@ function renderHueLightRow(l, opts = {}) {
           </div>
           ${subHint}
         </div>
-        ${briHtml}
-        <div class="hue-actions">
-          ${toggleHtml}
-        </div>
+        ${rightControlsHtml}
       </div>
     </div>`;
 }
@@ -3894,7 +3926,7 @@ document.getElementById("btnToggleAllGroupsCollapse")?.addEventListener("click",
   const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
   const expandable = groups.filter((g) => {
     const hasKids = (childrenByParent.get(g.id) || []).length > 0;
-    return groupArrangeMode ? hasKids : (hasKids || _getDirectGroupLights(g, childrenByParent, lightMap).length > 0);
+    return hasKids || _getDirectGroupLights(g, childrenByParent, lightMap).length > 0;
   });
   if (!expandable.length) return;
   const anyExpanded = expandable.some((g) => expandedGroupIds.has(g.id));
@@ -3912,8 +3944,56 @@ let _groupMoveInFlight = false;
 let _groupDrag = null;
 let _groupRenderDeferred = false;
 
-function _syncGroupArrangeChrome(groupCount) {
-  const canArrange = authRole !== "guest" && groupCount >= 2;
+function _getOrderedHomeTopEntries(roots, lightMap) {
+  const rootById = new Map(roots.map((g) => [g.id, g]));
+  const rawHomeLights = Array.isArray(appConfig?.home_lights) ? appConfig.home_lights : [];
+  const validHomeLights = [];
+  const hlSet = new Set();
+  for (const lid of rawHomeLights) {
+    if (lid && !hlSet.has(lid) && lightMap.has(lid)) {
+      hlSet.add(lid);
+      validHomeLights.push(lid);
+    }
+  }
+  const rawOrder = Array.isArray(appConfig?.home_order) ? appConfig.home_order : [];
+  const out = [];
+  const seen = new Set();
+  const pushKey = (k) => {
+    if (!k || seen.has(k)) return;
+    if (k.startsWith("group:")) {
+      const g = rootById.get(k.slice(6));
+      if (g) {
+        seen.add(k);
+        out.push({ kind: "group", key: k, g });
+      }
+    } else if (hlSet.has(k)) {
+      const l = lightMap.get(k);
+      if (l) {
+        seen.add(k);
+        out.push({ kind: "light", key: k, l });
+      }
+    }
+  };
+  for (const k of rawOrder) pushKey(k);
+  for (const g of roots) pushKey(`group:${g.id}`);
+  for (const lid of validHomeLights) pushKey(lid);
+  return out;
+}
+
+function _canArrangeHome() {
+  if (authRole === "guest") return false;
+  const groups = (appConfig && appConfig.groups) || [];
+  const allLights = getAllHomeLights();
+  const lightMap = new Map(allLights.map((l) => [l.id, l]));
+  const { roots } = buildGroupTreeMeta(groups);
+  const topEntries = _getOrderedHomeTopEntries(roots, lightMap);
+  if (topEntries.length >= 2 || groups.length >= 2) return true;
+  if (groups.some((g) => (g.members || []).some((m) => lightMap.has(m)))) return true;
+  return topEntries.some((e) => e.kind === "light");
+}
+
+function _syncGroupArrangeChrome(canArrangeOverride = null) {
+  const canArrange = authRole !== "guest" && (canArrangeOverride !== null ? !!canArrangeOverride : _canArrangeHome());
   if (!canArrange && groupArrangeMode) {
     if (_groupDrag) _cancelGroupDrag();
     groupArrangeMode = false;
@@ -3932,20 +4012,29 @@ function _syncGroupArrangeChrome(groupCount) {
 }
 
 function setGroupArrangeMode(on, { rerender = true } = {}) {
-  const groups = (appConfig && appConfig.groups) || [];
-  const next = !!on && authRole !== "guest" && groups.length >= 2;
+  const canArrange = _canArrangeHome();
+  const next = !!on && canArrange;
   if (!next && _groupDrag) _cancelGroupDrag();
   if (groupArrangeMode === next) {
-    _syncGroupArrangeChrome(groups.length);
+    _syncGroupArrangeChrome(canArrange);
     return;
   }
   const beforeRects = rerender ? _captureVisibleGroupRects() : null;
   groupArrangeMode = next;
-  _syncGroupArrangeChrome(groups.length);
+  _syncGroupArrangeChrome(canArrange);
   if (rerender) {
     renderHomeGroups();
     _playGroupFlip(beforeRects);
   }
+}
+
+function _syncHomeLightsSettingsBadge() {
+  const badge = document.getElementById("homeLightsCountBadge");
+  if (!badge) return;
+  const lightIds = new Set(getAllHomeLights().map((l) => l.id));
+  const cur = (Array.isArray(appConfig?.home_lights) ? appConfig.home_lights : []).filter((id) => lightIds.has(id));
+  badge.textContent = `${cur.length} SHOWN`;
+  badge.className = cur.length > 0 ? "badge ok" : "badge";
 }
 
 function renderHomeGroups() {
@@ -3958,24 +4047,31 @@ function renderHomeGroups() {
   const allLightsBtn = document.getElementById("btnToggleHomeLightsView");
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
-  _syncGroupArrangeChrome(groups.length);
-  const arranging = groupArrangeMode;
   const allLights = getAllHomeLights();
   _homeLightPowerBri = new Map(allLights.map((l) => [l.id, { power: !!l.power, brightness: l.brightness ?? 255 }]));
+  const { byId, childrenByParent, roots, depths, subtreeHeights } = buildGroupTreeMeta(groups);
+  const lightMap = new Map(allLights.map((l) => [l.id, l]));
+  const topEntries = _getOrderedHomeTopEntries(roots, lightMap);
+  const canArrange =
+    authRole !== "guest" &&
+    (topEntries.length >= 2 ||
+      groups.length >= 2 ||
+      groups.some((g) => (g.members || []).some((m) => lightMap.has(m))) ||
+      topEntries.some((e) => e.kind === "light"));
+  _syncGroupArrangeChrome(canArrange);
+  _syncHomeLightsSettingsBadge();
+  const arranging = groupArrangeMode;
   if (allLightsBtn) {
     allLightsBtn.textContent = allLights.length ? `All Lights · ${allLights.length}` : "All Lights";
   }
   syncHomeLightsViewVisibility();
-  if (!groups.length) {
+  if (!topEntries.length) {
     if (collapseAllBtn) collapseAllBtn.classList.add("hidden");
     delete grid.dataset.treeSig;
-    grid.innerHTML = `<div class="muted">No groups yet — click <strong>+ New Group</strong> to group lights together, or open <strong>All Lights</strong>.</div>`;
+    grid.innerHTML = `<div class="muted">No groups or lights on Home yet — click <strong>+</strong> to add a group or single light, or open <strong>All Lights</strong>.</div>`;
     _recomputeLitAnimatedFlag();
     return;
   }
-
-  const { byId, childrenByParent, roots, depths, subtreeHeights } = buildGroupTreeMeta(groups);
-  const lightMap = new Map(allLights.map((l) => [l.id, l]));
 
   const sibPosById = new Map();
   const indexSibs = (list) => {
@@ -3984,8 +4080,15 @@ function renderHomeGroups() {
       sibPosById.set(list[i].id, { idx: i, len, prevId: i > 0 ? list[i - 1].id : "" });
     }
   };
-  indexSibs(roots);
   for (const list of childrenByParent.values()) indexSibs(list);
+  // For root groups, use their position inside `topEntries` for up/down and nearest preceding root group for indent
+  let lastRootGroupId = "";
+  topEntries.forEach((entry, ti) => {
+    if (entry.kind === "group") {
+      sibPosById.set(entry.g.id, { idx: ti, len: topEntries.length, prevId: lastRootGroupId });
+      lastRootGroupId = entry.g.id;
+    }
+  });
 
   const itemById = new Map();
   let expandableCount = 0;
@@ -4004,8 +4107,8 @@ function renderHomeGroups() {
     const isGuestLocked = authRole === "guest" && effectiveVis !== "public";
     const depth = depths.get(g.id) || 0;
     const children = childrenByParent.get(g.id) || [];
-    const directLights = arranging ? [] : _getDirectGroupLights(g, childrenByParent, lightMap);
-    const hasExpandable = arranging ? children.length > 0 : (children.length > 0 || directLights.length > 0);
+    const directLights = _getDirectGroupLights(g, childrenByParent, lightMap);
+    const hasExpandable = children.length > 0 || directLights.length > 0;
     const expanded = hasExpandable && expandedGroupIds.has(g.id);
     if (hasExpandable) {
       expandableCount++;
@@ -4039,22 +4142,63 @@ function renderHomeGroups() {
     }
   }
 
+  const makeLightOpts = (l, { inGroup, isTopLevel, groupId, idx, len, parentGroupName, canIndent, indentGroupName }) => ({
+    inGroup,
+    isTopLevel,
+    groupId,
+    arrange: arranging
+      ? { groupId, isTop: isTopLevel, idx, len, parentGroupName, canIndent, indentGroupName }
+      : null,
+  });
+
   const visibleItems = [];
   const visibleSubLights = [];
   const treeTokens = [];
-  const collectVisible = (g) => {
+  const collectVisibleGroup = (g) => {
     const it = itemById.get(g.id);
     if (!it) return;
     visibleItems.push(it);
-    treeTokens.push(`${g.id}@${it.depth}:${it.hasExpandable ? `${it.children.length}+${it.directLights.length}` : "l"}`);
+    const dlIds = it.directLights.map((l) => l.id).join(";");
+    treeTokens.push(`G:${g.id}@${it.depth}:${it.hasExpandable ? `${it.children.length}+${it.directLights.length}[${dlIds}]` : "l"}`);
     if (it.hasExpandable) {
-      for (const c of it.children) collectVisible(c);
-      for (const l of it.directLights) {
-        visibleSubLights.push({ l, sig: _lightTileSig(l) });
-      }
+      for (const c of it.children) collectVisibleGroup(c);
+      const pName = g.parent_id ? (byId.get(g.parent_id)?.name || "") : "";
+      const lastKid = it.children.length ? it.children[it.children.length - 1] : null;
+      it.directLights.forEach((l, li) => {
+        const opts = makeLightOpts(l, {
+          inGroup: true,
+          isTopLevel: false,
+          groupId: g.id,
+          idx: li,
+          len: it.directLights.length,
+          parentGroupName: pName,
+          canIndent: !!lastKid,
+          indentGroupName: lastKid ? lastKid.name : "",
+        });
+        visibleSubLights.push({ l, sig: _lightTileSig(l, opts) });
+      });
     }
   };
-  for (const r of roots) collectVisible(r);
+  let prevTopGroup = null;
+  topEntries.forEach((entry, ti) => {
+    if (entry.kind === "group") {
+      collectVisibleGroup(entry.g);
+      prevTopGroup = entry.g;
+    } else {
+      treeTokens.push(`L:${entry.l.id}`);
+      const opts = makeLightOpts(entry.l, {
+        inGroup: false,
+        isTopLevel: true,
+        groupId: "",
+        idx: ti,
+        len: topEntries.length,
+        parentGroupName: "",
+        canIndent: !!prevTopGroup,
+        indentGroupName: prevTopGroup ? prevTopGroup.name : "",
+      });
+      visibleSubLights.push({ l: entry.l, sig: _lightTileSig(entry.l, opts) });
+    }
+  });
   const treeSig = (arranging ? "A:" : "N:") + treeTokens.join(",");
 
   // Fast-path: patch switches, sliders, and colors in place across all depths so transitions never snap
@@ -4221,7 +4365,25 @@ function renderHomeGroups() {
     if (!it) return "";
     if (it.hasExpandable) {
       const subGroupHtml = it.children.map(renderNode).join("");
-      const subLightHtml = it.directLights.map((l) => renderHueLightRow(l, { inGroup: true })).join("");
+      const pName = g.parent_id ? (byId.get(g.parent_id)?.name || "") : "";
+      const lastKid = it.children.length ? it.children[it.children.length - 1] : null;
+      const subLightHtml = it.directLights
+        .map((l, li) =>
+          renderHueLightRow(
+            l,
+            makeLightOpts(l, {
+              inGroup: true,
+              isTopLevel: false,
+              groupId: g.id,
+              idx: li,
+              len: it.directLights.length,
+              parentGroupName: pName,
+              canIndent: !!lastKid,
+              indentGroupName: lastKid ? lastKid.name : "",
+            })
+          )
+        )
+        .join("");
       return `
         <div class="group-tree-branch ${it.expanded ? "is-expanded" : "is-collapsed"} ${it.depth >= 5 ? "is-deep" : ""}" data-branch-id="${esc(g.id)}" data-depth="${it.depth}">
           ${renderTile(it, it.expanded)}
@@ -4238,13 +4400,41 @@ function renderHomeGroups() {
     return renderTile(it, false);
   };
 
+  let renderPrevTopGroup = null;
+  const topHtml = topEntries
+    .map((entry, ti) => {
+      if (entry.kind === "group") {
+        renderPrevTopGroup = entry.g;
+        return renderNode(entry.g);
+      }
+      return renderHueLightRow(
+        entry.l,
+        makeLightOpts(entry.l, {
+          inGroup: false,
+          isTopLevel: true,
+          groupId: "",
+          idx: ti,
+          len: topEntries.length,
+          parentGroupName: "",
+          canIndent: !!renderPrevTopGroup,
+          indentGroupName: renderPrevTopGroup ? renderPrevTopGroup.name : "",
+        })
+      );
+    })
+    .join("");
   const rootDropHtml = arranging
     ? `<div id="groupRootDropzone" class="group-root-dropzone hidden">Drop here to move to top level</div>`
     : "";
   grid.dataset.treeSig = treeSig;
-  grid.innerHTML = roots.map(renderNode).join("") + rootDropHtml;
+  grid.innerHTML = topHtml + rootDropHtml;
   _observeHueCards(grid);
   _recomputeLitAnimatedFlag();
+}
+
+function _flipKeyForCard(el) {
+  if (el.dataset.groupId) return `g:${el.dataset.groupId}`;
+  if (el.dataset.lightId) return `l:${el.dataset.arrangeGroup || ""}:${el.dataset.lightId}`;
+  return "";
 }
 
 function _captureVisibleGroupRects() {
@@ -4252,11 +4442,13 @@ function _captureVisibleGroupRects() {
   const grid = document.getElementById("homeGroupsGrid");
   if (!grid) return null;
   const map = new Map();
-  for (const el of grid.querySelectorAll('.group-tile[data-group-id]')) {
+  for (const el of grid.querySelectorAll('.group-tile[data-group-id], .hue-light-row[data-light-id]')) {
     if (_isInCollapsedGroupBranch(el)) continue;
+    const key = _flipKeyForCard(el);
+    if (!key) continue;
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) {
-      map.set(el.dataset.groupId, { left: r.left, top: r.top });
+      map.set(key, { left: r.left, top: r.top });
     }
   }
   return map;
@@ -4267,9 +4459,10 @@ function _playGroupFlip(beforeRects) {
   const grid = document.getElementById("homeGroupsGrid");
   if (!grid) return;
   const moved = [];
-  for (const el of grid.querySelectorAll('.group-tile[data-group-id]')) {
+  for (const el of grid.querySelectorAll('.group-tile[data-group-id], .hue-light-row[data-light-id]')) {
     if (_isInCollapsedGroupBranch(el)) continue;
-    const prev = beforeRects.get(el.dataset.groupId);
+    const key = _flipKeyForCard(el);
+    const prev = key ? beforeRects.get(key) : null;
     if (!prev) continue;
     const cur = el.getBoundingClientRect();
     const dx = prev.left - cur.left;
@@ -4316,7 +4509,7 @@ function _expandGroupAncestorsInUi(parentId, byId) {
   if (changed) saveExpandedGroups();
 }
 
-async function commitGroupMove(groupId, targetParentId, targetIndex) {
+async function commitGroupMove(groupId, targetParentId, targetIndex, opts = {}) {
   if (_groupMoveInFlight) return;
   const groups = (appConfig && appConfig.groups) || [];
   const { byId, childrenByParent, roots } = buildGroupTreeMeta(groups);
@@ -4327,11 +4520,12 @@ async function commitGroupMove(groupId, targetParentId, targetIndex) {
   const parent = nextParentId ? byId.get(nextParentId) || null : null;
   if (nextParentId && !parent) return;
 
+  const targetHomeIndex = opts && opts.targetHomeIndex != null ? opts.targetHomeIndex : null;
   const curSibs = (oldParentId ? childrenByParent.get(oldParentId) : roots) || [];
   const curIdx = curSibs.findIndex((g) => g.id === groupId);
   const postSibs = ((nextParentId ? childrenByParent.get(nextParentId) : roots) || []).filter((g) => g.id !== groupId);
   const normIdx = targetIndex < 0 || targetIndex >= postSibs.length ? postSibs.length : Math.max(0, targetIndex);
-  if (nextParentId === oldParentId && normIdx === curIdx) return;
+  if (nextParentId === oldParentId && normIdx === curIdx && targetHomeIndex === null) return;
 
   let expandAncestors = false;
   if (parent) {
@@ -4348,19 +4542,25 @@ async function commitGroupMove(groupId, targetParentId, targetIndex) {
 
   _groupMoveInFlight = true;
   try {
+    const body = {
+      group_id: groupId,
+      parent_id: nextParentId,
+      target_index: normIdx,
+      expand_ancestors: expandAncestors,
+    };
+    if (nextParentId === "" && targetHomeIndex !== null) {
+      body.target_home_index = targetHomeIndex;
+    }
     const res = await api("/api/groups/move", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        group_id: groupId,
-        parent_id: nextParentId,
-        target_index: normIdx,
-        expand_ancestors: expandAncestors,
-      }),
+      body: JSON.stringify(body),
     });
     const beforeRects = _captureVisibleGroupRects();
-    if (appConfig && Array.isArray(res.groups)) {
-      appConfig.groups = res.groups;
+    if (appConfig) {
+      if (Array.isArray(res.groups)) appConfig.groups = res.groups;
+      if (Array.isArray(res.home_lights)) appConfig.home_lights = res.home_lights;
+      if (Array.isArray(res.home_order)) appConfig.home_order = res.home_order;
     }
     if (nextParentId) {
       const updatedMeta = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
@@ -4383,6 +4583,76 @@ async function commitGroupMove(groupId, targetParentId, targetIndex) {
   }
 }
 
+async function commitLightMove(lightId, sourceGroupId, targetGroupId, targetIndex) {
+  if (_groupMoveInFlight || !lightId) return;
+  const srcId = (sourceGroupId || "").trim();
+  const dstId = (targetGroupId || "").trim();
+  const allLights = getAllHomeLights();
+  const lightMap = new Map(allLights.map((l) => [l.id, l]));
+  const lObj = lightMap.get(lightId);
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent, roots } = buildGroupTreeMeta(groups);
+  const dstGrp = dstId ? byId.get(dstId) || null : null;
+
+  // Quick no-op guard for same-container move
+  if (srcId === dstId) {
+    if (!srcId) {
+      const top = _getOrderedHomeTopEntries(roots, lightMap);
+      const curIdx = top.findIndex((e) => e.kind === "light" && e.l.id === lightId);
+      const postLen = top.length - (curIdx >= 0 ? 1 : 0);
+      const norm = targetIndex < 0 || targetIndex >= postLen ? postLen : Math.max(0, targetIndex);
+      if (curIdx >= 0 && norm === curIdx) return;
+    } else if (dstGrp) {
+      const direct = _getDirectGroupLights(dstGrp, childrenByParent, lightMap);
+      const curIdx = direct.findIndex((l) => l.id === lightId);
+      const postLen = direct.length - (curIdx >= 0 ? 1 : 0);
+      const norm = targetIndex < 0 || targetIndex >= postLen ? postLen : Math.max(0, targetIndex);
+      if (curIdx >= 0 && norm === curIdx) return;
+    }
+  }
+
+  _groupMoveInFlight = true;
+  try {
+    const res = await api("/api/lights/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        light_id: lightId,
+        source_group_id: srcId,
+        target_group_id: dstId,
+        target_index: targetIndex,
+      }),
+    });
+    const beforeRects = _captureVisibleGroupRects();
+    if (appConfig) {
+      if (Array.isArray(res.groups)) appConfig.groups = res.groups;
+      if (Array.isArray(res.home_lights)) appConfig.home_lights = res.home_lights;
+      if (Array.isArray(res.home_order)) appConfig.home_order = res.home_order;
+    }
+    if (dstId) {
+      const updatedMeta = buildGroupTreeMeta((appConfig && appConfig.groups) || []);
+      _expandGroupAncestorsInUi(dstId, updatedMeta.byId);
+    }
+    renderHomeGroups();
+    _playGroupFlip(beforeRects);
+    if (srcId !== dstId) {
+      const lname = lObj ? lObj.name : "Light";
+      const expCount = Array.isArray(res.expanded_ancestors) ? res.expanded_ancestors.length : 0;
+      const expNote = expCount > 0 ? ` (+${expCount} parent group${expCount === 1 ? "" : "s"})` : "";
+      toast(
+        dstGrp
+          ? `Moved "${lname}" into "${dstGrp.name}"${expNote}`
+          : `Moved "${lname}" to top level`
+      );
+    }
+  } catch (err) {
+    toast("Move light failed: " + err.message);
+    await loadConfig();
+  } finally {
+    _groupMoveInFlight = false;
+  }
+}
+
 window.moveGroupStep = function (groupId, dir, ev) {
   if (ev) {
     ev.preventDefault();
@@ -4393,7 +4663,30 @@ window.moveGroupStep = function (groupId, dir, ev) {
   const grp = byId.get(groupId);
   if (!grp) return;
   const pid = (grp.parent_id || "").trim();
-  const sibs = (pid ? childrenByParent.get(pid) : roots) || [];
+  if (!pid) {
+    const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+    const top = _getOrderedHomeTopEntries(roots, lightMap);
+    const tIdx = top.findIndex((e) => e.kind === "group" && e.g.id === groupId);
+    if (tIdx < 0) return;
+    if (dir === "up" && tIdx > 0) {
+      commitGroupMove(groupId, "", -1, { targetHomeIndex: tIdx - 1 });
+    } else if (dir === "down" && tIdx < top.length - 1) {
+      commitGroupMove(groupId, "", -1, { targetHomeIndex: tIdx + 1 });
+    } else if (dir === "indent") {
+      let prevGrp = null;
+      for (let i = tIdx - 1; i >= 0; i--) {
+        if (top[i].kind === "group") { prevGrp = top[i].g; break; }
+      }
+      if (prevGrp) {
+        const subH = subtreeHeights.get(groupId) || 0;
+        if ((depths.get(prevGrp.id) || 0) + 1 + subH < MAX_GROUP_NESTING_DEPTH) {
+          commitGroupMove(groupId, prevGrp.id, -1);
+        }
+      }
+    }
+    return;
+  }
+  const sibs = childrenByParent.get(pid) || [];
   const idx = sibs.findIndex((g) => g.id === groupId);
   if (idx < 0) return;
 
@@ -4404,15 +4697,104 @@ window.moveGroupStep = function (groupId, dir, ev) {
   } else if (dir === "outdent" && pid) {
     const parent = byId.get(pid);
     const gpId = parent ? (parent.parent_id || "").trim() : "";
-    const gpSibs = (gpId ? childrenByParent.get(gpId) : roots) || [];
-    const pIdx = gpSibs.findIndex((g) => g.id === pid);
-    commitGroupMove(groupId, gpId, pIdx >= 0 ? pIdx + 1 : -1);
+    if (!gpId) {
+      const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+      const top = _getOrderedHomeTopEntries(roots, lightMap);
+      const pTopIdx = top.findIndex((e) => e.kind === "group" && e.g.id === pid);
+      commitGroupMove(groupId, "", -1, { targetHomeIndex: pTopIdx >= 0 ? pTopIdx + 1 : -1 });
+    } else {
+      const gpSibs = childrenByParent.get(gpId) || [];
+      const pIdx = gpSibs.findIndex((g) => g.id === pid);
+      commitGroupMove(groupId, gpId, pIdx >= 0 ? pIdx + 1 : -1);
+    }
   } else if (dir === "indent" && idx > 0) {
     const prev = sibs[idx - 1];
     const subH = subtreeHeights.get(groupId) || 0;
     if ((depths.get(prev.id) || 0) + 1 + subH < MAX_GROUP_NESTING_DEPTH) {
       commitGroupMove(groupId, prev.id, -1);
     }
+  }
+};
+
+window.moveLightStep = function (lightId, sourceGroupId, dir, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const srcId = (sourceGroupId || "").trim();
+  const groups = (appConfig && appConfig.groups) || [];
+  const { byId, childrenByParent, roots } = buildGroupTreeMeta(groups);
+  const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+
+  if (!srcId) {
+    const top = _getOrderedHomeTopEntries(roots, lightMap);
+    const tIdx = top.findIndex((e) => e.kind === "light" && e.l.id === lightId);
+    if (tIdx < 0) return;
+    if (dir === "up" && tIdx > 0) {
+      commitLightMove(lightId, "", "", tIdx - 1);
+    } else if (dir === "down" && tIdx < top.length - 1) {
+      commitLightMove(lightId, "", "", tIdx + 1);
+    } else if (dir === "indent") {
+      for (let i = tIdx - 1; i >= 0; i--) {
+        if (top[i].kind === "group") {
+          commitLightMove(lightId, "", top[i].g.id, -1);
+          break;
+        }
+      }
+    }
+    return;
+  }
+
+  const grp = byId.get(srcId);
+  if (!grp) return;
+  const direct = _getDirectGroupLights(grp, childrenByParent, lightMap);
+  const idx = direct.findIndex((l) => l.id === lightId);
+  if (dir === "up" && idx > 0) {
+    commitLightMove(lightId, srcId, srcId, idx - 1);
+  } else if (dir === "down" && idx >= 0 && idx < direct.length - 1) {
+    commitLightMove(lightId, srcId, srcId, idx + 1);
+  } else if (dir === "outdent") {
+    const pid = (grp.parent_id || "").trim();
+    if (pid) {
+      commitLightMove(lightId, srcId, pid, -1);
+    } else {
+      const top = _getOrderedHomeTopEntries(roots, lightMap);
+      const gTopIdx = top.findIndex((e) => e.kind === "group" && e.g.id === srcId);
+      commitLightMove(lightId, srcId, "", gTopIdx >= 0 ? gTopIdx + 1 : -1);
+    }
+  } else if (dir === "indent") {
+    const kids = childrenByParent.get(srcId) || [];
+    if (kids.length) {
+      commitLightMove(lightId, srcId, kids[kids.length - 1].id, -1);
+    }
+  }
+};
+
+window.removeHomeTopLight = async function (lightId, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  if (!lightId || _groupMoveInFlight) return;
+  _groupMoveInFlight = true;
+  try {
+    const beforeRects = _captureVisibleGroupRects();
+    const res = await api("/api/home/lights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "remove", light_ids: [lightId] }),
+    });
+    if (appConfig) {
+      if (Array.isArray(res.home_lights)) appConfig.home_lights = res.home_lights;
+      if (Array.isArray(res.home_order)) appConfig.home_order = res.home_order;
+      appConfig.home_lights_initialized = true;
+    }
+    renderHomeGroups();
+    _playGroupFlip(beforeRects);
+  } catch (err) {
+    toast("Remove light failed: " + err.message);
+  } finally {
+    _groupMoveInFlight = false;
   }
 };
 
@@ -4460,7 +4842,9 @@ function _updateGroupDragTarget(clientY) {
     const rr = rootZone.getBoundingClientRect();
     if (clientY >= rr.top - 10 && clientY <= rr.bottom + 36) {
       rootZone.classList.add("is-active");
-      d.target = { parentId: "", index: -1 };
+      d.target = d.dragKind === "light"
+        ? { targetGroupId: "", index: -1 }
+        : { parentId: "", index: -1, targetHomeIndex: -1 };
       hint = "Top level (end)";
       if (d.hintEl) d.hintEl.textContent = hint;
       return;
@@ -4469,8 +4853,102 @@ function _updateGroupDragTarget(clientY) {
 
   const grid = document.getElementById("homeGroupsGrid");
   if (!grid) return;
-  const tiles = Array.from(grid.querySelectorAll('.group-tile[data-group-id]')).filter(
-    (el) => !d.blockedIds.has(el.dataset.groupId) && !_isInCollapsedGroupBranch(el)
+
+  const postTopIdx = (refKey, dragKey) => {
+    const list = d.topEntries.filter((e) => e.key !== dragKey);
+    return list.findIndex((e) => e.key === refKey);
+  };
+
+  if (d.dragKind === "light") {
+    const tiles = Array.from(grid.querySelectorAll('.group-tile[data-group-id], .hue-light-row[data-light-id]')).filter(
+      (el) => el !== d.sourceEl && !_isInCollapsedGroupBranch(el)
+    );
+    if (!tiles.length) return;
+    let chosen = null;
+    let bestDist = Infinity;
+    for (const el of tiles) {
+      const r = el.getBoundingClientRect();
+      if (r.height <= 0) continue;
+      const dist = clientY < r.top ? r.top - clientY : (clientY > r.bottom ? clientY - r.bottom : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        chosen = { el, r };
+        if (dist === 0) break;
+      }
+    }
+    if (!chosen || bestDist > 42) {
+      if (d.hintEl) d.hintEl.textContent = "";
+      return;
+    }
+    const { el, r } = chosen;
+    const rel = (clientY - r.top) / Math.max(1, r.height);
+    const dragTopKey = d.sourceGroupId ? "" : d.lightId;
+
+    if (el.dataset.groupId) {
+      const tid = el.dataset.groupId;
+      const tGrp = d.meta.byId.get(tid);
+      if (!tGrp) return;
+      const isRoot = !(tGrp.parent_id || "").trim();
+      const hasVisibleKids = expandedGroupIds.has(tid) && (
+        (d.meta.childrenByParent.get(tid) || []).length > 0 ||
+        _getDirectGroupLights(tGrp, d.meta.childrenByParent, d.lightMap).length > 0
+      );
+      if (isRoot && rel < 0.22) {
+        const idx = postTopIdx(`group:${tid}`, dragTopKey);
+        if (idx >= 0) {
+          el.classList.add("drop-before");
+          d.target = { targetGroupId: "", index: idx };
+          hint = `Above ${tGrp.name} (top level)`;
+        }
+      } else if (isRoot && !hasVisibleKids && rel > 0.78) {
+        const idx = postTopIdx(`group:${tid}`, dragTopKey);
+        if (idx >= 0) {
+          el.classList.add("drop-after");
+          d.target = { targetGroupId: "", index: idx + 1 };
+          hint = `Below ${tGrp.name} (top level)`;
+        }
+      } else if (hasVisibleKids && rel > 0.78) {
+        el.classList.add("drop-after-first");
+        d.target = { targetGroupId: tid, index: 0 };
+        hint = `Top of ${tGrp.name}`;
+      } else {
+        el.classList.add("drop-inside");
+        d.target = { targetGroupId: tid, index: -1 };
+        hint = `Inside ${tGrp.name}`;
+      }
+    } else if (el.dataset.lightId) {
+      const tlid = el.dataset.lightId;
+      const tgid = (el.dataset.arrangeGroup || "").trim();
+      const tLight = d.lightMap.get(tlid);
+      const tName = tLight ? tLight.name : "light";
+      const above = rel < 0.5;
+      if (!tgid) {
+        const idx = postTopIdx(tlid, dragTopKey);
+        if (idx >= 0) {
+          el.classList.add(above ? "drop-before" : "drop-after");
+          d.target = { targetGroupId: "", index: above ? idx : idx + 1 };
+          hint = `${above ? "Above" : "Below"} ${tName} (top level)`;
+        }
+      } else {
+        const tGrp = d.meta.byId.get(tgid);
+        if (tGrp) {
+          const direct = _getDirectGroupLights(tGrp, d.meta.childrenByParent, d.lightMap)
+            .filter((l) => !(d.sourceGroupId === tgid && l.id === d.lightId));
+          const idx = direct.findIndex((l) => l.id === tlid);
+          if (idx >= 0) {
+            el.classList.add(above ? "drop-before" : "drop-after");
+            d.target = { targetGroupId: tgid, index: above ? idx : idx + 1 };
+            hint = `${above ? "Above" : "Below"} ${tName}`;
+          }
+        }
+      }
+    }
+    if (d.hintEl) d.hintEl.textContent = d.target ? hint : "";
+    return;
+  }
+
+  const tiles = Array.from(grid.querySelectorAll('.group-tile[data-group-id], .hue-light-row[data-top-light="1"]')).filter(
+    (el) => !(el.dataset.groupId && d.blockedIds.has(el.dataset.groupId)) && !_isInCollapsedGroupBranch(el)
   );
   if (!tiles.length) return;
 
@@ -4492,6 +4970,22 @@ function _updateGroupDragTarget(clientY) {
   }
 
   const { el, r } = chosen;
+  const rel = (clientY - r.top) / Math.max(1, r.height);
+  if (el.dataset.lightId && el.dataset.topLight === "1") {
+    const tlid = el.dataset.lightId;
+    const tLight = d.lightMap.get(tlid);
+    const tName = tLight ? tLight.name : "light";
+    const above = rel < 0.5;
+    const hIdx = postTopIdx(tlid, `group:${d.groupId}`);
+    if (hIdx >= 0) {
+      el.classList.add(above ? "drop-before" : "drop-after");
+      d.target = { parentId: "", index: -1, targetHomeIndex: above ? hIdx : hIdx + 1 };
+      hint = `${above ? "Above" : "Below"} ${tName} (top level)`;
+    }
+    if (d.hintEl) d.hintEl.textContent = d.target ? hint : "";
+    return;
+  }
+
   const tid = el.dataset.groupId;
   const tGrp = d.meta.byId.get(tid);
   if (!tGrp) return;
@@ -4500,7 +4994,6 @@ function _updateGroupDragTarget(clientY) {
   const tParentDepth = tParent ? (d.meta.depths.get(tParent) || 0) : -1;
   const canSibling = tParentDepth + 1 + d.subH < MAX_GROUP_NESTING_DEPTH;
   const canNest = tDepth + 1 + d.subH < MAX_GROUP_NESTING_DEPTH;
-  const rel = (clientY - r.top) / Math.max(1, r.height);
 
   const postSibIdx = (pid, refId) => {
     const list = ((pid ? d.meta.childrenByParent.get(pid) : d.meta.roots) || []).filter((g) => g.id !== d.groupId);
@@ -4514,7 +5007,8 @@ function _updateGroupDragTarget(clientY) {
     const idx = postSibIdx(tParent, tid);
     if (idx >= 0) {
       el.classList.add("drop-before");
-      d.target = { parentId: tParent, index: idx };
+      const hIdx = !tParent ? postTopIdx(`group:${tid}`, `group:${d.groupId}`) : null;
+      d.target = { parentId: tParent, index: idx, targetHomeIndex: hIdx != null && hIdx >= 0 ? hIdx : null };
       hint = `Above ${tGrp.name}`;
     }
   } else if (canNest && (rel <= 0.72 || !canSibling)) {
@@ -4529,7 +5023,8 @@ function _updateGroupDragTarget(clientY) {
     const idx = postSibIdx(tParent, tid);
     if (idx >= 0) {
       el.classList.add("drop-after");
-      d.target = { parentId: tParent, index: idx + 1 };
+      const hIdx = !tParent ? postTopIdx(`group:${tid}`, `group:${d.groupId}`) : null;
+      d.target = { parentId: tParent, index: idx + 1, targetHomeIndex: hIdx != null && hIdx >= 0 ? hIdx + 1 : null };
       hint = `Below ${tGrp.name}`;
     }
   }
@@ -4561,11 +5056,11 @@ function _onGroupDragMove(ev) {
     d.sourceEl?.classList.add("is-drag-source");
     const ghost = document.createElement("div");
     ghost.className = "group-drag-ghost";
-    ghost.innerHTML = `<span>${esc(d.groupName)}</span><span class="group-drag-ghost-hint"></span>`;
+    ghost.innerHTML = `<span>${esc(d.label)}</span><span class="group-drag-ghost-hint"></span>`;
     document.body.appendChild(ghost);
     d.ghostEl = ghost;
     d.hintEl = ghost.querySelector(".group-drag-ghost-hint");
-    if (d.hasParent || d.meta.roots.length > 1) {
+    if (d.hasParent || d.topEntries.length > 1) {
       document.getElementById("groupRootDropzone")?.classList.remove("hidden");
     }
     d.scrollRaf = requestAnimationFrame(_tickGroupDragScroll);
@@ -4581,10 +5076,19 @@ function _onGroupDragUp(ev) {
   const d = _groupDrag;
   if (!d || ev.pointerId !== d.pointerId) return;
   const target = d.active ? d.target : null;
+  const dragKind = d.dragKind;
   const gid = d.groupId;
+  const lid = d.lightId;
+  const srcGid = d.sourceGroupId;
   _cleanupGroupDragDom();
   if (target) {
-    commitGroupMove(gid, target.parentId, target.index);
+    if (dragKind === "light") {
+      commitLightMove(lid, srcGid, target.targetGroupId, target.index);
+    } else {
+      commitGroupMove(gid, target.parentId, target.index, {
+        targetHomeIndex: target.targetHomeIndex != null ? target.targetHomeIndex : null,
+      });
+    }
   }
 }
 
@@ -4606,34 +5110,74 @@ document.getElementById("homeGroupsGrid")?.addEventListener(
     const handle = ev.target && ev.target.closest ? ev.target.closest(".group-drag-handle") : null;
     if (!handle) return;
     const gid = (handle.dataset.dragGroup || "").trim();
+    const lid = (handle.dataset.dragLight || "").trim();
     const groups = (appConfig && appConfig.groups) || [];
     const meta = buildGroupTreeMeta(groups);
-    const grp = meta.byId.get(gid);
-    if (!grp) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    try { handle.setPointerCapture(ev.pointerId); } catch {}
-    const tile = handle.closest(".group-tile");
-    const branch = tile?.closest(`.group-tree-branch[data-branch-id="${CSS.escape(gid)}"]`);
-    _groupDrag = {
-      pointerId: ev.pointerId,
-      groupId: gid,
-      groupName: grp.name || "Group",
-      hasParent: !!(grp.parent_id || "").trim(),
-      startX: ev.clientX,
-      startY: ev.clientY,
-      lastX: ev.clientX,
-      lastY: ev.clientY,
-      active: false,
-      meta,
-      blockedIds: new Set([gid, ...getGroupDescendantIds(gid, meta.childrenByParent)]),
-      subH: meta.subtreeHeights.get(gid) || 0,
-      sourceEl: branch || tile,
-      ghostEl: null,
-      hintEl: null,
-      target: null,
-      scrollRaf: 0,
-    };
+    const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
+    const topEntries = _getOrderedHomeTopEntries(meta.roots, lightMap);
+
+    if (lid) {
+      const lObj = lightMap.get(lid);
+      if (!lObj) return;
+      const srcGid = (handle.dataset.dragSrcGroup || "").trim();
+      ev.preventDefault();
+      ev.stopPropagation();
+      try { handle.setPointerCapture(ev.pointerId); } catch {}
+      const tile = handle.closest(".hue-light-row");
+      _groupDrag = {
+        dragKind: "light",
+        pointerId: ev.pointerId,
+        lightId: lid,
+        sourceGroupId: srcGid,
+        label: lObj.name || "Light",
+        hasParent: !!srcGid,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
+        active: false,
+        meta,
+        lightMap,
+        topEntries,
+        blockedIds: new Set(),
+        subH: 0,
+        sourceEl: tile,
+        ghostEl: null,
+        hintEl: null,
+        target: null,
+        scrollRaf: 0,
+      };
+    } else {
+      const grp = meta.byId.get(gid);
+      if (!grp) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      try { handle.setPointerCapture(ev.pointerId); } catch {}
+      const tile = handle.closest(".group-tile");
+      const branch = tile?.closest(`.group-tree-branch[data-branch-id="${CSS.escape(gid)}"]`);
+      _groupDrag = {
+        dragKind: "group",
+        pointerId: ev.pointerId,
+        groupId: gid,
+        label: grp.name || "Group",
+        hasParent: !!(grp.parent_id || "").trim(),
+        startX: ev.clientX,
+        startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
+        active: false,
+        meta,
+        lightMap,
+        topEntries,
+        blockedIds: new Set([gid, ...getGroupDescendantIds(gid, meta.childrenByParent)]),
+        subH: meta.subtreeHeights.get(gid) || 0,
+        sourceEl: branch || tile,
+        ghostEl: null,
+        hintEl: null,
+        target: null,
+        scrollRaf: 0,
+      };
+    }
     window.addEventListener("pointermove", _onGroupDragMove, { passive: true });
     window.addEventListener("pointerup", _onGroupDragUp);
     window.addEventListener("pointercancel", _onGroupDragCancel);
@@ -4645,7 +5189,148 @@ document.getElementById("homeGroupsGrid")?.addEventListener(
 document.getElementById("btnArrangeGroups")?.addEventListener("click", () => setGroupArrangeMode(!groupArrangeMode));
 document.getElementById("btnArrangeGroupsDone")?.addEventListener("click", () => setGroupArrangeMode(false));
 
-document.getElementById("btnNewGroup")?.addEventListener("click", () => openGroupEditor(null, ""));
+function _closeHomeAddMenu() {
+  document.getElementById("homeAddMenu")?.classList.add("hidden");
+  document.getElementById("btnHomeAdd")?.setAttribute("aria-expanded", "false");
+}
+
+document.getElementById("btnHomeAdd")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const menu = document.getElementById("homeAddMenu");
+  if (!menu) return;
+  const open = menu.classList.toggle("hidden") === false;
+  document.getElementById("btnHomeAdd")?.setAttribute("aria-expanded", open ? "true" : "false");
+});
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("homeAddMenuWrap");
+  if (wrap && !wrap.contains(e.target)) _closeHomeAddMenu();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") _closeHomeAddMenu();
+});
+document.getElementById("btnHomeAddGroup")?.addEventListener("click", () => {
+  _closeHomeAddMenu();
+  openGroupEditor(null, "");
+});
+document.getElementById("btnHomeAddLight")?.addEventListener("click", () => {
+  _closeHomeAddMenu();
+  openAddHomeLightModal();
+});
+
+let _homeLightDraft = new Set();
+function _renderAddHomeLightList() {
+  const wrap = document.getElementById("addHomeLightList");
+  const cntEl = document.getElementById("addHomeLightCount");
+  if (!wrap) return;
+  const q = (document.getElementById("addHomeLightSearch")?.value || "").trim().toLowerCase();
+  const lights = getAllHomeLights();
+  const groupedSet = new Set();
+  for (const g of (appConfig && appConfig.groups) || []) {
+    for (const m of g.members || []) groupedSet.add(m);
+  }
+  const filtered = q
+    ? lights.filter((l) => (l.name || "").toLowerCase().includes(q) || (l.parent || "").toLowerCase().includes(q))
+    : lights;
+  const strips = filtered.filter((l) => !l.pluginId);
+  const pluginMods = window.TetraPlugins ? window.TetraPlugins.listActive() : [];
+  const renderSection = (title, items) => {
+    if (!items.length) return "";
+    return `
+      <div>
+        <div class="member-cat-title">${esc(title)}</div>
+        <div class="member-grid">
+          ${items
+            .map((l) => {
+              const sel = _homeLightDraft.has(l.id);
+              const inGrp = groupedSet.has(l.id);
+              return `
+                <label class="member-check-card ${sel ? "selected" : ""}">
+                  <input type="checkbox" ${sel ? "checked" : ""} data-hlid="${esc(l.id)}" onchange="toggleHomeLightDraft(this.dataset.hlid, this.checked)" />
+                  <span class="member-check-meta">
+                    <span class="member-check-name">${esc(l.name)}${l.isPrivate ? " " + _visBadgeHtml(l.visibility, { mini: false }) : ""}${l.disabled ? ` <span class="badge badge-disabled">Disabled</span>` : ""}${inGrp ? ` <span class="badge" style="font-size:0.65rem; opacity:0.75;">In group</span>` : ""}</span>
+                    <span class="member-check-sub">${esc(l.parent)}</span>
+                  </span>
+                </label>`;
+            })
+            .join("")}
+        </div>
+      </div>`;
+  };
+  let html = renderSection("LED Strips & Zones", strips);
+  for (const mod of pluginMods) {
+    html += renderSection(mod.pickerTitle || mod.name || mod.id, filtered.filter((l) => l.pluginId === mod.id));
+  }
+  wrap.innerHTML = html || `<div class="muted">${q ? "No lights match your filter." : "No lights configured yet."}</div>`;
+  if (cntEl) cntEl.textContent = `${_homeLightDraft.size} selected`;
+}
+
+window.toggleHomeLightDraft = function (id, checked) {
+  if (checked) _homeLightDraft.add(id);
+  else _homeLightDraft.delete(id);
+  const cb = document.querySelector(`#addHomeLightList input[data-hlid="${_cssEsc(id)}"]`);
+  cb?.closest(".member-check-card")?.classList.toggle("selected", !!checked);
+  const cntEl = document.getElementById("addHomeLightCount");
+  if (cntEl) cntEl.textContent = `${_homeLightDraft.size} selected`;
+};
+
+window.openAddHomeLightModal = function () {
+  const validIds = new Set(getAllHomeLights().map((l) => l.id));
+  _homeLightDraft = new Set(
+    (Array.isArray(appConfig?.home_lights) ? appConfig.home_lights : []).filter((id) => validIds.has(id))
+  );
+  const searchEl = document.getElementById("addHomeLightSearch");
+  if (searchEl) searchEl.value = "";
+  _renderAddHomeLightList();
+  document.getElementById("addHomeLightModal")?.classList.remove("hidden");
+  setTimeout(() => searchEl?.focus(), 30);
+};
+
+document.getElementById("addHomeLightSearch")?.addEventListener("input", _renderAddHomeLightList);
+document.getElementById("btnAddHomeLightAll")?.addEventListener("click", () => {
+  _homeLightDraft = new Set(getAllHomeLights().map((l) => l.id));
+  _renderAddHomeLightList();
+});
+document.getElementById("btnAddHomeLightNone")?.addEventListener("click", () => {
+  _homeLightDraft.clear();
+  _renderAddHomeLightList();
+});
+document.getElementById("btnAddHomeLightUngrouped")?.addEventListener("click", () => {
+  const groupedSet = new Set();
+  for (const g of (appConfig && appConfig.groups) || []) {
+    for (const m of g.members || []) groupedSet.add(m);
+  }
+  _homeLightDraft = new Set(getAllHomeLights().filter((l) => !groupedSet.has(l.id)).map((l) => l.id));
+  _renderAddHomeLightList();
+});
+document.getElementById("btnSaveAddHomeLights")?.addEventListener("click", async () => {
+  // Preserve existing order for retained lights, append newly added lights in getAllHomeLights() order
+  const existing = Array.isArray(appConfig?.home_lights) ? appConfig.home_lights : [];
+  const ordered = existing.filter((id) => _homeLightDraft.has(id));
+  const seen = new Set(ordered);
+  for (const l of getAllHomeLights()) {
+    if (_homeLightDraft.has(l.id) && !seen.has(l.id)) {
+      ordered.push(l.id);
+      seen.add(l.id);
+    }
+  }
+  try {
+    const res = await api("/api/home/lights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "set", light_ids: ordered }),
+    });
+    if (appConfig) {
+      if (Array.isArray(res.home_lights)) appConfig.home_lights = res.home_lights;
+      if (Array.isArray(res.home_order)) appConfig.home_order = res.home_order;
+      appConfig.home_lights_initialized = true;
+    }
+    closeModal("addHomeLightModal");
+    renderHomeGroups();
+    toast(`Updated Home standalone lights (${ordered.length} shown)`);
+  } catch (err) {
+    toast("Save failed: " + err.message);
+  }
+});
 
 let groupDraftMembers = new Set();
 let groupExpandAncestors = false;
@@ -5165,6 +5850,30 @@ document.getElementById("btnRegenAutoGroups")?.addEventListener("click", async (
     toast("Regenerate auto groups failed: " + err.message);
   }
 });
+
+async function _runHomeLightsAction(action, label) {
+  try {
+    const res = await api("/api/home/lights", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    if (appConfig) {
+      if (Array.isArray(res.home_lights)) appConfig.home_lights = res.home_lights;
+      if (Array.isArray(res.home_order)) appConfig.home_order = res.home_order;
+      appConfig.home_lights_initialized = !!res.home_lights_initialized;
+    }
+    renderHomeGroups();
+    _syncHomeLightsSettingsBadge();
+    toast(`${label} (${(res.home_lights || []).length} shown on Home)`);
+  } catch (err) {
+    toast(`${label} failed: ` + err.message);
+  }
+}
+
+document.getElementById("btnHomeLightsPopAll")?.addEventListener("click", () => _runHomeLightsAction("populate_all", "Populated all Home lights"));
+document.getElementById("btnHomeLightsPopUngrouped")?.addEventListener("click", () => _runHomeLightsAction("populate_ungrouped", "Added ungrouped Home lights"));
+document.getElementById("btnHomeLightsClear")?.addEventListener("click", () => _runHomeLightsAction("clear", "Cleared Home standalone lights"));
 
 document.getElementById("btnDeleteAllAutoGroups")?.addEventListener("click", async () => {
   try {
@@ -6968,7 +7677,7 @@ function renderLightEffectRow(light) {
     </div>`;
 }
 
-function _lightTileSig(l) {
+function _lightTileSig(l, opts = {}) {
   const grpOv = !hasCustomEffect(l.effect) ? findGroupOverrideForLight(l.id) : null;
   const effSig = hasCustomEffect(l.effect)
     ? `own:${describeEffect(l.effect)}:${effectDotStyle(l.effect)}`
@@ -6981,7 +7690,9 @@ function _lightTileSig(l) {
   const showSig = inShow ? (activeShowPaused ? 2 : 1) : 0;
   const visSig = `${_normVis(l.visibility, l.isPrivate)}|${_normVis(l.ownVisibility, l.ownPrivate)}|${_normVis(l.parentVisibility, l.parentPrivate)}|${authRole === "guest" ? 1 : 0}`;
   const disSig = `${l.disabled ? 1 : 0}${l.ownDisabled ? 1 : 0}${l.parentDisabled ? 1 : 0}`;
-  return `${l.kind}|${l.name}|${iconId}|${l.parentHint}|${l.online ? 1 : 0}|${visSig}|${disSig}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${showSig}|${effSig}|${trSig}`;
+  const arr = opts && opts.arrange ? opts.arrange : null;
+  const arrSig = arr ? `A:${arr.groupId || ""}:${arr.isTop ? 1 : 0}:${arr.idx}/${arr.len}:${arr.canIndent ? 1 : 0}` : `N:${opts?.groupId || ""}:${opts?.isTopLevel ? 1 : 0}`;
+  return `${l.kind}|${l.name}|${iconId}|${l.parentHint}|${l.online ? 1 : 0}|${visSig}|${disSig}|${arrSig}|${l.isSingle ? 1 : 0}|${l.supportsDimming ? 1 : 0}|${l.playbackStatus || ""}|${showSig}|${effSig}|${trSig}`;
 }
 
 function _matchesHomeLightsFilter(l, filter) {

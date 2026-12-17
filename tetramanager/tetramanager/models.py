@@ -720,6 +720,9 @@ class AppConfig(BaseModel):
     groups: List[LightGroup] = Field(default_factory=list)
     auto_groups_initialized: bool = False
     dismissed_auto_groups: List[str] = Field(default_factory=list)
+    home_lights: List[str] = Field(default_factory=list)
+    home_lights_initialized: bool = False
+    home_order: List[str] = Field(default_factory=list)
     scenes: List[SceneItem] = Field(default_factory=list)
     master_power_memory: Dict[str, bool] = Field(default_factory=dict)
     light_icons: Dict[str, str] = Field(default_factory=dict)

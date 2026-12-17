@@ -146,12 +146,28 @@
             <button id="btnAllStripsOn" type="button" class="btn btn-sm">All On</button>
             <button id="btnAllStripsOff" type="button" class="btn btn-sm">All Off</button>
             <button id="btnToggleAllGroupsCollapse" type="button" class="btn btn-sm btn-subtle hidden">Expand All</button>
-            <button id="btnArrangeGroups" type="button" class="btn btn-sm btn-subtle admin-only hidden" title="Drag or use arrows to reorder and nest groups">Arrange</button>
-            <button id="btnNewGroup" type="button" class="btn btn-sm admin-only">+ New Group</button>
+            <button id="btnArrangeGroups" type="button" class="btn btn-sm btn-subtle admin-only hidden" title="Drag or use arrows to reorder and move groups and lights">Arrange</button>
+            <div class="home-add-menu-wrap admin-only" id="homeAddMenuWrap">
+              <button id="btnHomeAdd" type="button" class="btn btn-sm btn-primary home-add-btn" title="Add group or single light" aria-label="Add group or single light" aria-haspopup="menu" aria-expanded="false">+</button>
+              <div id="homeAddMenu" class="home-add-menu hidden" role="menu">
+                <button type="button" class="home-add-menu-item" id="btnHomeAddGroup" role="menuitem">
+                  <span class="home-add-menu-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/></svg>
+                  </span>
+                  <span><strong>New Group</strong><small class="muted">Combine lights &amp; sub-groups</small></span>
+                </button>
+                <button type="button" class="home-add-menu-item" id="btnHomeAddLight" role="menuitem">
+                  <span class="home-add-menu-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2z"/></svg>
+                  </span>
+                  <span><strong>Add Single Light</strong><small class="muted">Show individual light on Home</small></span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
         <div id="groupArrangeBanner" class="group-arrange-banner hidden">
-          <span>Drag <strong>&#8942;&#8942;</strong> to reorder or drop onto a group to nest inside it, or use the arrow buttons. Individual lights are hidden while arranging.</span>
+          <span>Drag <strong>&#8942;&#8942;</strong> to reorder groups &amp; lights, or drop onto a group to move inside it, or use the arrow buttons.</span>
           <button type="button" id="btnArrangeGroupsDone" class="btn btn-sm btn-primary">Done</button>
         </div>
         <div id="homeGroupsGrid" class="hue-groups-grid"></div>
@@ -477,6 +493,23 @@
               <div id="autoGroupsDismissedWrap" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
                 <div class="muted" style="font-size:0.78rem; margin-bottom:6px;">Deleted automatic groups (stay removed until restored or regenerated):</div>
                 <div id="autoGroupsDismissedList" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+              </div>
+            </div>
+
+            <div class="card" style="margin-top:14px;">
+              <div class="card-head">
+                <div>
+                  <h2>Top-Level Home Lights</h2>
+                  <div class="muted" style="margin-top:2px;">
+                    Standalone individual lights shown directly in the Home Groups list alongside your groups. On a fresh setup this auto-populates once when lights are first added; you can also manage them anytime with <strong>+</strong> or <strong>Arrange</strong> on Home.
+                  </div>
+                </div>
+                <span id="homeLightsCountBadge" class="badge">0 SHOWN</span>
+              </div>
+              <div class="btn-row" style="flex-wrap:wrap;">
+                <button type="button" id="btnHomeLightsPopAll" class="btn btn-primary btn-sm">Populate All Lights</button>
+                <button type="button" id="btnHomeLightsPopUngrouped" class="btn btn-sm">Add Ungrouped Lights</button>
+                <button type="button" id="btnHomeLightsClear" class="btn btn-danger btn-sm">Clear All</button>
               </div>
             </div>
           </div>
@@ -1716,6 +1749,31 @@
           <button type="submit" id="btnSubmitScene" class="btn btn-primary">Save Scene</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: ADD SINGLE LIGHT TO HOME ==================== -->
+  <div id="addHomeLightModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="card-head">
+        <h2>Home Standalone Lights</h2>
+        <button class="btn-icon" onclick="closeModal('addHomeLightModal')">&times;</button>
+      </div>
+      <div class="muted" style="font-size:0.8rem; margin-bottom:10px;">
+        Choose which individual lights appear directly at the top level of the Home Groups list alongside your groups.
+      </div>
+      <div class="btn-row" style="margin-bottom:10px; flex-wrap:wrap; align-items:center; gap:6px;">
+        <input id="addHomeLightSearch" type="search" placeholder="Filter lights..." style="flex:1; min-width:150px;" />
+        <button type="button" id="btnAddHomeLightUngrouped" class="btn btn-sm btn-subtle">Ungrouped</button>
+        <button type="button" id="btnAddHomeLightAll" class="btn btn-sm btn-subtle">All</button>
+        <button type="button" id="btnAddHomeLightNone" class="btn btn-sm btn-subtle">Clear</button>
+      </div>
+      <div id="addHomeLightList" class="member-picker-wrap" style="max-height:52vh; overflow-y:auto;"></div>
+      <div class="modal-footer">
+        <span id="addHomeLightCount" class="muted" style="margin-right:auto; font-size:0.8rem;"></span>
+        <button type="button" class="btn" onclick="closeModal('addHomeLightModal')">Cancel</button>
+        <button type="button" id="btnSaveAddHomeLights" class="btn btn-primary">Save</button>
+      </div>
     </div>
   </div>
 

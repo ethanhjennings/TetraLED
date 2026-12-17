@@ -175,6 +175,20 @@ class GroupMoveRequest(BaseModel):
     parent_id: str = ""
     target_index: int = -1
     expand_ancestors: bool = False
+    target_home_index: Optional[int] = None
+
+
+class LightMoveRequest(BaseModel):
+    light_id: str
+    source_group_id: str = ""
+    target_group_id: str = ""
+    target_index: int = -1
+    copy_light: bool = False
+
+
+class HomeLightsUpdateRequest(BaseModel):
+    action: str = "set"
+    light_ids: List[str] = Field(default_factory=list)
 
 
 class SceneCaptureRequest(BaseModel):
@@ -1327,6 +1341,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         ]
         out.pop("dismissed_auto_groups", None)
         out.pop("auto_groups_initialized", None)
+        out.pop("home_lights_initialized", None)
+        inv_group_keys = {f"group:{gid}" for gid in inv_gids}
+        out["home_lights"] = [
+            k for k in (cfg_obj.home_lights or []) if k not in inv_ids
+        ]
+        out["home_order"] = [
+            k for k in (cfg_obj.home_order or []) if k not in inv_ids and k not in inv_group_keys
+        ]
         out["scenes"] = [
             sd for s in cfg_obj.scenes if (sd := _filter_scene_for_guest(s, priv_ids, priv_gids)) is not None
         ]
@@ -2078,6 +2100,29 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 parent_id=req.parent_id,
                 target_index=req.target_index,
                 expand_ancestors=req.expand_ancestors,
+                target_home_index=req.target_home_index,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        cfg_now = engine.get_config()
+        return {
+            "ok": True,
+            "groups": [g.model_dump() for g in groups],
+            "home_lights": list(cfg_now.home_lights or []),
+            "home_order": list(cfg_now.home_order or []),
+            "expanded_ancestors": expanded,
+        }
+
+    @app.post("/api/lights/move")
+    async def api_move_light(req: LightMoveRequest):
+        try:
+            groups, home_lights, home_order, expanded = engine.move_light(
+                req.light_id,
+                source_group_id=req.source_group_id,
+                target_group_id=req.target_group_id,
+                target_index=req.target_index,
+                copy=req.copy_light,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -2085,7 +2130,26 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {
             "ok": True,
             "groups": [g.model_dump() for g in groups],
+            "home_lights": home_lights,
+            "home_order": home_order,
             "expanded_ancestors": expanded,
+        }
+
+    @app.post("/api/home/lights")
+    async def api_update_home_lights(req: HomeLightsUpdateRequest):
+        try:
+            home_lights, home_order, initialized = engine.update_home_lights(
+                action=req.action,
+                light_ids=req.light_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "config"})
+        return {
+            "ok": True,
+            "home_lights": home_lights,
+            "home_order": home_order,
+            "home_lights_initialized": initialized,
         }
 
     @app.post("/api/lights/icon")

@@ -1019,15 +1019,22 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   padding-top: 5px;
   padding-bottom: 5px;
 }
-.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.group-tile {
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.group-tile,
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.hue-light-row {
   overflow: visible;
   contain: layout style;
   padding: 7px 10px;
-  opacity: 1;
   user-select: none;
   -webkit-user-select: none;
 }
-.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.group-tile > .hue-card-bg {
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.group-tile {
+  opacity: 1;
+}
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.hue-light-row:not(.is-disabled-light):not(.is-offline) {
+  opacity: 0.96;
+}
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.group-tile > .hue-card-bg,
+.hue-groups-grid.is-arranging-groups .strip-tile.hue-card.hue-light-row > .hue-card-bg {
   border-radius: 13px;
 }
 .group-drag-handle {
@@ -1099,9 +1106,9 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
 .is-drag-source {
   opacity: 0.34 !important;
 }
-.hue-groups-grid.is-arranging-groups .group-tile.drop-before::before,
-.hue-groups-grid.is-arranging-groups .group-tile.drop-after::after,
-.hue-groups-grid.is-arranging-groups .group-tile.drop-after-first::after {
+.hue-groups-grid.is-arranging-groups .hue-card.drop-before::before,
+.hue-groups-grid.is-arranging-groups .hue-card.drop-after::after,
+.hue-groups-grid.is-arranging-groups .hue-card.drop-after-first::after {
   content: "";
   position: absolute;
   left: 6px;
@@ -1113,19 +1120,96 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   pointer-events: none;
   z-index: 20;
 }
-.hue-groups-grid.is-arranging-groups .group-tile.drop-before::before {
+.hue-groups-grid.is-arranging-groups .hue-card.drop-before::before {
   top: -5px;
 }
-.hue-groups-grid.is-arranging-groups .group-tile.drop-after::after {
+.hue-groups-grid.is-arranging-groups .hue-card.drop-after::after {
   bottom: -5px;
 }
-.hue-groups-grid.is-arranging-groups .group-tile.drop-after-first::after {
+.hue-groups-grid.is-arranging-groups .hue-card.drop-after-first::after {
   bottom: -5px;
   left: 28px;
 }
 .hue-groups-grid.is-arranging-groups .group-tile.drop-inside {
   border-color: var(--accent) !important;
   box-shadow: 0 0 0 2px rgba(56, 228, 255, 0.32), inset 0 0 0 999px rgba(56, 228, 255, 0.09);
+}
+.group-arrange-btn.is-remove:hover:not(:disabled) {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
+/* Home: compact "+" dropdown menu (New Group / Add Single Light) */
+.home-add-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.home-add-btn {
+  min-width: 32px;
+  padding: 5px 10px;
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1;
+}
+.home-add-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 224px;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel-strong, #131b2b);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: uiFadeSlideIn var(--dur-fast) var(--ease-out);
+}
+.home-add-menu.hidden { display: none; }
+.home-add-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.home-add-menu-item:hover {
+  background: rgba(56, 228, 255, 0.12);
+}
+.home-add-menu-item > span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.home-add-menu-item strong {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+.home-add-menu-item small {
+  font-size: 0.72rem;
+}
+.home-add-menu-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: rgba(56, 228, 255, 0.1);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 .group-root-dropzone {
   margin-top: 6px;

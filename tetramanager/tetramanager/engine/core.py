@@ -867,6 +867,9 @@ class ShowEngine(
                     "scenes",
                     "auto_groups_initialized",
                     "dismissed_auto_groups",
+                    "home_lights",
+                    "home_lights_initialized",
+                    "home_order",
                     "enabled_plugins",
                     "plugins_initialized",
                     "plugin_configs",
@@ -1629,6 +1632,19 @@ class ShowEngine(
         cfg.groups = new_groups
         if self._normalize_group_hierarchy_unlocked(cfg):
             changed = True
+        if not cfg.home_lights_initialized:
+            all_light_ids = self._collect_all_light_ids_unlocked(cfg)
+            if all_light_ids:
+                has_manual = any(not g.auto_type for g in cfg.groups)
+                if not has_manual and not cfg.home_lights:
+                    cfg.home_lights = list(all_light_ids)
+                cfg.home_lights_initialized = True
+                changed = True
+        if cfg.home_order:
+            prev_ho = list(cfg.home_order)
+            self._normalize_home_order_unlocked(cfg)
+            if cfg.home_order != prev_ho:
+                changed = True
         return {
             "changed": changed,
             "created": created,
@@ -2023,6 +2039,8 @@ class ShowEngine(
                     group.auto_type = ""
                 self.config.groups[existing_idx] = group
                 pruned = self._prune_descendant_members_unlocked(self.config.groups, group.id)
+                if self.config.home_order:
+                    self._normalize_home_order_unlocked(self.config)
                 self._save_config_obj(self.config)
                 return group.model_copy(deep=True), pruned
 
@@ -2032,6 +2050,8 @@ class ShowEngine(
                 len(self.config.groups),
             )
             self.config.groups.insert(insert_idx, group)
+            if self.config.home_order:
+                self._normalize_home_order_unlocked(self.config)
             self._save_config_obj(self.config)
             return group.model_copy(deep=True), pruned
 
@@ -2039,12 +2059,101 @@ class ShowEngine(
         saved, _ = self.upsert_group_detailed(group)
         return saved
 
+    def _collect_all_light_ids_unlocked(self, cfg: AppConfig) -> List[str]:
+        """Return canonical ordered light IDs across all enabled LED strips/zones and active plugins."""
+        out: List[str] = []
+        seen = set()
+        for ctrl in cfg.controllers:
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                if s.zones:
+                    for zi in range(len(s.zones)):
+                        mid = f"zone:{ctrl.id}:{si}:{zi}"
+                        if mid not in seen:
+                            seen.add(mid)
+                            out.append(mid)
+                else:
+                    mid = f"strip:{ctrl.id}:{si}"
+                    if mid not in seen:
+                        seen.add(mid)
+                        out.append(mid)
+        for plugin in self.plugins.active_plugins:
+            for _, _, _, members in plugin.get_auto_group_specs():
+                for mid in members:
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        out.append(mid)
+        return out
+
+    @staticmethod
+    def _normalize_home_order_unlocked(cfg: AppConfig, persist_if_empty: bool = False) -> List[str]:
+        """Normalize top-level Home order across root groups ('group:<id>') and `home_lights`."""
+        root_gids = [g.id for g in cfg.groups if g.id and not (g.parent_id or "").strip()]
+        root_keys = [f"group:{gid}" for gid in root_gids]
+        hl_dedup: List[str] = []
+        hl_seen = set()
+        for lid in cfg.home_lights or []:
+            s = str(lid or "").strip()
+            if s and s not in hl_seen:
+                hl_seen.add(s)
+                hl_dedup.append(s)
+        if hl_dedup != list(cfg.home_lights or []):
+            cfg.home_lights = hl_dedup
+        valid = set(root_keys) | hl_seen
+        out: List[str] = []
+        seen = set()
+        for k in cfg.home_order or []:
+            if k in valid and k not in seen:
+                seen.add(k)
+                out.append(k)
+        for k in root_keys:
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+        for k in hl_dedup:
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+        if persist_if_empty or cfg.home_order:
+            cfg.home_order = out
+        return out
+
+    @staticmethod
+    def _group_direct_members(grp: LightGroup, children_by_parent: Dict[str, List[LightGroup]]) -> List[str]:
+        child_members = {m for c in children_by_parent.get(grp.id, []) for m in c.members}
+        return [m for m in grp.members if m not in child_members]
+
+    @staticmethod
+    def _insert_direct_member_unlocked(
+        grp: LightGroup,
+        children_by_parent: Dict[str, List[LightGroup]],
+        light_id: str,
+        target_index: int,
+    ) -> None:
+        child_members = {m for c in children_by_parent.get(grp.id, []) for m in c.members}
+        members = [m for m in grp.members if m != light_id]
+        direct_pos = [i for i, m in enumerate(members) if m not in child_members]
+        if target_index < 0 or target_index >= len(direct_pos):
+            ins = (direct_pos[-1] + 1) if direct_pos else len(members)
+        else:
+            ins = direct_pos[int(target_index)]
+        members.insert(ins, light_id)
+        grp.members = members
+
+    def _convert_auto_group_to_manual_unlocked(self, grp: LightGroup) -> None:
+        if grp.auto_type:
+            if grp.auto_type not in self.config.dismissed_auto_groups:
+                self.config.dismissed_auto_groups.append(grp.auto_type)
+            grp.auto_type = ""
+
     def move_group(
         self,
         group_id: str,
         parent_id: str = "",
         target_index: int = -1,
         expand_ancestors: bool = False,
+        target_home_index: Optional[int] = None,
     ) -> Tuple[List[LightGroup], List[str]]:
         """Atomically reorder and/or reparent a group (and its nested subtree)."""
         gid = (group_id or "").strip()
@@ -2058,6 +2167,7 @@ class ShowEngine(
                 raise ValueError("Group not found")
             old_parent_id = (grp.parent_id or "").strip()
             old_order = [g.id for g in self.config.groups]
+            old_home_order = list(self.config.home_order)
             expanded: List[str] = []
 
             if pid:
@@ -2086,9 +2196,7 @@ class ShowEngine(
 
             grp.parent_id = pid
             if grp.auto_type and pid != old_parent_id:
-                if grp.auto_type not in self.config.dismissed_auto_groups:
-                    self.config.dismissed_auto_groups.append(grp.auto_type)
-                grp.auto_type = ""
+                self._convert_auto_group_to_manual_unlocked(grp)
 
             remaining = [g for g in self.config.groups if g.id != gid]
             sib_positions = [i for i, g in enumerate(remaining) if (g.parent_id or "").strip() == pid]
@@ -2098,11 +2206,234 @@ class ShowEngine(
                 ins = sib_positions[int(target_index)]
             remaining.insert(ins, grp)
             reordered = self._flatten_groups_preorder(remaining)
-            new_order = [g.id for g in reordered]
             self.config.groups = reordered
-            if pid != old_parent_id or new_order != old_order or expanded:
+
+            gkey = f"group:{gid}"
+            if pid == "" and target_home_index is not None:
+                ho = self._normalize_home_order_unlocked(self.config, persist_if_empty=True)
+                ho = [k for k in ho if k != gkey]
+                h_idx = len(ho) if (target_home_index < 0 or target_home_index >= len(ho)) else max(0, int(target_home_index))
+                ho.insert(h_idx, gkey)
+                self.config.home_order = ho
+                # Keep root order in `config.groups` consistent with `home_order`
+                root_rank = {k[6:]: i for i, k in enumerate(ho) if k.startswith("group:")}
+                roots_sorted = sorted(
+                    [g for g in self.config.groups if not (g.parent_id or "").strip()],
+                    key=lambda g: root_rank.get(g.id, 999999),
+                )
+                non_roots = [g for g in self.config.groups if (g.parent_id or "").strip()]
+                self.config.groups = self._flatten_groups_preorder(roots_sorted + non_roots)
+            elif self.config.home_order or (pid == "" and self.config.home_lights):
+                if pid == "":
+                    ho = self._normalize_home_order_unlocked(self.config, persist_if_empty=bool(self.config.home_order))
+                    if self.config.home_order:
+                        ho_wo = [k for k in ho if k != gkey]
+                        root_pos = [i for i, k in enumerate(ho_wo) if k.startswith("group:")]
+                        if target_index < 0 or target_index >= len(root_pos):
+                            h_ins = (root_pos[-1] + 1) if root_pos else len(ho_wo)
+                        else:
+                            h_ins = root_pos[int(target_index)]
+                        ho_wo.insert(h_ins, gkey)
+                        self.config.home_order = ho_wo
+                elif self.config.home_order:
+                    self._normalize_home_order_unlocked(self.config)
+
+            new_order = [g.id for g in self.config.groups]
+            if pid != old_parent_id or new_order != old_order or self.config.home_order != old_home_order or expanded:
                 self._save_config_obj(self.config)
             return [g.model_copy(deep=True) for g in self.config.groups], expanded
+
+    def move_light(
+        self,
+        light_id: str,
+        source_group_id: str = "",
+        target_group_id: str = "",
+        target_index: int = -1,
+        copy: bool = False,
+    ) -> Tuple[List[LightGroup], List[str], List[str], List[str]]:
+        """Atomically reorder or move an individual light between groups and/or the top-level Home list."""
+        lid = (light_id or "").strip()
+        if not lid or len(lid) > 128 or not lid.startswith(("strip:", "zone:", "hue:", "kasa:")):
+            raise ValueError("Invalid light_id")
+        src_id = (source_group_id or "").strip()
+        dst_id = (target_group_id or "").strip()
+        with self._cfg_lock:
+            by_id = {g.id: g for g in self.config.groups if g.id}
+            src = by_id.get(src_id) if src_id else None
+            dst = by_id.get(dst_id) if dst_id else None
+            if src_id and src is None:
+                raise ValueError("Source group not found")
+            if dst_id and dst is None:
+                raise ValueError("Target group not found")
+
+            children_by_parent: Dict[str, List[LightGroup]] = {}
+            for g in self.config.groups:
+                p = (g.parent_id or "").strip()
+                if p and p in by_id:
+                    children_by_parent.setdefault(p, []).append(g)
+
+            def _ancestors_of(gid: str) -> List[str]:
+                res: List[str] = []
+                cur = (by_id[gid].parent_id or "").strip() if gid in by_id else ""
+                seen = {gid}
+                while cur and cur in by_id and cur not in seen:
+                    seen.add(cur)
+                    res.append(cur)
+                    cur = (by_id[cur].parent_id or "").strip()
+                return res
+
+            expanded: List[str] = []
+
+            # Case 1: Reorder within top-level Home list
+            if not src_id and not dst_id:
+                hl = list(self.config.home_lights or [])
+                if lid not in hl:
+                    hl.append(lid)
+                    self.config.home_lights = hl
+                ho = self._normalize_home_order_unlocked(self.config, persist_if_empty=True)
+                ho = [k for k in ho if k != lid]
+                ins = len(ho) if (target_index < 0 or target_index >= len(ho)) else max(0, int(target_index))
+                ho.insert(ins, lid)
+                self.config.home_order = ho
+                self.config.home_lights = [k for k in ho if not k.startswith("group:")]
+                self.config.home_lights_initialized = True
+                self._save_config_obj(self.config)
+                return (
+                    [g.model_copy(deep=True) for g in self.config.groups],
+                    list(self.config.home_lights),
+                    list(self.config.home_order),
+                    expanded,
+                )
+
+            # Case 2: Reorder within the same group
+            if src is not None and dst is not None and src.id == dst.id:
+                if lid in src.members:
+                    self._insert_direct_member_unlocked(src, children_by_parent, lid, target_index)
+                    self._save_config_obj(self.config)
+                return (
+                    [g.model_copy(deep=True) for g in self.config.groups],
+                    list(self.config.home_lights),
+                    list(self.config.home_order),
+                    expanded,
+                )
+
+            # Case 3/4/5: Moving across containers
+            dst_anc_set = ({dst.id} | set(_ancestors_of(dst.id))) if dst is not None else set()
+            src_anc_list = _ancestors_of(src.id) if src is not None else []
+            dst_is_desc_of_src = src is not None and dst is not None and src.id in set(_ancestors_of(dst.id))
+
+            # Remove from source unless copying or moving down into a descendant of source
+            if not copy:
+                if src is None:
+                    if lid in (self.config.home_lights or []):
+                        self.config.home_lights = [x for x in self.config.home_lights if x != lid]
+                        self.config.home_lights_initialized = True
+                elif not dst_is_desc_of_src:
+                    if lid in src.members:
+                        self._convert_auto_group_to_manual_unlocked(src)
+                        src.members = [m for m in src.members if m != lid]
+                        self._prune_descendant_members_unlocked(self.config.groups, src.id)
+                    # Clean up ancestors of src that are not required by dst or any other child branch
+                    for anc_id in src_anc_list:
+                        if anc_id in dst_anc_set:
+                            break
+                        anc = by_id[anc_id]
+                        if lid not in anc.members:
+                            continue
+                        still_needed = any(
+                            lid in c.members for c in children_by_parent.get(anc_id, [])
+                        )
+                        if not still_needed:
+                            self._convert_auto_group_to_manual_unlocked(anc)
+                            anc.members = [m for m in anc.members if m != lid]
+
+            # Add to target container
+            if dst is None:
+                hl = list(self.config.home_lights or [])
+                if lid not in hl:
+                    hl.append(lid)
+                    self.config.home_lights = hl
+                self.config.home_lights_initialized = True
+                ho = self._normalize_home_order_unlocked(self.config, persist_if_empty=True)
+                ho = [k for k in ho if k != lid]
+                ins = len(ho) if (target_index < 0 or target_index >= len(ho)) else max(0, int(target_index))
+                ho.insert(ins, lid)
+                self.config.home_order = ho
+                self.config.home_lights = [k for k in ho if not k.startswith("group:")]
+            else:
+                was_member = lid in dst.members
+                self._insert_direct_member_unlocked(dst, children_by_parent, lid, target_index)
+                if not was_member:
+                    self._convert_auto_group_to_manual_unlocked(dst)
+                # Ensure all ancestors of dst include lid (subset invariant)
+                if (dst.parent_id or "").strip():
+                    expanded = self._expand_group_ancestors_unlocked(by_id, (dst.parent_id or "").strip(), dst.id, [lid])
+                if self.config.home_order:
+                    self._normalize_home_order_unlocked(self.config)
+
+            self._save_config_obj(self.config)
+            return (
+                [g.model_copy(deep=True) for g in self.config.groups],
+                list(self.config.home_lights),
+                list(self.config.home_order),
+                expanded,
+            )
+
+    def update_home_lights(
+        self, action: str = "set", light_ids: Optional[List[str]] = None
+    ) -> Tuple[List[str], List[str], bool]:
+        """Manage standalone top-level lights displayed in the Home Groups grid."""
+        act = (action or "set").strip().lower()
+        clean_ids: List[str] = []
+        seen = set()
+        for raw in light_ids or []:
+            lid = str(raw or "").strip()
+            if lid and len(lid) <= 128 and lid.startswith(("strip:", "zone:", "hue:", "kasa:")) and lid not in seen:
+                seen.add(lid)
+                clean_ids.append(lid)
+        with self._cfg_lock:
+            cur = list(self.config.home_lights or [])
+            if act == "set":
+                self.config.home_lights = clean_ids
+                self.config.home_lights_initialized = True
+            elif act == "add":
+                cur_set = set(cur)
+                for lid in clean_ids:
+                    if lid not in cur_set:
+                        cur.append(lid)
+                        cur_set.add(lid)
+                self.config.home_lights = cur
+                self.config.home_lights_initialized = True
+            elif act == "remove":
+                rem = set(clean_ids)
+                self.config.home_lights = [x for x in cur if x not in rem]
+                self.config.home_lights_initialized = True
+            elif act == "populate_all":
+                self.config.home_lights = self._collect_all_light_ids_unlocked(self.config)
+                self.config.home_lights_initialized = True
+            elif act == "populate_ungrouped":
+                grouped = {m for g in self.config.groups for m in g.members}
+                cur_set = set(cur)
+                for lid in self._collect_all_light_ids_unlocked(self.config):
+                    if lid not in grouped and lid not in cur_set:
+                        cur.append(lid)
+                        cur_set.add(lid)
+                self.config.home_lights = cur
+                self.config.home_lights_initialized = True
+            elif act == "clear":
+                self.config.home_lights = []
+                self.config.home_lights_initialized = True
+            elif act == "reset":
+                all_ids = self._collect_all_light_ids_unlocked(self.config)
+                self.config.home_lights = list(all_ids)
+                self.config.home_order = []
+                self.config.home_lights_initialized = bool(all_ids)
+            else:
+                raise ValueError(f"Unsupported action '{action}'")
+            if self.config.home_order:
+                self._normalize_home_order_unlocked(self.config)
+            self._save_config_obj(self.config)
+            return list(self.config.home_lights), list(self.config.home_order), bool(self.config.home_lights_initialized)
 
     def update_light_icon(self, light_id: str, icon: str) -> Dict[str, str]:
         """Set or clear a custom icon identifier for an individual light (admin-only)."""
@@ -2161,6 +2492,8 @@ class ShowEngine(
                 if target.auto_type and target.auto_type not in self.config.dismissed_auto_groups:
                     self.config.dismissed_auto_groups.append(target.auto_type)
                 self.config.groups = [g for g in self.config.groups if g.id != group_id]
+            if self.config.home_order:
+                self._normalize_home_order_unlocked(self.config)
             self._save_config_obj(self.config)
             return True
 
@@ -3322,6 +3655,32 @@ class ShowEngine(
                     if o_changed or len(new_open) != len(self.config.default_open_lights):
                         self.config.default_open_lights = new_open
                         cfg_stats["default_open_lights"] = 1
+
+                if self.config.home_lights:
+                    new_hl: List[str] = []
+                    hl_changed = False
+                    for k in self.config.home_lights:
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            hl_changed = True
+                        if nk is not None and nk not in new_hl:
+                            new_hl.append(nk)
+                    if hl_changed or len(new_hl) != len(self.config.home_lights):
+                        self.config.home_lights = new_hl
+                        cfg_stats["home_lights"] = 1
+
+                if self.config.home_order:
+                    new_ho: List[str] = []
+                    ho_changed = False
+                    for k in self.config.home_order:
+                        nk = self._remap_target_ref(k, id_map)
+                        if nk != k:
+                            ho_changed = True
+                        if nk is not None and nk not in new_ho:
+                            new_ho.append(nk)
+                    if ho_changed or len(new_ho) != len(self.config.home_order):
+                        self.config.home_order = new_ho
+                        cfg_stats["home_order"] = 1
 
                 new_last_eff: Dict[str, EffectOverride] = {}
                 for k, v in self._last_active_eff.items():

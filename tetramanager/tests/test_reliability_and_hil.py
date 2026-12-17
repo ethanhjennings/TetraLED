@@ -2075,6 +2075,183 @@ def test_light_disabled_locks_off_and_blocks_controls() -> None:
             assert next(d for d in kasa_plg.get_config_snapshot().devices if d.id == "k_dis").power is True
 
 
+def test_home_lights_autopopulate_and_light_move() -> None:
+    """Verify one-time home_lights auto-populate, +/Settings actions, interleaved ordering, and cross-group light moves."""
+    from fastapi.testclient import TestClient
+    from tetramanager.server import create_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            # 1. Fresh install with 0 lights leaves home_lights_initialized=False
+            cfg0 = eng.get_config()
+            assert cfg0.home_lights == [] and cfg0.home_lights_initialized is False
+
+            # 2. Adding first controller auto-populates home_lights once
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "hl1",
+                    "name": "Node1",
+                    "ip": "192.168.0.217",
+                    "strips": [
+                        {"name": "S0", "pin": 16, "count": 4, "visibility": "public"},
+                        {"name": "S1", "pin": 17, "count": 4, "visibility": "public"},
+                        {"name": "S2Inv", "pin": 18, "count": 4, "visibility": "invisible"},
+                    ],
+                },
+            ).status_code == 200
+            cfg1 = eng.get_config()
+            assert cfg1.home_lights_initialized is True
+            assert cfg1.home_lights == ["strip:hl1:0", "strip:hl1:1", "strip:hl1:2"]
+
+            # 3. Clearing stays cleared when another controller is added (one-time auto-populate)
+            r_clr = client.post("/api/home/lights", json={"action": "clear"})
+            assert r_clr.status_code == 200 and r_clr.json()["home_lights"] == []
+            assert client.post(
+                "/api/controllers?push=false",
+                json={
+                    "id": "hl2",
+                    "name": "Node2",
+                    "ip": "192.168.0.218",
+                    "strips": [{"name": "S3", "pin": 16, "count": 4, "visibility": "public"}],
+                },
+            ).status_code == 200
+            assert eng.get_config().home_lights == [] and eng.get_config().home_lights_initialized is True
+
+            # 4. Delete auto groups and create nested manual groups + standalone lights
+            assert client.delete("/api/groups/auto").status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_main", "name": "Main", "members": ["strip:hl1:0", "strip:hl1:1"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_sub", "name": "Sub", "parent_id": "g_main", "members": ["strip:hl1:1"]},
+            ).status_code == 200
+            assert client.post(
+                "/api/groups",
+                json={"id": "g_other", "name": "Other", "members": []},
+            ).status_code == 200
+
+            # populate_ungrouped adds only strip:hl1:2 and strip:hl2:0
+            r_ug = client.post("/api/home/lights", json={"action": "populate_ungrouped"})
+            assert r_ug.status_code == 200
+            assert r_ug.json()["home_lights"] == ["strip:hl1:2", "strip:hl2:0"]
+
+            # 5. Reorder top-level light above root groups (interleaved home_order)
+            r_mv1 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl2:0", "source_group_id": "", "target_group_id": "", "target_index": 0},
+            )
+            assert r_mv1.status_code == 200
+            assert r_mv1.json()["home_order"][0] == "strip:hl2:0"
+            assert r_mv1.json()["home_order"][1] == "group:g_main"
+
+            # Move root group g_main above strip:hl2:0 via target_home_index
+            r_gm = client.post(
+                "/api/groups/move",
+                json={"group_id": "g_main", "parent_id": "", "target_index": -1, "target_home_index": 0},
+            )
+            assert r_gm.status_code == 200
+            assert r_gm.json()["home_order"][0] == "group:g_main"
+            assert r_gm.json()["home_order"][1] == "strip:hl2:0"
+
+            # 6. Move top-level light into nested sub-group -> auto-expands parent g_main & removes from home_lights
+            r_mv2 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl2:0", "source_group_id": "", "target_group_id": "g_sub", "target_index": 0},
+            )
+            assert r_mv2.status_code == 200
+            body2 = r_mv2.json()
+            assert "strip:hl2:0" not in body2["home_lights"]
+            assert "g_main" in body2["expanded_ancestors"]
+            gmap = {g["id"]: g for g in body2["groups"]}
+            assert gmap["g_sub"]["members"] == ["strip:hl2:0", "strip:hl1:1"]
+            assert "strip:hl2:0" in gmap["g_main"]["members"]
+
+            # 7. Reorder direct lights inside g_sub
+            r_mv3 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl1:1", "source_group_id": "g_sub", "target_group_id": "g_sub", "target_index": 0},
+            )
+            assert r_mv3.status_code == 200
+            gmap = {g["id"]: g for g in r_mv3.json()["groups"]}
+            assert gmap["g_sub"]["members"] == ["strip:hl1:1", "strip:hl2:0"]
+
+            # 8. Move direct light from parent g_main down into child g_sub -> stays in g_main!
+            r_mv4 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl1:0", "source_group_id": "g_main", "target_group_id": "g_sub", "target_index": -1},
+            )
+            assert r_mv4.status_code == 200
+            gmap = {g["id"]: g for g in r_mv4.json()["groups"]}
+            assert "strip:hl1:0" in gmap["g_main"]["members"]
+            assert gmap["g_sub"]["members"] == ["strip:hl1:1", "strip:hl2:0", "strip:hl1:0"]
+
+            # 9. Move light from g_sub to disjoint root group g_other -> cleaned from g_sub & g_main
+            r_mv5 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl2:0", "source_group_id": "g_sub", "target_group_id": "g_other", "target_index": 0},
+            )
+            assert r_mv5.status_code == 200
+            gmap = {g["id"]: g for g in r_mv5.json()["groups"]}
+            assert "strip:hl2:0" not in gmap["g_sub"]["members"]
+            assert "strip:hl2:0" not in gmap["g_main"]["members"]
+            assert gmap["g_other"]["members"] == ["strip:hl2:0"]
+
+            # 10. Move light from g_sub out to parent g_main -> removed from g_sub, kept in g_main
+            r_mv6 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl1:0", "source_group_id": "g_sub", "target_group_id": "g_main", "target_index": 0},
+            )
+            assert r_mv6.status_code == 200
+            gmap = {g["id"]: g for g in r_mv6.json()["groups"]}
+            assert "strip:hl1:0" not in gmap["g_sub"]["members"]
+            assert "strip:hl1:0" in gmap["g_main"]["members"]
+
+            # 11. Move light from g_other out to top-level -> removed from g_other, added to home_lights
+            r_mv7 = client.post(
+                "/api/lights/move",
+                json={"light_id": "strip:hl2:0", "source_group_id": "g_other", "target_group_id": "", "target_index": 1},
+            )
+            assert r_mv7.status_code == 200
+            assert "strip:hl2:0" in r_mv7.json()["home_lights"]
+            gmap = {g["id"]: g for g in r_mv7.json()["groups"]}
+            assert gmap["g_other"]["members"] == []
+
+            # 12. Guest redaction hides invisible light from home_lights/home_order & rejects admin endpoints (403)
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            guest = TestClient(app)
+            assert guest.post("/api/auth/guest").status_code == 200
+            g_cfg = guest.get("/api/config").json()
+            assert "strip:hl1:2" not in g_cfg["home_lights"]
+            assert "strip:hl1:2" not in g_cfg["home_order"]
+            assert "strip:hl2:0" in g_cfg["home_lights"]
+            assert "home_lights_initialized" not in g_cfg
+            assert guest.post("/api/lights/move", json={"light_id": "strip:hl2:0"}).status_code == 403
+            assert guest.post("/api/home/lights", json={"action": "clear"}).status_code == 403
+
+    # 13. Upgraded config with existing manual groups does NOT dump all lights into home_lights
+    with tempfile.TemporaryDirectory() as tmp2:
+        cfg_dir = os.path.join(tmp2, "config")
+        os.makedirs(cfg_dir, exist_ok=True)
+        with open(os.path.join(cfg_dir, "settings.json"), "w") as f:
+            json.dump(
+                {
+                    "controllers": [{"id": "old1", "name": "Old", "ip": "192.168.0.219", "strips": [{"pin": 16, "count": 4}]}],
+                    "groups": [{"id": "gm", "name": "MyRoom", "members": ["strip:old1:0"]}],
+                },
+                f,
+            )
+        app2 = create_app(base_dir=tmp2)
+        with TestClient(app2):
+            c2 = app2.state.engine.get_config()
+            assert c2.home_lights == [] and c2.home_lights_initialized is True
+
+
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
     """Verify show start/stop use exact toggle power_off_ms / power_on_ms fades across LEDs & Hue."""
     from tetramanager.plugins.hue.models import HueChannelConfig
@@ -3376,6 +3553,7 @@ def run_all() -> None:
     test_group_move_reorder_reparent_and_expand_ancestors()
     test_three_tier_visibility_public_private_invisible()
     test_light_disabled_locks_off_and_blocks_controls()
+    test_home_lights_autopopulate_and_light_move()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()
