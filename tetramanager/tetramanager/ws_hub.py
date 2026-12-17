@@ -30,7 +30,6 @@ class WsClient:
     ws: WebSocket
     role: str = "admin"  # "admin" | "guest"
     subscribed_preview: bool = False
-    subscribed_tile_colors: bool = False
     connected_at: float = field(default_factory=time.monotonic)
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _control_queue: Deque[Tuple[str, asyncio.Future]] = field(default_factory=collections.deque)
@@ -175,8 +174,6 @@ class WebSocketHub:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._last_preview_push: float = 0.0
         self._preview_min_interval: float = 1.0 / 60.0  # Smooth 60 FPS 3D viewport streaming
-        self._last_tile_colors_push: float = 0.0
-        self._tile_colors_min_interval: float = 0.25  # 4 Hz live Hue-style card color accents
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
@@ -186,9 +183,6 @@ class WebSocketHub:
 
     def has_preview_subscribers(self) -> bool:
         return any(c.subscribed_preview for c in self._clients)
-
-    def has_tile_color_subscribers(self) -> bool:
-        return any(c.subscribed_tile_colors for c in self._clients)
 
     async def register(self, ws: WebSocket, role: str) -> WsClient:
         if self._loop is None:
@@ -275,39 +269,6 @@ class WebSocketHub:
                 time_ms,
                 rgb_bytes,
                 flags,
-            )
-        except Exception:
-            pass
-
-    async def broadcast_tile_colors(self, admin_data: Any, guest_data: Any) -> None:
-        if not self._clients:
-            return
-        targets: list[tuple[WsClient, Any]] = []
-        for c in list(self._clients):
-            if not c.subscribed_tile_colors:
-                continue
-            targets.append((c, guest_data if c.role == "guest" else admin_data))
-        if not targets:
-            return
-        results = await asyncio.gather(
-            *(c.send_json_safe({"event": "tile_colors", "data": payload}) for c, payload in targets),
-            return_exceptions=True,
-        )
-        for (c, _), ok in zip(targets, results):
-            if ok is not True:
-                self._clients.discard(c)
-
-    def push_tile_colors_from_thread(self, admin_data: Any, guest_data: Any) -> None:
-        if not self._loop or not self._clients or not self.has_tile_color_subscribers():
-            return
-        now = time.monotonic()
-        if (now - self._last_tile_colors_push) < self._tile_colors_min_interval:
-            return
-        self._last_tile_colors_push = now
-        try:
-            self._loop.call_soon_threadsafe(
-                asyncio.ensure_future,
-                self.broadcast_tile_colors(admin_data, guest_data),
             )
         except Exception:
             pass

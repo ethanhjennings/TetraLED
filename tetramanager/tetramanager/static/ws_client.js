@@ -15,7 +15,6 @@
       this.pending = new Map(); // id -> { resolve, reject, timer }
       this.listeners = new Map(); // event -> Set<fn>
       this.previewSubscribed = false;
-      this.tileColorsSubscribed = false;
       this.rttMs = null;
     }
 
@@ -61,9 +60,6 @@
           this._emit("connection", { connected: true, rttMs: this.rttMs });
           if (this.previewSubscribed) {
             this.sendRaw({ type: "preview.subscribe", payload: { enabled: true } });
-          }
-          if (this.tileColorsSubscribed) {
-            this.sendRaw({ type: "tile_colors.subscribe", payload: { enabled: true } });
           }
           this._startPing();
         };
@@ -219,13 +215,6 @@
       this.previewSubscribed = !!enabled;
       if (this.connected) {
         this.sendRaw({ type: "preview.subscribe", payload: { enabled: this.previewSubscribed } });
-      }
-    }
-
-    setTileColorsSubscribed(enabled) {
-      this.tileColorsSubscribed = !!enabled;
-      if (this.connected) {
-        this.sendRaw({ type: "tile_colors.subscribe", payload: { enabled: this.tileColorsSubscribed } });
       }
     }
   }

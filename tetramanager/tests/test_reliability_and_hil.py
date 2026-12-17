@@ -3861,12 +3861,13 @@ def test_hue_unreachable_bulb_does_not_veto_slider_multicast():
     assert g_ops2[0][0] == "lounge" and "l4" in indiv2
 
 
-def test_group_and_light_icons_and_tile_colors_stream():
+def test_group_and_light_icons_and_show_palette():
     """Verify group/light icon sanitization, API auth/validation, guest redaction,
-    _sample_tile_colors (auto-packed strips, zones, RGB/RGBCCT, gamma lift, dedup),
-    and WebSocketHub tile_colors guest privacy filtering."""
-    import asyncio
-    from tetramanager.models import LightGroup, StripZone
+    removal of realtime tile_colors streaming, and deterministic FSEQ show palette sampling."""
+    import struct
+    from tetramanager.engine.show_player import sample_show_palette
+    from tetramanager.models import LightGroup, ShowItem, StripZone
+    from tetramanager.plugin_host import ShowLayoutLight
     from tetramanager.ws_hub import WebSocketHub, WsClient
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3959,62 +3960,80 @@ def test_group_and_light_icons_and_tile_colors_stream():
             r_do_clr = client.post("/api/lights/default-open", json={"light_id": "kasa:dev1", "default_open": False})
             assert r_do_clr.status_code == 200 and "kasa:dev1" not in r_do_clr.json()["default_open_lights"]
 
-            # 3. _sample_tile_colors + _maybe_emit_tile_colors (auto-packed, RGB+RGBCCT, gamma lift, dedup, privacy)
-            # 6 RGB LEDs (18 bytes) + 2 RGBCCT LEDs (10 bytes) = 28 bytes
-            # Left zone (0..2): dim red (64,0,0) -> gamma 2.0 inverse lifts 64/255 (~0.251) -> ~128 (0x80)
-            # Right zone (3..5): pure green (0,255,0)
-            # Strip 1 (offset 18, RGBCCT): pure warm white (0,0,0,255,0)
-            buf = bytearray(28)
-            for i in range(3):
-                buf[i * 3 : i * 3 + 3] = bytes([64, 0, 0])
-            for i in range(3, 6):
-                buf[i * 3 : i * 3 + 3] = bytes([0, 255, 0])
-            for i in range(2):
-                buf[18 + i * 5 : 18 + i * 5 + 5] = bytes([0, 0, 0, 255, 0])
-            sampled = eng._sample_tile_colors([(ctrl, bytes(buf))], gamma=2.0)
-            assert sampled["zone:aabbccddeeff:0:0"] == ["#800000", "#800000", "#800000"], sampled
-            assert sampled["zone:aabbccddeeff:0:1"] == ["#00ff00", "#00ff00", "#00ff00"], sampled
-            assert "strip:aabbccddeeff:1" in sampled and sampled["strip:aabbccddeeff:1"][0] != "#000000"
+            # 3. Realtime tile_colors streaming hooks are removed (3D preview remains intact)
+            assert not hasattr(eng, "_tile_colors_cb")
+            assert not hasattr(eng, "set_tile_colors_callback")
+            assert not hasattr(WebSocketHub, "broadcast_tile_colors")
+            assert not hasattr(WsClient(ws=None), "subscribed_tile_colors")  # type: ignore[arg-type]
 
-            emitted = []
-            subs = [False]
-            eng.set_tile_colors_callback(lambda a, g: emitted.append((a, g)), lambda: subs[0])
-            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 10.0)
-            assert len(emitted) == 0  # zero work / no emit without subscribers
-            subs[0] = True
-            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 10.0)
-            assert len(emitted) == 1
-            adm_ev, gst_ev = emitted[0]
-            assert "strip:aabbccddeeff:1" in adm_ev["colors"]
-            assert "strip:aabbccddeeff:1" not in gst_ev["colors"]
-            assert "zone:aabbccddeeff:0:0" in gst_ev["colors"]
-            # Dedup identical snapshot
-            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 11.0)
-            assert len(emitted) == 1
-            # Reset snapshot forces re-emit on next tick
-            eng.reset_tile_colors_snapshot()
-            eng._maybe_emit_tile_colors(eng.config, [(ctrl, bytes(buf))], 2.0, 12.0)
-            assert len(emitted) == 2
+            # 4. Deterministic stratified FSEQ show palette sampling (strips, zones, RGBCCT, Hue plugin)
+            def _write_fseq_v1(path: str, ch_count: int, frames: list[bytes], step_ms: int = 25) -> None:
+                hdr = (b"PSEQ" + struct.pack("<HBBHIIBB", 28, 0, 1, 28, ch_count, len(frames), step_ms, 0)).ljust(28, b"\x00")
+                with open(path, "wb") as fh:
+                    fh.write(hdr)
+                    for fr in frames:
+                        fh.write(fr.ljust(ch_count, b"\x00")[:ch_count])
 
-            # 4. WebSocketHub tile_colors guest separation
-            class _FakeWs:
-                def __init__(self):
-                    self.sent = []
+            # 32 channels: 6 RGB LEDs (0..17, 2 zones of 3) + 2 RGB->RGBCCT LEDs (18..23, rgb_auto_white) + 1 Hue RGB (28..30)
+            frames = []
+            for fi in range(60):
+                b = bytearray(32)
+                if fi < 15:
+                    pass  # dark intro
+                elif fi < 30:
+                    for i in range(3):
+                        b[i * 3 : i * 3 + 3] = bytes([255, 40, 20])
+                    b[28:31] = bytes([255, 200, 50])
+                elif fi < 45:
+                    for i in range(3, 6):
+                        b[i * 3 : i * 3 + 3] = bytes([20, 220, 255])
+                else:
+                    for i in range(2):
+                        b[18 + i * 3 : 18 + i * 3 + 3] = bytes([200, 180, 120])
+                frames.append(bytes(b))
 
-                async def send_text(self, txt):
-                    import json as _json
-                    self.sent.append(_json.loads(txt))
+            fseq_name = "palette_test.fseq"
+            fseq_path = os.path.join(eng.fseq_dir, fseq_name)
+            _write_fseq_v1(fseq_path, 32, frames, step_ms=50)
 
-            hub = WebSocketHub()
-            ws_a, ws_g, ws_u = _FakeWs(), _FakeWs(), _FakeWs()
-            hub._clients.add(WsClient(ws=ws_a, role="admin", subscribed_tile_colors=True))  # type: ignore[arg-type]
-            hub._clients.add(WsClient(ws=ws_g, role="guest", subscribed_tile_colors=True))  # type: ignore[arg-type]
-            hub._clients.add(WsClient(ws=ws_u, role="admin", subscribed_tile_colors=False))  # type: ignore[arg-type]
-            assert hub.has_tile_color_subscribers() is True
-            asyncio.run(hub.broadcast_tile_colors(adm_ev, gst_ev))
-            assert len(ws_a.sent) == 1 and "strip:aabbccddeeff:1" in ws_a.sent[0]["data"]["colors"]
-            assert len(ws_g.sent) == 1 and "strip:aabbccddeeff:1" not in ws_g.sent[0]["data"]["colors"]
-            assert len(ws_u.sent) == 0
+            hue_pl = [ShowLayoutLight(id="hue:0", name="Lamp", kind="hue", channel_id=0, fseq_start_channel=29, fseq_bpp=3)]
+            p1 = sample_show_palette(fseq_path, "show_pub", [ctrl], hue_pl, sample_count=12)
+            p2 = sample_show_palette(fseq_path, "show_pub", [ctrl], hue_pl, sample_count=12)
+            assert p1 == p2, "show palette sampling must be deterministic"
+            assert p1["duration_ms"] == 60 * 50
+            assert len(p1["timestamps_ms"]) == 12 and p1["timestamps_ms"] == sorted(p1["timestamps_ms"])
+            assert "#ff2814" in p1["leaves"]["zone:aabbccddeeff:0:0"]
+            assert "#14dcff" in p1["leaves"]["zone:aabbccddeeff:0:1"]
+            assert "#ffc832" in p1["leaves"]["hue:0"]
+            assert any(c is not None and c != "#000000" for c in p1["leaves"]["strip:aabbccddeeff:1"])
+            # Dark intro frames yield None rather than black/stale colors
+            assert p1["leaves"]["zone:aabbccddeeff:0:0"][0] is None
+
+            eng.upsert_show(ShowItem(id="show_pub", name="Public Show", fseq_file=fseq_name, private=False))
+            eng.upsert_show(ShowItem(id="show_priv", name="Private Show", fseq_file=fseq_name, private=True))
+
+            # Admin GET /api/shows/{id}/palette includes all leaves & 404 for unknown
+            r_pal = client.get("/api/shows/show_pub/palette")
+            assert r_pal.status_code == 200, r_pal.text
+            pal_adm = r_pal.json()
+            assert "strip:aabbccddeeff:1" in pal_adm["leaves"]
+            assert "zone:aabbccddeeff:0:0" in pal_adm["leaves"]
+            assert client.get("/api/shows/does_not_exist/palette").status_code == 404
+
+            # Cache hit returns identical object, then mutating FSEQ invalidates automatically
+            c1 = eng.get_show_palette("show_pub")
+            c2 = eng.get_show_palette("show_pub")
+            assert c1 is c2
+            frames_green = [bytes([0, 255, 0] * 3).ljust(32, b"\x00")] * 60
+            _write_fseq_v1(fseq_path, 32, frames_green, step_ms=50)
+            st_now = os.stat(fseq_path)
+            os.utime(fseq_path, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 10_000_000))
+            c3 = eng.get_show_palette("show_pub")
+            assert c3 is not c1 and "#00ff00" in c3["leaves"]["zone:aabbccddeeff:0:0"]
+            # Restore original file so strip:1 is present for guest privacy assertion below
+            _write_fseq_v1(fseq_path, 32, frames, step_ms=50)
+            st_now = os.stat(fseq_path)
+            os.utime(fseq_path, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 20_000_000))
 
             # 5. Auth gates & guest config redaction
             eng.security.set_ui_password("supersecret", enable=True)
@@ -4029,6 +4048,12 @@ def test_group_and_light_icons_and_tile_colors_stream():
             assert "strip:aabbccddeeff:1" not in g_cfg["light_icons"]
             assert "zone:aabbccddeeff:0:0" in g_cfg["default_open_lights"]
             assert "strip:aabbccddeeff:1" not in g_cfg["default_open_lights"]
+            # Guest palette: redacts invisible strip:1, returns 404 for private show
+            g_pal = client.get("/api/shows/show_pub/palette")
+            assert g_pal.status_code == 200, g_pal.text
+            assert "zone:aabbccddeeff:0:0" in g_pal.json()["leaves"]
+            assert "strip:aabbccddeeff:1" not in g_pal.json()["leaves"]
+            assert client.get("/api/shows/show_priv/palette").status_code == 404
             assert client.post("/api/auth/login", json={"password": "supersecret"}).status_code == 200
             assert client.post("/api/lights/icon", json={"light_id": "zone:aabbccddeeff:0:0", "icon": "sun"}).status_code == 200
             assert client.post("/api/lights/default-open", json={"light_id": "zone:aabbccddeeff:0:0", "default_open": False}).status_code == 200
@@ -4363,7 +4388,7 @@ def run_all() -> None:
     test_esp32_browser_flasher_firmware_api()
     test_group_description_and_atomic_parallel_toggle_sync()
     test_hue_unreachable_bulb_does_not_veto_slider_multicast()
-    test_group_and_light_icons_and_tile_colors_stream()
+    test_group_and_light_icons_and_show_palette()
     print("tests/test_reliability_and_hil.py OK (23 tests)")
 
 

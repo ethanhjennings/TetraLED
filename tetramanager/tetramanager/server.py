@@ -319,7 +319,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         ws_hub.push_event_from_thread("studio_preview_frame", {"rgb_b64": b64}, admin_only=True)
 
     engine.set_studio_preview_callback(_on_studio_preview_rgb)
-    engine.set_tile_colors_callback(ws_hub.push_tile_colors_from_thread, ws_hub.has_tile_color_subscribers)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -510,6 +509,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     }
     GUEST_GET_PATTERNS = (
         re.compile(r"^/api/plugins/[a-zA-Z0-9_-]+/ui\.js$"),
+        re.compile(r"^/api/shows/[^/]+/palette$"),
     )
     GUEST_POST_PATHS = {
         "/api/auth/login",
@@ -2476,6 +2476,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             shows = [s for s in shows if not s.private]
         return {"shows": [s.model_dump() for s in shows]}
 
+    @app.get("/api/shows/{show_id}/palette")
+    async def get_show_palette(show_id: str, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        try:
+            return await asyncio.to_thread(engine.get_show_palette, show_id, is_guest)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
     @app.post("/api/shows")
     async def save_show(show: ShowItem):
         if not show.id:
@@ -3075,13 +3083,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         client.subscribed_preview = bool(payload.get("enabled", True))
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_preview}})
-                    continue
-                if msg_type == "tile_colors.subscribe":
-                    client.subscribed_tile_colors = bool(payload.get("enabled", True))
-                    if client.subscribed_tile_colors:
-                        engine.reset_tile_colors_snapshot()
-                    if msg_id:
-                        await client.send_json_safe({"id": msg_id, "ok": True, "data": {"subscribed": client.subscribed_tile_colors}})
                     continue
                 try:
                     res = await _handle_ws_rpc(role, msg_type, payload, sender=client)

@@ -171,8 +171,12 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   50% { opacity: 0.3; }
 }
 @keyframes showBorderPulse {
-  0%, 100% { border-color: rgba(56, 228, 255, 0.58); }
-  50% { border-color: rgba(192, 132, 252, 0.68); }
+  0%, 100% { border-color: var(--show-border-a, rgba(56, 228, 255, 0.58)); }
+  50% { border-color: var(--show-border-b, rgba(192, 132, 252, 0.68)); }
+}
+@keyframes showCardDrift {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-66.6667%, 0, 0); }
 }
 
 .master-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -489,11 +493,30 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
 .hue-card-bg {
   position: absolute;
   inset: 0;
+  overflow: hidden;
   pointer-events: none;
   z-index: 0;
   contain: strict;
   opacity: 0;
   transition: opacity var(--dur-slow) var(--ease-out);
+}
+.strip-tile.hue-card.has-show-anim > .hue-card-bg::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 300%;
+  height: 100%;
+  background: var(--show-grad);
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  animation: showCardDrift var(--show-dur, 18s) linear var(--show-delay, 0s) infinite;
+}
+.strip-tile.hue-card.is-show-paused > .hue-card-bg::before,
+.strip-tile.hue-card.is-off > .hue-card-bg::before,
+.strip-tile.hue-card.is-offline > .hue-card-bg::before,
+.group-tree-branch.is-collapsed .hue-card-bg::before {
+  animation-play-state: paused;
 }
 .strip-tile.hue-card > :not(.hue-card-bg) {
   position: relative;
@@ -512,11 +535,8 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   background: var(--panel);
 }
 .strip-tile.hue-card.is-on.is-in-show {
-  border-color: rgba(56, 228, 255, 0.58);
+  border-color: var(--show-border-a, rgba(56, 228, 255, 0.58));
   animation: showBorderPulse 3.2s ease-in-out infinite;
-}
-.strip-tile.hue-card.is-on.is-in-show[data-show-fallback="1"] {
-  border-color: rgba(192, 132, 252, 0.62);
 }
 .strip-tile.hue-card.is-on.is-in-show.is-show-paused {
   animation: none;
@@ -589,8 +609,10 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
     scroll-behavior: auto !important;
   }
   .show-pill-dot,
-  .strip-tile.hue-card.is-on.is-in-show {
+  .strip-tile.hue-card.is-on.is-in-show,
+  .strip-tile.hue-card.has-show-anim > .hue-card-bg::before {
     animation: none !important;
+    transform: none !important;
   }
 }
 .strip-tile.hue-card.hue-light-row {

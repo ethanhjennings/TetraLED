@@ -121,6 +121,7 @@ let previewTimer = null;
 let settingsTimer = null;
 let pendingOtaTarget = null;
 let activeShowId = "";
+let activeShowFseq = "";
 let activeShowPaused = false;
 let activeShowName = "";
 let activeEngineMode = "idle";
@@ -608,7 +609,6 @@ window.openSettingsSubtab = function (paneKey) {
   const key = paneKey || "global";
   activeSettingsPane = key;
   _activeMainTab = "settings";
-  if (typeof syncTileColorsSubscription === "function") syncTileColorsSubscription();
   const settingsTabBtn = document.querySelector('.tab[data-tab="settings"]');
   const settingsPanel = document.getElementById("tab-settings");
   if (settingsTabBtn && settingsPanel && !settingsPanel.classList.contains("active")) {
@@ -668,7 +668,6 @@ document.querySelectorAll(".tab").forEach((btn) => {
     if (tab === "settings") {
       window.openSettingsSubtab(activeSettingsPane || "global");
     }
-    if (typeof syncTileColorsSubscription === "function") syncTileColorsSubscription();
     if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
     if (typeof window.onMapperTabChange === "function") window.onMapperTabChange(tab === "mapper");
   });
@@ -2471,12 +2470,12 @@ async function setMasterPower(targetPower, { restoreLast = false } = {}) {
   }
   animateVisibleSwitchesInPlace(desired, powerMap);
   applyOptimisticMasterPowerCaches(desired, powerMap);
-  if (typeof syncTileColorsSubscription === "function") syncTileColorsSubscription();
   if (desired && appConfig && appConfig.idle_mode === "off") {
     updateIdleModeUi("warm_white_shimmer");
   }
   if (!desired) {
     activeShowId = "";
+    activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
     activeEngineMode = "idle";
@@ -2534,6 +2533,7 @@ function applyStatusPayload(st) {
   const seek = document.getElementById("seekBar");
   const btnPause = document.getElementById("btnPause");
   const prevShowId = activeShowId;
+  const prevShowFseq = activeShowFseq;
   const prevShowPaused = activeShowPaused;
   const prevEngineMode = activeEngineMode;
   const prevShowName = activeShowName;
@@ -2569,6 +2569,7 @@ function applyStatusPayload(st) {
   if (st.mode === "sequencer") {
     activeEngineMode = "sequencer";
     activeShowId = "";
+    activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
     npCard?.classList.add("hidden");
@@ -2578,6 +2579,7 @@ function applyStatusPayload(st) {
     badge.textContent = `${st.paused ? "Paused" : "Playing"} · ${st.active_show.name}`;
     npCard.classList.remove("hidden");
     activeShowId = st.active_show.id || "";
+    activeShowFseq = st.active_show.fseq_file || "";
     activeShowPaused = !!st.paused;
     activeShowName = st.active_show.name || "";
     const srvAv = Math.round(Number(st.active_show.av_offset_ms) || 0);
@@ -2608,6 +2610,7 @@ function applyStatusPayload(st) {
   } else if (st.mode === "bridge" && st.bridge) {
     activeEngineMode = "bridge";
     activeShowId = "";
+    activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
     npCard.classList.add("hidden");
@@ -2621,6 +2624,7 @@ function applyStatusPayload(st) {
   } else {
     activeEngineMode = "idle";
     activeShowId = "";
+    activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
     npCard.classList.add("hidden");
@@ -2651,6 +2655,7 @@ function applyStatusPayload(st) {
   }
   if (
     activeShowId !== prevShowId ||
+    activeShowFseq !== prevShowFseq ||
     activeShowPaused !== prevShowPaused ||
     activeEngineMode !== prevEngineMode ||
     activeShowName !== prevShowName
@@ -3240,35 +3245,9 @@ let expandedGroupIds = loadIdSetFromStorage(EXPANDED_GROUPS_KEY);
 let _appliedDefaultOpenLights = false;
 let homeShowingAllLights = false;
 let homeLightsFilter = "all";
-let liveTileColors = {};
-let _liveTileRaf = 0;
-let _lastRenderedShowKey = "idle||0|";
-let _hasAnyLitAnimatedCard = false;
-let _homeLightPowerBri = new Map(); // id -> { power, brightness }
-const _visibleHueCards = new Set();
-const _hueCardObserver =
-  typeof IntersectionObserver !== "undefined"
-    ? new IntersectionObserver(
-        (entries) => {
-          for (const e of entries) {
-            if (e.isIntersecting) _visibleHueCards.add(e.target);
-            else _visibleHueCards.delete(e.target);
-          }
-        },
-        { rootMargin: "120px 0px" }
-      )
-    : null;
-
-function _observeHueCards(container) {
-  if (!_hueCardObserver || !container) return;
-  for (const el of Array.from(_visibleHueCards)) {
-    if (!el.isConnected || container.contains(el)) {
-      _hueCardObserver.unobserve(el);
-      _visibleHueCards.delete(el);
-    }
-  }
-  container.querySelectorAll(".hue-card").forEach((el) => _hueCardObserver.observe(el));
-}
+let _lastRenderedShowKey = "idle|||0|";
+const _showPaletteCache = new Map(); // `${showId}|${fseqFile}` -> palette payload
+const _showPaletteInflight = new Map(); // `${showId}|${fseqFile}` -> Promise
 
 function saveExpandedGroups() {
   try {
@@ -3327,8 +3306,6 @@ function setHomeLightsView(show) {
   } else {
     renderHomeGroups();
   }
-  syncTileColorsSubscription();
-  _scheduleLiveTileColors();
 }
 
 document.getElementById("btnGlobalEffect")?.addEventListener("click", () => {
@@ -3452,35 +3429,72 @@ function _resolveEffectiveEffectForLight(l) {
   return _getGlobalEffectiveEffect();
 }
 
-function _pickGroupLiveStops(g, lightMap) {
-  if (!g || !liveTileColors) return null;
-  const samples = [];
-  for (const mid of g.members || []) {
-    const l = lightMap ? lightMap.get(mid) : null;
-    if (l && !l.power) continue;
-    const arr = liveTileColors[mid];
-    if (Array.isArray(arr) && arr.length) samples.push(arr);
-  }
-  if (!samples.length) return null;
-  if (samples.length === 1) return samples[0];
-  const first = samples[0];
-  const mid = samples[Math.floor(samples.length / 2)];
-  const last = samples[samples.length - 1];
-  return [first[0], mid[Math.floor(mid.length / 2)], last[last.length - 1]];
-}
-
-function _isShowStreamingMode() {
-  return activeEngineMode === "show" || activeEngineMode === "bridge" || activeEngineMode === "sequencer";
-}
-
 function _isLightInActiveShow(l) {
   if (activeEngineMode !== "show" || !l) return false;
   if (l.disabled || l.playbackStatus || l.power === false) return false;
   return l.kind === "strip" || l.kind === "zone" || (l.pluginId === "hue" && l.inEntertainment !== false);
 }
 
-function _lightSupportsLiveTileColor(l) {
-  return !!l && (l.kind === "strip" || l.kind === "zone");
+function _collectRecursiveShowLeafIds(g, byId, childrenByParent, lightMap) {
+  if (!g || activeEngineMode !== "show") return [];
+  const leafIds = new Set();
+  const seenGroups = new Set();
+  const visit = (grp) => {
+    if (!grp || !grp.id || seenGroups.has(grp.id)) return;
+    seenGroups.add(grp.id);
+    for (const mid of grp.members || []) {
+      const l = lightMap ? lightMap.get(mid) : null;
+      if (l && _isLightInActiveShow(l)) leafIds.add(l.id);
+    }
+    const kids = (childrenByParent && childrenByParent.get(grp.id)) || [];
+    for (const k of kids) {
+      visit(k && k.id ? k : byId && byId.get(k));
+    }
+  };
+  visit(g);
+  return Array.from(leafIds).sort();
+}
+
+function _showPaletteKey(showId = activeShowId, fseqFile = activeShowFseq) {
+  return showId ? `${showId}|${fseqFile || ""}` : "";
+}
+
+function _getActiveShowPalette() {
+  if (activeEngineMode !== "show" || !activeShowId) return null;
+  return _showPaletteCache.get(_showPaletteKey()) || null;
+}
+
+function _invalidateShowPalettes() {
+  _showPaletteCache.clear();
+  _showPaletteInflight.clear();
+  if (activeEngineMode === "show" && activeShowId && !authRequiredLocked) {
+    _ensureActiveShowPalette(activeShowId, activeShowFseq, true);
+  }
+}
+
+function _ensureActiveShowPalette(showId = activeShowId, fseqFile = activeShowFseq, force = false) {
+  if (activeEngineMode !== "show" || !showId || authRequiredLocked) return;
+  const key = _showPaletteKey(showId, fseqFile);
+  if (!key) return;
+  if (!force && (_showPaletteCache.has(key) || _showPaletteInflight.has(key))) return;
+  const p = api(`/api/shows/${encodeURIComponent(showId)}/palette`)
+    .then((data) => {
+      if (data && typeof data === "object") {
+        // Bound cache size
+        while (_showPaletteCache.size >= 12) {
+          _showPaletteCache.delete(_showPaletteCache.keys().next().value);
+        }
+        _showPaletteCache.set(key, data);
+        if (activeEngineMode === "show" && _showPaletteKey() === key) {
+          if (typeof refreshStaticHueCardColors === "function") refreshStaticHueCardColors();
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (_showPaletteInflight.get(key) === p) _showPaletteInflight.delete(key);
+    });
+  _showPaletteInflight.set(key, p);
 }
 
 function _renderShowMiniPill() {
@@ -3507,94 +3521,138 @@ function _syncShowRunningPill() {
 }
 
 function _syncShowStateUi() {
-  const key = `${activeEngineMode}|${activeShowId}|${activeShowPaused ? 1 : 0}|${activeShowName}`;
+  const key = `${activeEngineMode}|${activeShowId}|${activeShowFseq}|${activeShowPaused ? 1 : 0}|${activeShowName}`;
   if (key === _lastRenderedShowKey) return;
   _lastRenderedShowKey = key;
   _syncShowRunningPill();
-  syncTileColorsSubscription();
+  if (activeEngineMode === "show" && activeShowId) {
+    _ensureActiveShowPalette(activeShowId, activeShowFseq);
+  }
   if (typeof renderHomeGroups === "function") renderHomeGroups();
   if (typeof renderHomeStrips === "function") renderHomeStrips();
   if (typeof refreshStaticHueCardColors === "function") refreshStaticHueCardColors();
 }
 
-function _computeCardColorState(eff, isOn, bri, liveStops = null, isInShow = false) {
+function _computeCardColorState(eff, isOn, bri, showCtx = null) {
   const ti = window.TetraIcons;
-  if (!ti) return { isAnimated: false, vars: null };
-  const info = ti.effectToCardStops(eff, customEffectsCache);
-  const isAnimated = !!info.isAnimated;
-  if (!isOn) return { isAnimated, vars: null };
-  const streamOverride = isInShow || activeEngineMode === "bridge" || activeEngineMode === "sequencer";
-  const useLive = (isAnimated || streamOverride) && Array.isArray(liveStops) && liveStops.length > 0;
-  const stops = useLive ? liveStops : info.stops;
+  if (!ti) return { isAnimated: false, vars: null, anim: null };
+  if (!isOn) return { isAnimated: false, vars: null, anim: null };
   const bf = Math.max(0, Math.min(1, (Number(bri ?? 255) || 0) / 255));
-  return { isAnimated, vars: ti.stopsToCardVars(stops, useLive ? Math.max(0.45, bf) : bf) };
+  if (showCtx && activeEngineMode === "show" && typeof ti.buildShowCardAnim === "function") {
+    const pal = _getActiveShowPalette();
+    if (pal) {
+      const showRes = ti.buildShowCardAnim(showCtx.leafIds, pal, showCtx.spaceKey, bf);
+      if (showRes) return showRes;
+    }
+  }
+  const info = ti.effectToCardStops(eff, customEffectsCache);
+  return { isAnimated: false, vars: ti.stopsToCardVars(info.stops, bf), anim: null };
 }
 
-function _cardAccentVarsToInlineStyle(vars) {
-  if (!vars) return "";
-  return `--card-border:${vars.border};--card-accent:${vars.accent};--card-accent-rgb:${vars.accentRgb};`;
+function _cardAccentVarsToInlineStyle(vars, anim = null) {
+  let out = "";
+  if (vars) {
+    out += `--card-border:${vars.border};--card-accent:${vars.accent};--card-accent-rgb:${vars.accentRgb};`;
+  }
+  if (anim) {
+    out += `--show-border-a:${anim.borderA};--show-border-b:${anim.borderB};`;
+  }
+  return out;
 }
 
-function _applyCardBg(el, glow) {
-  if (!el) return;
+function _cardBgInlineStyle(cState, bgOpacityCss = "") {
+  if (cState && cState.anim) {
+    const a = cState.anim;
+    return ` style="--show-grad:${esc(a.gradient)};--show-dur:${a.durationSec}s;--show-delay:${a.delaySec}s${bgOpacityCss}"`;
+  }
+  if (cState && cState.vars && cState.vars.glow) {
+    return ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"`;
+  }
+  return bgOpacityCss ? ` style="${bgOpacityCss.replace(/^;/, "")}"` : "";
+}
+
+function _getCardBgEl(el) {
+  if (!el) return null;
   let bgEl = el._bgEl;
   if (!bgEl || !bgEl.isConnected) {
     bgEl = el.querySelector(":scope > .hue-card-bg");
     el._bgEl = bgEl;
   }
+  return bgEl;
+}
+
+function _applyCardBg(el, glow, anim = null) {
+  const bgEl = _getCardBgEl(el);
   if (!bgEl) return;
+  if (anim) {
+    const durStr = `${anim.durationSec}s`;
+    const delayStr = `${anim.delaySec}s`;
+    if (bgEl.style.background) bgEl.style.background = "";
+    if (bgEl.style.getPropertyValue("--show-grad") !== anim.gradient) {
+      bgEl.style.setProperty("--show-grad", anim.gradient);
+    }
+    if (bgEl.style.getPropertyValue("--show-dur") !== durStr) {
+      bgEl.style.setProperty("--show-dur", durStr);
+    }
+    if (bgEl.style.getPropertyValue("--show-delay") !== delayStr) {
+      bgEl.style.setProperty("--show-delay", delayStr);
+    }
+    el.classList.add("has-show-anim");
+    el._lastBgKey = "";
+    return;
+  }
+  if (el.classList.contains("has-show-anim")) {
+    el.classList.remove("has-show-anim");
+    bgEl.style.removeProperty("--show-grad");
+    bgEl.style.removeProperty("--show-dur");
+    bgEl.style.removeProperty("--show-delay");
+    el._lastBgKey = null;
+  }
   const key = glow || "";
   if (el._lastBgKey === key) return;
   el._lastBgKey = key;
   bgEl.style.background = key;
 }
 
-function _applyCardVarsToEl(el, vars, isOn, isAnimated) {
+function _applyCardVarsToEl(el, vars, isOn, anim = null, keepBgWhileFading = false) {
   if (!el) return;
-  el.dataset.liveAnimated = isAnimated ? "1" : "0";
   if (!isOn || !vars) {
     if (el._lastStaticKey !== "") {
       el._lastStaticKey = "";
       el.style.removeProperty("--card-border");
       el.style.removeProperty("--card-accent");
       el.style.removeProperty("--card-accent-rgb");
+      el.style.removeProperty("--show-border-a");
+      el.style.removeProperty("--show-border-b");
+    }
+    if (keepBgWhileFading && (vars || anim)) {
+      _applyCardBg(el, vars ? vars.glow : "", anim);
+    } else if (!keepBgWhileFading) {
+      _applyCardBg(el, "", null);
     }
     return;
   }
-  const sKey = `${vars.border}|${vars.accentRgb}`;
+  const borderA = anim ? anim.borderA : "";
+  const borderB = anim ? anim.borderB : "";
+  const sKey = `${vars.border}|${vars.accentRgb}|${borderA}|${borderB}`;
   if (el._lastStaticKey !== sKey) {
     el._lastStaticKey = sKey;
     el.style.setProperty("--card-border", vars.border);
     el.style.setProperty("--card-accent", vars.accent);
     el.style.setProperty("--card-accent-rgb", vars.accentRgb);
+    if (anim) {
+      el.style.setProperty("--show-border-a", borderA);
+      el.style.setProperty("--show-border-b", borderB);
+    } else {
+      el.style.removeProperty("--show-border-a");
+      el.style.removeProperty("--show-border-b");
+    }
   }
-  el._lastLiveKey = "";
-  _applyCardBg(el, vars.glow);
-}
-
-function _isInCollapsedGroupBranch(el) {
-  return !!(el && el.closest && el.closest(".group-tree-branch.is-collapsed > .group-children-wrap"));
+  _applyCardBg(el, vars.glow, anim);
 }
 
 function _prefersReducedMotion() {
   return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-}
-
-function _recomputeLitAnimatedFlag() {
-  const activeGrid = _isStripsViewActive()
-    ? document.getElementById("homeStripsGrid")
-    : document.getElementById("homeGroupsGrid");
-  let found = false;
-  if (activeGrid) {
-    for (const el of activeGrid.querySelectorAll('.hue-card.is-on[data-live-animated="1"]')) {
-      if (!_isInCollapsedGroupBranch(el)) {
-        found = true;
-        break;
-      }
-    }
-  }
-  _hasAnyLitAnimatedCard = found;
-  syncTileColorsSubscription();
 }
 
 function refreshStaticHueCardColors() {
@@ -3604,7 +3662,7 @@ function refreshStaticHueCardColors() {
     : document.getElementById("homeGroupsGrid");
   if (!activeGrid) return;
   const groups = (appConfig && appConfig.groups) || [];
-  const { byId } = buildGroupTreeMeta(groups);
+  const { byId, childrenByParent } = buildGroupTreeMeta(groups);
   const lightMap = new Map(getAllHomeLights().map((l) => [l.id, l]));
   activeGrid.querySelectorAll('.hue-card.group-tile[data-group-id]').forEach((tile) => {
     const g = byId.get(tile.dataset.groupId || "");
@@ -3614,10 +3672,12 @@ function refreshStaticHueCardColors() {
     const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
     const bri = fade ? fade.savedBri : (rng && isOn ? +rng.value : (g.brightness ?? 255));
     const eff = _resolveEffectiveEffectForGroup(g, byId);
-    const liveStops = _pickGroupLiveStops(g, lightMap);
-    const st = _computeCardColorState(eff, isOn || !!fade, bri, liveStops, tile.classList.contains("is-in-show"));
-    _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
-    if (fade && !isOn && st.vars) _applyCardBg(tile, st.vars.glow);
+    const inShow = tile.classList.contains("is-in-show");
+    const showCtx = inShow
+      ? { leafIds: _collectRecursiveShowLeafIds(g, byId, childrenByParent, lightMap), spaceKey: `group:${g.id}` }
+      : null;
+    const st = _computeCardColorState(eff, isOn || !!fade, bri, showCtx);
+    _applyCardVarsToEl(tile, st.vars, isOn, st.anim, !!fade);
   });
   activeGrid.querySelectorAll('.hue-card.hue-light-row[data-light-id]').forEach((tile) => {
     const l = lightMap.get(tile.dataset.lightId || "");
@@ -3627,75 +3687,11 @@ function refreshStaticHueCardColors() {
     const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
     const bri = fade ? fade.savedBri : (rng && isOn ? +rng.value : (l.brightness ?? 255));
     const eff = _resolveEffectiveEffectForLight(l);
-    const st = _computeCardColorState(eff, isOn || !!fade, bri, liveTileColors[l.id] || null, tile.classList.contains("is-in-show"));
-    _applyCardVarsToEl(tile, st.vars, isOn, st.isAnimated);
-    if (fade && !isOn && st.vars) _applyCardBg(tile, st.vars.glow);
+    const inShow = tile.classList.contains("is-in-show");
+    const showCtx = inShow ? { leafIds: [l.id], spaceKey: l.id } : null;
+    const st = _computeCardColorState(eff, isOn || !!fade, bri, showCtx);
+    _applyCardVarsToEl(tile, st.vars, isOn, st.anim, !!fade);
   });
-  _recomputeLitAnimatedFlag();
-}
-
-function _flushLiveTileColors() {
-  _liveTileRaf = 0;
-  if (!window.TetraIcons || _activeMainTab !== "home" || document.visibilityState !== "visible") return;
-  const activeGrid = _isStripsViewActive()
-    ? document.getElementById("homeStripsGrid")
-    : document.getElementById("homeGroupsGrid");
-  if (!activeGrid) return;
-
-  const ti = window.TetraIcons;
-  const isShowStream = _isShowStreamingMode();
-  const isExternalStream = activeEngineMode === "bridge" || activeEngineMode === "sequencer";
-  const groups = (appConfig && appConfig.groups) || [];
-  const byId = new Map(groups.map((g) => [g.id, g]));
-  const candidates = _hueCardObserver
-    ? Array.from(_visibleHueCards).filter((el) => el.isConnected && activeGrid.contains(el))
-    : Array.from(activeGrid.querySelectorAll(".hue-card.is-on"));
-
-  for (const tile of candidates) {
-    if ((!tile.classList.contains("is-on") && !tile.classList.contains("is-fading")) || _isInCollapsedGroupBranch(tile)) continue;
-    const forceShow = isShowStream && (tile.classList.contains("is-in-show") || isExternalStream);
-    if (!forceShow && tile.dataset.liveAnimated !== "1") continue;
-    const lid = tile.dataset.lightId;
-    if (lid) {
-      const arr = liveTileColors[lid];
-      if (!Array.isArray(arr) || !arr.length) continue;
-      const meta = _homeLightPowerBri.get(lid);
-      const bf = Math.max(0.45, Math.min(1, ((meta ? meta.brightness : 255) || 0) / 255));
-      const key = `${arr.join(",")}|${Math.round(bf * 20)}`;
-      if (tile._lastLiveKey === key) continue;
-      tile._lastLiveKey = key;
-      const vars = ti.stopsToCardVars(arr, bf);
-      if (vars) _applyCardBg(tile, vars.glow);
-      continue;
-    }
-    const gid = tile.dataset.groupId;
-    if (gid) {
-      const g = byId.get(gid);
-      if (!g) continue;
-      const arr = _pickGroupLiveStops(g, _homeLightPowerBri);
-      if (!arr || !arr.length) continue;
-      const bf = Math.max(0.45, Math.min(1, ((g.brightness ?? 255) || 0) / 255));
-      const key = `${arr.join(",")}|${Math.round(bf * 20)}`;
-      if (tile._lastLiveKey === key) continue;
-      tile._lastLiveKey = key;
-      const vars = ti.stopsToCardVars(arr, bf);
-      if (vars) _applyCardBg(tile, vars.glow);
-    }
-  }
-}
-
-function _scheduleLiveTileColors() {
-  if (_liveTileRaf) return;
-  _liveTileRaf = requestAnimationFrame(_flushLiveTileColors);
-}
-
-function syncTileColorsSubscription() {
-  const want =
-    !authRequiredLocked &&
-    _activeMainTab === "home" &&
-    document.visibilityState === "visible" &&
-    (_isShowStreamingMode() || !!activeShowId || _hasAnyLitAnimatedCard);
-  window.TetraWS?.setTileColorsSubscribed(want);
 }
 
 function _getDirectGroupLights(g, childrenByParent, lightMap) {
@@ -3734,12 +3730,12 @@ function renderHueLightRow(l, opts = {}) {
   const isDisabled = !!l.disabled;
   const isOn = isDisabled ? false : !!l.power;
   const inShow = isDisabled ? false : _isLightInActiveShow(l);
-  const showFallback = inShow && !_lightSupportsLiveTileColor(l);
   const bri = l.brightness ?? 255;
   const fade = isDisabled ? null : _getActivePowerFade(l.id);
   const shownBri = isDisabled ? 0 : (fade ? fade.shownBri : (isOn ? bri : 0));
   const eff = _resolveEffectiveEffectForLight(l);
-  const cState = _computeCardColorState(eff, isOn || !!fade, bri, liveTileColors[l.id] || null, inShow);
+  const showCtx = inShow ? { leafIds: [l.id], spaceKey: l.id } : null;
+  const cState = _computeCardColorState(eff, isOn || !!fade, bri, showCtx);
   const isOffline = !l.online;
   const vis = _normVis(l.visibility, l.isPrivate);
   const isGuestLocked = authRole === "guest" && (vis !== "public" || isDisabled);
@@ -3747,10 +3743,10 @@ function renderHueLightRow(l, opts = {}) {
   const fadeCardCss = fade
     ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${(isOffline || isCtrlLocked) ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
     : "";
-  const baseVarsCss = isOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
+  const baseVarsCss = isOn ? _cardAccentVarsToInlineStyle(cState.vars, cState.anim) : "";
   const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
   const bgOpacityCss = fade && !isOffline && !isCtrlLocked ? `;opacity:${fade.frac.toFixed(3)}` : "";
-  const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
+  const bgStyleAttr = _cardBgInlineStyle(cState, bgOpacityCss);
 
   const disAttr = isCtrlLocked ? " disabled" : "";
   const disabledTitle = l.parentDisabled && !l.ownDisabled
@@ -3839,8 +3835,8 @@ function renderHueLightRow(l, opts = {}) {
     ? "Private light — read-only in Guest Mode"
     : (authRole === "guest" ? "Click to edit effect" : "Click to edit effect & settings");
   const showCls = inShow ? (activeShowPaused ? "is-in-show is-show-paused" : "is-in-show") : "";
+  const showAnimCls = cState.anim ? "has-show-anim" : "";
   const visCls = vis === "invisible" ? "is-invisible-tile" : vis === "private" ? "is-private-tile" : "";
-  const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
   const arrangeAttrs = inGroup || isTopLevel
     ? ` data-arrange-group="${esc(opts.groupId || (arr ? arr.groupId : "") || "")}" data-top-light="${isTopLevel ? "1" : "0"}"`
     : "";
@@ -3849,7 +3845,7 @@ function renderHueLightRow(l, opts = {}) {
     : "";
   const topCls = isTopLevel ? "is-top-light" : "";
   return `
-    <div class="strip-tile hue-card hue-light-row ${topCls} ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${isDisabled ? "is-disabled-light" : ""} ${isGuestLocked ? "is-guest-locked" : ""} ${fade ? "is-fading" : ""} ${showCls} ${visCls}" data-light-id="${esc(l.id)}"${arrangeAttrs} data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${editTitle}"${styleAttr}>
+    <div class="strip-tile hue-card hue-light-row ${topCls} ${isOn ? "is-on" : "is-off"} ${isOffline ? "is-offline" : ""} ${isDisabled ? "is-disabled-light" : ""} ${isGuestLocked ? "is-guest-locked" : ""} ${fade ? "is-fading" : ""} ${showCls} ${showAnimCls} ${visCls}" data-light-id="${esc(l.id)}"${arrangeAttrs} data-tile-sig="${esc(sig)}" title="${editTitle}"${styleAttr}>
       <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
       <div class="hue-row">
         ${dragHandleHtml}
@@ -3893,9 +3889,10 @@ function _patchLightRowInPlace(tile, l) {
   }
   _paintTileFadeState(tile, fade, isOn, isDisabled ? 0 : savedBri);
   const eff = _resolveEffectiveEffectForLight(l);
-  const cState = _computeCardColorState(eff, isOn || !!fade, savedBri, liveTileColors[l.id] || null, isDisabled ? false : _isLightInActiveShow(l));
-  _applyCardVarsToEl(tile, cState.vars, isOn, cState.isAnimated);
-  if (fade && !isOn && cState.vars) _applyCardBg(tile, cState.vars.glow);
+  const inShow = isDisabled ? false : _isLightInActiveShow(l);
+  const showCtx = inShow ? { leafIds: [l.id], spaceKey: l.id } : null;
+  const cState = _computeCardColorState(eff, isOn || !!fade, savedBri, showCtx);
+  _applyCardVarsToEl(tile, cState.vars, isOn, cState.anim, !!fade);
 }
 
 function buildGroupTreeMeta(groups) {
@@ -4185,7 +4182,6 @@ function renderHomeGroups() {
   if (!grid) return;
   const groups = (appConfig && appConfig.groups) || [];
   const allLights = getAllHomeLights();
-  _homeLightPowerBri = new Map(allLights.map((l) => [l.id, { power: !!l.power, brightness: l.brightness ?? 255 }]));
   const { byId, childrenByParent, roots, depths, subtreeHeights } = buildGroupTreeMeta(groups);
   const lightMap = new Map(allLights.map((l) => [l.id, l]));
   const topEntries = _getOrderedHomeTopEntries(roots, lightMap);
@@ -4206,7 +4202,6 @@ function renderHomeGroups() {
     if (collapseAllBtn) collapseAllBtn.classList.add("hidden");
     delete grid.dataset.treeSig;
     grid.innerHTML = `<div class="muted">No groups or lights on Home yet — click <strong>+</strong> to add a group or single light, or open <strong>All Lights</strong>.</div>`;
-    _recomputeLitAnimatedFlag();
     return;
   }
 
@@ -4258,14 +4253,13 @@ function renderHomeGroups() {
     const desc = (g.description || "").trim();
     const iconId = g.icon || "";
     const eff = _resolveEffectiveEffectForGroup(g, byId);
-    const showMembers = activeEngineMode === "show" ? members.filter(_isLightInActiveShow) : [];
-    const inShow = showMembers.length > 0;
-    const showFallback = inShow && !showMembers.some(_lightSupportsLiveTileColor);
-    const showSig = inShow ? (activeShowPaused ? 2 : 1) + (showFallback ? "f" : "") : "0";
+    const showLeafIds = _collectRecursiveShowLeafIds(g, byId, childrenByParent, lightMap);
+    const inShow = showLeafIds.length > 0;
+    const showSig = inShow ? (activeShowPaused ? "2" : "1") : "0";
     const arrSig = arranging ? `|1|${sp.idx}/${sp.len}|${canIndent ? 1 : 0}${canOutdent ? 1 : 0}|${members.length}` : "|0";
     const sig = `${g.name}|${iconId}|${desc}|${g.parent_id || ""}|${depth}|${children.length}|${directLights.length}|${ownVis}|${parentVis}|${effectiveVis}|${isGuestLocked ? 1 : 0}|${showSig}${arrSig}`;
     itemById.set(g.id, {
-      g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showFallback,
+      g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showLeafIds,
       parentPrivate, allMembersPrivate, ownVis, parentVis, effectiveVis, isGuestLocked,
       depth, children, hasExpandable, expanded, sig,
       sibIdx: sp.idx, sibLen: sp.len, canIndent, canOutdent,
@@ -4378,12 +4372,11 @@ function renderHomeGroups() {
       tile.classList.toggle("is-guest-locked", !!it.isGuestLocked);
       const fade = _trackPowerFade(`group:${it.g.id}`, it.anyOn, it.bri, _resolveGroupFadeMs(it.g, it.anyOn, byId));
       _paintTileFadeState(tile, fade, it.anyOn, it.bri, document.getElementById(`gbri-${it.g.id}`));
-      const cState = _computeCardColorState(it.eff, it.anyOn || !!fade, it.bri, _pickGroupLiveStops(it.g, lightMap), it.inShow);
-      _applyCardVarsToEl(tile, cState.vars, it.anyOn, cState.isAnimated);
-      if (fade && !it.anyOn && cState.vars) _applyCardBg(tile, cState.vars.glow);
+      const showCtx = it.inShow ? { leafIds: it.showLeafIds, spaceKey: `group:${it.g.id}` } : null;
+      const cState = _computeCardColorState(it.eff, it.anyOn || !!fade, it.bri, showCtx);
+      _applyCardVarsToEl(tile, cState.vars, it.anyOn, cState.anim, !!fade);
     });
     visibleSubLights.forEach((sl, idx) => _patchLightRowInPlace(existingLights[idx], sl.l));
-    _recomputeLitAnimatedFlag();
     return;
   }
 
@@ -4400,21 +4393,22 @@ function renderHomeGroups() {
 
   const renderTile = (it, isBranchHead) => {
     const {
-      g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showFallback,
+      g, members, directLights, anyOn, bri, desc, iconId, eff, inShow, showLeafIds,
       parentPrivate, allMembersPrivate, ownVis, parentVis, effectiveVis, isGuestLocked,
       depth, children, hasExpandable, expanded, sig,
       sibIdx, sibLen, canIndent, canOutdent,
     } = it;
     const fade = _getActivePowerFade(`group:${g.id}`);
     const shownBri = fade ? fade.shownBri : (anyOn ? bri : 0);
-    const cState = _computeCardColorState(eff, anyOn || !!fade, bri, _pickGroupLiveStops(g, lightMap), inShow);
+    const showCtx = inShow ? { leafIds: showLeafIds, spaceKey: `group:${g.id}` } : null;
+    const cState = _computeCardColorState(eff, anyOn || !!fade, bri, showCtx);
     const fadeCardCss = fade
       ? `--fade-dur-ms:${Math.max(16, Math.round(fade.remMs))}ms;${isGuestLocked ? "" : `opacity:${(0.72 + 0.28 * fade.frac).toFixed(3)};`}`
       : "";
-    const baseVarsCss = anyOn ? _cardAccentVarsToInlineStyle(cState.vars) : "";
+    const baseVarsCss = anyOn ? _cardAccentVarsToInlineStyle(cState.vars, cState.anim) : "";
     const styleAttr = (baseVarsCss || fadeCardCss) ? ` style="${esc(baseVarsCss + fadeCardCss)}"` : "";
     const bgOpacityCss = fade && !isGuestLocked ? `;opacity:${fade.frac.toFixed(3)}` : "";
-    const bgStyleAttr = cState.vars ? ` style="background:${esc(cState.vars.glow)}${bgOpacityCss}"` : "";
+    const bgStyleAttr = _cardBgInlineStyle(cState, bgOpacityCss);
     const iconSvg = ti
       ? ti.renderIconSvg(iconId, { name: g.name, kind: "group", autoType: g.auto_type })
       : "";
@@ -4430,11 +4424,11 @@ function renderHomeGroups() {
       isGuestLocked ? "is-guest-locked" : "",
       inShow ? "is-in-show" : "",
       inShow && activeShowPaused ? "is-show-paused" : "",
+      cState.anim ? "has-show-anim" : "",
       visCls,
       isBranchHead ? "is-branch-head" : "",
       depth > 0 ? "is-sub-tile" : "",
     ].filter(Boolean).join(" ");
-    const showFallbackAttr = showFallback ? ` data-show-fallback="1"` : "";
     const privTitle = effectiveVis === "invisible"
       ? (ownVis === "invisible" ? "Admin only — hidden from Guest Mode" : parentVis === "invisible" ? "Inherited from invisible parent group" : "All lights in this group are invisible (admin only)")
       : isGuestLocked
@@ -4477,7 +4471,7 @@ function renderHomeGroups() {
             </label>
           </div>`;
     return `
-      <div class="strip-tile hue-card group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}" data-live-animated="${cState.isAnimated ? "1" : "0"}"${showFallbackAttr} title="${cardTitle}"${styleAttr}>
+      <div class="strip-tile hue-card group-tile ${extraCls}" data-group-id="${esc(g.id)}" data-depth="${depth}" data-tile-sig="${esc(sig)}" title="${cardTitle}"${styleAttr}>
         <div class="hue-card-bg" aria-hidden="true"${bgStyleAttr}></div>
         <div class="hue-row">
           ${dragHandleHtml}
@@ -4564,8 +4558,6 @@ function renderHomeGroups() {
     : "";
   grid.dataset.treeSig = treeSig;
   grid.innerHTML = topHtml + rootDropHtml;
-  _observeHueCards(grid);
-  _recomputeLitAnimatedFlag();
 }
 
 function _flipKeyForCard(el) {
@@ -7129,8 +7121,9 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
     document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(target.id)}"]`).forEach((tile) => {
       const rng = tile.querySelector('.strip-tile-bri input[type="range"]');
       const bri = rng ? +rng.value : 255;
-      const st = _computeCardColorState(effObj, true, bri, liveTileColors[target.id] || null, tile.classList.contains("is-in-show"));
-      _applyCardVarsToEl(tile, st.vars, true, st.isAnimated);
+      const showCtx = tile.classList.contains("is-in-show") ? { leafIds: [target.id], spaceKey: target.id } : null;
+      const st = _computeCardColorState(effObj, true, bri, showCtx);
+      _applyCardVarsToEl(tile, st.vars, true, st.anim);
     });
   }
 }
@@ -7896,7 +7889,6 @@ function renderHomeStrips() {
   if (!grid) return;
 
   const allLights = getAllHomeLights();
-  _homeLightPowerBri = new Map(allLights.map((l) => [l.id, { power: !!l.power, brightness: l.brightness ?? 255 }]));
   const allLightsBtn = document.getElementById("btnToggleHomeLightsView");
   if (allLightsBtn) {
     allLightsBtn.textContent = allLights.length ? `All Lights · ${allLights.length}` : "All Lights";
@@ -7917,7 +7909,6 @@ function renderHomeStrips() {
     prepared.every((p, idx) => existing[idx].dataset.lightId === p.l.id && existing[idx].dataset.tileSig === p.sig)
   ) {
     prepared.forEach(({ l }, idx) => _patchLightRowInPlace(existing[idx], l));
-    _recomputeLitAnimatedFlag();
     syncMasterPowerToggle();
     return;
   }
@@ -7941,8 +7932,6 @@ function renderHomeStrips() {
     ? `<div class="muted">No lights match this filter.</div>`
     : `<div class="muted">No lights yet. Power on a TetraNode or configure one in <strong>Settings &rarr; Node</strong>.</div>`;
   grid.innerHTML = tiles.length ? tiles.join("") : emptyMsg;
-  _observeHueCards(grid);
-  _recomputeLitAnimatedFlag();
   syncMasterPowerToggle();
 }
 
@@ -7952,16 +7941,16 @@ function _markLightTilePowerUi(lightId, power, { instant = false } = {}) {
   const savedBri = light?.brightness ?? 255;
   const fade = _trackPowerFade(lightId, on, savedBri, _resolveLightFadeMs(light, on), { instant });
   const eff = light ? _resolveEffectiveEffectForLight(light) : null;
-  const cState = eff ? _computeCardColorState(eff, on || !!fade, savedBri, liveTileColors[lightId] || null) : null;
   document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
     const cb = tile.querySelector('.power-switch input[type="checkbox"]');
     if (cb && cb.checked !== on) cb.checked = on;
     tile.classList.toggle("is-on", on);
     tile.classList.toggle("is-off", !on);
     _paintTileFadeState(tile, fade, on, savedBri);
-    if (cState) {
-      _applyCardVarsToEl(tile, cState.vars, on, cState.isAnimated);
-      if (fade && !on && cState.vars) _applyCardBg(tile, cState.vars.glow);
+    if (eff) {
+      const showCtx = tile.classList.contains("is-in-show") ? { leafIds: [lightId], spaceKey: lightId } : null;
+      const cState = _computeCardColorState(eff, on || !!fade, savedBri, showCtx);
+      _applyCardVarsToEl(tile, cState.vars, on, cState.anim, !!fade);
     }
   });
 }
@@ -8002,9 +7991,10 @@ window.homeBriPluginLight = function (pluginId, lightId, brightness, isFinal = f
   _syncLightBriVisuals(lightId, brightness);
   if (light && (light.power || brightness > 0)) {
     const eff = _resolveEffectiveEffectForLight(light);
-    const cState = _computeCardColorState(eff, true, brightness, liveTileColors[lightId] || null);
     document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
-      _applyCardVarsToEl(tile, cState.vars, true, cState.isAnimated);
+      const showCtx = tile.classList.contains("is-in-show") ? { leafIds: [lightId], spaceKey: lightId } : null;
+      const cState = _computeCardColorState(eff, true, brightness, showCtx);
+      _applyCardVarsToEl(tile, cState.vars, true, cState.anim);
     });
   }
 };
@@ -8105,7 +8095,6 @@ window.homeToggleStrip = async function (ctrlId, stripIdx, zoneIdx, isSingleOnNo
     }
     await loadControllers();
     _shrinkPendingPower([lightId], 220);
-    _recomputeLitAnimatedFlag();
   } catch (e) {
     _clearPendingPower([lightId]);
     toast("Toggle failed: " + e.message);
@@ -8160,9 +8149,10 @@ window.homeBriStrip = function (ctrlId, stripIdx, zoneIdx, brightness, isFinal =
     const lightObj = getAllHomeLights().find((l) => l.id === lightId);
     if (lightObj) {
       const eff = _resolveEffectiveEffectForLight(lightObj);
-      const cState = _computeCardColorState(eff, true, brightness, liveTileColors[lightId] || null);
       document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
-        _applyCardVarsToEl(tile, cState.vars, true, cState.isAnimated);
+        const showCtx = tile.classList.contains("is-in-show") ? { leafIds: [lightId], spaceKey: lightId } : null;
+        const cState = _computeCardColorState(eff, true, brightness, showCtx);
+        _applyCardVarsToEl(tile, cState.vars, true, cState.anim);
       });
     }
   }
@@ -10370,6 +10360,7 @@ window.playShow = async function (showId, loop) {
   const foundShow = (appConfig && appConfig.shows || []).find((s) => s.id === showId);
   activeEngineMode = "show";
   activeShowId = showId;
+  activeShowFseq = (foundShow && foundShow.fseq_file) || "";
   activeShowPaused = false;
   activeShowName = (foundShow && foundShow.name) || "";
   renderHomeShows();
@@ -10412,6 +10403,7 @@ window.toggleQuickShow = async function (showId) {
 window.stopQuickShow = async function () {
   activeEngineMode = "idle";
   activeShowId = "";
+  activeShowFseq = "";
   activeShowPaused = false;
   activeShowName = "";
   renderHomeShows();
@@ -12276,18 +12268,13 @@ function initWebSocketBridge() {
       window.TetraPlugins?.syncWithServer().catch(() => {});
       window.loadCustomEffectsCatalog?.().catch(() => {});
       if (authRole !== "guest") loadAutoGroupsStatus().catch(() => {});
+      _invalidateShowPalettes();
     }
-    if (connected) syncTileColorsSubscription();
   });
   window.TetraWS.on("status", (st) => {
     if (!authRequiredLocked) {
       applyStatusPayload(st);
     }
-  });
-  window.TetraWS.on("tile_colors", (payload) => {
-    if (authRequiredLocked) return;
-    liveTileColors = (payload && payload.colors) || {};
-    _scheduleLiveTileColors();
   });
   window.TetraWS.on("state_changed", ({ scope } = {}) => {
     if (authRequiredLocked) return;
@@ -12300,6 +12287,7 @@ function initWebSocketBridge() {
       const all = scopes.has("all");
       if (all || scopes.has("config")) loadConfig();
       if (all || scopes.has("controllers")) loadControllers();
+      if (all || scopes.has("config") || scopes.has("controllers")) _invalidateShowPalettes();
       window.TetraPlugins?.handleWsScopes(scopes);
       if (authRole !== "guest") loadAutoGroupsStatus();
       if (all || scopes.has("custom_effects")) window.loadCustomEffectsCatalog?.();
@@ -12314,10 +12302,8 @@ function initWebSocketBridge() {
   });
   window.TetraWS.on("auth_revoked", () => {
     authRequiredLocked = true;
-    window.TetraWS?.setTileColorsSubscribed(false);
     window.location.replace("/");
   });
-  document.addEventListener("visibilitychange", syncTileColorsSubscription);
 }
 
 // ---------------- Boot ----------------
@@ -12336,7 +12322,6 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
 
 async function bootAuthenticatedData() {
   window.TetraWS?.connect();
-  syncTileColorsSubscription();
   await window.loadCustomEffectsCatalog();
   await loadConfig();
   await loadControllers();

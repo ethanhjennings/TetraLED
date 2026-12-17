@@ -429,6 +429,170 @@
     };
   }
 
+  function hashString32(str) {
+    let h = 0x811c9dc5;
+    const s = String(str ?? "");
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return h >>> 0;
+  }
+
+  function rgbDist(a, b) {
+    const dr = a[0] - b[0];
+    const dg = a[1] - b[1];
+    const db = a[2] - b[2];
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  }
+
+  /**
+   * Build a seamless, GPU-composited horizontal drift gradient from deterministic
+   * timestamped FSEQ snapshots of the leaf lights recursively inside `spaceKey`.
+   */
+  function buildShowCardAnim(leafIds, palette, spaceKey, briFrac) {
+    if (!palette || !palette.leaves || !Array.isArray(palette.timestamps_ms) || !palette.timestamps_ms.length) {
+      return null;
+    }
+    const ids = Array.from(new Set((Array.isArray(leafIds) ? leafIds : []).filter(Boolean))).sort();
+    if (!ids.length) return null;
+    const leaves = palette.leaves;
+    const totalTs = palette.timestamps_ms.length;
+    const showId = String(palette.show_id || "");
+
+    const snapshots = [];
+    for (let k = 0; k < totalTs; k++) {
+      const colors = [];
+      for (const lid of ids) {
+        const series = leaves[lid];
+        if (!Array.isArray(series)) continue;
+        const rgb = hexToRgb(series[k]);
+        if (rgb && Math.max(rgb[0], rgb[1], rgb[2]) >= 20) {
+          colors.push(rgb);
+        }
+      }
+      if (colors.length) snapshots.push({ k, colors });
+    }
+    if (!snapshots.length) return null;
+
+    // Select up to 6 snapshots evenly across all lit timestamps in the show
+    const maxSnaps = 6;
+    const chosen = [];
+    if (snapshots.length <= maxSnaps) {
+      for (const sn of snapshots) chosen.push(sn);
+    } else {
+      for (let i = 0; i < maxSnaps; i++) {
+        chosen.push(snapshots[Math.floor((i * (snapshots.length - 1)) / (maxSnaps - 1))]);
+      }
+    }
+
+    // From each snapshot, pick up to 2 real distinct colors deterministically
+    const picked = [];
+    for (const sn of chosen) {
+      const cols = sn.colors;
+      const startIdx = hashString32(`${showId}|${spaceKey}|${sn.k}`) % cols.length;
+      const primary = cols[startIdx];
+      picked.push(primary);
+      if (cols.length > 1) {
+        let best = null;
+        let bestD = 55;
+        for (let i = 0; i < cols.length; i++) {
+          if (i === startIdx) continue;
+          const d = rgbDist(primary, cols[i]);
+          if (d > bestD) {
+            bestD = d;
+            best = cols[i];
+          }
+        }
+        if (best) picked.push(best);
+      }
+    }
+
+    // Deduplicate near-identical consecutive stops
+    const dedup = [];
+    for (const c of picked) {
+      if (!dedup.length || rgbDist(dedup[dedup.length - 1], c) >= 30) {
+        dedup.push(c);
+      }
+    }
+    if (dedup.length > 1 && rgbDist(dedup[dedup.length - 1], dedup[0]) < 30) {
+      dedup.pop();
+    }
+    if (!dedup.length) return null;
+
+    // Cap at 8 stops (evenly sampled)
+    let stops = dedup;
+    if (stops.length > 8) {
+      const sub = [];
+      for (let i = 0; i < 8; i++) {
+        sub.push(stops[Math.floor((i * stops.length) / 8)]);
+      }
+      stops = sub;
+    }
+
+    const bf = Math.max(0.45, clamp(briFrac == null ? 1 : briFrac, 0, 1));
+    if (stops.length === 1) {
+      return { isAnimated: false, vars: stopsToCardVars(stops, bf), anim: null };
+    }
+
+    // Ensure even stop count (2, 4, 6, 8) so a 300%-wide gradient wrapping -66.6667% aligns cleanly at 100%
+    if (stops.length % 2 === 1) {
+      const a = stops[stops.length - 1];
+      const b = stops[0];
+      stops = [...stops, [Math.round((a[0] + b[0]) / 2), Math.round((a[1] + b[1]) / 2), Math.round((a[2] + b[2]) / 2)]];
+    }
+
+    const alpha = +(0.20 + 0.28 * bf).toFixed(2);
+    const borderAlpha = +(0.34 + 0.30 * bf).toFixed(2);
+    const borderAlphaB = +(0.40 + 0.30 * bf).toFixed(2);
+    const n = stops.length;
+    const total = n + n / 2;
+    const step = 100 / total;
+    const parts = [];
+    for (let i = 0; i <= total; i++) {
+      const c = stops[i % n];
+      const pos = (i * step).toFixed(3).replace(/\.?0+$/, "");
+      parts.push(`rgba(${c[0]},${c[1]},${c[2]},${alpha}) ${pos}%`);
+    }
+    const gradient = `linear-gradient(90deg,${parts.join(",")})`;
+
+    const h = hashString32(`${showId}|${spaceKey}`);
+    const durationSec = +(14 + (h % 9)).toFixed(1); // 14s..22s smooth ambient drift
+    const delaySec = -(((h >>> 8) % 1000) / 1000 * durationSec).toFixed(2);
+
+    const aRgb = liftForAccent(stops[0]);
+    let bBase = stops[1];
+    let bDist = -1;
+    for (let i = 1; i < stops.length; i++) {
+      const d = rgbDist(stops[0], stops[i]);
+      if (d > bDist) {
+        bDist = d;
+        bBase = stops[i];
+      }
+    }
+    const bRgb = liftForAccent(bBase);
+    const accentRgb = `${aRgb[0]},${aRgb[1]},${aRgb[2]}`;
+    const borderA = `rgba(${accentRgb},${borderAlpha})`;
+    const borderB = `rgba(${bRgb[0]},${bRgb[1]},${bRgb[2]},${borderAlphaB})`;
+
+    return {
+      isAnimated: true,
+      vars: {
+        glow: "",
+        border: borderA,
+        accent: `rgb(${accentRgb})`,
+        accentRgb,
+      },
+      anim: {
+        gradient,
+        durationSec,
+        delaySec,
+        borderA,
+        borderB,
+      },
+    };
+  }
+
   window.TetraIcons = {
     ICONS,
     ICON_IDS,
@@ -439,7 +603,9 @@
     pencilSvg,
     renderIconPicker,
     hexToRgb,
+    hashString32,
     effectToCardStops,
     stopsToCardVars,
+    buildShowCardAnim,
   };
 })();

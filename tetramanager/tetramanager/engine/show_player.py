@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
 import os
+import random
 import threading
 import time
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..ddp_streamer import build_brightness_gamma_lut
 from ..fseq import FseqReader
@@ -24,9 +26,274 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_SHOW_PALETTE_CACHE_MAX = 16
+
+
+def _raw_pixel_rgb(buf: bytes, base_off: int, bpp: int, stype: str) -> Tuple[int, int, int]:
+    """Decode one un-gamma'd sRGB-like pixel from raw mapped channel bytes."""
+    if base_off < 0 or base_off + max(1, bpp) > len(buf):
+        return (0, 0, 0)
+    if stype == "ws2812_wwa" and bpp == 3:
+        cw, ww, amb = buf[base_off], buf[base_off + 1], buf[base_off + 2]
+        return (
+            min(255, int(ww + cw * 0.84 + amb)),
+            min(255, int(ww * 0.78 + cw * 0.91 + amb * 0.52)),
+            min(255, int(ww * 0.43 + cw + amb * 0.05)),
+        )
+    r0 = buf[base_off]
+    g0 = buf[base_off + 1] if bpp >= 2 else 0
+    b0 = buf[base_off + 2] if bpp >= 3 else 0
+    if bpp >= 5:
+        ww, cw = buf[base_off + 3], buf[base_off + 4]
+        return (
+            min(255, int(r0 + ww + cw * 0.84)),
+            min(255, int(g0 + ww * 0.78 + cw * 0.91)),
+            min(255, int(b0 + ww * 0.43 + cw)),
+        )
+    if bpp == 4:
+        w = buf[base_off + 3]
+        return (
+            min(255, int(r0 + w)),
+            min(255, int(g0 + w * 0.88)),
+            min(255, int(b0 + w * 0.68)),
+        )
+    return (r0, g0, b0)
+
+
+def _pick_span_hex(
+    buf: bytes,
+    s_base: int,
+    a: int,
+    b: int,
+    bpp: int,
+    stype: str,
+    min_peak: int = 20,
+) -> Optional[str]:
+    """Sample up to 7 evenly spaced pixels across [a, b) and return the brightest non-dark color."""
+    span = b - a
+    if span <= 0:
+        return None
+    if span <= 7:
+        idxs = range(a, b)
+    else:
+        idxs = (a + (i * (span - 1)) // 6 for i in range(7))
+    best_rgb = (0, 0, 0)
+    best_score = -1
+    best_peak = 0
+    for idx in idxs:
+        r, g, bl = _raw_pixel_rgb(buf, s_base + idx * bpp, bpp, stype)
+        peak = max(r, g, bl)
+        if peak < min_peak:
+            continue
+        chroma = peak - min(r, g, bl)
+        score = peak * 2 + chroma
+        if score > best_score:
+            best_score = score
+            best_peak = peak
+            best_rgb = (r, g, bl)
+    if best_peak < min_peak:
+        return None
+    return f"#{best_rgb[0]:02x}{best_rgb[1]:02x}{best_rgb[2]:02x}"
+
+
+def sample_show_palette(
+    fseq_path: str,
+    show_id: str,
+    controllers: List[ControllerConfig],
+    plugin_lights: List[Any],
+    sample_count: int = 24,
+) -> Dict[str, Any]:
+    """Sample real leaf-light colors across deterministic, stratified random timestamps of an `.fseq` file."""
+    fname = os.path.basename(fseq_path)
+    with FseqReader(fseq_path) as reader:
+        frame_count = max(0, int(reader.header.frame_count))
+        step_ms = max(1, int(reader.header.step_time_ms))
+        duration_ms = frame_count * step_ms
+        if frame_count == 0:
+            return {
+                "show_id": show_id,
+                "fseq_file": fname,
+                "duration_ms": 0,
+                "timestamps_ms": [],
+                "leaves": {},
+            }
+
+        def _stratified_frames(k: int, tag: str) -> List[int]:
+            if frame_count <= k:
+                return list(range(frame_count))
+            digest = hashlib.sha256(
+                f"{show_id}:{fname}:{frame_count}:{step_ms}:{tag}".encode("utf-8")
+            ).digest()
+            rng = random.Random(int.from_bytes(digest[:8], "big"))
+            picked = set()
+            for i in range(k):
+                lo = (i * frame_count) // k
+                hi = max(lo, ((i + 1) * frame_count) // k - 1)
+                picked.add(rng.randint(lo, hi))
+            return sorted(picked)
+
+        # Precompute controller strip/zone geometry once
+        ctrl_specs: List[Tuple[ControllerConfig, List[Tuple[str, int, int, int, int, str]]]] = []
+        for ctrl in controllers:
+            interleaved = ctrl.has_interleaved_shared_pins()
+            wire_offsets = ctrl.strip_wire_offsets() if interleaved else None
+            cursor = 0
+            spans: List[Tuple[str, int, int, int, int, str]] = []
+            for si, s in enumerate(ctrl.strips):
+                if not s.enabled or s.count <= 0:
+                    continue
+                bpp = s.ddp_channels_per_led()
+                stype = str(s.strip_type or "ws281x")
+                s_base = (
+                    int(wire_offsets[si])
+                    if wire_offsets is not None
+                    else (int(s.start_channel) if int(s.start_channel) >= 0 else cursor)
+                )
+                if s.zones:
+                    for zi, z in enumerate(s.zones):
+                        a = max(0, min(s.count - 1, int(z.start_led)))
+                        b = max(a + 1, min(s.count, int(z.stop_led)))
+                        spans.append((f"zone:{ctrl.id}:{si}:{zi}", s_base, a, b, bpp, stype))
+                else:
+                    spans.append((f"strip:{ctrl.id}:{si}", s_base, 0, s.count, bpp, stype))
+                cursor = s_base + s.count * bpp
+            if spans:
+                ctrl_specs.append((ctrl, spans))
+
+        def _sample_frame(frame_idx: int) -> Dict[str, str]:
+            raw = reader.read_frame(frame_idx)
+            if not raw:
+                return {}
+            snap: Dict[str, str] = {}
+            for ctrl, spans in ctrl_specs:
+                mapped = extract_controller_fseq_frame(ctrl, raw)
+                if not mapped:
+                    continue
+                for leaf_id, s_base, a, b, bpp, stype in spans:
+                    hx = _pick_span_hex(mapped, s_base, a, b, bpp, stype)
+                    if hx is not None:
+                        snap[leaf_id] = hx
+            raw_len = len(raw)
+            for pl in plugin_lights:
+                bpp = max(1, int(getattr(pl, "fseq_bpp", 3) or 3))
+                off = max(0, int(getattr(pl, "fseq_start_channel", 1) or 1) - 1)
+                if off + bpp > raw_len:
+                    continue
+                r, g, bl = _raw_pixel_rgb(raw, off, bpp, "ws281x")
+                if max(r, g, bl) >= 20:
+                    snap[str(pl.id)] = f"#{r:02x}{g:02x}{bl:02x}"
+            return snap
+
+        frame_indices = _stratified_frames(sample_count, "v1")
+        frame_snaps: Dict[int, Dict[str, str]] = {fi: _sample_frame(fi) for fi in frame_indices}
+        lit_count = sum(1 for sn in frame_snaps.values() if sn)
+        if lit_count < 4 and frame_count > sample_count:
+            extra_indices = _stratified_frames(sample_count * 2, "v1_extra")
+            for fi in extra_indices:
+                if fi not in frame_snaps:
+                    frame_snaps[fi] = _sample_frame(fi)
+            frame_indices = sorted(frame_snaps.keys())
+
+    timestamps_ms = [int(fi * step_ms) for fi in frame_indices]
+    all_leaf_ids = sorted({lid for sn in frame_snaps.values() for lid in sn.keys()})
+    leaves: Dict[str, List[Optional[str]]] = {
+        lid: [frame_snaps[fi].get(lid) for fi in frame_indices] for lid in all_leaf_ids
+    }
+    return {
+        "show_id": show_id,
+        "fseq_file": fname,
+        "duration_ms": duration_ms,
+        "timestamps_ms": timestamps_ms,
+        "leaves": leaves,
+    }
+
 
 class ShowPlayerMixin:
     """Mixin for `ShowEngine` driving synced `.fseq` shows and live xLights DDP Bridge."""
+
+    def get_show_palette(self: ShowEngine, show_id: str, guest_mode: bool = False) -> Dict[str, Any]:
+        """Return cached deterministic timestamped real leaf-light colors for a show."""
+        with self._cfg_lock:
+            cfg = self.config
+            target = next((s for s in cfg.shows if s.id == show_id), None)
+            controllers = list(cfg.controllers)
+        if target is None or (guest_mode and target.private):
+            raise KeyError(f"Show '{show_id}' not found")
+
+        fseq_file = str(target.fseq_file or "")
+        if not fseq_file:
+            return {"show_id": target.id, "fseq_file": "", "duration_ms": 0, "timestamps_ms": [], "leaves": {}}
+        fseq_path = os.path.join(self.fseq_dir, fseq_file)
+        try:
+            st = os.stat(fseq_path)
+            if not os.path.isfile(fseq_path):
+                raise FileNotFoundError(fseq_path)
+        except OSError:
+            return {
+                "show_id": target.id,
+                "fseq_file": fseq_file,
+                "duration_ms": 0,
+                "timestamps_ms": [],
+                "leaves": {},
+            }
+
+        plugin_lights = self.get_plugin_show_layout_lights()
+        layout_sig = tuple(
+            (
+                c.id,
+                c.fseq_start_channel,
+                tuple(
+                    (
+                        si,
+                        s.enabled,
+                        s.count,
+                        s.strip_type,
+                        s.start_channel,
+                        s.fseq_start_channel,
+                        s.fseq_mode,
+                        s.pin,
+                        tuple((z.start_led, z.stop_led) for z in s.zones),
+                    )
+                    for si, s in enumerate(c.strips)
+                ),
+            )
+            for c in controllers
+        )
+        plugin_sig = tuple((pl.id, pl.fseq_start_channel, pl.fseq_bpp) for pl in plugin_lights)
+        cache_key = (target.id, fseq_file, st.st_mtime_ns, st.st_size, layout_sig, plugin_sig)
+
+        with self._show_palette_lock:
+            cached = self._show_palette_cache.get(cache_key)
+        if cached is None:
+            try:
+                cached = sample_show_palette(fseq_path, target.id, controllers, plugin_lights)
+            except Exception as exc:
+                logger.warning("Failed to sample palette for show '%s' (%s): %s", target.id, fseq_file, exc)
+                cached = {
+                    "show_id": target.id,
+                    "fseq_file": fseq_file,
+                    "duration_ms": 0,
+                    "timestamps_ms": [],
+                    "leaves": {},
+                }
+            else:
+                with self._show_palette_lock:
+                    # Drop older entries for the same show_id so cache stays compact
+                    stale_keys = [k for k in self._show_palette_cache if k[0] == target.id]
+                    for k in stale_keys:
+                        self._show_palette_cache.pop(k, None)
+                    while len(self._show_palette_cache) >= _SHOW_PALETTE_CACHE_MAX:
+                        self._show_palette_cache.pop(next(iter(self._show_palette_cache)))
+                    self._show_palette_cache[cache_key] = cached
+
+        if guest_mode:
+            inv_ids = self.get_invisible_member_ids(cfg)
+            if inv_ids:
+                return {
+                    **cached,
+                    "leaves": {k: v for k, v in cached["leaves"].items() if k not in inv_ids},
+                }
+        return cached
 
     def start_show(self: ShowEngine, show_id: str, loop: bool = False) -> ShowItem:
         with self._cfg_lock:
@@ -558,7 +825,6 @@ class ShowPlayerMixin:
             self._show_fps = reader.header.fps
             self._show_pos_sec = 0.0
             self._show_sent_targets.clear()
-        self.reset_tile_colors_snapshot()
 
         # Defer media launch by `init_lookahead_us` so frames 0..N prefill ESP32 jitter buffers
         # BEFORE t=0 and frame 0 latches in lockstep with media t=0.000s (zero skipped intro frames!).
@@ -580,7 +846,6 @@ class ShowPlayerMixin:
         last_sent_raw_frame: Optional[bytes] = None
         last_sent_gb: int = 255
         last_sent_gamma: float = 1.0
-        last_show_frames: Dict[str, Tuple[ControllerConfig, bytes]] = {}
 
         # Disable cyclic GC during active playback to eliminate pause spikes
         gc.collect()
@@ -915,15 +1180,6 @@ class ShowPlayerMixin:
                 last_sent_raw_frame = raw_frame
                 last_sent_gb = smooth_show_bri
                 last_sent_gamma = gamma
-                if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
-                    has_subs = getattr(self, "_tile_colors_has_subs", None)
-                    if has_subs is None or has_subs():
-                        for pair in ctrl_frames:
-                            last_show_frames[pair[0].id] = pair
-                        if len(last_show_frames) > len(controllers):
-                            active_ids = {c.id for c in controllers}
-                            last_show_frames = {cid: p for cid, p in last_show_frames.items() if cid in active_ids}
-                        self._maybe_emit_tile_colors(cfg, list(last_show_frames.values()), gamma, time.monotonic())
 
                 # Smooth, rate-limited media clock PLL (polled right AFTER sending a frame).
                 poll_interval = clock.poll_interval_sec()
@@ -1001,7 +1257,6 @@ class ShowPlayerMixin:
                 self.sync_plugin_static_snapshots()
             else:
                 self._reconcile_playback_static_mode(restore=True)
-            self.reset_tile_colors_snapshot()
             logger.info("Show '%s' finished; returning to idle mode (%s)", show.name, self.config.idle_mode)
 
     def _invalidate_show_queue(
@@ -1122,8 +1377,6 @@ class ShowPlayerMixin:
                             pace_window_sec=0.0,
                             immediate=False,
                         )
-        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
-            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())
 
     def _send_fseq_frame(
         self: ShowEngine,
@@ -1186,8 +1439,6 @@ class ShowPlayerMixin:
                 gamma=gamma,
                 flush_immediate=flush_hue,
             )
-        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
-            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())
 
     def _on_bridge_frame(self: ShowEngine, raw_frame: bytes, _source_ip: str) -> None:
         """Forward a live xLights DDP frame to all ESP32 TetraNodes and show-capable plugins."""
@@ -1255,5 +1506,3 @@ class ShowPlayerMixin:
                 global_brightness=global_brightness,
                 gamma=gamma,
             )
-        if ctrl_frames and getattr(self, "_tile_colors_cb", None) is not None:
-            self._maybe_emit_tile_colors(cfg, ctrl_frames, gamma, time.monotonic())

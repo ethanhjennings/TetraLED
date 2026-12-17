@@ -209,12 +209,8 @@ class ShowEngine(
         self._studio_preview_start_mono: float = 0.0
         self._studio_preview_last_ws_mono: float = 0.0
         self._studio_preview_cb: Optional[Callable[[bytes], None]] = None
-        self._tile_colors_cb: Optional[Callable[[Dict[str, Any], Dict[str, Any]], None]] = None
-        self._tile_colors_has_subs: Optional[Callable[[], bool]] = None
-        self._last_tile_colors_mono: float = 0.0
-        self._last_tile_colors_snap: Optional[Dict[str, Any]] = None
-        self._tile_colors_ungamma_key: float = 0.0
-        self._tile_colors_ungamma_lut: Optional[Tuple[int, ...]] = None
+        self._show_palette_lock = threading.Lock()
+        self._show_palette_cache: Dict[Any, Dict[str, Any]] = {}
         self._home_shader_states: Dict[str, ShaderStateBox] = {}
         self._mic_lock = threading.Lock()
         self._mic_audio: Dict[str, Any] = {}
