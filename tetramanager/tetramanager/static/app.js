@@ -5270,7 +5270,7 @@ function _renderAddHomeLightList() {
     ? lights.filter((l) => (l.name || "").toLowerCase().includes(q) || (l.parent || "").toLowerCase().includes(q))
     : lights;
   const strips = filtered.filter((l) => !l.pluginId);
-  const pluginMods = window.TetraPlugins ? window.TetraPlugins.listActive() : [];
+  const pluginMods = window.TetraPlugins ? window.TetraPlugins.getEnabledModules() : [];
   const renderSection = (title, items) => {
     if (!items.length) return "";
     return `
@@ -6850,6 +6850,8 @@ function setEffectModalTab(tab) {
   });
   document.getElementById("effTabEffect")?.classList.toggle("hidden", effModalTab !== "effect");
   document.getElementById("effTabSettings")?.classList.toggle("hidden", effModalTab !== "settings");
+  const card = document.querySelector("#effectModal .modal-card");
+  if (card) card.scrollTop = 0;
 }
 
 document.querySelectorAll("#effModalTabs .pill").forEach((pill) => {

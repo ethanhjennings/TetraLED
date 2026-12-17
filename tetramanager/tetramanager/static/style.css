@@ -2133,7 +2133,6 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; }
   max-height: 92vh;
   overflow-x: hidden;
   overflow-y: auto;
-  contain: layout style;
   transform: translateY(0) scale(1);
   opacity: 1;
   transition: none;
