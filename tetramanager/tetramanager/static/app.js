@@ -1011,6 +1011,7 @@ async function loadConfig() {
   renderHomeStrips();
   updateOverridesBar();
   renderShows();
+  if (typeof renderVirtualStripsNodes === "function") renderVirtualStripsNodes();
   if (effModalDraft && typeof renderEffPresetsBar === "function") renderEffPresetsBar(true);
 }
 
@@ -2432,6 +2433,15 @@ function applyOptimisticMasterPowerCaches(targetPower, powerMap = null) {
     }
   }
   window.TetraPlugins?.setAllPowerLocal(desired, powerMap);
+  if (appConfig && Array.isArray(appConfig.virtual_strips)) {
+    for (const vs of appConfig.virtual_strips) {
+      const lObj = lightById.get(`virtual:${vs.id}`);
+      if (isGuest && lObj?.isPrivate) continue;
+      if (vs.disabled) { vs.power = false; continue; }
+      if (powerMap) vs.power = !!powerMap[`virtual:${vs.id}`];
+      else if (!desired) vs.power = false;
+    }
+  }
   if (appConfig && Array.isArray(appConfig.groups)) {
     for (const g of appConfig.groups) {
       if (isGuest && _isGroupPrivateEffective(g, groupsById, lightById)) continue;
@@ -3060,6 +3070,7 @@ function getAllHomeLights() {
           ctrlId: c.id,
           stripIdx: realSIdx,
           zoneIdx: -1,
+          ledCount: Number(s.count) || 0,
         });
       } else {
         zones.forEach((z, zIdx) => {
@@ -3097,6 +3108,7 @@ function getAllHomeLights() {
             ctrlId: c.id,
             stripIdx: realSIdx,
             zoneIdx: realZIdx,
+            ledCount: Math.max(0, (Number(z.stop_led ?? s.count) || 0) - (Number(z.start_led ?? 0) || 0)),
           });
         });
       }
@@ -3105,6 +3117,68 @@ function getAllHomeLights() {
 
   if (window.TetraPlugins) {
     lights.push(...window.TetraPlugins.getAllPluginHomeLights());
+  }
+
+  const vstrips = Array.isArray(appConfig?.virtual_strips) ? appConfig.virtual_strips : [];
+  if (vstrips.length) {
+    const baseMap = new Map(lights.map((l) => [l.id, l]));
+    for (const vs of vstrips) {
+      if (!vs || !vs.id) continue;
+      const segs = Array.isArray(vs.segments) ? vs.segments : [];
+      let totalLeds = 0;
+      let anyOnline = false;
+      let foundAny = false;
+      let parentVisibility = "public";
+      for (const seg of segs) {
+        const m = baseMap.get(seg.target_id);
+        if (m) {
+          foundAny = true;
+          if (m.online) anyOnline = true;
+          parentVisibility = _maxVis(parentVisibility, m.visibility || "public");
+          const baseLen = m.kind === "strip" || m.kind === "zone" ? Math.max(0, Number(m.ledCount) || 0) : 1;
+          const s0 = seg.start_led != null ? Math.max(0, Math.min(baseLen, Number(seg.start_led) || 0)) : 0;
+          const s1 = seg.stop_led != null ? Math.max(s0, Math.min(baseLen, Number(seg.stop_led) || baseLen)) : baseLen;
+          totalLeds += (s1 - s0) + Math.max(0, Number(seg.gap_after) || 0);
+        } else if (seg.target_id && !seg.target_id.startsWith("strip:") && !seg.target_id.startsWith("zone:")) {
+          totalLeds += 1 + Math.max(0, Number(seg.gap_after) || 0);
+        }
+      }
+      const ownVisibility = _normVis(vs.visibility, vs.private);
+      const visibility = _maxVis(ownVisibility, parentVisibility);
+      const ownPrivate = ownVisibility !== "public";
+      const parentPrivate = parentVisibility !== "public";
+      const ownDisabled = !!vs.disabled;
+      lights.push({
+        id: `virtual:${vs.id}`,
+        kind: "virtual",
+        pluginId: "",
+        virtualId: vs.id,
+        name: vs.name || "Combo Strip",
+        parent: `Combo · ${segs.length} part${segs.length === 1 ? "" : "s"} · ${totalLeds} LED${totalLeds === 1 ? "" : "s"}`,
+        parentHint: "Combo",
+        online: foundAny ? anyOnline : true,
+        isSingle: false,
+        power: ownDisabled ? false : !!vs.power,
+        brightness: vs.brightness ?? 255,
+        effect: vs.effect || null,
+        transition: vs.transition || null,
+        ownPrivate,
+        parentPrivate,
+        isPrivate: ownPrivate || parentPrivate,
+        ownVisibility,
+        parentVisibility,
+        visibility,
+        ownDisabled,
+        parentDisabled: false,
+        disabled: ownDisabled,
+        ctrlId: "",
+        stripIdx: -1,
+        zoneIdx: -1,
+        segments: segs,
+        ledCount: totalLeds,
+        supportsDimming: true,
+      });
+    }
   }
   if (_pendingPowerGuards.size > 0) {
     for (const l of lights) {
@@ -3912,6 +3986,16 @@ function renderHueLightRow(l, opts = {}) {
       }
       toggleHtml = `<label class="power-switch">
         <input type="checkbox" ${isOn ? "checked" : ""} data-pid="${esc(l.pluginId)}" data-lid="${esc(l.id)}"${disAttr} onchange="homeTogglePluginLight(this.dataset.pid, this.dataset.lid, this.checked)" />
+        <span class="power-slider"></span>
+      </label>`;
+    } else if (l.kind === "virtual") {
+      const idAttr = omitDomId ? "" : ` id="vbri-${esc(l.virtualId)}"`;
+      briHtml = `<div class="strip-tile-bri">
+        <input type="range" min="0" max="255" value="${shownBri}" style="${fillStyle}" data-vid="${esc(l.virtualId)}"${disAttr} oninput="homeBriVirtual(this.dataset.vid, +this.value, false)" onchange="homeBriVirtual(this.dataset.vid, +this.value, true)" />
+        <strong${idAttr} data-bri-lbl-for="${esc(l.id)}">${pct(shownBri)}</strong>
+      </div>`;
+      toggleHtml = `<label class="power-switch">
+        <input type="checkbox" ${isOn ? "checked" : ""} data-vid="${esc(l.virtualId)}"${disAttr} onchange="homeToggleVirtual(this.dataset.vid, this.checked)" />
         <span class="power-slider"></span>
       </label>`;
     } else {
@@ -5451,6 +5535,10 @@ document.getElementById("btnHomeAddLight")?.addEventListener("click", () => {
   _closeHomeAddMenu();
   openAddHomeLightModal();
 });
+document.getElementById("btnHomeAddVirtualStrip")?.addEventListener("click", () => {
+  _closeHomeAddMenu();
+  openVirtualStripEditor("");
+});
 
 let _homeLightDraft = new Set();
 function _renderAddHomeLightList() {
@@ -6446,6 +6534,13 @@ window.clearLightEffect = async function (lightId) {
       if (mod && typeof mod.patchLight === "function") {
         await mod.patchLight(light, { clear_effect: true }, false);
       }
+    } else if (light.kind === "virtual") {
+      await api(`/api/virtual-strips/${encodeURIComponent(light.virtualId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear_effect: true }),
+      });
+      await loadConfig();
     } else {
       const url =
         light.kind === "zone"
@@ -7280,6 +7375,13 @@ async function _pushEffModalLightVisibility(nextVis, prevVis) {
       if (mod && typeof mod.patchLight === "function") {
         await mod.patchLight(t, body, false);
       }
+    } else if (t.kind === "virtual") {
+      await api(`/api/virtual-strips/${encodeURIComponent(t.virtualId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      await loadConfig();
     } else if (t.kind === "zone") {
       await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
         method: "PATCH",
@@ -7378,6 +7480,13 @@ async function _pushEffModalLightDisabled(nextVal) {
       if (mod && typeof mod.patchLight === "function") {
         await mod.patchLight(t, { disabled: val }, false);
       }
+    } else if (t.kind === "virtual") {
+      await api(`/api/virtual-strips/${encodeURIComponent(t.virtualId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ disabled: val }),
+      });
+      await loadConfig();
     } else if (t.kind === "zone") {
       await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
         method: "PATCH",
@@ -7558,6 +7667,12 @@ function _applyMemberEffectClearOptimistic(memberIds, clearEff, clearTr) {
       });
     });
   }
+  for (const vs of (appConfig?.virtual_strips || [])) {
+    if (set.has(`virtual:${vs.id}`)) {
+      if (clearEff) vs.effect = null;
+      if (clearTr) vs.transition = null;
+    }
+  }
 }
 
 function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, applyMembers) {
@@ -7588,6 +7703,7 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
             for (const z of s.zones || []) z.effect = null;
           }
         }
+        for (const vs of appConfig.virtual_strips || []) vs.effect = null;
       }
     }
     refreshStaticHueCardColors();
@@ -7610,6 +7726,16 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
         }
         _applyMemberEffectClearOptimistic(grp.members, touchEff, touchTr);
       }
+    }
+    if (touchEff) refreshStaticHueCardColors();
+    return;
+  }
+
+  if (target.kind === "virtual") {
+    const vs = (appConfig?.virtual_strips || []).find((v) => v.id === target.virtualId);
+    if (vs) {
+      if (touchEff) vs.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
+      if (touchTr) vs.transition = trObj;
     }
     if (touchEff) refreshStaticHueCardColors();
     return;
@@ -7753,6 +7879,22 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
             renderHomeScenes();
             _setEffModalStatus("Saved", 1400);
           }
+        } else if (t.kind === "virtual") {
+          const res = await api(`/api/virtual-strips/${encodeURIComponent(t.virtualId)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(baseBody),
+          });
+          if (res && res.virtual_strip && appConfig && Array.isArray(appConfig.virtual_strips)) {
+            const idx = appConfig.virtual_strips.findIndex((v) => v.id === t.virtualId);
+            if (idx >= 0) appConfig.virtual_strips[idx] = res.virtual_strip;
+          }
+          if (!isLive) {
+            renderHomeGroups();
+            renderHomeStrips();
+            renderHomeScenes();
+            _setEffModalStatus("Saved", 1400);
+          }
         } else if (t.kind === "zone") {
           await api(`/api/controllers/${encodeURIComponent(t.ctrlId)}/strips/${t.stripIdx}/zones/${t.zoneIdx}`, {
             method: "PATCH",
@@ -7837,6 +7979,7 @@ window.openLightEffectEditor = function (targetId) {
   effModalTarget = {
     kind: light.kind,
     pluginId: light.pluginId || "",
+    virtualId: light.virtualId || "",
     id: light.id,
     ctrlId: light.ctrlId,
     stripIdx: light.stripIdx,
@@ -7853,7 +7996,11 @@ window.openLightEffectEditor = function (targetId) {
   };
   effModalVisibility = _normVis(light.ownVisibility, light.ownPrivate);
   effModalMinVisibility = _normVis(light.parentVisibility, light.parentPrivate);
-  effModalInheritVisNote = effModalMinVisibility !== "public" ? `Inherited minimum (${effModalMinVisibility}) from parent node/GPIO.` : "";
+  effModalInheritVisNote = effModalMinVisibility !== "public"
+    ? (light.kind === "virtual"
+      ? `Inherited minimum (${effModalMinVisibility}) from a merged strip or light.`
+      : `Inherited minimum (${effModalMinVisibility}) from parent node/GPIO.`)
+    : "";
   effModalPrivate = effModalVisibility !== "public";
   document.getElementById("effModalTitle").textContent = light.name;
   document.getElementById("effModalSub").textContent = grpOv
@@ -7934,6 +8081,15 @@ window.openLightEffectEditor = function (targetId) {
 
   const defOpenSec = document.getElementById("effDefaultOpenSection");
   document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
+  const vsSec = document.getElementById("effVirtualStripSection");
+  if (vsSec) {
+    const showVs = light.kind === "virtual" && authRole !== "guest";
+    vsSec.classList.toggle("hidden", !showVs);
+    if (showVs) {
+      const sumEl = document.getElementById("effVirtualStripSummary");
+      if (sumEl) sumEl.textContent = _formatVirtualStripChain(light.segments || []);
+    }
+  }
   const defOpenCb = document.getElementById("effDefaultOpenToggle");
   if (defOpenSec) defOpenSec.classList.toggle("hidden", authRole === "guest");
   if (defOpenCb) {
@@ -8059,6 +8215,7 @@ window.openGroupEffectEditor = function (groupId) {
 
   document.getElementById("effDefaultOpenSection")?.classList.add("hidden");
   document.getElementById("effDisabledSection")?.classList.add("hidden");
+  document.getElementById("effVirtualStripSection")?.classList.add("hidden");
   const privSec = document.getElementById("effPrivacySection");
   const privHint = document.getElementById("effPrivateHint");
   privSec?.classList.remove("hidden");
@@ -8106,6 +8263,7 @@ window.openGlobalEffectEditor = function () {
   _syncEffModalTabsForRole(true);
   document.getElementById("effDisabledSection")?.classList.add("hidden");
   document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
+  document.getElementById("effVirtualStripSection")?.classList.add("hidden");
 
   const applyRow = document.getElementById("effGroupApplyRow");
   const applyCb = document.getElementById("effGroupApplyMembers");
@@ -8414,6 +8572,13 @@ window.toggleLightPrivate = async function (lightId) {
       if (mod && typeof mod.patchLight === "function") {
         await mod.patchLight(light, { private: nextVal }, false);
       }
+    } else if (light.kind === "virtual") {
+      await api(`/api/virtual-strips/${encodeURIComponent(light.virtualId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ private: nextVal }),
+      });
+      await loadConfig();
     } else {
       const url =
         light.kind === "zone"
@@ -8510,7 +8675,7 @@ function _lightTileSig(l, opts = {}) {
 
 function _matchesHomeLightsFilter(l, filter) {
   if (!filter || filter === "all") return true;
-  if (filter === "led") return l.kind === "strip" || l.kind === "zone";
+  if (filter === "led") return l.kind === "strip" || l.kind === "zone" || l.kind === "virtual";
   if (filter === "hue") return l.pluginId === "hue" || l.kind === "hue";
   if (filter === "kasa") return l.pluginId === "kasa" || l.kind === "kasa";
   return true;
@@ -8586,6 +8751,408 @@ function _markLightTilePowerUi(lightId, power, { instant = false } = {}) {
     }
   });
 }
+
+// ---------------- VIRTUAL / COMBO STRIPS (MERGED ORDERED STRIPS) ----------------
+let _vsDraftSegs = [];
+let _vsDragIdx = -1;
+
+function _getNonVirtualHomeLights() {
+  return getAllHomeLights().filter((l) => l.kind !== "virtual");
+}
+
+function _formatVirtualStripChain(segments) {
+  const byId = new Map(_getNonVirtualHomeLights().map((l) => [l.id, l]));
+  const segs = Array.isArray(segments) ? segments : [];
+  if (!segs.length) return "No strips or lights merged yet.";
+  let totalLeds = 0;
+  const parts = segs.map((seg) => {
+    const m = byId.get(seg.target_id);
+    const name = m ? m.name : `(missing: ${seg.target_id})`;
+    const len = m ? (m.kind === "strip" || m.kind === "zone" ? Math.max(0, Number(m.ledCount) || 0) : 1) : 0;
+    const gap = Math.max(0, Number(seg.gap_after) || 0);
+    totalLeds += len + gap;
+    let lbl = seg.reversed ? `${name} (⇄)` : name;
+    if (gap > 0) lbl += ` +${gap}`;
+    return lbl;
+  });
+  return `${parts.join(" → ")} · ${totalLeds} LED${totalLeds === 1 ? "" : "s"}`;
+}
+
+window.homeToggleVirtual = async function (virtualId, power) {
+  const vs = (appConfig?.virtual_strips || []).find((v) => v.id === virtualId);
+  const lightId = `virtual:${virtualId}`;
+  const lObj = getAllHomeLights().find((l) => l.id === lightId);
+  if (!vs || lObj?.disabled || (authRole === "guest" && lObj?.isPrivate)) {
+    renderHomeGroups();
+    renderHomeStrips();
+    return;
+  }
+  const desired = !!power;
+  _setPendingPower([lightId], desired, 2500);
+  vs.power = desired;
+  _markLightTilePowerUi(lightId, desired);
+  renderHomeGroups();
+  syncMasterPowerToggle(true);
+  try {
+    const res = await api(`/api/virtual-strips/${encodeURIComponent(virtualId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ power: desired }),
+    });
+    if (res && res.virtual_strip) {
+      Object.assign(vs, res.virtual_strip);
+    }
+    _shrinkPendingPower([lightId], 220);
+  } catch (e) {
+    _clearPendingPower([lightId]);
+    toast("Toggle failed: " + e.message);
+    await loadConfig();
+  }
+};
+
+window.homeBriVirtual = function (virtualId, brightness, isFinal = false) {
+  const vs = (appConfig?.virtual_strips || []).find((v) => v.id === virtualId);
+  const lightId = `virtual:${virtualId}`;
+  const lObj = getAllHomeLights().find((l) => l.id === lightId);
+  if (!vs || lObj?.disabled || (authRole === "guest" && lObj?.isPrivate)) {
+    renderHomeGroups();
+    renderHomeStrips();
+    return;
+  }
+  const bri = Math.max(0, Math.min(255, Math.round(+brightness || 0)));
+  const wasOff = !vs.power;
+  if (bri === 0 && wasOff) {
+    _syncLightBriVisuals(lightId, 0);
+    return;
+  }
+  const turnOn = bri > 0 && wasOff;
+  if (turnOn) {
+    _snapPowerFade(lightId, true);
+    vs.power = true;
+    _markLightTilePowerUi(lightId, true);
+  } else {
+    _cancelPowerFade(lightId);
+  }
+  vs.brightness = bri;
+  _syncLightBriVisuals(lightId, bri);
+  if (lObj && (vs.power || bri > 0)) {
+    const eff = _resolveEffectiveEffectForLight({ ...lObj, power: vs.power, brightness: bri });
+    document.querySelectorAll(`.hue-card.hue-light-row.is-on[data-light-id="${_cssEsc(lightId)}"]`).forEach((tile) => {
+      const cState = _computeCardColorState(eff, true, bri, null);
+      _applyCardVarsToEl(tile, cState.vars, true, cState.anim);
+    });
+  }
+  const body = turnOn ? { brightness: bri, power: true } : { brightness: bri };
+  liveDispatch(
+    `vbri:${virtualId}`,
+    body,
+    async (payload, isLive) => {
+      try {
+        const res = await api(`/api/virtual-strips/${encodeURIComponent(virtualId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(isLive ? { ...payload, live: true } : payload),
+        });
+        if (res && res.virtual_strip) Object.assign(vs, res.virtual_strip);
+      } catch (e) {
+        if (!isLive) {
+          toast("Brightness update failed: " + e.message);
+          loadConfig();
+        }
+      }
+    },
+    { final: !!isFinal }
+  );
+};
+
+function _renderVirtualStripEditorLists() {
+  const segWrap = document.getElementById("vsSegmentsList");
+  const pickWrap = document.getElementById("vsPickerList");
+  const badge = document.getElementById("vsSummaryBadge");
+  const allLights = _getNonVirtualHomeLights();
+  const byId = new Map(allLights.map((l) => [l.id, l]));
+
+  let totalLeds = 0;
+  if (segWrap) {
+    if (!_vsDraftSegs.length) {
+      segWrap.innerHTML = `<div class="vs-empty">No strips added yet. Click any strip or light below to append it.</div>`;
+    } else {
+      segWrap.innerHTML = _vsDraftSegs
+        .map((seg, idx) => {
+          const m = byId.get(seg.target_id);
+          const name = m ? m.name : seg.target_id;
+          const isLed = m && (m.kind === "strip" || m.kind === "zone");
+          const len = m ? (isLed ? Math.max(0, Number(m.ledCount) || 0) : 1) : 0;
+          const gap = Math.max(0, Number(seg.gap_after) || 0);
+          totalLeds += len + gap;
+          const meta = m
+            ? `${m.parent || m.kind} · ${isLed ? `${len} LEDs` : "1 px"}${m.online ? "" : " · offline"}`
+            : "Missing light (will be skipped)";
+          return `
+            <div class="vs-seg-row" draggable="true" data-vsi="${idx}">
+              <span class="vs-drag-handle" title="Drag to reorder">&#8942;&#8942;</span>
+              <span class="vs-seg-idx">${idx + 1}</span>
+              <span class="vs-seg-info">
+                <span class="vs-seg-name">${esc(name)}</span>
+                <span class="muted vs-seg-meta">${esc(meta)}</span>
+              </span>
+              <button type="button" class="vs-seg-rev ${seg.reversed ? "active" : ""}" data-vsi="${idx}" title="${seg.reversed ? "Reversed (End → Start)" : "Normal (Start → End)"}">&harr;</button>
+              <label class="vs-seg-gap" title="Optional dark spacer LEDs after this segment">
+                <span>Gap</span>
+                <input type="number" class="vs-gap-inp" data-vsi="${idx}" min="0" max="512" step="1" value="${gap}" />
+              </label>
+              <span class="vs-seg-acts">
+                <button type="button" class="tpat-mini-btn vs-mv-up" data-vsi="${idx}" ${idx === 0 ? "disabled" : ""} title="Move up">&uarr;</button>
+                <button type="button" class="tpat-mini-btn vs-mv-dn" data-vsi="${idx}" ${idx === _vsDraftSegs.length - 1 ? "disabled" : ""} title="Move down">&darr;</button>
+                <button type="button" class="tpat-mini-btn vs-rm" data-vsi="${idx}" title="Remove">&times;</button>
+              </span>
+            </div>`;
+        })
+        .join("");
+
+      segWrap.querySelectorAll(".vs-seg-row").forEach((row) => {
+        row.addEventListener("dragstart", (ev) => {
+          _vsDragIdx = +row.dataset.vsi;
+          row.classList.add("is-dragging");
+          ev.dataTransfer.effectAllowed = "move";
+          try { ev.dataTransfer.setData("text/plain", String(_vsDragIdx)); } catch (_) {}
+        });
+        row.addEventListener("dragend", () => {
+          _vsDragIdx = -1;
+          segWrap.querySelectorAll(".vs-seg-row").forEach((r) => r.classList.remove("is-dragging", "is-drop-over"));
+        });
+        row.addEventListener("dragover", (ev) => {
+          if (_vsDragIdx < 0) return;
+          ev.preventDefault();
+          row.classList.add("is-drop-over");
+        });
+        row.addEventListener("dragleave", () => row.classList.remove("is-drop-over"));
+        row.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          row.classList.remove("is-drop-over");
+          const to = +row.dataset.vsi;
+          if (_vsDragIdx < 0 || _vsDragIdx === to) return;
+          const [moved] = _vsDraftSegs.splice(_vsDragIdx, 1);
+          _vsDraftSegs.splice(to, 0, moved);
+          _vsDragIdx = -1;
+          _renderVirtualStripEditorLists();
+        });
+      });
+      segWrap.querySelectorAll(".vs-seg-rev").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = +btn.dataset.vsi;
+          _vsDraftSegs[i].reversed = !_vsDraftSegs[i].reversed;
+          _renderVirtualStripEditorLists();
+        });
+      });
+      segWrap.querySelectorAll(".vs-gap-inp").forEach((inp) => {
+        inp.addEventListener("change", () => {
+          const i = +inp.dataset.vsi;
+          _vsDraftSegs[i].gap_after = Math.max(0, Math.min(512, Math.round(+inp.value || 0)));
+          _renderVirtualStripEditorLists();
+        });
+      });
+      segWrap.querySelectorAll(".vs-mv-up").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = +btn.dataset.vsi;
+          if (i <= 0) return;
+          [_vsDraftSegs[i - 1], _vsDraftSegs[i]] = [_vsDraftSegs[i], _vsDraftSegs[i - 1]];
+          _renderVirtualStripEditorLists();
+        });
+      });
+      segWrap.querySelectorAll(".vs-mv-dn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const i = +btn.dataset.vsi;
+          if (i >= _vsDraftSegs.length - 1) return;
+          [_vsDraftSegs[i + 1], _vsDraftSegs[i]] = [_vsDraftSegs[i], _vsDraftSegs[i + 1]];
+          _renderVirtualStripEditorLists();
+        });
+      });
+      segWrap.querySelectorAll(".vs-rm").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          _vsDraftSegs.splice(+btn.dataset.vsi, 1);
+          _renderVirtualStripEditorLists();
+        });
+      });
+    }
+  }
+  if (badge) {
+    badge.textContent = `${_vsDraftSegs.length} part${_vsDraftSegs.length === 1 ? "" : "s"} · ${totalLeds} LED${totalLeds === 1 ? "" : "s"}`;
+  }
+
+  if (pickWrap) {
+    const q = (document.getElementById("vsPickerSearch")?.value || "").trim().toLowerCase();
+    const counts = new Map();
+    for (const s of _vsDraftSegs) counts.set(s.target_id, (counts.get(s.target_id) || 0) + 1);
+    const filtered = allLights.filter((l) => !q || l.name.toLowerCase().includes(q) || (l.parent || "").toLowerCase().includes(q));
+    if (!filtered.length) {
+      pickWrap.innerHTML = `<div class="vs-empty">No matching strips or lights.</div>`;
+    } else {
+      pickWrap.innerHTML = filtered
+        .map((l) => {
+          const c = counts.get(l.id) || 0;
+          const isLed = l.kind === "strip" || l.kind === "zone";
+          const sz = isLed ? `${l.ledCount || 0} LEDs` : "1 px";
+          return `
+            <div class="vs-pick-row ${c > 0 ? "is-added" : ""}" data-lid="${esc(l.id)}" role="button" tabindex="0">
+              <span class="vs-seg-info">
+                <span class="vs-seg-name">${esc(l.name)}</span>
+                <span class="muted vs-seg-meta">${esc(l.parent || l.kind)} · ${sz}${l.online ? "" : " · offline"}</span>
+              </span>
+              <span class="btn btn-sm btn-subtle" style="pointer-events:none;">${c > 0 ? `Added (${c}) +` : "+ Add"}</span>
+            </div>`;
+        })
+        .join("");
+      pickWrap.querySelectorAll(".vs-pick-row").forEach((row) => {
+        const add = () => {
+          if (_vsDraftSegs.length >= 64) { toast("Maximum 64 segments per combo strip"); return; }
+          _vsDraftSegs.push({ target_id: row.dataset.lid, reversed: false, gap_after: 0 });
+          _renderVirtualStripEditorLists();
+        };
+        row.addEventListener("click", add);
+        row.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); add(); }
+        });
+      });
+    }
+  }
+}
+
+window.openVirtualStripEditor = function (virtualId = "") {
+  if (authRole === "guest") return;
+  const existing = virtualId ? (appConfig?.virtual_strips || []).find((v) => v.id === virtualId) : null;
+  document.getElementById("vsEditId").value = existing ? existing.id : "";
+  document.getElementById("vsModalTitle").textContent = existing ? "Edit Combo Strip" : "New Combo Strip";
+  document.getElementById("vsNameInput").value = existing ? (existing.name || "") : "";
+  document.getElementById("vsPickerSearch").value = "";
+  document.getElementById("vsAddToHomeWrap")?.classList.toggle("hidden", !!existing);
+  const addHomeCb = document.getElementById("vsAddToHome");
+  if (addHomeCb) addHomeCb.checked = true;
+  document.getElementById("btnVsDelete")?.classList.toggle("hidden", !existing);
+  _vsDraftSegs = existing
+    ? (existing.segments || []).map((s) => ({
+        target_id: s.target_id,
+        reversed: !!s.reversed,
+        gap_after: Math.max(0, Number(s.gap_after) || 0),
+        start_led: s.start_led ?? null,
+        stop_led: s.stop_led ?? null,
+      }))
+    : [];
+  _renderVirtualStripEditorLists();
+  document.getElementById("virtualStripModal")?.classList.remove("hidden");
+  document.getElementById("vsNameInput")?.focus();
+};
+
+async function deleteVirtualStripById(virtualId, modalToClose = "") {
+  const existing = (appConfig?.virtual_strips || []).find((v) => v.id === virtualId);
+  if (!existing) return;
+  if (!window.confirm(`Delete combo strip "${existing.name}"? The underlying strips and lights will stay intact.`)) return;
+  try {
+    const res = await api(`/api/virtual-strips/${encodeURIComponent(virtualId)}`, { method: "DELETE" });
+    if (res && res.config) appConfig = res.config;
+    if (modalToClose) closeModal(modalToClose);
+    renderHomeGroups();
+    renderHomeStrips();
+    renderVirtualStripsNodes();
+    syncMasterPowerToggle(true);
+    toast(`Deleted combo strip "${existing.name}"`);
+  } catch (e) {
+    toast("Delete failed: " + e.message);
+  }
+}
+
+function renderVirtualStripsNodes() {
+  const wrap = document.getElementById("virtualStripsNodesWrap");
+  if (!wrap) return;
+  if (authRole === "guest") {
+    wrap.innerHTML = "";
+    return;
+  }
+  const list = Array.isArray(appConfig?.virtual_strips) ? appConfig.virtual_strips : [];
+  if (!list.length) {
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.innerHTML = `
+    <div class="card vs-nodes-card">
+      <div class="card-head" style="margin-bottom:4px;">
+        <div>
+          <h3 style="margin:0; font-size:0.98rem;">Combo / Merged Strips</h3>
+          <div class="muted" style="font-size:0.75rem; margin-top:2px;">Virtual strips combining multiple strips, zones, or lights end-to-end into one continuous effect.</div>
+        </div>
+        <span class="badge">${list.length}</span>
+      </div>
+      <div class="vs-nodes-list">
+        ${list
+          .map(
+            (vs) => `
+          <div class="vs-nodes-row">
+            <div style="flex:1 1 200px; min-width:0;">
+              <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                <strong style="font-size:0.86rem;">${esc(vs.name)}</strong>
+                <span class="badge ${vs.power ? "badge-ok" : ""}" style="font-size:0.65rem;">${vs.disabled ? "Disabled" : vs.power ? "Active" : "Standby"}</span>
+              </div>
+              <div class="vs-nodes-chain">${esc(_formatVirtualStripChain(vs.segments))}</div>
+            </div>
+            <div class="btn-row" style="gap:6px;">
+              <button type="button" class="btn btn-sm" data-vid="${esc(vs.id)}" onclick="openVirtualStripEditor(this.dataset.vid)">Edit</button>
+              <button type="button" class="btn btn-sm btn-danger" data-vid="${esc(vs.id)}" onclick="deleteVirtualStripById(this.dataset.vid)">Delete</button>
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>
+    </div>`;
+}
+
+document.getElementById("btnAddVirtualStrip")?.addEventListener("click", () => openVirtualStripEditor(""));
+document.getElementById("vsPickerSearch")?.addEventListener("input", _renderVirtualStripEditorLists);
+document.getElementById("btnVsReverseAll")?.addEventListener("click", () => {
+  if (!_vsDraftSegs.length) return;
+  _vsDraftSegs = _vsDraftSegs.slice().reverse().map((s) => ({ ...s, reversed: !s.reversed }));
+  _renderVirtualStripEditorLists();
+});
+document.getElementById("btnVsDelete")?.addEventListener("click", () => {
+  const vid = document.getElementById("vsEditId")?.value || "";
+  if (vid) deleteVirtualStripById(vid, "virtualStripModal");
+});
+document.getElementById("btnEffEditVirtualStrip")?.addEventListener("click", () => {
+  const vid = effModalTarget?.kind === "virtual" ? effModalTarget.virtualId : "";
+  if (!vid) return;
+  closeModal("effectModal");
+  openVirtualStripEditor(vid);
+});
+document.getElementById("btnEffDeleteVirtualStrip")?.addEventListener("click", () => {
+  const vid = effModalTarget?.kind === "virtual" ? effModalTarget.virtualId : "";
+  if (vid) deleteVirtualStripById(vid, "effectModal");
+});
+document.getElementById("virtualStripForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = (document.getElementById("vsNameInput")?.value || "").trim();
+  const id = (document.getElementById("vsEditId")?.value || "").trim();
+  if (!name) { toast("Enter a name"); return; }
+  if (!_vsDraftSegs.length) { toast("Add at least one strip or light to merge"); return; }
+  const btn = document.getElementById("btnVsSave");
+  const addToHome = !id && !!document.getElementById("vsAddToHome")?.checked;
+  await withButtonSpinner(btn, "Saving…", async () => {
+    try {
+      const res = await api("/api/virtual-strips", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, name, segments: _vsDraftSegs, add_to_home: addToHome }),
+      });
+      if (res && res.config) appConfig = res.config;
+      closeModal("virtualStripModal");
+      renderHomeGroups();
+      renderHomeStrips();
+      renderVirtualStripsNodes();
+      syncMasterPowerToggle(true);
+      toast(id ? `Updated combo strip "${name}"` : `Created combo strip "${name}"`);
+    } catch (err) {
+      toast("Save failed: " + err.message);
+    }
+  });
+});
 
 window.homeTogglePluginLight = async function (pluginId, lightId, power) {
   const mod = window.TetraPlugins?.get(pluginId);
@@ -8900,6 +9467,7 @@ function computeControllerStripRanges(ctrl) {
 }
 
 function renderNodesTree() {
+  if (typeof renderVirtualStripsNodes === "function") renderVirtualStripsNodes();
   const wrap = document.getElementById("nodesTree");
   if (!wrap || authRole === "guest") return;
 

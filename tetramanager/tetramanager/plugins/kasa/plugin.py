@@ -999,6 +999,33 @@ class KasaPlugin(LightProviderPlugin):
                         t_item["hsv"] = (h, s)
                     targets[dev.id] = t_item
 
+        virt_ov = getattr(eng, "_virtual_light_overrides", None) or {}
+        if virt_ov:
+            bri_v = float(global_brightness)
+            for dev in active_devs:
+                if dev.disabled:
+                    continue
+                v_pix = virt_ov.get(f"kasa:{dev.id}")
+                if v_pix is None:
+                    continue
+                vr, vg, vb, vs_sc, _va = v_pix
+                sc_v = bri_v * vs_sc
+                rt = min(255.0, vr * sc_v)
+                gt = min(255.0, vg * sc_v)
+                bt = min(255.0, vb * sc_v)
+                animated_ids.add(dev.id)
+                if dev.supports_dimming:
+                    h, s, v = rgb_to_kasa_hsv(rt, gt, bt)
+                    if v <= 1:
+                        targets[dev.id] = {"on": False}
+                    else:
+                        t_item = {"on": True, "brightness": max(1, min(100, v))}
+                        if dev.supports_color:
+                            t_item["hsv"] = (h, s)
+                        targets[dev.id] = t_item
+                else:
+                    targets[dev.id] = {"on": max(rt, gt, bt) > 12.0}
+
         transitions = {
             dev.id: eng._resolve_transition(
                 dev.transition, f"kasa:{dev.id}", group_tr_map, global_on_ms, global_off_ms

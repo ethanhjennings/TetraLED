@@ -396,6 +396,8 @@ EFFECT_BLEND_MODES = (
 )
 MAX_EFFECT_STACK_LAYERS = 6
 MAX_EFFECT_PRESETS = 64
+MAX_VIRTUAL_STRIPS = 32
+MAX_VIRTUAL_STRIP_SEGMENTS = 64
 
 
 class EffectStackLayer(BaseModel):
@@ -494,6 +496,60 @@ class EffectPreset(BaseModel):
     effect: EffectOverride = Field(default_factory=lambda: EffectOverride(mode="warm_white_shimmer"))
     private: bool = False
     created_at: float = 0.0
+
+
+class VirtualStripSegment(BaseModel):
+    """One ordered strip, zone, or single-pixel plugin light inside a VirtualStrip."""
+    target_id: str = Field(default="")
+    reversed: bool = False
+    start_led: Optional[int] = Field(default=None, ge=0, le=2048)
+    stop_led: Optional[int] = Field(default=None, ge=1, le=2048)
+    gap_after: int = Field(default=0, ge=0, le=512)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_segment(cls, data):
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        d["target_id"] = str(d.get("target_id") or "").strip()
+        d["reversed"] = bool(d.get("reversed", False))
+        try:
+            d["gap_after"] = max(0, min(512, int(d.get("gap_after", 0) or 0)))
+        except Exception:
+            d["gap_after"] = 0
+        if d.get("start_led") in ("", None):
+            d["start_led"] = None
+        if d.get("stop_led") in ("", None):
+            d["stop_led"] = None
+        return d
+
+
+class VirtualStrip(VisibilitySyncMixin, BaseModel):
+    """Virtual/combo strip concatenating multiple physical strips, zones, or lights in arbitrary order.
+
+    Canonical light ID: `"virtual:<id>"`.
+    When `power` is True (and not `disabled`), it renders its effect across the full merged pixel
+    count and crossfades/overrides those pixels on each member light; when False, each member
+    light behaves independently.
+    """
+    id: str = Field(default="")
+    name: str = Field(default="Combo Strip")
+    segments: List[VirtualStripSegment] = Field(default_factory=list)
+    power: bool = False
+    brightness: int = Field(default=255, ge=0, le=255)
+    effect: Optional[EffectOverride] = None
+    transition: Optional[TransitionConfig] = None
+    private: bool = False
+    visibility: VisibilityLevel = "public"
+    disabled: bool = False
+
+    @model_validator(mode="after")
+    def _cap_segments(self):
+        cleaned = [s for s in self.segments if s.target_id and not s.target_id.startswith("virtual:")]
+        self.segments = cleaned[:MAX_VIRTUAL_STRIP_SEGMENTS]
+        self.name = (self.name or "").strip()[:80] or "Combo Strip"
+        return self
 
 
 class TransitionConfig(BaseModel):
@@ -1090,6 +1146,7 @@ class AppConfig(BaseModel):
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     effect_presets: List[EffectPreset] = Field(default_factory=list)
+    virtual_strips: List[VirtualStrip] = Field(default_factory=list)
     controllers: List[ControllerConfig] = Field(default_factory=list)
     groups: List[LightGroup] = Field(default_factory=list)
     auto_groups_initialized: bool = False
@@ -1167,6 +1224,8 @@ class AppConfig(BaseModel):
             self.effect_layers = self.effect_layers[:MAX_EFFECT_STACK_LAYERS]
         if len(self.effect_presets) > MAX_EFFECT_PRESETS:
             self.effect_presets = self.effect_presets[:MAX_EFFECT_PRESETS]
+        if len(self.virtual_strips) > MAX_VIRTUAL_STRIPS:
+            self.virtual_strips = self.virtual_strips[:MAX_VIRTUAL_STRIPS]
         return self
 
 

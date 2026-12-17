@@ -31,6 +31,7 @@ from ..models import (
     EffectStackLayer,
     LightGroup,
     StripConfig,
+    VirtualStrip,
 )
 from ..time_sync import master_clock_us
 from .channel_mapper import (
@@ -156,6 +157,13 @@ class AmbientRendererMixin:
                     req = self._effect_required_fps(eff, base_fps)
                     if req > best_fps:
                         best_fps = req
+        for vs in (cfg.virtual_strips or []):
+            if not vs.power or vs.disabled or not vs.segments:
+                continue
+            eff = self._resolve_effect(vs.effect, f"virtual:{vs.id}", gmap, geff)
+            req = self._effect_required_fps(eff, base_fps)
+            if req > best_fps:
+                best_fps = req
         if best_fps == 0:
             best_fps = self._effect_required_fps(geff, base_fps)
         return best_fps
@@ -788,6 +796,326 @@ class AmbientRendererMixin:
             cursor = max(cursor, start + span)
         return bytes(out)
 
+    @staticmethod
+    def _resolve_virtual_strip_plan(
+        cfg: AppConfig,
+        vs: VirtualStrip,
+    ) -> Tuple[int, List[Tuple[Any, ...]]]:
+        """Resolve a `VirtualStrip` into `(total_leds, entries)` of ordered output slices."""
+        ctrl_by_id = {c.id: c for c in cfg.controllers}
+        entries: List[Tuple[Any, ...]] = []
+        cursor = 0
+        for seg in vs.segments:
+            tid = seg.target_id
+            if not tid or tid.startswith("virtual:"):
+                continue
+            parts = tid.split(":")
+            prefix = parts[0]
+            if prefix in ("strip", "zone"):
+                want_zone = prefix == "zone"
+                if len(parts) != (4 if want_zone else 3):
+                    continue
+                ctrl = ctrl_by_id.get(parts[1])
+                if ctrl is None:
+                    continue
+                try:
+                    si = int(parts[2])
+                    zi = int(parts[3]) if want_zone else -1
+                except ValueError:
+                    continue
+                if si < 0 or si >= len(ctrl.strips):
+                    continue
+                strip = ctrl.strips[si]
+                if not strip.enabled or strip.count <= 0:
+                    continue
+                if want_zone:
+                    if zi < 0 or zi >= len(strip.zones):
+                        continue
+                    zone = strip.zones[zi]
+                    base_start = max(0, min(strip.count, int(zone.start_led)))
+                    base_stop = max(base_start, min(strip.count, int(zone.stop_led)))
+                    base_len = base_stop - base_start
+                    if base_len <= 0:
+                        continue
+                    sub_s = max(0, min(base_len, int(seg.start_led))) if seg.start_led is not None else 0
+                    sub_e = max(sub_s, min(base_len, int(seg.stop_led))) if seg.stop_led is not None else base_len
+                    seg_len = sub_e - sub_s
+                    if seg_len <= 0:
+                        continue
+                    p_start = base_start + sub_s
+                    p_stop = base_start + sub_e
+                    phys_rev = bool(seg.reversed) ^ bool(zone.reversed)
+                    disabled = bool(strip.disabled or zone.disabled)
+                else:
+                    base_len = int(strip.count)
+                    sub_s = max(0, min(base_len, int(seg.start_led))) if seg.start_led is not None else 0
+                    sub_e = max(sub_s, min(base_len, int(seg.stop_led))) if seg.stop_led is not None else base_len
+                    seg_len = sub_e - sub_s
+                    if seg_len <= 0:
+                        continue
+                    p_start = sub_s
+                    p_stop = sub_e
+                    phys_rev = bool(seg.reversed)
+                    disabled = bool(strip.disabled)
+                entries.append(("led", ctrl.id, si, p_start, p_stop, phys_rev, disabled, cursor, cursor + seg_len))
+                cursor += seg_len + int(seg.gap_after or 0)
+            elif ":" in tid:
+                entries.append(("plugin", tid, cursor, cursor + 1))
+                cursor += 1 + int(seg.gap_after or 0)
+        return cursor, entries
+
+    def _get_cached_virtual_strip_plan(
+        self: ShowEngine, cfg: AppConfig, vs: VirtualStrip
+    ) -> Tuple[int, List[Tuple[Any, ...]]]:
+        rev = getattr(self, "_cfg_rev", 0)
+        cache = getattr(self, "_vs_plan_cache", None)
+        if cache is None or getattr(self, "_vs_plan_cache_rev", -1) != rev:
+            cache = {}
+            self._vs_plan_cache = cache
+            self._vs_plan_cache_rev = rev
+        hit = cache.get(vs.id)
+        if hit is not None:
+            return hit
+        plan = self._resolve_virtual_strip_plan(cfg, vs)
+        cache[vs.id] = plan
+        return plan
+
+    def _render_effect_to_rgb(
+        self: ShowEngine,
+        eff: EffectOverride,
+        count: int,
+        t_sec: float,
+        fps: int,
+        *,
+        current_tick: int = 0,
+        shimmer_frame: int = 0,
+        node_fps: float = 200.0,
+    ) -> np.ndarray:
+        """Render any single or stacked `EffectOverride` into `(count, 3)` float32 sRGB `[0, 1]`."""
+        if count <= 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        if eff.has_stack():
+            return self._render_effect_stack_rgb(
+                eff, count, t_sec, fps=fps, current_tick=current_tick,
+                shimmer_frame=shimmer_frame, node_fps=node_fps,
+            )
+        ly = EffectStackLayer(
+            mode=eff.mode,
+            solid_color=eff.solid_color,
+            test_speed=eff.test_speed,
+            test_fps=eff.test_fps,
+            warm_white=eff.warm_white,
+            shimmer=eff.shimmer,
+            color_fx=eff.color_fx,
+            custom_effect_id=eff.custom_effect_id,
+            custom_effect_params=eff.custom_effect_params,
+        )
+        return self._render_single_layer_rgb(
+            ly, count, t_sec, fps, cfg=self.config, layer_idx=0,
+            current_tick=current_tick, shimmer_frame=shimmer_frame, node_fps=node_fps,
+        )
+
+    def _step_virtual_strip_fades(
+        self: ShowEngine,
+        cfg: AppConfig,
+        dt_sec: float,
+        group_map: Dict[str, EffectOverride],
+        global_eff: EffectOverride,
+        group_tr_map: Dict[str, Tuple[Optional[int], Optional[int]]],
+        global_on_ms: int,
+        global_off_ms: int,
+        now_mono: float,
+    ) -> Tuple[List[Tuple[VirtualStrip, float, float, EffectOverride]], bool, set[str], set[str]]:
+        """Advance power & brightness fades for all virtual strips.
+
+        Returns `(active_vs, any_fading, active_ctrl_ids, stopped_ctrl_ids)`.
+        """
+        vstrips = cfg.virtual_strips or []
+        prev_map: Dict[str, set[str]] = getattr(self, "_vs_prev_ctrls", None) or {}
+        if not vstrips and not prev_map:
+            return [], False, set(), set()
+
+        active_vs: List[Tuple[VirtualStrip, float, float, EffectOverride]] = []
+        any_fading = False
+        active_ctrls: set[str] = set()
+        next_prev_map: Dict[str, set[str]] = {}
+        seen_ids: set[str] = set()
+
+        for vs in vstrips:
+            seen_ids.add(vs.id)
+            tid = f"virtual:{vs.id}"
+            eff = self._resolve_effect(vs.effect, tid, group_map, global_eff)
+            is_on = bool(vs.power and (not vs.disabled) and eff.mode != "off" and vs.segments)
+            if eff.mode != "off":
+                self._last_active_eff[tid] = eff
+            on_ms, off_ms = self._resolve_transition(
+                vs.transition, tid, group_tr_map, global_on_ms, global_off_ms
+            )
+            pwr_key = f"pwr:{tid}"
+            bri_key = f"bri:{tid}"
+            pwr_gain = float(
+                self._fader.step_power(
+                    pwr_key, is_on, dt_sec,
+                    on_sec=on_ms / 1000.0, off_sec=off_ms / 1000.0, now_mono=now_mono,
+                )
+            )
+            target_bri = float(vs.brightness)
+            smooth_bri = float(self._fader.step_slider(bri_key, target_bri, dt_sec))
+            if (
+                self._fader.has_active_power_fade(pwr_key, is_on)
+                or self._fader.has_active_slider_fade(bri_key, target_bri)
+            ):
+                any_fading = True
+            if pwr_gain > 1e-4:
+                render_eff = (
+                    self._last_active_eff[tid]
+                    if (eff.mode == "off" and tid in self._last_active_eff)
+                    else eff
+                )
+                active_vs.append((vs, pwr_gain, smooth_bri, render_eff))
+                _, entries = self._get_cached_virtual_strip_plan(cfg, vs)
+                cset = {e[1] for e in entries if e[0] == "led" and not e[6]}
+                if cset:
+                    next_prev_map[vs.id] = cset
+                    active_ctrls.update(cset)
+
+        stopped_ctrls: set[str] = set()
+        for vid, old_cset in prev_map.items():
+            for cid in old_cset:
+                if cid not in active_ctrls:
+                    stopped_ctrls.add(cid)
+        self._vs_prev_ctrls = next_prev_map
+        return active_vs, any_fading, active_ctrls, stopped_ctrls
+
+    def _compute_virtual_strip_overlays(
+        self: ShowEngine,
+        cfg: AppConfig,
+        active_vs: List[Tuple[VirtualStrip, float, float, EffectOverride]],
+        t_sec: float,
+        fps: int,
+        current_tick: int,
+        shimmer_frame: int,
+        node_fps: float,
+    ) -> Tuple[Dict[str, List[Tuple[Any, ...]]], Dict[str, Tuple[float, float, float, float]]]:
+        """Render each active virtual strip once and split into per-controller and per-plugin slices."""
+        ctrl_overlays: Dict[str, List[Tuple[Any, ...]]] = {}
+        plugin_overrides: Dict[str, Tuple[float, float, float, float]] = {}
+        for vs, pwr_gain, smooth_bri, eff in active_vs:
+            total_leds, entries = self._get_cached_virtual_strip_plan(cfg, vs)
+            if total_leds <= 0:
+                continue
+            vs_alpha = max(0.0, min(1.0, float(pwr_gain)))
+            vs_scale = max(0.0, min(1.0, (pwr_gain * smooth_bri) / 255.0))
+            rgb_all = self._render_effect_to_rgb(
+                eff, total_leds, t_sec, fps,
+                current_tick=current_tick, shimmer_frame=shimmer_frame, node_fps=node_fps,
+            )
+            for ent in entries:
+                if ent[0] == "led":
+                    _, cid, si, p_start, p_stop, phys_rev, disabled, v_s, v_e = ent
+                    if disabled:
+                        continue
+                    ctrl_overlays.setdefault(cid, []).append(
+                        (si, p_start, p_stop, phys_rev, rgb_all[v_s:v_e], vs_scale, vs_alpha)
+                    )
+                else:
+                    _, tid, v_s, _ = ent
+                    sr = max(0.0, min(1.0, float(rgb_all[v_s, 0])))
+                    sg = max(0.0, min(1.0, float(rgb_all[v_s, 1])))
+                    sb = max(0.0, min(1.0, float(rgb_all[v_s, 2])))
+                    prev = plugin_overrides.get(tid)
+                    if prev is not None and vs_alpha < 0.999:
+                        inv = 1.0 - vs_alpha
+                        ps = prev[3]
+                        pr, pg, pb = prev[0] * ps * inv, prev[1] * ps * inv, prev[2] * ps * inv
+                        nr, ng, nb = pr + sr * vs_scale, pg + sg * vs_scale, pb + sb * vs_scale
+                        mx = max(nr, ng, nb, 1e-6)
+                        if mx > 1.0:
+                            nr, ng, nb = nr / mx, ng / mx, nb / mx
+                        plugin_overrides[tid] = (nr, ng, nb, 1.0, min(1.0, prev[4] * inv + vs_alpha))
+                    else:
+                        plugin_overrides[tid] = (sr, sg, sb, vs_scale, vs_alpha)
+        return ctrl_overlays, plugin_overrides
+
+    @staticmethod
+    def _apply_virtual_overlays_to_frame(
+        ctrl: ControllerConfig,
+        base_data: bytes,
+        overlays: List[Tuple[Any, ...]],
+        *,
+        global_brightness: int,
+        gamma: float,
+        frame_idx: int,
+        eff_fps: float,
+        enable_dither: bool,
+        min_lit: float,
+    ) -> bytes:
+        """Overlay virtual strip RGB slices onto a post-processed hardware frame for `ctrl`."""
+        if not overlays:
+            return base_data
+        interleaved = ctrl.has_interleaved_shared_pins()
+        total_len = ctrl.hardware_total_channels() if interleaved else ctrl.total_channels()
+        if total_len <= 0:
+            return base_data
+        if base_data and len(base_data) >= total_len:
+            buf = bytearray(base_data[:total_len])
+        else:
+            buf = bytearray(total_len)
+            if base_data:
+                buf[: len(base_data)] = base_data
+
+        wire_offsets = ctrl.strip_wire_offsets() if interleaved else None
+        shared = ctrl.shared_pins()
+        log_offsets: List[int] = []
+        if not interleaved:
+            cur = 0
+            for s in ctrl.strips:
+                if not s.enabled or s.count <= 0:
+                    log_offsets.append(-1)
+                    continue
+                st = s.start_channel if s.start_channel >= 0 else cur
+                log_offsets.append(st)
+                cur = max(cur, st + s.count * s.ddp_channels_per_led())
+
+        for si, p_start, p_stop, phys_rev, seg_rgb, vs_scale, vs_alpha in overlays:
+            if si < 0 or si >= len(ctrl.strips):
+                continue
+            strip = ctrl.strips[si]
+            bpp = strip.ddp_channels_per_led()
+            strip_base = wire_offsets[si] if wire_offsets is not None else log_offsets[si]
+            if strip_base < 0:
+                continue
+            seg_len = p_stop - p_start
+            if seg_len <= 0:
+                continue
+            flip = bool(phys_rev) ^ (bool(strip.reversed) and strip.pin in shared)
+            slice_rgb = seg_rgb[::-1] if flip else seg_rgb
+            pack_strip = strip if seg_len == strip.count else strip.model_copy(update={"count": seg_len})
+            packed = pack_rgb_float_dithered(
+                slice_rgb,
+                pack_strip,
+                frame_idx=frame_idx,
+                brightness=global_brightness,
+                gamma=gamma,
+                enable_dither=enable_dither,
+                eff_fps=eff_fps,
+                uniform_scale=vs_scale,
+                min_lit=min_lit,
+            )
+            dst_off = strip_base + p_start * bpp
+            nbytes = min(len(packed), total_len - dst_off)
+            if nbytes <= 0 or dst_off < 0:
+                continue
+            if vs_alpha >= 0.999:
+                buf[dst_off : dst_off + nbytes] = packed[:nbytes]
+            else:
+                inv = np.float32(1.0 - vs_alpha)
+                dst_arr = np.frombuffer(buf, dtype=np.uint8, count=nbytes, offset=dst_off).astype(np.float32)
+                src_arr = np.frombuffer(packed, dtype=np.uint8, count=nbytes).astype(np.float32)
+                blended = np.clip(np.rint(dst_arr * inv + src_arr), 0.0, 255.0).astype(np.uint8)
+                buf[dst_off : dst_off + nbytes] = blended.tobytes()
+        return bytes(buf)
+
     def _render_effect_wire_buffer(
         self: ShowEngine,
         ctrl: ControllerConfig,
@@ -1387,6 +1715,30 @@ class AmbientRendererMixin:
                 normal_controllers.append(ctrl)
                 ctrl_fade_data[ctrl.id] = (s_map, e_map)
 
+        active_vs, vs_fading, vs_ctrl_ids, vs_stopped_ctrl_ids = self._step_virtual_strip_fades(
+            cfg,
+            dt_sec,
+            group_map=group_map,
+            global_eff=global_eff,
+            group_tr_map=group_tr_map,
+            global_on_ms=global_on_ms,
+            global_off_ms=global_off_ms,
+            now_mono=now_mono,
+        )
+        if vs_fading:
+            any_fade_active = True
+        if vs_ctrl_ids or vs_stopped_ctrl_ids:
+            normal_id_set = {c.id for c in normal_controllers}
+            for ctrl in all_controllers:
+                if ctrl.id in active_previews:
+                    continue
+                if ctrl.id in vs_stopped_ctrl_ids and not ctrl.enabled:
+                    self._ctrl_blackout_tail[ctrl.id] = max(self._ctrl_blackout_tail.get(ctrl.id, 0), 3)
+                if (ctrl.id in vs_ctrl_ids or ctrl.id in vs_stopped_ctrl_ids) and ctrl.id not in normal_id_set:
+                    normal_controllers.append(ctrl)
+                    ctrl_fade_data.setdefault(ctrl.id, ({}, {}))
+                    normal_id_set.add(ctrl.id)
+
         is_sync_test = idle_mode_snap in ("fast_chase", "chase_strobe", "sync_strobe") or fps >= 240
         has_blackout_tail = any(v > 0 for v in self._ctrl_blackout_tail.values())
         flush_once = bool(getattr(self, "_flush_idle_queue_once", False)) and (not is_sync_test) and (not active_previews)
@@ -1482,6 +1834,22 @@ class AmbientRendererMixin:
             else None
         )
 
+        if active_vs:
+            vs_ctrl_overlays, vs_plugin_overrides = self._compute_virtual_strip_overlays(
+                cfg,
+                active_vs,
+                t_sec=t_sec,
+                fps=fps,
+                current_tick=current_tick,
+                shimmer_frame=f_idx,
+                node_fps=float(interactive_hz if interactive else fps),
+            )
+            self._virtual_light_overrides = vs_plugin_overrides
+        else:
+            vs_ctrl_overlays = {}
+            if getattr(self, "_virtual_light_overrides", None):
+                self._virtual_light_overrides = {}
+
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             custom_ts_frames: List[Tuple[ControllerConfig, bytes, int]] = []
@@ -1528,6 +1896,20 @@ class AmbientRendererMixin:
                     render_eff_map=e_map,
                     ctrl_eff_fps=ctrl_eff_fps,
                 )
+                c_overlays = vs_ctrl_overlays.get(ctrl.id)
+                if c_overlays:
+                    dither_on = bool(getattr(cfg, "enable_dithering", False))
+                    data = self._apply_virtual_overlays_to_frame(
+                        ctrl_render,
+                        data,
+                        c_overlays,
+                        global_brightness=global_brightness,
+                        gamma=gamma,
+                        frame_idx=ctrl_fidx,
+                        eff_fps=ctrl_eff_fps if dither_on else 0.0,
+                        enable_dither=dither_on,
+                        min_lit=black_floor,
+                    )
                 if data:
                     if ctrl.relay_enabled and ctrl.relay_power_save and any(data):
                         self._note_ctrl_lit(ctrl.id, now_mono)

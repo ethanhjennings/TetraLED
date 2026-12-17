@@ -4755,6 +4755,215 @@ def test_effect_stack_layering_and_presets() -> None:
             eng.streamer.close()
 
 
+def test_virtual_combo_strips() -> None:
+    """Verify virtual/combo strip pixel ordering, reversal, gaps, overlays, CRUD, scenes, master power, and guest RBAC."""
+    from tetramanager.models import (
+        ColorFxConfig,
+        EffectOverride,
+        GradientStop,
+        LightGroup,
+        StripZone,
+        VirtualStrip,
+        VirtualStripSegment,
+    )
+    from tetramanager.server import create_app
+
+    # 1. Model validation: nested virtual: filtered out, 64-segment cap
+    vs_clean = VirtualStrip(
+        id="vs_val",
+        name="Val",
+        segments=[VirtualStripSegment(target_id="virtual:self")]
+        + [VirtualStripSegment(target_id=f"hue:{i}") for i in range(80)],
+    )
+    assert len(vs_clean.segments) == 64
+    assert all(not s.target_id.startswith("virtual:") for s in vs_clean.segments)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        try:
+            c1 = ControllerConfig(
+                id="vsc1",
+                name="Node1",
+                ip="192.168.0.221",
+                enabled=False,  # stays off to verify virtual strip can still drive it
+                strips=[
+                    StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=False),
+                    StripConfig(
+                        pin=12,
+                        count=8,
+                        strip_type="ws281x",
+                        start_channel=12,
+                        power=True,
+                        zones=[
+                            StripZone(name="Z0", start_led=2, stop_led=6, power=True),
+                            StripZone(name="ZDis", start_led=6, stop_led=8, power=True, disabled=True),
+                        ],
+                    ),
+                ],
+            )
+            c2 = ControllerConfig(
+                id="vsc2",
+                name="Node2",
+                ip="192.168.0.222",
+                enabled=True,
+                strips=[
+                    StripConfig(pin=16, count=2, strip_type="ws281x", start_channel=0, power=True),
+                    StripConfig(pin=12, count=2, strip_type="ws281x", start_channel=6, visibility="private"),
+                ],
+            )
+            eng.upsert_controller(c1)
+            eng.upsert_controller(c2)
+
+            # 2. Plan & continuous linear gradient mapping across c1:strip0 (4) + gap(2) + c1:zone0 reversed (4) + c1:zone1 disabled (2) + hue:0 (1) + c2:strip0 (2) = 15 px
+            vs = VirtualStrip(
+                id="vs_room",
+                name="Room Loop",
+                power=True,
+                brightness=255,
+                segments=[
+                    VirtualStripSegment(target_id="strip:vsc1:0", gap_after=2),
+                    VirtualStripSegment(target_id="zone:vsc1:1:0", reversed=True),
+                    VirtualStripSegment(target_id="zone:vsc1:1:1"),
+                    VirtualStripSegment(target_id="hue:0"),
+                    VirtualStripSegment(target_id="strip:vsc2:0"),
+                ],
+                effect=EffectOverride(
+                    mode="gradient",
+                    color_fx=ColorFxConfig(
+                        palette_id="custom",
+                        stops=[GradientStop(pos=0.0, color=[255, 0, 0]), GradientStop(pos=1.0, color=[0, 0, 255])],
+                        speed=0.0,
+                        blend="linear",
+                    ),
+                ),
+            )
+            saved_vs, _ = eng.upsert_virtual_strip(vs, add_to_home=True)
+            assert f"virtual:{saved_vs.id}" in eng.get_config().home_lights
+
+            cfg = eng.get_config()
+            total_leds, entries = eng._resolve_virtual_strip_plan(cfg, saved_vs)
+            assert total_leds == 4 + 2 + 4 + 2 + 1 + 2
+
+            # Shimmer FPS propagation
+            vs_shim = saved_vs.model_copy(update={"effect": EffectOverride(mode="shimmer")})
+            cfg_shim = cfg.model_copy(update={"virtual_strips": [vs_shim]})
+            assert eng._compute_idle_fps(cfg_shim) >= 140
+
+            ctrl_ov, plug_ov = eng._compute_virtual_strip_overlays(
+                cfg, [(saved_vs, 1.0, 255.0, saved_vs.effect)], 0.0, 60, 0, 0, 60.0
+            )
+            assert "hue:0" in plug_ov
+            hr, hg, hb, hsc, ha = plug_ov["hue:0"]
+            assert hsc == 1.0 and ha == 1.0 and hb > hr  # pixel 12/14 is mostly blue
+
+            # Apply overlays onto c1 (base all zeros) and c2
+            f1 = eng._apply_virtual_overlays_to_frame(
+                c1, bytes(c1.total_channels()), ctrl_ov["vsc1"],
+                global_brightness=255, gamma=1.0, frame_idx=0, eff_fps=0.0, enable_dither=False, min_lit=0.0,
+            )
+            # Pixel 0 of strip 0 = v_idx 0 -> pure red (255, 0, 0)
+            assert f1[0] >= 250 and f1[2] <= 5
+            # Zone0 occupies strip1 leds 2..5 (byte offsets 12 + 2*3 = 18 .. 29), reversed from v_idx 6..9
+            # So led 5 gets v_idx 6 (redder) and led 2 gets v_idx 9 (bluer)
+            z0_led2_b = f1[12 + 2 * 3 + 2]
+            z0_led5_b = f1[12 + 5 * 3 + 2]
+            assert z0_led2_b > z0_led5_b + 30, f"expected reversed zone0: led2_b={z0_led2_b} led5_b={z0_led5_b}"
+            # Disabled zone1 (strip1 leds 6..7) stays zero
+            assert all(b == 0 for b in f1[12 + 6 * 3 : 12 + 8 * 3])
+
+            f2 = eng._apply_virtual_overlays_to_frame(
+                c2, bytes(c2.total_channels()), ctrl_ov["vsc2"],
+                global_brightness=255, gamma=1.0, frame_idx=0, eff_fps=0.0, enable_dither=False, min_lit=0.0,
+            )
+            # Last pixel of c2 strip0 = v_idx 14 -> pure blue (0, 0, 255)
+            assert f2[3] <= 5 and f2[5] >= 250
+
+            # Crossfade at alpha=0.5 over full-green base
+            green_base = bytes([0, 200, 0] * 4)
+            ctrl_ov_half, _ = eng._compute_virtual_strip_overlays(
+                cfg, [(saved_vs, 0.5, 255.0, EffectOverride(mode="solid", solid_color=[200, 0, 0]))],
+                0.0, 60, 0, 0, 60.0,
+            )
+            f2_half = eng._apply_virtual_overlays_to_frame(
+                c2, green_base, ctrl_ov_half["vsc2"],
+                global_brightness=255, gamma=1.0, frame_idx=0, eff_fps=0.0, enable_dither=False, min_lit=0.0,
+            )
+            assert 90 <= f2_half[0] <= 110 and 90 <= f2_half[1] <= 110 and f2_half[2] == 0
+
+            # 3. Fade stepping & stopped_ctrl_ids notification
+            eng._fader.sync_power("pwr:virtual:vs_room", True)
+            eng._fader.sync_slider("bri:virtual:vs_room", 255.0)
+            act, _, act_c, stop_c = eng._step_virtual_strip_fades(
+                eng.get_config(), 0.02, {}, EffectOverride(mode="solid"), {}, 0, 0, 1.0
+            )
+            assert len(act) == 1 and "vsc1" in act_c and not stop_c
+            eng.update_virtual_strip_state("vs_room", power=False)
+            act2, _, act_c2, stop_c2 = eng._step_virtual_strip_fades(
+                eng.get_config(), 0.02, {}, EffectOverride(mode="solid"), {}, 0, 0, 2.0
+            )
+            assert len(act2) == 0 and "vsc1" in stop_c2
+
+            # 4. Scene capture/restore & master power semantics
+            eng.update_virtual_strip_state("vs_room", power=True, brightness=180)
+            sc = eng.capture_scene("VS Scene")
+            assert sc.lights["virtual:vs_room"].power is True and sc.lights["virtual:vs_room"].brightness == 180
+            eng.set_master_power(False)
+            assert eng.get_config().virtual_strips[0].power is False
+            # All On (restore_last=False) does NOT hijack with standby combo strip
+            eng.set_master_power(True, restore_last=False)
+            assert eng.get_config().virtual_strips[0].power is False
+            # Scene restore turns it back on
+            eng.activate_scene(sc.id)
+            assert eng.get_config().virtual_strips[0].power is True
+
+            # 5. REST API CRUD, group cleanup, and privacy inheritance / guest RBAC
+            with TestClient(app) as client:
+                r_priv = client.post(
+                    "/api/virtual-strips",
+                    json={
+                        "name": "PrivCombo",
+                        "segments": [{"target_id": "strip:vsc2:1"}],  # private strip!
+                        "add_to_home": False,
+                    },
+                )
+                assert r_priv.status_code == 200
+                priv_vid = r_priv.json()["virtual_strip"]["id"]
+
+                r_inv = client.post(
+                    "/api/virtual-strips",
+                    json={"name": "InvCombo", "segments": [{"target_id": "strip:vsc2:0"}], "add_to_home": False},
+                )
+                inv_vid = r_inv.json()["virtual_strip"]["id"]
+                assert client.patch(f"/api/virtual-strips/{inv_vid}", json={"visibility": "invisible"}).status_code == 200
+
+                eng.upsert_group(LightGroup(id="g_vs", name="WithVS", members=["virtual:vs_room", "strip:vsc2:0"]))
+
+                eng.security.set_ui_password("pw1234", enable=True)
+                eng.security.set_guest_mode_enabled(True)
+                assert client.post("/api/auth/guest").status_code == 200
+                glist = client.get("/api/virtual-strips").json()["virtual_strips"]
+                gids = {v["id"]: v for v in glist}
+                assert "vs_room" in gids and priv_vid in gids and inv_vid not in gids
+                assert gids[priv_vid]["private"] is True
+                # Guest can toggle public combo strip, blocked on private & blocked on admin fields/CRUD
+                assert client.patch("/api/virtual-strips/vs_room", json={"brightness": 120}).status_code == 200
+                assert client.patch(f"/api/virtual-strips/{priv_vid}", json={"power": True}).status_code == 403
+                assert client.patch("/api/virtual-strips/vs_room", json={"name": "Nope"}).status_code == 403
+                assert client.post("/api/virtual-strips", json={"name": "No", "segments": [{"target_id": "strip:vsc2:0"}]}).status_code == 403
+                assert client.delete("/api/virtual-strips/vs_room").status_code == 403
+
+                assert client.post("/api/auth/login", json={"password": "pw1234"}).status_code == 200
+                assert client.delete("/api/virtual-strips/vs_room").status_code == 200
+                after = eng.get_config()
+                assert "virtual:vs_room" not in after.home_lights
+                grp_after = next(g for g in after.groups if g.id == "g_vs")
+                assert "virtual:vs_room" not in grp_after.members
+                assert client.delete("/api/virtual-strips/vs_room").status_code == 404
+        finally:
+            eng.streamer.close()
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -4791,6 +5000,7 @@ def run_all() -> None:
     test_hue_unreachable_bulb_does_not_veto_slider_multicast()
     test_group_and_light_icons_and_show_palette()
     test_effect_stack_layering_and_presets()
+    test_virtual_combo_strips()
     print("tests/test_reliability_and_hil.py OK (23 tests)")
 
 

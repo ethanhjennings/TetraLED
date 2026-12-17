@@ -162,6 +162,12 @@
                   </span>
                   <span><strong>Add Single Light</strong><small class="muted">Show individual light on Home</small></span>
                 </button>
+                <button type="button" class="home-add-menu-item" id="btnHomeAddVirtualStrip" role="menuitem">
+                  <span class="home-add-menu-icon" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                  </span>
+                  <span><strong>New Combo Strip</strong><small class="muted">Merge strips &amp; lights in order</small></span>
+                </button>
               </div>
             </div>
           </div>
@@ -450,12 +456,14 @@
                   <input id="importXmlInput" type="file" accept=".xml" hidden />
                 </label>
                 <button type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);" onclick="window.openXlightsImportModal && window.openXlightsImportModal('models')">Import xLights Models</button>
+                <button id="btnAddVirtualStrip" type="button" class="btn btn-sm" style="border-color:rgba(56,228,255,0.45); color:var(--cyan);">+ Combo Strip</button>
                 <button id="btnAddController" class="btn btn-primary btn-sm">+ Add Node</button>
               </div>
               <input id="otaSingleInput" type="file" accept=".bin" hidden />
             </div>
 
             <div id="nodesTree" class="nodes-tree"></div>
+            <div id="virtualStripsNodesWrap"></div>
             <div id="pluginLightNodesWrap"></div>
           </div>
 
@@ -1792,6 +1800,54 @@
     </div>
   </div>
 
+  <!-- ==================== MODAL: COMBO / VIRTUAL STRIP EDITOR ==================== -->
+  <div id="virtualStripModal" class="modal hidden">
+    <div class="modal-card modal-md" style="max-width:640px;">
+      <div class="card-head">
+        <div>
+          <h2 id="vsModalTitle">New Combo Strip</h2>
+          <div class="muted" style="font-size:0.78rem; margin-top:2px;">Merge multiple strips, zones, or lights end-to-end into one continuous strip. Turning it on overrides those lights; turning it off restores them.</div>
+        </div>
+        <button type="button" class="btn-icon" onclick="closeModal('virtualStripModal')">&times;</button>
+      </div>
+      <form id="virtualStripForm" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="vsEditId" />
+        <label style="margin:0;">
+          <span>Name</span>
+          <input id="vsNameInput" type="text" maxlength="80" required placeholder="e.g. Room Perimeter, Kitchen + Island…" />
+        </label>
+
+        <div class="vs-section">
+          <div class="vs-section-head">
+            <strong style="font-size:0.84rem;">Merged Order <span id="vsSummaryBadge" class="badge" style="margin-left:6px;">0 parts · 0 LEDs</span></strong>
+            <button type="button" id="btnVsReverseAll" class="btn btn-sm btn-subtle" title="Reverse segment order and flip each segment's direction">Reverse All</button>
+          </div>
+          <div class="muted" style="font-size:0.71rem; margin-top:-2px;">Drag handles or use arrows to reorder. Toggle <strong>&harr;</strong> to reverse a segment, or add gap LEDs for physical spacing.</div>
+          <div id="vsSegmentsList" class="vs-segments-list"></div>
+        </div>
+
+        <div class="vs-section">
+          <div class="vs-section-head">
+            <strong style="font-size:0.84rem;">Add Strips &amp; Lights</strong>
+            <input id="vsPickerSearch" type="search" placeholder="Filter…" style="width:180px; padding:4px 8px; font-size:0.76rem;" />
+          </div>
+          <div id="vsPickerList" class="member-picker-list vs-picker-list"></div>
+        </div>
+
+        <label id="vsAddToHomeWrap" class="checkbox-row" style="margin:0; font-size:0.8rem;">
+          <input id="vsAddToHome" type="checkbox" checked />
+          <span>Show on Home screen</span>
+        </label>
+
+        <div class="modal-footer" style="margin-top:4px;">
+          <button type="button" id="btnVsDelete" class="btn btn-danger btn-sm hidden" style="margin-right:auto;">Delete</button>
+          <button type="button" class="btn" onclick="closeModal('virtualStripModal')">Cancel</button>
+          <button type="submit" id="btnVsSave" class="btn btn-primary"><span class="btn-label">Save Combo Strip</span></button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- ==================== MODAL: GROUP EDITOR ==================== -->
   <div id="groupModal" class="modal hidden">
     <div class="modal-card modal-md">
@@ -2184,6 +2240,16 @@
             </div>
           </div>
           <div id="effPrivateHint" class="muted" style="font-size:0.74rem; margin-top:6px;"></div>
+        </div>
+
+        <!-- Combo / Virtual Strip Actions (virtual strips only) -->
+        <div id="effVirtualStripSection" class="eff-settings-section hidden">
+          <strong style="font-size:0.88rem;">Merged Strips &amp; Lights</strong>
+          <div id="effVirtualStripSummary" class="muted" style="font-size:0.78rem; margin-top:4px;"></div>
+          <div class="btn-row" style="margin-top:8px; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="btnEffEditVirtualStrip" class="btn btn-sm">Edit Merged Strips&hellip;</button>
+            <button type="button" id="btnEffDeleteVirtualStrip" class="btn btn-danger btn-sm">Delete Combo Strip</button>
+          </div>
         </div>
 
         <!-- Delete Group (groups only) -->

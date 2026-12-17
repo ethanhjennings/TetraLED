@@ -34,6 +34,8 @@ from .models import (
     ShowItem,
     StripConfig,
     TransitionConfig,
+    VirtualStrip,
+    VirtualStripSegment,
     VisibilityLevel,
     WhiteBalanceConfig,
 )
@@ -211,6 +213,27 @@ class EffectPresetRequest(BaseModel):
     accent_color: str = ""
     effect: EffectOverride
     private: bool = False
+
+
+class VirtualStripUpsertRequest(BaseModel):
+    id: str = ""
+    name: str
+    segments: List[VirtualStripSegment] = Field(default_factory=list)
+    add_to_home: bool = True
+
+
+class VirtualStripStatePatch(BaseModel):
+    power: Optional[bool] = None
+    brightness: Optional[int] = Field(default=None, ge=0, le=255)
+    name: Optional[str] = None
+    effect: Optional[EffectOverride] = None
+    clear_effect: bool = False
+    transition: Optional[TransitionConfig] = None
+    clear_transition: bool = False
+    private: Optional[bool] = None
+    visibility: Optional[VisibilityLevel] = None
+    disabled: Optional[bool] = None
+    live: bool = False
 
 
 class StripPreviewRequest(BaseModel):
@@ -511,6 +534,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/plugins",
         "/api/scenes",
         "/api/effect-presets",
+        "/api/virtual-strips",
         "/api/groups",
         "/api/shows",
         "/api/effects/custom",
@@ -539,6 +563,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     )
     GUEST_PATCH_PATTERNS = (
         re.compile(r"^/api/settings$"),
+        re.compile(r"^/api/virtual-strips/[^/]+$"),
         re.compile(r"^/api/groups/[^/]+/state$"),
         re.compile(r"^/api/controllers/[^/]+/brightness$"),
         re.compile(r"^/api/controllers/[^/]+/strips/\d+$"),
@@ -1373,6 +1398,17 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 continue
             pub_presets.append(ep.model_dump())
         out["effect_presets"] = pub_presets
+        vis_vstrips = []
+        for vs in (cfg_obj.virtual_strips or []):
+            lid = f"virtual:{vs.id}"
+            if lid in inv_ids:
+                continue
+            vd = vs.model_dump()
+            if lid in priv_ids:
+                vd["private"] = True
+                vd["visibility"] = "private"
+            vis_vstrips.append(vd)
+        out["virtual_strips"] = vis_vstrips
         priv_group_keys = {f"group:{gid}" for gid in priv_gids}
         out["master_power_memory"] = {
             k: bool(v)
@@ -2297,6 +2333,85 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             "scenes": [s.model_dump() for s in cfg.scenes],
             "active_scene_id": active_sid,
         }
+
+    @app.get("/api/virtual-strips")
+    async def api_list_virtual_strips(request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        cfg = engine.get_config()
+        if is_guest:
+            priv_ids = engine.get_private_member_ids(cfg)
+            inv_ids = engine.get_invisible_member_ids(cfg)
+            out = []
+            for vs in (cfg.virtual_strips or []):
+                lid = f"virtual:{vs.id}"
+                if lid in inv_ids:
+                    continue
+                vd = vs.model_dump()
+                if lid in priv_ids:
+                    vd["private"] = True
+                    vd["visibility"] = "private"
+                out.append(vd)
+            return {"virtual_strips": out}
+        return {"virtual_strips": [vs.model_dump() for vs in (cfg.virtual_strips or [])]}
+
+    @app.post("/api/virtual-strips")
+    async def api_upsert_virtual_strip(req: VirtualStripUpsertRequest):
+        try:
+            vs_in = VirtualStrip(id=req.id, name=req.name, segments=req.segments)
+            saved, saved_cfg = engine.upsert_virtual_strip(vs_in, add_to_home=req.add_to_home)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "virtual_strip": saved.model_dump(), "config": _dump_config_for_role(saved_cfg, False)}
+
+    @app.patch("/api/virtual-strips/{virtual_id}")
+    async def api_patch_virtual_strip(virtual_id: str, req: VirtualStripStatePatch, request: Request):
+        is_guest = getattr(request.state, "auth_role", "admin") == "guest"
+        if is_guest and (
+            req.name is not None
+            or req.private is not None
+            or req.visibility is not None
+            or req.disabled is not None
+            or req.transition is not None
+            or req.clear_transition
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Guest Mode cannot rename combo strips, change privacy, disable lights, or edit fade timing",
+            )
+        try:
+            kw = dict(
+                virtual_id=virtual_id,
+                power=req.power,
+                brightness=req.brightness,
+                name=req.name,
+                effect=req.effect,
+                clear_effect=req.clear_effect,
+                transition=req.transition,
+                clear_transition=req.clear_transition,
+                private=req.private,
+                visibility=req.visibility,
+                disabled=req.disabled,
+                guest_mode=is_guest,
+                defer_save=req.live,
+            )
+            saved = engine.update_virtual_strip_state(**kw) if req.live else await asyncio.to_thread(engine.update_virtual_strip_state, **kw)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "virtual_strip": saved.model_dump()}
+
+    @app.delete("/api/virtual-strips/{virtual_id}")
+    async def api_delete_virtual_strip(virtual_id: str):
+        removed, saved_cfg = engine.delete_virtual_strip(virtual_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Combo strip not found")
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "config": _dump_config_for_role(saved_cfg, False)}
 
     @app.get("/api/effect-presets")
     async def api_list_effect_presets(request: Request):

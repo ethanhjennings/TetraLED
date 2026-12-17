@@ -682,7 +682,9 @@ class HuePlugin(LightProviderPlugin):
                 eng._resolve_effect(ch.effect, f"hue:{ch.channel_id}", group_map, global_eff)
                 for ch in ent_channels
             ]
-            if all(
+            virt_ov_sync = getattr(eng, "_virtual_light_overrides", None) or {}
+            has_virt_sync = bool(virt_ov_sync) and any(f"hue:{ch.channel_id}" in virt_ov_sync for ch in ent_channels)
+            if (not has_virt_sync) and all(
                 (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
                 for ch, eff in zip(ent_channels, ent_effs)
             ):
@@ -830,11 +832,17 @@ class HuePlugin(LightProviderPlugin):
         hue_on_lead_ms = int(cfg.hue_turn_on_lead_ms)
         flush_immediate = interactive
 
+        virt_ov = getattr(eng, "_virtual_light_overrides", None) or {}
+        has_virt_ent = bool(virt_ov) and any(f"hue:{ch.channel_id}" in virt_ov for ch in self._ent_channels)
+        if has_virt_ent:
+            self._last_static_idle_sig = None
+
         # Fast-skip when room is completely static in native CLIP v2 idle and config is unchanged
         # (including subsequent interactive ticks of an LED incandescent fade after tick 1 submitted Hue!).
         static_sig = (eng._cfg_rev, native_gb, round(gamma, 2), hue_on_lead_ms, global_on_ms, global_off_ms)
         if (
             not is_fading
+            and not has_virt_ent
             and global_brightness == native_gb
             and self.streamer.mode in ("native_idle", "native_only")
             and self._last_static_idle_sig == static_sig
@@ -902,7 +910,7 @@ class HuePlugin(LightProviderPlugin):
             for ch in channels
         }
 
-        if hue_cfg.native_static_idle and (not is_fading) and all(
+        if hue_cfg.native_static_idle and (not is_fading) and (not has_virt_ent) and all(
             (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
             for ch, eff in zip(channels, bulb_effs)
         ):
@@ -972,7 +980,7 @@ class HuePlugin(LightProviderPlugin):
             if scale_f > 0.001:
                 unique_effs[id(r_eff)] = r_eff
 
-        if not unique_effs:
+        if not unique_effs and not has_virt_ent:
             zeros = [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels]
             if flush_immediate:
                 self.streamer.flush_and_hold(zeros)
@@ -984,7 +992,7 @@ class HuePlugin(LightProviderPlugin):
             ch.model_copy(update={"power": True, "brightness": 255}) for ch in channels
         ]
 
-        if len(unique_effs) == 1:
+        if len(unique_effs) == 1 and not has_virt_ent:
             sole_eff = next(iter(unique_effs.values()))
             if sole_eff.mode == "shimmer" and not sole_eff.has_stack():
                 raw_f = eng.rich_shimmer_effect.render_hue_channels(
@@ -1154,12 +1162,39 @@ class HuePlugin(LightProviderPlugin):
             rendered_tables[eid] = rows
 
         out: List[Tuple[int, float, float, float, float, float]] = []
+        gam_v = float(gamma)
+        bri_v = float(global_brightness)
         for idx, (ch, eff) in enumerate(zip(channels, render_effs)):
             if bulb_scales[idx] <= 0.001:
-                out.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                row = (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0)
             else:
                 table = rendered_tables.get(id(eff))
-                out.append(table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                row = table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0)
+            if has_virt_ent and not ch.disabled:
+                v_pix = virt_ov.get(f"hue:{ch.channel_id}")
+                if v_pix is not None:
+                    vr, vg, vb, vs_sc, va = v_pix
+                    if gam_v > 1.01:
+                        vr = vr ** gam_v if vr > 0.0 else 0.0
+                        vg = vg ** gam_v if vg > 0.0 else 0.0
+                        vb = vb ** gam_v if vb > 0.0 else 0.0
+                    sc_v = bri_v * vs_sc
+                    vr *= sc_v
+                    vg *= sc_v
+                    vb *= sc_v
+                    if va >= 0.999:
+                        row = (ch.channel_id, vr, vg, vb, 0.0, 0.0)
+                    else:
+                        inv = 1.0 - va
+                        row = (
+                            ch.channel_id,
+                            row[1] * inv + vr,
+                            row[2] * inv + vg,
+                            row[3] * inv + vb,
+                            row[4] * inv,
+                            row[5] * inv,
+                        )
+            out.append(row)
         if flush_immediate:
             self.streamer.flush_and_hold(out)
         else:

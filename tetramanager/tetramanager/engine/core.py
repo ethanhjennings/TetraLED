@@ -27,6 +27,7 @@ from ..models import (
     MAX_EFFECT_PRESETS,
     MAX_EFFECT_STACK_LAYERS,
     MAX_GROUP_NESTING_DEPTH,
+    MAX_VIRTUAL_STRIPS,
     AppConfig,
     ControllerConfig,
     CustomEffectDef,
@@ -40,6 +41,7 @@ from ..models import (
     SHOW_PROGRESS_STAGES,
     StripConfig,
     TransitionConfig,
+    VirtualStrip,
     WhiteBalanceConfig,
     apply_visibility_update,
 )
@@ -881,6 +883,7 @@ class ShowEngine(
                     "groups",
                     "scenes",
                     "effect_presets",
+                    "virtual_strips",
                     "auto_groups_initialized",
                     "dismissed_auto_groups",
                     "home_lights",
@@ -1209,6 +1212,9 @@ class ShowEngine(
                         priv.add(f"strip:{ctrl.id}:{si}")
         for plugin in self.plugins.active_plugins:
             priv.update(plugin.get_private_member_ids())
+        for vs in (cfg.virtual_strips or []):
+            if vs.private or any(seg.target_id in priv for seg in vs.segments):
+                priv.add(f"virtual:{vs.id}")
         return priv
 
     def get_invisible_member_ids(self, cfg: AppConfig) -> set[str]:
@@ -1228,6 +1234,9 @@ class ShowEngine(
                     inv.add(f"strip:{ctrl.id}:{si}")
         for plugin in self.plugins.active_plugins:
             inv.update(plugin.get_invisible_member_ids())
+        for vs in (cfg.virtual_strips or []):
+            if vs.visibility == "invisible" or any(seg.target_id in inv for seg in vs.segments):
+                inv.add(f"virtual:{vs.id}")
         return inv
 
     @staticmethod
@@ -2135,6 +2144,11 @@ class ShowEngine(
                     if mid and mid not in seen:
                         seen.add(mid)
                         out.append(mid)
+        for vs in (cfg.virtual_strips or []):
+            mid = f"virtual:{vs.id}"
+            if vs.id and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
         return out
 
     @staticmethod
@@ -2573,6 +2587,24 @@ class ShowEngine(
             if applied and touched_plugins is not None:
                 touched_plugins.add(plugin)
             return
+        if prefix == "virtual":
+            if len(parts) != 2:
+                return
+            vs = next((v for v in (self.config.virtual_strips or []) if v.id == parts[1]), None)
+            if vs is None:
+                return
+            if vs.disabled:
+                vs.power = False
+                return
+            if power is not None:
+                vs.power = bool(power)
+            if brightness is not None:
+                vs.brightness = max(0, min(255, int(brightness)))
+            if clear_member_effect:
+                vs.effect = None
+            if clear_member_transition:
+                vs.transition = None
+            return
         if parts[0] not in ("strip", "zone"):
             return
         want_zone = parts[0] == "zone"
@@ -2743,6 +2775,11 @@ class ShowEngine(
                 if guest_mode and (g.private or g.id in priv_gids):
                     continue
                 g.effect = None
+            priv_vs = self.get_private_member_ids(self.config) if guest_mode else set()
+            for vs in (self.config.virtual_strips or []):
+                if guest_mode and f"virtual:{vs.id}" in priv_vs:
+                    continue
+                vs.effect = None
             rev, payload = self._next_config_payload_unlocked(self.config)
             saved = self.config.model_copy(deep=True)
         self._idle_wake.set()
@@ -2778,6 +2815,13 @@ class ShowEngine(
             lights.update(plugin.get_member_power_states(guest_mode=guest_mode))
 
         priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+        for vs in (cfg.virtual_strips or []):
+            vid = f"virtual:{vs.id}"
+            if guest_mode and vid in priv_ids:
+                continue
+            if vs.disabled:
+                continue
+            lights[vid] = bool(vs.power)
         groups: Dict[str, bool] = {}
         for g in cfg.groups:
             if guest_mode and (
@@ -2889,6 +2933,11 @@ class ShowEngine(
                     plugin.restore_power_states(mem_snapshot, guest_mode=guest_mode)
 
                 priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+                for vs in (cfg.virtual_strips or []):
+                    vid = f"virtual:{vs.id}"
+                    if guest_mode and vid in priv_ids:
+                        continue
+                    vs.power = False if vs.disabled else bool(mem_snapshot.get(vid, False))
                 for g in cfg.groups:
                     if guest_mode and (
                         g.private or (g.members and all(m in priv_ids for m in g.members))
@@ -2976,6 +3025,11 @@ class ShowEngine(
                     plugin.set_master_power(target_on, guest_mode=guest_mode)
 
                 priv_ids = self.get_private_member_ids(cfg) if guest_mode else set()
+                if not target_on:
+                    for vs in (cfg.virtual_strips or []):
+                        if guest_mode and f"virtual:{vs.id}" in priv_ids:
+                            continue
+                        vs.power = False
                 for g in cfg.groups:
                     if guest_mode and (
                         g.private or (g.members and all(m in priv_ids for m in g.members))
@@ -2999,6 +3053,140 @@ class ShowEngine(
         self._notify_fade_transition()
         self._write_config_payload(rev, payload)
         return saved
+
+    # ------------------------------------------------------------------
+    # Virtual / Combo Strips (ordered merged strips & lights)
+    # ------------------------------------------------------------------
+    def upsert_virtual_strip(
+        self,
+        vs: VirtualStrip,
+        add_to_home: bool = True,
+    ) -> Tuple[VirtualStrip, AppConfig]:
+        with self._cfg_lock:
+            cfg = self.config
+            vid = (vs.id or "").strip() or f"vs_{uuid.uuid4().hex[:8]}"
+            vid = re.sub(r"[^a-zA-Z0-9_-]", "", vid)[:32] or f"vs_{uuid.uuid4().hex[:8]}"
+            existing = next((v for v in cfg.virtual_strips if v.id == vid), None)
+            if existing is None and len(cfg.virtual_strips) >= MAX_VIRTUAL_STRIPS:
+                raise ValueError(f"Maximum {MAX_VIRTUAL_STRIPS} combo strips reached")
+            segs = [s.model_copy(deep=True) for s in vs.segments if s.target_id and not s.target_id.startswith("virtual:")]
+            if not segs:
+                raise ValueError("Select at least one strip or light to merge")
+            clean = VirtualStrip(
+                id=vid,
+                name=(vs.name or "").strip()[:80] or "Combo Strip",
+                segments=segs,
+                power=existing.power if existing is not None else bool(vs.power),
+                brightness=existing.brightness if existing is not None else int(vs.brightness),
+                effect=existing.effect.model_copy(deep=True) if existing is not None and existing.effect else (vs.effect.model_copy(deep=True) if vs.effect else None),
+                transition=existing.transition.model_copy(deep=True) if existing is not None and existing.transition else (vs.transition.model_copy(deep=True) if vs.transition else None),
+                private=existing.private if existing is not None else bool(vs.private),
+                visibility=existing.visibility if existing is not None else vs.visibility,
+                disabled=existing.disabled if existing is not None else bool(vs.disabled),
+            )
+            if existing is not None:
+                for i, cur in enumerate(cfg.virtual_strips):
+                    if cur.id == vid:
+                        cfg.virtual_strips[i] = clean
+                        break
+            else:
+                cfg.virtual_strips.append(clean)
+                if add_to_home:
+                    lid = f"virtual:{vid}"
+                    if lid not in cfg.home_lights:
+                        cfg.home_lights.append(lid)
+                    if lid not in cfg.home_order:
+                        cfg.home_order.append(lid)
+            rev, payload = self._next_config_payload_unlocked(cfg)
+            saved_vs = clean.model_copy(deep=True)
+            saved_cfg = cfg.model_copy(deep=True)
+        self._idle_wake.set()
+        self.sync_plugin_static_snapshots()
+        self._write_config_payload(rev, payload)
+        return saved_vs, saved_cfg
+
+    def update_virtual_strip_state(
+        self,
+        virtual_id: str,
+        *,
+        power: Optional[bool] = None,
+        brightness: Optional[int] = None,
+        name: Optional[str] = None,
+        effect: Optional[EffectOverride] = None,
+        clear_effect: bool = False,
+        transition: Optional[TransitionConfig] = None,
+        clear_transition: bool = False,
+        private: Optional[bool] = None,
+        visibility: Optional[str] = None,
+        disabled: Optional[bool] = None,
+        guest_mode: bool = False,
+        defer_save: bool = False,
+    ) -> VirtualStrip:
+        with self._cfg_lock:
+            cfg = self.config
+            vs = next((v for v in cfg.virtual_strips if v.id == virtual_id), None)
+            if vs is None:
+                raise KeyError(f"Combo strip '{virtual_id}' not found")
+            if guest_mode:
+                priv_ids = self.get_private_member_ids(cfg)
+                if f"virtual:{vs.id}" in priv_ids:
+                    raise PermissionError("This combo strip is private")
+            if disabled is not None and not guest_mode:
+                vs.disabled = bool(disabled)
+                if vs.disabled:
+                    vs.power = False
+            if vs.disabled and (power is True or brightness is not None):
+                raise ValueError("This combo strip is disabled")
+            if power is not None:
+                vs.power = bool(power)
+            if brightness is not None:
+                vs.brightness = max(0, min(255, int(brightness)))
+            if name is not None and not guest_mode:
+                vs.name = str(name).strip()[:80] or vs.name
+            if clear_effect or effect is not None:
+                if guest_mode and not clear_effect:
+                    self._ensure_guest_effect_allowed(effect)
+                vs.effect = self._normalize_effect(effect, clear_effect)
+            if (clear_transition or transition is not None) and not guest_mode:
+                vs.transition = self._normalize_transition(transition, clear_transition)
+            if not guest_mode:
+                apply_visibility_update(vs, visibility, private)
+            rev, payload = self._next_config_payload_unlocked(cfg, defer_save=defer_save)
+            saved = vs.model_copy(deep=True)
+        visual_changed = brightness is not None or clear_effect or effect is not None
+        self.sync_plugin_static_snapshots(urgent=(not defer_save) and visual_changed)
+        if defer_save or visual_changed:
+            self._notify_interactive_control(0.25)
+        elif power is not None or disabled is not None:
+            self._notify_fade_transition()
+        else:
+            self._idle_wake.set()
+        self._persist_config_payload(rev, payload, defer_save=defer_save)
+        return saved
+
+    def delete_virtual_strip(self, virtual_id: str) -> Tuple[bool, AppConfig]:
+        with self._cfg_lock:
+            cfg = self.config
+            before = len(cfg.virtual_strips)
+            cfg.virtual_strips = [v for v in cfg.virtual_strips if v.id != virtual_id]
+            changed = len(cfg.virtual_strips) != before
+            if changed:
+                lid = f"virtual:{virtual_id}"
+                cfg.home_lights = [x for x in cfg.home_lights if x != lid]
+                cfg.home_order = [x for x in cfg.home_order if x != lid]
+                cfg.default_open_lights = [x for x in cfg.default_open_lights if x != lid]
+                cfg.light_icons.pop(lid, None)
+                for g in cfg.groups:
+                    g.members = [m for m in g.members if m != lid]
+                rev, payload = self._next_config_payload_unlocked(cfg)
+            else:
+                rev, payload = 0, ""
+            saved_cfg = cfg.model_copy(deep=True)
+        if changed:
+            self._idle_wake.set()
+            self.sync_plugin_static_snapshots()
+            self._write_config_payload(rev, payload)
+        return changed, saved_cfg
 
     # ------------------------------------------------------------------
     # Scenes (capture, edit, activate, delete)
@@ -3039,6 +3227,12 @@ class ShowEngine(
                         )
             for plugin in self.plugins.active_plugins:
                 lights.update(plugin.capture_scene_lights())
+            for vs in (cfg.virtual_strips or []):
+                lights[f"virtual:{vs.id}"] = SceneLightState(
+                    power=bool(vs.power and not vs.disabled),
+                    brightness=int(vs.brightness),
+                    effect=vs.effect.model_copy(deep=True) if vs.effect else None,
+                )
 
             groups: Dict[str, SceneGroupState] = {}
             for g in cfg.groups:
@@ -3289,6 +3483,22 @@ class ShowEngine(
 
             for plugin in self.plugins.active_plugins:
                 plugin.activate_scene_lights(sc.lights, guest_mode=guest_mode)
+            priv_vs = self.get_private_member_ids(cfg) if guest_mode else set()
+            for vs in (cfg.virtual_strips or []):
+                vid = f"virtual:{vs.id}"
+                if guest_mode and vid in priv_vs:
+                    continue
+                if vs.disabled:
+                    vs.power = False
+                    continue
+                ls = sc.lights.get(vid)
+                if ls is not None:
+                    vs.power = bool(ls.power)
+                    vs.brightness = max(0, min(255, int(ls.brightness)))
+                    vs.effect = ls.effect.model_copy(deep=True) if ls.effect else None
+                else:
+                    vs.power = False
+                    vs.effect = None
 
             self.ddp_bridge.clear_active()
             self._was_bridge_active = False
