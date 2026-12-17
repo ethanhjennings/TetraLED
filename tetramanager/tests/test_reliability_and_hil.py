@@ -1014,6 +1014,25 @@ def test_hue_unreachable_bulb_recovery_after_cooldown():
     assert "lid-offline-1" not in streamer._unconfirmed_unreachable
     assert "lid-offline-1" not in streamer._runtime_unreachable
 
+    # Transient HTTP 207 triggers 60s cooldown for background/force_all syncs,
+    # but an explicit targeted toggle (force_ch_ids={100}) MUST bypass the cooldown immediately!
+    bulb_reachable[0] = False
+    desired_off = {100: {"on": False}}
+    assert streamer._sync_extra_native(cfg, cfg.channels, desired_off) is True
+    assert len(put_log) == 3 and put_log[2][2] == 207
+    assert "lid-offline-1" in streamer._runtime_unreachable
+
+    # Non-targeted / force_all sync inside 60s cooldown stays throttled (no extra PUT)
+    bulb_reachable[0] = True
+    assert streamer._sync_extra_native(cfg, cfg.channels, desired, force_all=True) is True
+    assert len(put_log) == 3
+
+    # Explicit targeted toggle bypasses cooldown, gets 200 OK, and immediately clears unreachable state
+    streamer._last_applied_extra.pop(100, None)
+    assert streamer._sync_extra_native(cfg, cfg.channels, desired, force_ch_ids={100}) is True
+    assert len(put_log) == 4 and put_log[3][2] == 200
+    assert "lid-offline-1" not in streamer._runtime_unreachable
+
 
 def test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits():
     """Verify persistent strip IDs + non-destructive WB preview, safe CustomEffectStore migration,

@@ -2109,12 +2109,14 @@ class HueEntertainmentStreamer:
         allow_first_op: bool = False,
         complete_committed_batch: bool = False,
         metrics_out: Optional[Dict[str, float]] = None,
+        force_lids: Optional[set[str]] = None,
     ) -> Tuple[set[str], str]:
         """Dispatch changed Hue lights via `grouped_light` Zigbee multicasts + retry & unicast fallback."""
         if not changed_lids:
             return (set(), "")
 
         off_dyn = off_dynamics_lids or set()
+        forced_lid_set = force_lids or set()
         prev_map = prev_targets_by_lid or {}
         effective_prev: Dict[str, Dict[str, Any]] = dict(prev_map)
         now_m = time.monotonic()
@@ -2139,6 +2141,7 @@ class HueEntertainmentStreamer:
         batch_lock = threading.Lock()
         succeeded: set[str] = set()
         fallback_lids: set[str] = set()
+        recovered_lids: set[str] = set()
         cleared_lit_lids: set[str] = set()
         any_err = ""
         native_calls = 0
@@ -2391,14 +2394,40 @@ class HueEntertainmentStreamer:
                             self._unconfirmed_unreachable.pop(lid, None)
                             if lid in self._bridge_unreachable:
                                 self._bridge_unreachable = self._bridge_unreachable - {lid}
+                        if lid in unreachable_lids:
+                            with batch_lock:
+                                recovered_lids.add(lid)
                     elif resp.status_code == 207:
-                        # Offline/unreachable Zigbee bulb: throttle live retries to <=1/60s AND
-                        # track as unconfirmed so periodic reconciliation syncs it once it recovers!
-                        now_207 = time.monotonic()
-                        with self._topo_lock:
-                            self._runtime_unreachable[lid] = now_207 + 60.0
-                            self._last_unreach_retry_mono[lid] = now_207
-                            self._unconfirmed_unreachable[lid] = now_207 + 60.0
+                        # Log the Bridge's 207 notice and only enter the 60s cooldown when it
+                        # actually indicates a Zigbee connectivity/reachability issue.
+                        desc_parts: List[str] = []
+                        is_unreach_207 = False
+                        try:
+                            b207 = resp.json()
+                            if isinstance(b207, dict):
+                                for item in b207.get("errors") or []:
+                                    d_txt = str((item or {}).get("description", "") if isinstance(item, dict) else item).strip()
+                                    if d_txt:
+                                        desc_parts.append(d_txt)
+                                        low = d_txt.lower()
+                                        if any(tok in low for tok in ("unreachable", "communication issues", "might not be", "may not have")):
+                                            is_unreach_207 = True
+                        except Exception:
+                            is_unreach_207 = True
+                        if not desc_parts:
+                            is_unreach_207 = True
+                        logger.warning(
+                            "Hue light %s returned HTTP 207 (%s)%s",
+                            lid[:8],
+                            "; ".join(desc_parts) if desc_parts else "no details",
+                            "; throttling background retries for 60s" if is_unreach_207 else "",
+                        )
+                        if is_unreach_207:
+                            now_207 = time.monotonic()
+                            with self._topo_lock:
+                                self._runtime_unreachable[lid] = now_207 + 60.0
+                                self._last_unreach_retry_mono[lid] = now_207
+                                self._unconfirmed_unreachable[lid] = now_207 + 60.0
                     if use_off_dyn:
                         with batch_lock:
                             cleared_lit_lids.add(lid)
@@ -2514,6 +2543,13 @@ class HueEntertainmentStreamer:
                 for lid in indiv_list:
                     if lid not in unreachable_lids:
                         continue
+                    # Explicit targeted toggles (e.g. clicking a single bulb or small group)
+                    # always bypass the 60s cooldown so a transient HTTP 207 never locks the user out.
+                    if lid in forced_lid_set:
+                        with self._topo_lock:
+                            self._last_unreach_retry_mono[lid] = now_m
+                        unreach_indiv.append(lid)
+                        continue
                     with self._topo_lock:
                         last_try = self._last_unreach_retry_mono.get(lid, 0.0)
                     if (now_m - last_try) < 60.0:
@@ -2563,7 +2599,7 @@ class HueEntertainmentStreamer:
                 for lid in cleared_lit_lids:
                     self._last_lit_by_lid.pop(lid, None)
                 for lid in succeeded:
-                    if lid in unreachable_lids:
+                    if lid in unreachable_lids and lid not in recovered_lids:
                         continue
                     t = all_targets.get(lid)
                     if t and t.get("on", False):
@@ -2876,6 +2912,16 @@ class HueEntertainmentStreamer:
             retries_before = self.retries_sent
             sync_start_mono = time.monotonic()
             batch_metrics: Dict[str, float] = {}
+            explicit_force_lids: set[str] = set()
+            if not force_all and forced_set:
+                for ch_id in forced_set:
+                    if ch_id in ent_ch_lids:
+                        explicit_force_lids.update(ent_ch_lids[ch_id])
+                    if ch_id in extra_ch_lid:
+                        explicit_force_lids.add(extra_ch_lid[ch_id])
+                if len(explicit_force_lids) > 4:
+                    explicit_force_lids.clear()
+
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -2896,6 +2942,7 @@ class HueEntertainmentStreamer:
                 allow_first_op=allow_first_op,
                 complete_committed_batch=(not power_changed_in_batch),
                 metrics_out=batch_metrics,
+                force_lids=explicit_force_lids or None,
             )
             sent_now = self.native_updates_sent - sent_before
 
@@ -3283,6 +3330,8 @@ class HueEntertainmentStreamer:
         duration_ms: int = 100,
         defer_unreachable: bool = False,
         urgent_seq: Optional[int] = None,
+        force_all: bool = False,
+        force_ch_ids: Optional[set[int]] = None,
     ) -> bool:
         """Push changed native CLIP v2 states to extra Hue lights via grouped multicast + parallel fallback."""
         try:
@@ -3353,6 +3402,14 @@ class HueEntertainmentStreamer:
                         or (from_loop and self._extra_targets != targets)
                     )
 
+            explicit_force_lids: set[str] = set()
+            if not force_all and force_ch_ids:
+                for ch_id in force_ch_ids:
+                    if ch_id in ch_lid_map:
+                        explicit_force_lids.add(ch_lid_map[ch_id])
+                if len(explicit_force_lids) > 4:
+                    explicit_force_lids.clear()
+
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -3368,6 +3425,7 @@ class HueEntertainmentStreamer:
                 defer_unreachable=defer_unreachable,
                 prev_targets_by_lid=prev_extra_by_lid,
                 metrics_out=extra_metrics,
+                force_lids=explicit_force_lids or None,
             )
 
             for ch_id, lid in ch_lid_map.items():
@@ -3543,6 +3601,8 @@ class HueEntertainmentStreamer:
                 duration_ms=send_dur,
                 defer_unreachable=defer_unreach,
                 urgent_seq=urgent_seq,
+                force_all=force_extra_all,
+                force_ch_ids=force_extra_chs or None,
             ):
                 if urgent_extra:
                     with self._lock:
