@@ -333,10 +333,14 @@
                     </label>
                   </div>
                   <div id="pluginFadeSettingsSlot" class="form-grid" style="margin-top:8px;"></div>
-                  <label class="checkbox-row" style="margin-top:8px; font-size:0.84rem;">
-                    <input id="sliderMatchPowerFadeToggle" type="checkbox" />
-                    <span>Match UI brightness slider speed to light on/off fade <small class="muted">(off = instant snappy sliders)</small></span>
-                  </label>
+                  <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:10px;">
+                    <span style="font-size:0.84rem;">UI brightness slider on/off speed</span>
+                    <div class="mode-pills" id="sliderFadeModePills" style="margin:0;">
+                      <button type="button" class="pill active" data-sfm="instant" title="Snap brightness sliders immediately">Instant</button>
+                      <button type="button" class="pill" data-sfm="slight" title="Quick 180 ms glide matching the toggle switch">Slight</button>
+                      <button type="button" class="pill" data-sfm="match" title="Track the configured light on/off fade duration">Match Fade</button>
+                    </div>
+                  </div>
                   <div class="muted" style="font-size:0.76rem; margin-top:4px;">
                     Default for all lights (individual lights &amp; groups can override in their Effect popup).
                     Snappy &amp; Match use Hue&rsquo;s native fade-out to preserve per-bulb brightness for instant single-multicast turn-on.

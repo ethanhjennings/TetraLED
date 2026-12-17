@@ -881,6 +881,8 @@ class ShowEngine(
                         merged[key].update(val)
                     else:
                         merged[key] = val
+            if "slider_match_power_fade" in updates and "slider_fade_mode" not in updates:
+                merged["slider_fade_mode"] = "match" if updates["slider_match_power_fade"] else "instant"
             self.config = AppConfig(**merged)
             if "node_frame_interp" in updates:
                 for c in self.config.controllers:

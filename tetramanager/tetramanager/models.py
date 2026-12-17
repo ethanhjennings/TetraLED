@@ -688,6 +688,7 @@ class AppConfig(BaseModel):
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
     power_on_ms: int = Field(default=650, ge=0, le=10000)
     power_off_ms: int = Field(default=800, ge=0, le=10000)
+    slider_fade_mode: Literal["instant", "slight", "match"] = "instant"
     slider_match_power_fade: bool = False
     hue_turn_on_lead_ms: int = Field(default=120, ge=-200, le=300)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
@@ -743,6 +744,14 @@ class AppConfig(BaseModel):
         """
         if not isinstance(data, dict):
             return data
+        if "slider_fade_mode" in data and data.get("slider_fade_mode") in ("instant", "slight", "match"):
+            want_match = data["slider_fade_mode"] == "match"
+            if data.get("slider_match_power_fade") != want_match:
+                data = dict(data)
+                data["slider_match_power_fade"] = want_match
+        elif data.get("slider_match_power_fade") is True and "slider_fade_mode" not in data:
+            data = dict(data)
+            data["slider_fade_mode"] = "match"
         has_legacy_hue = "hue" in data and isinstance(data.get("hue"), dict)
         has_legacy_kasa = "kasa" in data and isinstance(data.get("kasa"), dict)
         if not has_legacy_hue and not has_legacy_kasa:

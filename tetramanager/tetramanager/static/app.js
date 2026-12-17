@@ -1071,8 +1071,13 @@ function syncControlsFromConfig() {
   const pOff = appConfig.power_off_ms ?? 550;
   setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
   setSliderIfIdle(document.getElementById("powerOffMsSlider"), pOff, document.getElementById("powerOffMsVal"), fmtFadeMs(pOff));
-  const matchFadeEl = document.getElementById("sliderMatchPowerFadeToggle");
-  if (matchFadeEl) matchFadeEl.checked = !!appConfig.slider_match_power_fade;
+  const matchFadeEl = document.getElementById("sliderFadeModePills");
+  if (matchFadeEl) {
+    const sfm = _getSliderFadeMode();
+    matchFadeEl.querySelectorAll(".pill[data-sfm]").forEach((p) => {
+      p.classList.toggle("active", p.dataset.sfm === sfm);
+    });
+  }
   window.TetraPlugins?.notifyConfigSynced();
 
   const ww = appConfig.warm_white;
@@ -1481,16 +1486,25 @@ function fmtFadeShort(tr) {
 }
 bindSlider("powerOnMsSlider", "powerOnMsVal", (v) => fmtFadeMs(v), (v) => ({ power_on_ms: Math.round(+v) }));
 bindSlider("powerOffMsSlider", "powerOffMsVal", (v) => fmtFadeMs(v), (v) => ({ power_off_ms: Math.round(+v) }));
-document.getElementById("sliderMatchPowerFadeToggle")?.addEventListener("change", (e) => {
-  const on = !!e.target.checked;
-  if (appConfig) appConfig.slider_match_power_fade = on;
-  if (!on && typeof _cancelAllPowerFades === "function") {
-    _cancelAllPowerFades();
-    renderHomeGroups();
-    renderHomeStrips();
-    syncGlobalBriSliderDisplay();
-  }
-  scheduleSettingsPatch({ slider_match_power_fade: on });
+document.querySelectorAll("#sliderFadeModePills .pill[data-sfm]").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    const mode = pill.dataset.sfm;
+    if (mode !== "instant" && mode !== "slight" && mode !== "match") return;
+    document.querySelectorAll("#sliderFadeModePills .pill[data-sfm]").forEach((p) => {
+      p.classList.toggle("active", p === pill);
+    });
+    if (appConfig) {
+      appConfig.slider_fade_mode = mode;
+      appConfig.slider_match_power_fade = mode === "match";
+    }
+    if (mode === "instant" && typeof _cancelAllPowerFades === "function") {
+      _cancelAllPowerFades();
+      renderHomeGroups();
+      renderHomeStrips();
+      syncGlobalBriSliderDisplay();
+    }
+    scheduleSettingsPatch({ slider_fade_mode: mode, slider_match_power_fade: mode === "match" });
+  });
 });
 window.applyGlobalFadePreset = function (onMs, offMs, hueLeadMs = null) {
   const sOn = document.getElementById("powerOnMsSlider");
@@ -1827,9 +1841,17 @@ function _resolveGroupFadeMs(g, turningOn, byId = null) {
   return _resolveGlobalFadeMs(turningOn);
 }
 
+const _SLIGHT_SLIDER_FADE_MS = 180;
+function _getSliderFadeMode() {
+  const m = appConfig?.slider_fade_mode;
+  if (m === "instant" || m === "slight" || m === "match") return m;
+  return appConfig?.slider_match_power_fade ? "match" : "instant";
+}
+
 function _evalPowerFadeFrac(tr, now) {
   if (!tr || tr.durMs <= 0) return tr ? tr.toFrac : 0;
-  const t = Math.max(0, Math.min(1, (now - tr.startTs) / tr.durMs));
+  const raw = Math.max(0, Math.min(1, (now - tr.startTs) / tr.durMs));
+  const t = tr.ease ? 1 - Math.pow(1 - raw, 3) : raw;
   return tr.fromFrac + (tr.toFrac - tr.fromFrac) * t;
 }
 
@@ -1916,11 +1938,14 @@ function _trackPowerFade(key, nextOn, savedBri, baseDurMs, { now = performance.n
   const on = !!nextOn;
   const sb = Math.max(0, Math.min(255, Number(savedBri ?? 255) || 0));
   const existing = _powerFadeTracks.get(key);
-  if (instant || !appConfig?.slider_match_power_fade || (typeof _prefersReducedMotion === "function" && _prefersReducedMotion())) {
+  const fadeMode = _getSliderFadeMode();
+  if (instant || fadeMode === "instant" || (typeof _prefersReducedMotion === "function" && _prefersReducedMotion())) {
     _lastPowerState.set(key, on);
     if (existing) _powerFadeTracks.delete(key);
     return null;
   }
+  const effBaseMs = fadeMode === "slight" ? _SLIGHT_SLIDER_FADE_MS : (Number(baseDurMs) || 0);
+  const useEase = fadeMode === "slight";
   if (!_lastPowerState.has(key)) {
     _lastPowerState.set(key, on);
     return null;
@@ -1938,13 +1963,13 @@ function _trackPowerFade(key, nextOn, savedBri, baseDurMs, { now = performance.n
       return { frac: curFrac, shownBri: Math.round(sb * curFrac), remMs, durMs: existing.durMs, startTs: existing.startTs, targetOn: on, savedBri: sb };
     }
     const toFrac = on ? 1 : 0;
-    const durMs = Math.max(0, Math.round((Number(baseDurMs) || 0) * Math.abs(toFrac - curFrac)));
+    const durMs = Math.max(0, Math.round(effBaseMs * Math.abs(toFrac - curFrac)));
     _lastPowerState.set(key, on);
     if (durMs <= 16 || sb <= 0) {
       _powerFadeTracks.delete(key);
       return null;
     }
-    const tr = { fromFrac: curFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs };
+    const tr = { fromFrac: curFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs, ease: useEase };
     _powerFadeTracks.set(key, tr);
     _ensurePowerFadeLoop();
     return { frac: curFrac, shownBri: Math.round(sb * curFrac), remMs: durMs, durMs, startTs: now, targetOn: on, savedBri: sb };
@@ -1952,11 +1977,11 @@ function _trackPowerFade(key, nextOn, savedBri, baseDurMs, { now = performance.n
   const prevOn = _lastPowerState.get(key);
   _lastPowerState.set(key, on);
   if (prevOn === on) return null;
-  const durMs = Math.max(0, Math.round(Number(baseDurMs) || 0));
+  const durMs = Math.max(0, Math.round(effBaseMs));
   if (durMs <= 16 || sb <= 0) return null;
   const fromFrac = prevOn ? 1 : 0;
   const toFrac = on ? 1 : 0;
-  const tr = { fromFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs };
+  const tr = { fromFrac, toFrac, targetOn: on, savedBri: sb, startTs: now, durMs, ease: useEase };
   _powerFadeTracks.set(key, tr);
   _ensurePowerFadeLoop();
   return { frac: fromFrac, shownBri: Math.round(sb * fromFrac), remMs: durMs, durMs, startTs: now, targetOn: on, savedBri: sb };
