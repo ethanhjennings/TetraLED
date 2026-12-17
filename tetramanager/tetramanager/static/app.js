@@ -333,6 +333,9 @@ window.closeModal = function (id) {
     effModalWb = null;
     effModalWbStrip = null;
     effModalGlobalOverridesCleared = false;
+    _effModalPendingIconSpec = null;
+    _effModalPendingWb = false;
+    _effModalPendingDefOpenLight = null;
     if (typeof _setEffModalStatus === "function") _setEffModalStatus("");
   }
   if (id === "usbSetupModal") {
@@ -1068,6 +1071,8 @@ function syncControlsFromConfig() {
   const pOff = appConfig.power_off_ms ?? 550;
   setSliderIfIdle(document.getElementById("powerOnMsSlider"), pOn, document.getElementById("powerOnMsVal"), fmtFadeMs(pOn));
   setSliderIfIdle(document.getElementById("powerOffMsSlider"), pOff, document.getElementById("powerOffMsVal"), fmtFadeMs(pOff));
+  const matchFadeEl = document.getElementById("sliderMatchPowerFadeToggle");
+  if (matchFadeEl) matchFadeEl.checked = !!appConfig.slider_match_power_fade;
   window.TetraPlugins?.notifyConfigSynced();
 
   const ww = appConfig.warm_white;
@@ -1476,6 +1481,17 @@ function fmtFadeShort(tr) {
 }
 bindSlider("powerOnMsSlider", "powerOnMsVal", (v) => fmtFadeMs(v), (v) => ({ power_on_ms: Math.round(+v) }));
 bindSlider("powerOffMsSlider", "powerOffMsVal", (v) => fmtFadeMs(v), (v) => ({ power_off_ms: Math.round(+v) }));
+document.getElementById("sliderMatchPowerFadeToggle")?.addEventListener("change", (e) => {
+  const on = !!e.target.checked;
+  if (appConfig) appConfig.slider_match_power_fade = on;
+  if (!on && typeof _cancelAllPowerFades === "function") {
+    _cancelAllPowerFades();
+    renderHomeGroups();
+    renderHomeStrips();
+    syncGlobalBriSliderDisplay();
+  }
+  scheduleSettingsPatch({ slider_match_power_fade: on });
+});
 window.applyGlobalFadePreset = function (onMs, offMs, hueLeadMs = null) {
   const sOn = document.getElementById("powerOnMsSlider");
   const sOff = document.getElementById("powerOffMsSlider");
@@ -1840,6 +1856,25 @@ function _cancelPowerFade(key, { clearDom = true } = {}) {
   return had;
 }
 
+function _cancelAllPowerFades() {
+  if (_powerFadeRaf) {
+    cancelAnimationFrame(_powerFadeRaf);
+    _powerFadeRaf = 0;
+  }
+  const keys = Array.from(_powerFadeTracks.keys());
+  _powerFadeTracks.clear();
+  for (const k of keys) {
+    if (k === "global") continue;
+    if (k.startsWith("group:")) {
+      const gid = k.slice(6);
+      const tile = document.querySelector(`.group-tile[data-group-id="${_cssEsc(gid)}"]`);
+      if (tile) _clearTileFadeStyles(tile);
+    } else {
+      document.querySelectorAll(`.strip-tile[data-light-id="${_cssEsc(k)}"]`).forEach(_clearTileFadeStyles);
+    }
+  }
+}
+
 function _snapPowerFade(key, isOn) {
   _lastPowerState.set(key, !!isOn);
   _cancelPowerFade(key);
@@ -1881,7 +1916,7 @@ function _trackPowerFade(key, nextOn, savedBri, baseDurMs, { now = performance.n
   const on = !!nextOn;
   const sb = Math.max(0, Math.min(255, Number(savedBri ?? 255) || 0));
   const existing = _powerFadeTracks.get(key);
-  if (instant || (typeof _prefersReducedMotion === "function" && _prefersReducedMotion())) {
+  if (instant || !appConfig?.slider_match_power_fade || (typeof _prefersReducedMotion === "function" && _prefersReducedMotion())) {
     _lastPowerState.set(key, on);
     if (existing) _powerFadeTracks.delete(key);
     return null;
@@ -3238,8 +3273,9 @@ function _isPointNearHueControls(card, x, y) {
 function _onHueGridPointerDown(ev) {
   const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
   if (!card || card.classList.contains("is-guest-locked")) return;
+  const onDirectOpen = !!(ev.target && ev.target.closest && ev.target.closest(".hue-icon-badge, .hue-name"));
   const onCtrl = !!(ev.target && ev.target.closest && ev.target.closest(_HUE_CONTROL_SEL));
-  const nearCtrl = _isPointNearHueControls(card, ev.clientX, ev.clientY);
+  const nearCtrl = onDirectOpen ? false : _isPointNearHueControls(card, ev.clientX, ev.clientY);
   if (onCtrl || nearCtrl) {
     _hueControlPointerActive = true;
     _suppressHueCardClickUntil = 0;
@@ -3268,20 +3304,22 @@ window.addEventListener(
 );
 
 function _onHueGridClick(ev) {
-  if (performance.now() < _suppressHueCardClickUntil) return;
   if (ev.target && ev.target.closest && ev.target.closest(_HUE_CONTROL_SEL)) {
     return;
   }
+  const onDirectOpen = !!(ev.target && ev.target.closest && ev.target.closest(".hue-icon-badge, .hue-name"));
+  if (!onDirectOpen && performance.now() < _suppressHueCardClickUntil) return;
   const card = ev.target && ev.target.closest ? ev.target.closest(".hue-card") : null;
   if (!card || card.classList.contains("is-guest-locked")) return;
-  if ((ev.detail !== 0 || ev.clientX !== 0 || ev.clientY !== 0) && _isPointNearHueControls(card, ev.clientX, ev.clientY)) {
+  if (!onDirectOpen && (ev.detail !== 0 || ev.clientX !== 0 || ev.clientY !== 0) && _isPointNearHueControls(card, ev.clientX, ev.clientY)) {
     return;
   }
+  if (groupArrangeMode && card.closest("#homeGroupsGrid")) return;
   if (card.dataset.groupId) {
-    if (groupArrangeMode) return;
     window.openGroupEffectEditor(card.dataset.groupId);
+  } else if (card.dataset.lightId) {
+    window.openLightEffectEditor(card.dataset.lightId);
   }
-  else if (card.dataset.lightId) window.openLightEffectEditor(card.dataset.lightId);
 }
 for (const gridId of ["homeGroupsGrid", "homeStripsGrid"]) {
   const el = document.getElementById(gridId);
@@ -6276,8 +6314,9 @@ function mergeEffectDraft(existing) {
   };
 }
 
-function syncEffectModalUi() {
+function syncEffectModalUi(opts = {}) {
   if (!effModalDraft || !effModalTarget) return;
+  const deferHeavy = !!(opts && opts.deferHeavy);
   const d = effModalDraft;
   const mode = d.mode || "global";
 
@@ -6300,30 +6339,34 @@ function syncEffectModalUi() {
     const mount = document.getElementById("effSolidColorPickerMount");
     if (mount) {
       if (!effSolidPicker) {
-        effSolidPicker = window.TetraColor.mountColorPicker(mount, {
-          rgb: d.solid_color,
-          compact: false,
-          showHarmonies: true,
-          showPalettes: true,
-          onChange(nextRgb, isFinal) {
-            if (!effModalDraft) return;
-            effModalDraft.solid_color = [...nextRgb];
-            const inp = document.getElementById("effSolidColorPicker");
-            if (inp) inp.value = window.TetraColor.rgbToHex(nextRgb);
-            pushEffectModalLive(isFinal);
-          },
-          onUseAsGradient(stops, paletteId) {
-            if (!effModalDraft) return;
-            effModalDraft.mode = "gradient";
-            effModalDraft.color_fx = {
-              ...window.TetraColor.normalizeColorFx(effModalDraft.color_fx),
-              palette_id: paletteId || "custom",
-              stops,
-            };
-            syncEffectModalUi();
-            pushEffectModalLive(true);
-          },
-        });
+        if (deferHeavy) {
+          requestAnimationFrame(() => { if (effModalDraft && effModalTarget && effModalDraft.mode === "solid") syncEffectModalUi(); });
+        } else {
+          effSolidPicker = window.TetraColor.mountColorPicker(mount, {
+            rgb: d.solid_color,
+            compact: false,
+            showHarmonies: true,
+            showPalettes: true,
+            onChange(nextRgb, isFinal) {
+              if (!effModalDraft) return;
+              effModalDraft.solid_color = [...nextRgb];
+              const inp = document.getElementById("effSolidColorPicker");
+              if (inp) inp.value = window.TetraColor.rgbToHex(nextRgb);
+              pushEffectModalLive(isFinal);
+            },
+            onUseAsGradient(stops, paletteId) {
+              if (!effModalDraft) return;
+              effModalDraft.mode = "gradient";
+              effModalDraft.color_fx = {
+                ...window.TetraColor.normalizeColorFx(effModalDraft.color_fx),
+                palette_id: paletteId || "custom",
+                stops,
+              };
+              syncEffectModalUi();
+              pushEffectModalLive(true);
+            },
+          });
+        }
       } else {
         effSolidPicker.setRgb(d.solid_color);
         effSolidPicker.refreshSaved();
@@ -6334,15 +6377,21 @@ function syncEffectModalUi() {
     const mount = document.getElementById("effColorFxMount");
     if (mount) {
       if (!effColorFxEditor) {
-        effColorFxEditor = window.TetraColor.mountGradientEditor(mount, {
-          mode,
-          config: d.color_fx,
-          onChange(nextCfg, isFinal) {
-            if (!effModalDraft) return;
-            effModalDraft.color_fx = nextCfg;
-            pushEffectModalLive(isFinal);
-          },
-        });
+        if (deferHeavy) {
+          requestAnimationFrame(() => {
+            if (effModalDraft && effModalTarget && window.TetraColor?.COLOR_FX_MODES.includes(effModalDraft.mode)) syncEffectModalUi();
+          });
+        } else {
+          effColorFxEditor = window.TetraColor.mountGradientEditor(mount, {
+            mode,
+            config: d.color_fx,
+            onChange(nextCfg, isFinal) {
+              if (!effModalDraft) return;
+              effModalDraft.color_fx = nextCfg;
+              pushEffectModalLive(isFinal);
+            },
+          });
+        }
       } else {
         effColorFxEditor.setState(mode, d.color_fx);
         effColorFxEditor.refreshSaved();
@@ -6757,8 +6806,45 @@ async function _pushEffModalLightDisabled(nextVal) {
   }
 }
 
+let _effModalPendingIconSpec = null;
+let _effModalPendingWb = false;
+let _effModalPendingDefOpenLight = null;
+
+function _ensureEffModalSettingsRendered() {
+  if (_effModalPendingWb) {
+    _effModalPendingWb = false;
+    if (effModalWb && effModalWbStrip) _renderEffWbSliders();
+  }
+  if (_effModalPendingIconSpec) {
+    const spec = _effModalPendingIconSpec;
+    _effModalPendingIconSpec = null;
+    _mountEffModalIconPicker(spec.curIcon, spec.fallbackSpec);
+  }
+  if (_effModalPendingDefOpenLight) {
+    const light = _effModalPendingDefOpenLight;
+    _effModalPendingDefOpenLight = null;
+    const defOpenHint = document.getElementById("effDefaultOpenHint");
+    if (defOpenHint) {
+      const groups = (appConfig && appConfig.groups) || [];
+      const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+      const parentPaths = [];
+      const singleMap = new Map([[light.id, light]]);
+      for (const g of groups) {
+        if (_getDirectGroupLights(g, childrenByParent, singleMap).length > 0) {
+          parentPaths.push(getGroupBreadcrumb(g.id, byId));
+        }
+      }
+      defOpenHint.textContent = parentPaths.length
+        ? `Expands: ${parentPaths.join(", ")}`
+        : "Not currently in any group — only appears under All Lights.";
+      defOpenHint.classList.remove("hidden");
+    }
+  }
+}
+
 function setEffectModalTab(tab) {
   effModalTab = tab === "settings" && authRole !== "guest" && effModalTarget?.kind !== "global" ? "settings" : "effect";
+  if (effModalTab === "settings") _ensureEffModalSettingsRendered();
   document.querySelectorAll("#effModalTabs .pill").forEach((p) => {
     p.classList.toggle("active", p.dataset.effTab === effModalTab);
   });
@@ -7203,40 +7289,28 @@ window.openLightEffectEditor = function (targetId) {
           wbZoneNote.classList.add("hidden");
         }
       }
-      _renderEffWbSliders();
+      _effModalPendingWb = true;
     } else {
+      _effModalPendingWb = false;
       wbSec?.classList.add("hidden");
     }
   } else {
+    _effModalPendingWb = false;
     wbSec?.classList.add("hidden");
   }
 
   const curIcon = (appConfig && appConfig.light_icons && appConfig.light_icons[light.id]) || "";
-  _mountEffModalIconPicker(curIcon, { name: light.name, kind: light.pluginId || light.kind, supportsDimming: light.supportsDimming });
+  effModalIcon = curIcon;
+  _effModalPendingIconSpec = { curIcon, fallbackSpec: { name: light.name, kind: light.pluginId || light.kind, supportsDimming: light.supportsDimming } };
 
   const defOpenSec = document.getElementById("effDefaultOpenSection");
   document.getElementById("effGroupDeleteSection")?.classList.add("hidden");
   const defOpenCb = document.getElementById("effDefaultOpenToggle");
-  const defOpenHint = document.getElementById("effDefaultOpenHint");
   if (defOpenSec) defOpenSec.classList.toggle("hidden", authRole === "guest");
   if (defOpenCb) {
     defOpenCb.checked = Array.isArray(appConfig?.default_open_lights) && appConfig.default_open_lights.includes(light.id);
   }
-  if (defOpenHint) {
-    const groups = (appConfig && appConfig.groups) || [];
-    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
-    const parentPaths = [];
-    const singleMap = new Map([[light.id, light]]);
-    for (const g of groups) {
-      if (_getDirectGroupLights(g, childrenByParent, singleMap).length > 0) {
-        parentPaths.push(getGroupBreadcrumb(g.id, byId));
-      }
-    }
-    defOpenHint.textContent = parentPaths.length
-      ? `Expands: ${parentPaths.join(", ")}`
-      : "Not currently in any group — only appears under All Lights.";
-    defOpenHint.classList.remove("hidden");
-  }
+  _effModalPendingDefOpenLight = authRole === "guest" ? null : light;
 
   const disSec = document.getElementById("effDisabledSection");
   const disCb = document.getElementById("effDisabledToggle");
@@ -7265,7 +7339,7 @@ window.openLightEffectEditor = function (targetId) {
   _syncVisibilityPills("effVisibilityPills", effModalVisibility, effModalMinVisibility, privHint, effModalInheritVisNote);
 
   setEffectModalTab("effect");
-  syncEffectModalUi();
+  syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
 
@@ -7348,7 +7422,10 @@ window.openGroupEffectEditor = function (groupId) {
       : `Inherits ${fmtFadeMs(gOn)} on / ${fmtFadeMs(gOff)} off from Global settings.`;
   }
 
-  _mountEffModalIconPicker(grp.icon || "", { name: grp.name, kind: "group", autoType: grp.auto_type || "" });
+  effModalIcon = grp.icon || "";
+  _effModalPendingIconSpec = { curIcon: grp.icon || "", fallbackSpec: { name: grp.name, kind: "group", autoType: grp.auto_type || "" } };
+  _effModalPendingWb = false;
+  _effModalPendingDefOpenLight = null;
 
   document.getElementById("effDefaultOpenSection")?.classList.add("hidden");
   document.getElementById("effDisabledSection")?.classList.add("hidden");
@@ -7377,7 +7454,7 @@ window.openGroupEffectEditor = function (groupId) {
   if (applyLbl) applyLbl.innerHTML = `Also update sub-groups &amp; individual lights <small class="muted">(clears their effect/fade overrides)</small>`;
 
   setEffectModalTab("effect");
-  syncEffectModalUi();
+  syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
 
@@ -7407,7 +7484,7 @@ window.openGlobalEffectEditor = function () {
   if (applyLbl) applyLbl.innerHTML = `Also update all groups &amp; individual lights <small class="muted">(clears all custom overrides)</small>`;
 
   setEffectModalTab("effect");
-  syncEffectModalUi();
+  syncEffectModalUi({ deferHeavy: true });
   document.getElementById("effectModal").classList.remove("hidden");
 };
 

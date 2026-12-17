@@ -688,6 +688,7 @@ class AppConfig(BaseModel):
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
     power_on_ms: int = Field(default=650, ge=0, le=10000)
     power_off_ms: int = Field(default=800, ge=0, le=10000)
+    slider_match_power_fade: bool = False
     hue_turn_on_lead_ms: int = Field(default=120, ge=-200, le=300)
     lookahead_ms: int = Field(default=250, ge=50, le=600)
     node_frame_interp: bool = True
