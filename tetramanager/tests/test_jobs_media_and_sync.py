@@ -740,7 +740,7 @@ def test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation():
     )
     assert err == ""
     assert succ == lr_on
-    assert sent == [("grouped_light/g_home", {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 55}})]
+    assert sent == [("grouped_light/g_lr", {"dimming": {"brightness": 50.0}, "dynamics": {"duration": 55}})]
     assert "on" not in sent[0][1]
     assert confirm_raw == []  # Delta-only groupcast never schedules a power-ON confirm!
 
@@ -775,7 +775,7 @@ def test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation():
         prev_targets_by_lid=prev_varied,
     )
     assert succ2 == lr_on
-    assert sent == [("grouped_light/g_home", {"color_temperature": {"mirek": 250}, "dynamics": {"duration": 55}})]
+    assert sent == [("grouped_light/g_lr", {"color_temperature": {"mirek": 250}, "dynamics": {"duration": 55}})]
 
     # 3. Room isolation: untouched ON Bedroom bulb MUST prevent Home multicast and select Room:Living Room!
     prev_iso = dict(prev_map)
@@ -846,7 +846,7 @@ def test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation():
     )
     assert succ5 == lr_on
     assert sent == [
-        ("grouped_light/g_home", {"dimming": {"brightness": 45.0}, "color_temperature": {"mirek": 300}, "dynamics": {"duration": 55}}),
+        ("grouped_light/g_lr", {"dimming": {"brightness": 45.0}, "color_temperature": {"mirek": 300}, "dynamics": {"duration": 55}}),
         ("light/edison", {"dimming": {"brightness": 70.0}, "dynamics": {"duration": 55}}),
     ]
     assert set(group_applied.keys()) == {"edison"}  # NEVER touches OFF members!

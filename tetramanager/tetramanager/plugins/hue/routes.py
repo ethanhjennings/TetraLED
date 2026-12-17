@@ -18,6 +18,7 @@ from .streamer import (
     list_hue_areas_and_lights,
     merge_hue_channels_with_bridge,
     pair_hue_bridge,
+    sync_hue_bridge_zones,
 )
 
 if TYPE_CHECKING:
@@ -42,6 +43,7 @@ class HueConfigUpdate(BaseModel):
     smoothing_ms: Optional[int] = None
     native_static_idle: Optional[bool] = None
     include_extra_lights: Optional[bool] = None
+    slider_group_interval_ms: Optional[int] = None
     channels: Optional[List[HueChannelConfig]] = None
 
 
@@ -166,6 +168,36 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
             "config": _safe_cfg(saved, is_guest=False),
             "status": plugin.get_status(),
         }
+
+    @router.post("/api/hue/sync-zones")
+    async def api_sync_hue_zones(request: Request):
+        if getattr(request.state, "auth_role", "admin") == "guest":
+            raise HTTPException(status_code=403, detail="Admin access required")
+        h = plugin.get_config_snapshot()
+        if not h.bridge_ip or not h.username:
+            raise HTTPException(status_code=400, detail="Hue Bridge is not paired")
+        ch_to_lid = {ch.channel_id: ch.light_id for ch in h.channels if ch.light_id}
+        cfg = plugin.engine.get_config()
+        group_pairs: List[tuple[str, List[str]]] = []
+        for g in cfg.groups:
+            lids: List[str] = []
+            for m in g.members or []:
+                if isinstance(m, str) and m.startswith("hue:"):
+                    try:
+                        cid = int(m.split(":", 1)[1])
+                    except ValueError:
+                        continue
+                    lid = ch_to_lid.get(cid)
+                    if lid:
+                        lids.append(lid)
+            if len(set(lids)) >= 2:
+                group_pairs.append((g.name, lids))
+        try:
+            result = await sync_hue_bridge_zones(h.bridge_ip, h.username, group_pairs)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Hue zone sync failed: {exc}")
+        plugin.streamer.notify_config_changed()
+        return {"ok": True, **result}
 
     @router.post("/api/hue/config")
     async def api_update_hue_config(req: HueConfigUpdate):

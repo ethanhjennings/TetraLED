@@ -59,6 +59,7 @@ class HueConfig(BaseModel):
     smoothing_ms: int = Field(default=35, ge=0, le=200)
     native_static_idle: bool = True
     include_extra_lights: bool = True
+    slider_group_interval_ms: int = Field(default=1100, ge=250, le=3000)
     channels: List[HueChannelConfig] = Field(default_factory=list)
 
     def fseq_channels_per_bulb(self) -> int:

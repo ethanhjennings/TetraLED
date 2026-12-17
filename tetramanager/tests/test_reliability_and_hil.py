@@ -2287,12 +2287,13 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
     assert _clip_v2_payload_clusters({"on": {"on": True}, "dimming": {"brightness": 50}, "color_temperature": {"mirek": 300}}) == 3
     assert _clip_v2_payload_clusters({}) == 1
 
-    # 1. Fresh idle drag fires immediately with crisp duration, then settles to ~1.4/s sustained for grouped_light
+    # 1. Fresh idle drag fires immediately with crisp duration, then settles to ~0.91/s (1100 ms) with matching glide
     p = _HueZigbeePacer()
     t = 100.0
     assert p.wait_for_slider(t, expect_group=True) == 0.0
-    assert p.slider_duration_ms(t, expect_group=True) == 120
+    assert p.slider_duration_ms(t, expect_group=True) == 220
     sent_times = []
+    sent_durs = []
     while t < 110.0:
         w = p.wait_for_slider(t, expect_group=True)
         if w > 0:
@@ -2300,13 +2301,14 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
             if t >= 110.0:
                 break
         sent_times.append(t)
+        sent_durs.append(p.slider_duration_ms(t, expect_group=True))
         t += 0.035  # healthy 35 ms Bridge HTTP RTT
         p.record_batch(t, group_clusters=1, max_put_rtt_s=0.035)
-    # 2-token initial burst + ~1.4/s over 10s -> strictly bounded (<= 16, well below old ~95-110!)
-    assert 12 <= len(sent_times) <= 16, f"unexpected group count: {len(sent_times)}"
+    # 1-token cap + ~0.91/s over 10s -> strictly under Signify's 1.0/s Zigbee broadcast limit!
+    assert 7 <= len(sent_times) <= 10, f"unexpected group count: {len(sent_times)}"
     assert sent_times[0] == 100.0
-    assert sent_times[1] - sent_times[0] >= 0.25
-    assert p.slider_duration_ms(t, expect_group=True) == 380
+    assert sent_times[1] - sent_times[0] >= 0.99
+    assert sent_durs[0] == 220 and sent_durs[-1] == 990, f"unexpected group durations: {sent_durs}"
 
     # 2. Multi-cluster (dimming + color = 2) groupcast doubles spacing automatically
     p2 = _HueZigbeePacer()
@@ -2321,7 +2323,7 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
         multi_cnt += 1
         t += 0.035
         p2.record_batch(t, group_clusters=2, max_put_rtt_s=0.035)
-    assert 6 <= multi_cnt <= 9, f"unexpected 2-cluster group count: {multi_cnt}"
+    assert 4 <= multi_cnt <= 6, f"unexpected 2-cluster group count: {multi_cnt}"
 
     # 3. Single-bulb unicast sustains ~5-6/s (safely under Hue's 10/s /light limit)
     p3 = _HueZigbeePacer()
@@ -2343,15 +2345,17 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
     p4.record_batch(400.5, group_clusters=1, max_put_rtt_s=0.80)
     w_cong = p4.wait_for_slider(400.5, expect_group=True)
     assert w_cong >= 1.2, f"expected RTT backoff, got {w_cong}"
-    # After being idle for 5s, burst tokens refill and next drag is instant again
+    # After being idle for 5s, burst token refills and next drag is instant again
     assert p4.wait_for_slider(405.5, expect_group=True) == 0.0
-    assert p4.slider_duration_ms(405.5, expect_group=True) == 120
+    assert p4.slider_duration_ms(405.5, expect_group=True) == 220
 
     # 5. Full batch token debt is carried forward (no truncation at -2.5 / -1.0)
     p5 = _HueZigbeePacer()
     p5.record_batch(500.0, light_clusters=8, max_put_rtt_s=0.03)
     assert abs(p5._light_tokens - (-5.0)) < 1e-6, f"expected -5.0 debt, got {p5._light_tokens}"
     assert abs(p5.wait_for_slider(500.0, expect_group=False) - 1.0) < 1e-6
+    # Unicast duration for 8 bulbs scales to actual 8/6s = 1.33s cadence (~1200 ms) instead of flat 140 ms
+    assert p5.slider_duration_ms(501.0, expect_group=False, batch_lights=8) == 1200
 
     p6 = _HueZigbeePacer()
     t = 600.0
@@ -2369,8 +2373,25 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
 
     p7 = _HueZigbeePacer()
     p7.record_batch(700.0, group_clusters=4, max_put_rtt_s=0.03)
-    assert abs(p7._group_tokens - (-2.0)) < 1e-6, f"expected -2.0 group debt, got {p7._group_tokens}"
+    assert abs(p7._group_tokens - (-3.0)) < 1e-6, f"expected -3.0 group debt, got {p7._group_tokens}"
     assert abs(p7._light_tokens - 1.0) < 1e-6
+
+    # 6. Configurable group interval updates rate & matched sustained duration
+    p8 = _HueZigbeePacer()
+    p8.configure(1500)
+    p8.record_batch(800.0, group_clusters=1, max_put_rtt_s=0.03)
+    assert abs(p8.wait_for_slider(800.0, expect_group=True) - 1.5) < 1e-6
+    assert p8.slider_duration_ms(801.5, expect_group=True) == 1350
+
+    # 7. Sticky room selection: dragging Living Room when it matches Bedroom stays on Living Room, not Home
+    from tetramanager.plugins.hue.streamer import plan_hue_grouped_sync
+    lr = [f"lr_{i}" for i in range(4)]
+    br = [f"br_{i}" for i in range(2)]
+    all_t = {lid: {"on": True, "brightness": 77.0, "mirek": 300} for lid in lr + br}
+    durs = {lid: 990 for lid in lr + br}
+    bg = [("gid_home", frozenset(lr + br), "Home"), ("gid_lr", frozenset(lr), "Room:Living Room")]
+    ops, indiv = plan_hue_grouped_sync(all_t, set(lr), durs, bg)
+    assert len(ops) == 1 and ops[0][0] == "gid_lr" and indiv == [], f"expected sticky gid_lr, got {ops}"
 
 
 def test_hue_slider_release_aborts_stale_and_bypasses_pacer() -> None:

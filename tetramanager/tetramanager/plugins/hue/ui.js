@@ -82,6 +82,10 @@
               <span>Smoothing (ms &middot; 0=off, snaps on strobes)</span>
               <input id="hueSmoothingMs" type="number" min="0" max="200" value="35" />
             </label>
+            <label title="Minimum interval between Zigbee groupcast updates while dragging a multi-Hue slider. 1000–1200 ms stays safely under the Hue Bridge's ~1/s broadcast limit for tighter lockstep; releasing always snaps immediately.">
+              <span>Group Slider Interval (ms &middot; 1100=lockstep)</span>
+              <input id="hueSliderGroupIntervalMs" type="number" min="250" max="3000" step="50" value="1100" />
+            </label>
             <label style="display:flex; align-items:center; gap:8px; margin-top:6px;">
               <input id="hueNativeStaticIdle" type="checkbox" checked style="width:auto;" />
               <span>Native full-brightness mode during static idle</span>
@@ -92,6 +96,7 @@
             </label>
             <div class="btn-row" style="align-items:flex-end; padding-bottom:1px;">
               <button type="button" id="btnHueRefreshAreas" class="btn btn-sm">Sync All Hue Lights</button>
+              <button type="button" id="btnHueSyncZones" class="btn btn-sm btn-subtle" title="Create matching Hue Zones on the Bridge for multi-bulb TetraLED groups so sliders move all bulbs in one Zigbee packet">Sync Hue Zones</button>
               <button type="button" id="btnHueSave" class="btn btn-primary btn-sm">Save Hue Config</button>
             </div>
           </div>
@@ -213,6 +218,7 @@
     });
 
     settingsCardRoot.querySelector("#btnHueRefreshAreas")?.addEventListener("click", () => syncAllHueLights(false));
+    settingsCardRoot.querySelector("#btnHueSyncZones")?.addEventListener("click", syncHueZones);
     settingsCardRoot.querySelector("#btnHueSave")?.addEventListener("click", saveHueConfig);
     settingsCardRoot.querySelector("#hueEnabledToggle")?.addEventListener("change", saveHueConfig);
     settingsCardRoot.querySelector("#hueNativeStaticIdle")?.addEventListener("change", saveHueConfig);
@@ -441,6 +447,25 @@
     }
   }
 
+  async function syncHueZones() {
+    try {
+      const res = await host.api("/api/hue/sync-zones", { method: "POST" });
+      const parts = [];
+      if (res.created?.length) parts.push(`created ${res.created.length}`);
+      if (res.updated?.length) parts.push(`updated ${res.updated.length}`);
+      if (res.reused?.length) parts.push(`reused ${res.reused.length}`);
+      if (res.unchanged?.length) parts.push(`${res.unchanged.length} unchanged`);
+      const summary = parts.length ? parts.join(", ") : "no multi-bulb groups needed";
+      if (res.errors?.length) {
+        host.toast(`Hue zones: ${summary} (${res.errors.length} error)`);
+      } else {
+        host.toast(`Hue zones synced: ${summary}`);
+      }
+    } catch (e) {
+      host.toast("Hue zone sync failed: " + e.message);
+    }
+  }
+
   async function saveHueConfig() {
     if (!settingsCardRoot) return;
     const selEl = settingsCardRoot.querySelector("#hueAreaSelect");
@@ -552,6 +577,7 @@
           latency_offset_ms: +settingsCardRoot.querySelector("#hueLatencyMs").value || 0,
           max_fps: Math.min(50, +settingsCardRoot.querySelector("#hueMaxFps").value || 40),
           smoothing_ms: Math.max(0, +settingsCardRoot.querySelector("#hueSmoothingMs").value || 0),
+          slider_group_interval_ms: Math.max(250, Math.min(3000, Math.round(+(settingsCardRoot.querySelector("#hueSliderGroupIntervalMs")?.value || 1100)))),
           native_static_idle: settingsCardRoot.querySelector("#hueNativeStaticIdle").checked,
           include_extra_lights: includeExtra,
           channels,
@@ -622,6 +648,7 @@
       const latEl = settingsCardRoot.querySelector("#hueLatencyMs");
       const fpsEl = settingsCardRoot.querySelector("#hueMaxFps");
       const smEl = settingsCardRoot.querySelector("#hueSmoothingMs");
+      const sgEl = settingsCardRoot.querySelector("#hueSliderGroupIntervalMs");
       const nativeCb = settingsCardRoot.querySelector("#hueNativeStaticIdle");
       const extraCb = settingsCardRoot.querySelector("#hueIncludeExtraLights");
 
@@ -630,6 +657,7 @@
       if (latEl && !latEl.matches(":focus")) latEl.value = c.latency_offset_ms ?? 40;
       if (fpsEl && !fpsEl.matches(":focus")) fpsEl.value = c.max_fps || 40;
       if (smEl && !smEl.matches(":focus")) smEl.value = c.smoothing_ms ?? 35;
+      if (sgEl && !sgEl.matches(":focus")) sgEl.value = c.slider_group_interval_ms ?? 1100;
       if (nativeCb && !nativeCb.matches(":focus")) nativeCb.checked = c.native_static_idle !== false;
       if (extraCb && !extraCb.matches(":focus")) extraCb.checked = c.include_extra_lights !== false;
 

@@ -450,6 +450,128 @@ async def pair_hue_bridge(bridge_ip: str) -> Dict[str, str]:
         }
 
 
+async def sync_hue_bridge_zones(
+    bridge_ip: str,
+    username: str,
+    groups: List[Tuple[str, List[str]]],
+) -> Dict[str, Any]:
+    """Create or update `TetraLED: <Group>` Hue Zones so multi-bulb groups use 1 Zigbee multicast.
+
+    Reuses existing Rooms, Zones, or the full-home set when their light IDs already match,
+    and never deletes user-created Hue Rooms or Zones.
+    """
+    if not bridge_ip or not username:
+        raise ValueError("Hue Bridge is not paired")
+    base = f"https://{bridge_ip}"
+    headers = {"hue-application-key": username}
+    created: List[str] = []
+    updated: List[str] = []
+    reused: List[str] = []
+    unchanged: List[str] = []
+    errors: List[str] = []
+
+    async with httpx.AsyncClient(verify=False, timeout=6.0) as client:
+        lr = await client.get(f"{base}/clip/v2/resource/light", headers=headers)
+        lr.raise_for_status()
+        lights_data = lr.json().get("data") or []
+        all_light_ids: set[str] = set()
+        owner_to_lights: Dict[str, List[str]] = {}
+        for item in lights_data:
+            lid = item.get("id")
+            if not lid:
+                continue
+            all_light_ids.add(lid)
+            owner = (item.get("owner") or {}).get("rid")
+            if owner:
+                owner_to_lights.setdefault(owner, []).append(lid)
+
+        existing_sets: Dict[frozenset[str], str] = {}
+        if len(all_light_ids) >= 2:
+            existing_sets[frozenset(all_light_ids)] = "Home"
+
+        rr = await client.get(f"{base}/clip/v2/resource/room", headers=headers)
+        rr.raise_for_status()
+        for room in rr.json().get("data") or []:
+            rname = str((room.get("metadata") or {}).get("name") or "Room")
+            r_lids: set[str] = set()
+            for ch in room.get("children") or []:
+                rid = ch.get("rid")
+                rtype = ch.get("rtype")
+                if rtype == "light" and rid in all_light_ids:
+                    r_lids.add(rid)
+                elif rtype == "device" and rid in owner_to_lights:
+                    r_lids.update(owner_to_lights[rid])
+            if len(r_lids) >= 2:
+                existing_sets.setdefault(frozenset(r_lids), f"Room:{rname}")
+
+        zr = await client.get(f"{base}/clip/v2/resource/zone", headers=headers)
+        zr.raise_for_status()
+        managed_zones: Dict[str, Tuple[str, frozenset[str]]] = {}  # lower_name -> (zone_id, lids)
+        for zone in zr.json().get("data") or []:
+            zid = zone.get("id")
+            zname = str((zone.get("metadata") or {}).get("name") or "Zone")
+            z_lids = frozenset(
+                ch.get("rid")
+                for ch in (zone.get("children") or [])
+                if ch.get("rtype") == "light" and ch.get("rid") in all_light_ids
+            )
+            if len(z_lids) >= 2:
+                existing_sets.setdefault(z_lids, f"Zone:{zname}")
+            if zid and zname.startswith("TetraLED:"):
+                managed_zones[zname.lower()] = (zid, z_lids)
+
+        for gname, raw_lids in groups:
+            lids = frozenset(lid for lid in raw_lids if lid in all_light_ids)
+            if len(lids) < 2:
+                continue
+            zone_name = f"TetraLED: {gname.strip()}"[:32].strip()
+            existing_label = existing_sets.get(lids)
+            if existing_label is not None:
+                if existing_label.lower() == f"zone:{zone_name.lower()}":
+                    unchanged.append(zone_name)
+                else:
+                    reused.append(f"{gname} -> {existing_label}")
+                continue
+            children_payload = [{"rid": lid, "rtype": "light"} for lid in sorted(lids)]
+            prev_managed = managed_zones.get(zone_name.lower())
+            try:
+                if prev_managed is not None:
+                    zid, old_lids = prev_managed
+                    resp = await client.put(
+                        f"{base}/clip/v2/resource/zone/{zid}",
+                        headers=headers,
+                        json={"metadata": {"name": zone_name, "archetype": "other"}, "children": children_payload},
+                    )
+                    resp.raise_for_status()
+                    existing_sets.pop(old_lids, None)
+                    existing_sets[lids] = f"Zone:{zone_name}"
+                    managed_zones[zone_name.lower()] = (zid, lids)
+                    updated.append(zone_name)
+                else:
+                    resp = await client.post(
+                        f"{base}/clip/v2/resource/zone",
+                        headers=headers,
+                        json={"metadata": {"name": zone_name, "archetype": "other"}, "children": children_payload},
+                    )
+                    resp.raise_for_status()
+                    data = resp.json().get("data") or []
+                    new_zid = data[0].get("id", "") if data else ""
+                    existing_sets[lids] = f"Zone:{zone_name}"
+                    if new_zid:
+                        managed_zones[zone_name.lower()] = (new_zid, lids)
+                    created.append(zone_name)
+            except Exception as exc:
+                errors.append(f"{gname}: {exc}")
+
+    return {
+        "created": created,
+        "updated": updated,
+        "reused": reused,
+        "unchanged": unchanged,
+        "errors": errors,
+    }
+
+
 async def list_hue_areas_and_lights(
     bridge_ip: str, username: str
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -944,7 +1066,13 @@ def plan_hue_grouped_sync(
     if len(remaining) < 2 or not bridge_groups:
         return ([], sorted(remaining))
 
-    sorted_groups = sorted(bridge_groups, key=lambda item: len(item[1]), reverse=True)
+    # Prefer the group covering the MOST changed lights; break ties by SMALLEST enclosing
+    # group so dragging a Room (e.g. Living Room) stays sticky on that Room instead of
+    # flipping to Home whenever it happens to cross another room's brightness/color.
+    sorted_groups = sorted(
+        bridge_groups,
+        key=lambda item: (-len(item[1] & remaining), len(item[1])),
+    )
     managed_keys = all_targets.keys()
     unreach = unreachable_lids or frozenset()
     off_dyn = off_dynamics_lids or set()
@@ -1209,9 +1337,9 @@ class _HueZigbeePacer:
 
     def __init__(
         self,
-        group_rate: float = 1.4,
-        group_cap: float = 2.0,
-        min_group_gap: float = 0.25,
+        group_rate: float = 1000.0 / 1100.0,
+        group_cap: float = 1.0,
+        min_group_gap: float = 0.99,
         light_rate: float = 6.0,
         light_cap: float = 3.0,
         min_light_gap: float = 0.10,
@@ -1231,6 +1359,18 @@ class _HueZigbeePacer:
         self._last_group_end: float = 0.0
         self._last_light_end: float = 0.0
         self._congestion_until: float = 0.0
+
+    def configure(self, group_interval_ms: Optional[int] = None) -> None:
+        """Update sustained `grouped_light` slider pacing from a user-configured interval (ms)."""
+        if group_interval_ms is None:
+            return
+        iv_ms = max(250, min(3000, int(group_interval_ms)))
+        iv_s = iv_ms / 1000.0
+        with self._lock:
+            self.group_rate = 1.0 / iv_s
+            self.group_cap = 1.0
+            self.min_group_gap = max(0.25, iv_s * 0.9)
+            self._group_tokens = min(self._group_tokens, self.group_cap)
 
     def _refill_unlocked(self, now_m: float) -> None:
         if self._last_refill_mono is None:
@@ -1259,13 +1399,28 @@ class _HueZigbeePacer:
                 wait = max(wait, (self._last_light_end + self.min_light_gap) - now_m)
             return wait
 
-    def slider_duration_ms(self, now_m: float, expect_group: bool = False) -> int:
-        """Choose smooth `dynamics.duration` matching instant burst vs sustained drag cadence."""
+    def slider_duration_ms(
+        self, now_m: float, expect_group: bool = False, batch_lights: int = 1
+    ) -> int:
+        """Choose smooth `dynamics.duration` matching instant start vs sustained drag cadence."""
         with self._lock:
             self._refill_unlocked(now_m)
             if expect_group:
-                return 120 if self._group_tokens >= 1.4 else 380
-            return 90 if self._light_tokens >= 2.0 else 140
+                iv_s = 1.0 / max(0.2, self.group_rate)
+                iv_ms = int(round(iv_s * 1000.0))
+                is_fresh = self._group_tokens >= (self.group_cap * 0.95) and (
+                    self._last_group_end <= 0.0 or (now_m - self._last_group_end) >= (iv_s * 1.8)
+                )
+                if is_fresh:
+                    return min(220, max(120, int(round(iv_ms * 0.2))))
+                return max(200, min(2500, int(round(iv_ms * 0.9))))
+            n = max(1, int(batch_lights))
+            if n <= 1:
+                return 90 if self._light_tokens >= 2.0 else 140
+            if self._light_tokens >= min(self.light_cap, float(n)):
+                return 140
+            cadence_ms = int(round((float(n) / max(0.5, self.light_rate)) * 900.0))
+            return max(160, min(2000, cadence_ms))
 
     def record_batch(
         self,
@@ -1329,6 +1484,12 @@ class HueEntertainmentStreamer:
         self._last_native_sync_mono: float = 0.0
         self._last_http_keepalive_mono: float = 0.0
         self._pacer = _HueZigbeePacer()
+        try:
+            init_cfg = get_hue_config()
+            if init_cfg is not None:
+                self._pacer.configure(getattr(init_cfg, "slider_group_interval_ms", None))
+        except Exception:
+            pass
         self._boot_mono: float = time.monotonic()
         # Only run power-cut Zigbee rejoin resync checkpoints if the host actually just booted
         # (<180s uptime); never fire resync storms after normal service restarts!
@@ -1447,6 +1608,12 @@ class HueEntertainmentStreamer:
 
     def notify_config_changed(self) -> None:
         """Wake both Entertainment and Extra-Light workers and refresh Bridge group topology."""
+        try:
+            cfg = self._get_hue_config()
+            if cfg is not None:
+                self._pacer.configure(getattr(cfg, "slider_group_interval_ms", None))
+        except Exception:
+            pass
         self._invalidate_bridge_topology_cache()
         self._channel_lights_key = ("", "")
         self._channel_lights = {}
@@ -3562,7 +3729,13 @@ class HueEntertainmentStreamer:
             to_send: set[int] = set(power_ids)
             expect_group_ext = len(static_ids) >= 2
             slider_wait_ext = self._pacer.wait_for_slider(now_mono, expect_group=expect_group_ext)
-            send_dur = 0 if urgent_extra else self._pacer.slider_duration_ms(now_mono, expect_group=expect_group_ext)
+            send_dur = (
+                0
+                if urgent_extra
+                else self._pacer.slider_duration_ms(
+                    now_mono, expect_group=expect_group_ext, batch_lights=max(1, len(static_ids))
+                )
+            )
             with self._lock:
                 recent_submit_age = now_mono - self._last_target_submit_mono
             defer_unreach = bool(
@@ -3916,7 +4089,13 @@ class HueEntertainmentStreamer:
                     total_static_changed = len(ent_changed) + len(extra_static_ids)
                     expect_group = total_static_changed >= 2
                     slider_wait = self._pacer.wait_for_slider(now_mono, expect_group=expect_group)
-                    slider_dur = 0 if urgent_commit else self._pacer.slider_duration_ms(now_mono, expect_group=expect_group)
+                    slider_dur = (
+                        0
+                        if urgent_commit
+                        else self._pacer.slider_duration_ms(
+                            now_mono, expect_group=expect_group, batch_lights=max(1, total_static_changed)
+                        )
+                    )
                     with self._lock:
                         recent_submit_age = now_mono - self._last_target_submit_mono
                     # During active slider drags (targets updated within 0.35s), skip unreachable/207
