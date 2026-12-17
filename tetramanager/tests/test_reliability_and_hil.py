@@ -2354,6 +2354,127 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
     assert abs(p7._light_tokens - 1.0) < 1e-6
 
 
+def test_hue_slider_release_aborts_stale_and_bypasses_pacer() -> None:
+    """Verify slider release (urgent_commit) wakes immediately, aborts stale batches, and snaps with 0 ms."""
+    import collections
+    import time
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
+
+    cfg = HueConfig(
+        enabled=True,
+        bridge_ip="192.168.0.245",
+        username="u_test",
+        client_key="00" * 16,
+        area_id="area_1",
+        native_static_idle=True,
+        channels=[
+            HueChannelConfig(channel_id=0, name="L0", light_id="lid_0", in_entertainment=True, power=True),
+            HueChannelConfig(channel_id=1, name="L1", light_id="lid_1", in_entertainment=False, power=True),
+        ],
+    )
+    st = HueEntertainmentStreamer(lambda: cfg)
+
+    # 1. Saturate pacer with heavy debt + RTT backoff (~1.8s wait)
+    now_m = time.monotonic()
+    st._pacer.record_batch(now_m, group_clusters=3, light_clusters=8, max_put_rtt_s=0.90)
+    assert st._pacer.wait_for_slider(now_m, expect_group=True) >= 1.4
+
+    # 2. Live drag tick updates target without setting urgent_commit
+    t_old = {0: {"on": True, "brightness": 20.0, "mirek": 300}}
+    t_final = {0: {"on": True, "brightness": 85.0, "mirek": 300}}
+    t_ext_final = {1: {"on": True, "brightness": 85.0, "mirek": 300}}
+    st._last_applied_native = dict(t_old)
+    st._last_applied_extra = {1: {"on": True, "brightness": 20.0, "mirek": 300}}
+    st.mode = "native_idle"
+    st.connected = True
+    st.extra_connected = True
+    st._desired_mode = "native_idle"
+
+    st.submit_native_batch(ent_targets=t_final, extra_targets=t_ext_final, urgent_commit=False)
+    assert st._urgent_commit is False
+    assert st._extra_urgent_commit is False
+    seq_before = st._urgent_commit_seq
+
+    # Clear wake events, then fire identical final target as slider release (urgent_commit=True)
+    st._wake.clear()
+    st._extra_wake.clear()
+    st.submit_native_batch(ent_targets=t_final, extra_targets=t_ext_final, urgent_commit=True)
+    assert st._urgent_commit is True
+    assert st._extra_urgent_commit is True
+    assert st._urgent_commit_seq == seq_before + 1
+    assert st._wake.is_set() and st._extra_wake.is_set()
+
+    # 3. Run worker loop briefly: MUST dispatch immediately (bypassing >=1.4s pacer wait) with duration_ms=0
+    calls: list = []
+    done_ev = threading.Event()
+
+    def _fake_sync_unified(*args, **kwargs):
+        calls.append((args, kwargs))
+        st._last_applied_native = dict(kwargs["ent_targets"])
+        st._last_applied_extra = dict(kwargs["extra_targets"])
+        st.native_updates_sent += 1
+        done_ev.set()
+        return True
+
+    st._sync_unified_native = _fake_sync_unified  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    th = threading.Thread(target=st._run_loop, daemon=True)
+    th.start()
+    try:
+        assert done_ev.wait(timeout=0.5), "urgent slider release stalled behind pacer backoff!"
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.4, f"urgent release took too long: {elapsed:.3f}s"
+    finally:
+        st._stop.set()
+        st._wake.set()
+        th.join(timeout=2.0)
+
+    assert calls and calls[0][1]["duration_ms"] == 0 and calls[0][1]["extra_duration_ms"] == 0
+    assert 1 in (calls[0][1]["extra_only_ch_ids"] or set())
+    assert calls[0][1]["allow_first_op"] is True
+
+    # 4. Entertainment (DTLS) mode: flush_urgent_commit clears queued future frames and snaps
+    st2 = HueEntertainmentStreamer(lambda: cfg)
+    st2._desired_mode = "entertainment"
+    st2._queue = collections.deque([(100, [(0, 1, 2, 3, 0, 0)]), (200, [(0, 4, 5, 6, 0, 0)])])
+    st2._force_instant_send = False
+    st2.flush_urgent_commit()
+    assert len(st2._queue) == 0 and st2._force_instant_send is True and st2._wake.is_set()
+
+    # 5. End-to-end: update_group_state & HuePlugin.update_channel only flag urgent on release (defer_save=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        eng.plugins.enable("hue")
+        hue_p = eng.plugins.get_active("hue")
+        assert hue_p is not None
+        seen_urgent: list[bool] = []
+        orig_snap = hue_p.sync_static_snapshot
+
+        def _spy_snap(urgent: bool = False) -> None:
+            seen_urgent.append(bool(urgent))
+            orig_snap(urgent=urgent)
+
+        hue_p.sync_static_snapshot = _spy_snap  # type: ignore[method-assign]
+        hue_p.update_config(
+            {
+                "enabled": False,
+                "channels": [{"channel_id": 0, "name": "Lamp", "light_id": "lid_0", "power": True, "brightness": 100}],
+            }
+        )
+        seen_urgent.clear()
+        hue_p.update_channel(0, brightness=150, defer_save=True)
+        assert seen_urgent == [False]
+        hue_p.update_channel(0, brightness=150, defer_save=False)
+        assert seen_urgent == [False, True]
+        eng.update_settings({"global_brightness": 180}, defer_save=True)
+        assert seen_urgent[-1] is False
+        eng.update_settings({"global_brightness": 180}, defer_save=False)
+        assert seen_urgent[-1] is True
+        eng.update_settings({"av_offset_ms": 20}, defer_save=False)
+        assert seen_urgent[-1] is False
+
+
 def test_settings_corrupt_quarantine_and_partial_recovery() -> None:
     """Verify damaged settings files are quarantined and valid fields/shows are salvaged."""
     import json
@@ -3851,6 +3972,7 @@ def run_all() -> None:
     test_light_disabled_locks_off_and_blocks_controls()
     test_home_lights_autopopulate_and_light_move()
     test_hue_zigbee_pacer_prevents_bufferbloat()
+    test_hue_slider_release_aborts_stale_and_bypasses_pacer()
     test_settings_corrupt_quarantine_and_partial_recovery()
     test_playback_clock_pause_resume_resets_and_refills()
     test_ddp_send_paced_frames_submillisecond_and_batch_stagger()

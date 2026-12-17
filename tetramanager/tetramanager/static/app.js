@@ -354,43 +354,64 @@ window.closeModal = function (id) {
 // and guarantees a durable disk commit on release.
 const _activeSliders = new WeakSet();
 const _sliderTouchTs = new WeakMap();
+const _sliderMoved = new WeakSet();
+const _sliderChanged = new WeakSet();
+let _lastActiveSlider = null;
 const _liveDispatchers = new Map();
 
 function _isSliderEl(el) {
   return !!(el && el.tagName === "INPUT" && (el.type === "range" || el.type === "color"));
 }
 
+function _markSliderDown(el) {
+  _activeSliders.add(el);
+  _sliderTouchTs.set(el, performance.now());
+  _sliderMoved.delete(el);
+  _sliderChanged.delete(el);
+  _lastActiveSlider = el;
+  if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(el);
+}
+
 document.addEventListener("pointerdown", (e) => {
-  if (_isSliderEl(e.target)) {
-    _activeSliders.add(e.target);
-    _sliderTouchTs.set(e.target, performance.now());
-    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
-  }
+  if (_isSliderEl(e.target)) _markSliderDown(e.target);
 }, true);
 document.addEventListener("touchstart", (e) => {
-  if (_isSliderEl(e.target)) {
-    _activeSliders.add(e.target);
-    _sliderTouchTs.set(e.target, performance.now());
-    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
-  }
+  if (_isSliderEl(e.target)) _markSliderDown(e.target);
 }, { capture: true, passive: true });
 document.addEventListener("mousedown", (e) => {
-  if (_isSliderEl(e.target)) {
-    _activeSliders.add(e.target);
-    _sliderTouchTs.set(e.target, performance.now());
-    if (typeof _cancelFadeForSliderEl === "function") _cancelFadeForSliderEl(e.target);
-  }
+  if (_isSliderEl(e.target)) _markSliderDown(e.target);
 }, true);
 document.addEventListener("input", (e) => {
   if (_isSliderEl(e.target)) {
     _sliderTouchTs.set(e.target, performance.now());
+    _sliderMoved.add(e.target);
+    _sliderChanged.delete(e.target);
+    _lastActiveSlider = e.target;
+  }
+}, true);
+document.addEventListener("change", (e) => {
+  if (_isSliderEl(e.target)) {
+    _sliderChanged.add(e.target);
+    _sliderMoved.delete(e.target);
   }
 }, true);
 for (const evName of ["pointerup", "pointercancel", "touchend", "touchcancel", "mouseup"]) {
   document.addEventListener(evName, (e) => {
-    if (_isSliderEl(e.target)) {
-      _activeSliders.delete(e.target);
-      _sliderTouchTs.set(e.target, performance.now());
+    const el = _isSliderEl(e.target) ? e.target : _lastActiveSlider;
+    if (!el || !_isSliderEl(el)) return;
+    _activeSliders.delete(el);
+    _sliderTouchTs.set(el, performance.now());
+    if (_lastActiveSlider === el) _lastActiveSlider = null;
+    // Browsers skip `change` when a drag starts and ends on the exact same value (e.g. 50 -> 200 -> 50);
+    // synthesize one so the backend still receives a final release commit to flush Hue immediately.
+    if (_sliderMoved.has(el)) {
+      _sliderMoved.delete(el);
+      setTimeout(() => {
+        if (!_sliderChanged.has(el) && !_activeSliders.has(el) && el.isConnected) {
+          _sliderChanged.add(el);
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }, 30);
     }
   }, { capture: true, passive: true });
 }

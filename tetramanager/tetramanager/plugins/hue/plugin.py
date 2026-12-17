@@ -373,7 +373,8 @@ class HuePlugin(LightProviderPlugin):
                 self.engine._idle_wake.set()
         if power is not None or disabled is True or show_behavior is not None:
             self._queue_force_resync({channel_id})
-        self.sync_static_snapshot()
+        urgent_commit = (not defer_save) and (brightness is not None or clear_effect or effect is not None)
+        self.sync_static_snapshot(urgent=urgent_commit)
         if needs_persist:
             self.engine._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
@@ -610,7 +611,7 @@ class HuePlugin(LightProviderPlugin):
         if self._extra_channels:
             self._queue_force_resync({ch.channel_id for ch in self._extra_channels})
 
-    def sync_static_snapshot(self) -> None:
+    def sync_static_snapshot(self, urgent: bool = False) -> None:
         eng = self.engine
         with eng._state_lock:
             in_show = eng._mode in ("show", "sequencer")
@@ -702,9 +703,12 @@ class HuePlugin(LightProviderPlugin):
                 turn_on_lead_ms=hue_on_lead_ms,
                 force_all=force_all,
                 force_ch_ids=force_chs or None,
+                urgent_commit=urgent,
             )
         elif force_all or force_chs:
             self.streamer.force_power_resync(None if force_all else force_chs)
+        elif urgent:
+            self.streamer.flush_urgent_commit()
 
     # ------------------------------------------------------------------
     # Zero-Overhead 50 Hz Idle & Extra-Light Rendering

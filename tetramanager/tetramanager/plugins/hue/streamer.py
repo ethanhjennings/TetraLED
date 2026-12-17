@@ -1365,6 +1365,11 @@ class HueEntertainmentStreamer:
         # Explicit power-toggle resync queue (ensures repeated OFF/ON clicks ALWAYS transmit!)
         self._force_resync_all: bool = False
         self._force_resync_chs: set[int] = set()
+        # Slider-release urgent commit flags: abort stale in-flight mid-drag batches, wake immediately,
+        # bypass Pi-side pacer backoff, and transmit the final target with 0 ms snap dynamics.
+        self._urgent_commit: bool = False
+        self._extra_urgent_commit: bool = False
+        self._urgent_commit_seq: int = 0
         # Automatic Zigbee groupcast confirmation re-assert & closed-loop Bridge state verification
         # _pending_group_confirm: (due_mono, [(gid, payload, covered_lids, label)], ent_snap, extra_snap)
         self._pending_group_confirm: Optional[
@@ -1486,6 +1491,7 @@ class HueEntertainmentStreamer:
         turn_on_lead_ms: Optional[int] = None,
         force_all: bool = False,
         force_ch_ids: Optional[set[int]] = None,
+        urgent_commit: bool = False,
     ) -> None:
         """Atomically submit Entertainment + Extra native CLIP v2 targets together.
 
@@ -1561,10 +1567,32 @@ class HueEntertainmentStreamer:
                 wake_main = True
                 wake_extra = True
 
+            if urgent_commit:
+                self._urgent_commit = True
+                self._extra_urgent_commit = True
+                self._urgent_commit_seq += 1
+                if self._desired_mode == "entertainment":
+                    self._queue.clear()
+                    self._force_instant_send = True
+                wake_main = True
+                wake_extra = True
+
         if wake_main:
             self._wake.set()
         if wake_extra:
             self._extra_wake.set()
+
+    def flush_urgent_commit(self) -> None:
+        """Purge queued Pi-side slider state and wake Hue workers immediately on slider release."""
+        with self._lock:
+            self._urgent_commit = True
+            self._extra_urgent_commit = True
+            self._urgent_commit_seq += 1
+            if self._desired_mode == "entertainment":
+                self._queue.clear()
+                self._force_instant_send = True
+        self._wake.set()
+        self._extra_wake.set()
 
     def force_power_resync(self, channel_ids: Optional[set[int]] = None, wake: bool = True) -> None:
         """Force the next native sync pass to re-transmit power states even if cached as applied."""
@@ -2657,6 +2685,7 @@ class HueEntertainmentStreamer:
         force_ch_ids: Optional[set[int]] = None,
         any_power_changed: bool = False,
         allow_first_op: bool = False,
+        urgent_seq: Optional[int] = None,
     ) -> bool:
         """Push Entertainment + Extra static Hue states together via unified `grouped_light` multicast.
 
@@ -2769,6 +2798,12 @@ class HueEntertainmentStreamer:
                 with self._lock:
                     return self._desired_mode == "entertainment"
 
+            if urgent_seq is None:
+                with self._lock:
+                    start_urgent_seq = self._urgent_commit_seq
+            else:
+                start_urgent_seq = int(urgent_seq)
+
             def _abort_hard() -> bool:
                 if self._stop.is_set():
                     return True
@@ -2777,6 +2812,7 @@ class HueEntertainmentStreamer:
                         self._desired_mode == "entertainment"
                         or self._force_resync_all
                         or bool(self._force_resync_chs)
+                        or self._urgent_commit_seq != start_urgent_seq
                     ):
                         return True
                     if self._native_targets != ent_targets:
@@ -2801,6 +2837,7 @@ class HueEntertainmentStreamer:
                 with self._lock:
                     return (
                         self._desired_mode == "entertainment"
+                        or self._urgent_commit_seq != start_urgent_seq
                         or self._native_targets != ent_targets
                         or self._extra_targets != extra_targets
                     )
@@ -3241,6 +3278,7 @@ class HueEntertainmentStreamer:
         only_ch_ids: Optional[set[int]] = None,
         duration_ms: int = 100,
         defer_unreachable: bool = False,
+        urgent_seq: Optional[int] = None,
     ) -> bool:
         """Push changed native CLIP v2 states to extra Hue lights via grouped multicast + parallel fallback."""
         try:
@@ -3285,6 +3323,32 @@ class HueEntertainmentStreamer:
             retries_before = self.retries_sent
             sync_start_mono = time.monotonic()
             extra_metrics: Dict[str, float] = {}
+            from_loop = urgent_seq is not None
+            if urgent_seq is None:
+                with self._lock:
+                    start_urgent_seq = self._urgent_commit_seq
+            else:
+                start_urgent_seq = int(urgent_seq)
+
+            def _abort_extra_hard() -> bool:
+                if self._stop.is_set():
+                    return True
+                with self._lock:
+                    return (
+                        self._urgent_commit_seq != start_urgent_seq
+                        or self._force_resync_all
+                        or bool(self._force_resync_chs)
+                    )
+
+            def _abort_extra() -> bool:
+                if self._stop.is_set():
+                    return True
+                with self._lock:
+                    return (
+                        self._urgent_commit_seq != start_urgent_seq
+                        or (from_loop and self._extra_targets != targets)
+                    )
+
             succeeded, any_err = self._execute_grouped_clip_v2_batch(
                 client=client,
                 base=base,
@@ -3294,7 +3358,8 @@ class HueEntertainmentStreamer:
                 durations_by_lid=durations_by_lid,
                 caps_map=caps_map,
                 bridge_groups=bridge_groups,
-                abort_check=self._stop.is_set,
+                abort_check=_abort_extra,
+                hard_abort_check=_abort_extra_hard,
                 off_dynamics_lids=off_dynamics_lids,
                 defer_unreachable=defer_unreachable,
                 prev_targets_by_lid=prev_extra_by_lid,
@@ -3362,6 +3427,9 @@ class HueEntertainmentStreamer:
                 anim_chs = set(self._extra_animated_channels)
                 force_extra_all = self._force_resync_all
                 force_extra_chs = {cid for cid in self._force_resync_chs if cid in extra_ids_set}
+                urgent_extra = self._extra_urgent_commit
+                urgent_seq = self._urgent_commit_seq
+                self._extra_urgent_commit = False
                 if force_extra_chs:
                     self._force_resync_chs.difference_update(force_extra_chs)
                 if force_extra_all and not (cfg.area_id and cfg.entertainment_channels()):
@@ -3373,9 +3441,12 @@ class HueEntertainmentStreamer:
 
             now_mono = time.monotonic()
             if now_mono < retry_after:
-                if force_extra_chs:
+                if force_extra_chs or urgent_extra:
                     with self._lock:
-                        self._force_resync_chs.update(force_extra_chs)
+                        if force_extra_chs:
+                            self._force_resync_chs.update(force_extra_chs)
+                        if urgent_extra:
+                            self._extra_urgent_commit = True
                 self._extra_wake.wait(timeout=0.25)
                 continue
 
@@ -3429,7 +3500,7 @@ class HueEntertainmentStreamer:
             to_send: set[int] = set(power_ids)
             expect_group_ext = len(static_ids) >= 2
             slider_wait_ext = self._pacer.wait_for_slider(now_mono, expect_group=expect_group_ext)
-            send_dur = self._pacer.slider_duration_ms(now_mono, expect_group=expect_group_ext)
+            send_dur = 0 if urgent_extra else self._pacer.slider_duration_ms(now_mono, expect_group=expect_group_ext)
             with self._lock:
                 recent_submit_age = now_mono - self._last_target_submit_mono
             defer_unreach = bool(
@@ -3444,7 +3515,7 @@ class HueEntertainmentStreamer:
                 to_send = set(targets.keys())
             else:
                 if static_ids:
-                    if power_ids or slider_wait_ext <= 0.0:
+                    if power_ids or urgent_extra or slider_wait_ext <= 0.0:
                         to_send |= static_ids
                 if anim_ids:
                     # Keep Zigbee healthy when extra lights participate in animated effects (Shimmer/Rainbow)
@@ -3467,7 +3538,11 @@ class HueEntertainmentStreamer:
                 only_ch_ids=to_send,
                 duration_ms=send_dur,
                 defer_unreachable=defer_unreach,
+                urgent_seq=urgent_seq,
             ):
+                if urgent_extra:
+                    with self._lock:
+                        self._extra_urgent_commit = True
                 retry_after = time.monotonic() + 3.0
                 continue
 
@@ -3476,7 +3551,11 @@ class HueEntertainmentStreamer:
                     self._extra_boot_resync_offsets.pop(0)
 
             with self._lock:
-                newer_arrived = self._extra_targets != targets
+                newer_arrived = (
+                    self._extra_targets != targets
+                    or self._extra_urgent_commit
+                    or self._urgent_commit_seq != urgent_seq
+                )
             if newer_arrived:
                 continue
 
@@ -3697,9 +3776,14 @@ class HueEntertainmentStreamer:
                 extra_anim_chs = set(self._extra_animated_channels) if desired_mode == "native_idle" else set()
                 force_all = self._force_resync_all if desired_mode == "native_idle" else False
                 force_chs = set(self._force_resync_chs) if desired_mode == "native_idle" else set()
+                urgent_commit = self._urgent_commit if desired_mode == "native_idle" else False
+                urgent_seq = self._urgent_commit_seq
                 if desired_mode == "native_idle":
                     self._force_resync_all = False
                     self._force_resync_chs.clear()
+                    self._urgent_commit = False
+                    if cfg.native_static_idle and cfg.area_id:
+                        self._extra_urgent_commit = False
 
             # Wait briefly on boot for ShowEngine to tell us whether we're starting in static idle or streaming
             if not desired_mode:
@@ -3708,6 +3792,9 @@ class HueEntertainmentStreamer:
 
             # Unified native CLIP v2 static idle mode (Entertainment + Extra coalesced into Zigbee multicasts!)
             if desired_mode == "native_idle" and cfg.native_static_idle:
+                if urgent_commit:
+                    self._pending_group_confirm = None
+                    self._pending_state_verify = None
                 came_from_dtls = self._dtls is not None
                 if came_from_dtls:
                     self._disconnect(cfg)
@@ -3765,7 +3852,7 @@ class HueEntertainmentStreamer:
                     total_static_changed = len(ent_changed) + len(extra_static_ids)
                     expect_group = total_static_changed >= 2
                     slider_wait = self._pacer.wait_for_slider(now_mono, expect_group=expect_group)
-                    slider_dur = self._pacer.slider_duration_ms(now_mono, expect_group=expect_group)
+                    slider_dur = 0 if urgent_commit else self._pacer.slider_duration_ms(now_mono, expect_group=expect_group)
                     with self._lock:
                         recent_submit_age = now_mono - self._last_target_submit_mono
                     # During active slider drags (targets updated within 0.35s), skip unreachable/207
@@ -3787,6 +3874,7 @@ class HueEntertainmentStreamer:
                             extra_to_send |= {cid for cid in force_chs if cid in extra_targets}
                         if (extra_static_ids or stale_unreach_power_ids) and (
                             any_power_changed
+                            or urgent_commit
                             or came_from_dtls
                             or slider_wait <= 0.0
                         ):
@@ -3812,13 +3900,15 @@ class HueEntertainmentStreamer:
                         self._pending_group_confirm = None
                         self._pending_state_verify = None
                         if now_mono < retry_after:
-                            if force_all or force_chs:
-                                # Re-queue forced power resync so backoff never drops an explicit toggle!
+                            if force_all or force_chs or urgent_commit:
+                                # Re-queue forced power resync / slider release so backoff never drops it!
                                 with self._lock:
                                     if force_all:
                                         self._force_resync_all = True
                                     elif not self._force_resync_all:
                                         self._force_resync_chs.update(force_chs)
+                                    if urgent_commit:
+                                        self._urgent_commit = True
                             self._wake.wait(timeout=min(0.25, max(0.02, retry_after - now_mono)))
                             continue
                         # Fire power On/Off immediately so Hue starts in lockstep with ESP32 strips;
@@ -3827,6 +3917,7 @@ class HueEntertainmentStreamer:
                             not came_from_dtls
                             and not boot_resync_due
                             and not any_power_changed
+                            and not urgent_commit
                             and not extra_to_send
                             and slider_wait > 0.0
                         ):
@@ -3851,18 +3942,21 @@ class HueEntertainmentStreamer:
                             force_all=force_all,
                             force_ch_ids=force_chs,
                             any_power_changed=any_power_changed,
-                            allow_first_op=(abort_streak >= 1),
+                            allow_first_op=(abort_streak >= 1 or urgent_commit),
+                            urgent_seq=urgent_seq,
                         ):
                             abort_streak = 0
                             self._native_fail_streak = min(6, self._native_fail_streak + 1)
                             backoff_s = min(3.0, 0.35 * (2 ** min(3, self._native_fail_streak - 1)))
                             retry_after = time.monotonic() + backoff_s
-                            if force_all or force_chs:
+                            if force_all or force_chs or urgent_commit:
                                 with self._lock:
                                     if force_all:
                                         self._force_resync_all = True
                                     elif not self._force_resync_all:
                                         self._force_resync_chs.update(force_chs)
+                                    if urgent_commit:
+                                        self._urgent_commit = True
                             continue
                         if self.native_updates_sent > sent_before_sync:
                             abort_streak = 0
@@ -3882,6 +3976,8 @@ class HueEntertainmentStreamer:
                                 or self._extra_targets != extra_targets
                                 or self._force_resync_all
                                 or bool(self._force_resync_chs)
+                                or self._urgent_commit
+                                or self._urgent_commit_seq != urgent_seq
                             )
                         if newer_arrived:
                             continue

@@ -194,7 +194,7 @@ class LightProviderPlugin(ABC):
     ) -> None:
         pass
 
-    def sync_static_snapshot(self) -> None:
+    def sync_static_snapshot(self, urgent: bool = False) -> None:
         """Immediately push static state after interactive API mutations (toggle/scene/group)."""
         pass
 

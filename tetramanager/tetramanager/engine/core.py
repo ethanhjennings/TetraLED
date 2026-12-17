@@ -428,9 +428,9 @@ class ShowEngine(
     def clear_plugin_data(self, plugin_id: str) -> Dict[str, Any]:
         return self.plugins.clear_data(plugin_id)
 
-    def sync_plugin_static_snapshots(self) -> None:
+    def sync_plugin_static_snapshots(self, urgent: bool = False) -> None:
         for plugin in self.plugins.active_plugins:
-            plugin.sync_static_snapshot()
+            plugin.sync_static_snapshot(urgent=urgent)
 
     # ------------------------------------------------------------------
     # Static (Non-Show) Lights Playback Management & Realtime Overrides
@@ -929,7 +929,7 @@ class ShowEngine(
             )
         ):
             self._sync_playback_static_policy_live()
-        if defer_save or any(
+        visual_changed = any(
             k in updates
             for k in (
                 "global_brightness",
@@ -940,11 +940,11 @@ class ShowEngine(
                 "warm_white",
                 "shimmer",
                 "color_fx",
-                "test_speed",
             )
-        ):
+        )
+        if defer_save or visual_changed or "test_speed" in updates:
             self._notify_interactive_control()
-        self.sync_plugin_static_snapshots()
+        self.sync_plugin_static_snapshots(urgent=(not defer_save) and visual_changed)
         self._persist_config_payload(rev, payload, defer_save=defer_save)
         return saved
 
@@ -2658,8 +2658,9 @@ class ShowEngine(
             max_hold_s = self._arm_led_sync_plan(sync_plan)
             rev, payload = self._next_config_payload_unlocked(self.config, defer_save=defer_save)
             saved = grp.model_copy(deep=True)
-        self.sync_plugin_static_snapshots()
-        if defer_save or brightness is not None or clear_effect or effect is not None:
+        visual_changed = brightness is not None or clear_effect or effect is not None
+        self.sync_plugin_static_snapshots(urgent=(not defer_save) and visual_changed)
+        if defer_save or visual_changed:
             self._notify_interactive_control(max(0.25, 0.65 + max_hold_s) if max_hold_s > 0 else 0.25)
         elif power is not None:
             self._notify_fade_transition()

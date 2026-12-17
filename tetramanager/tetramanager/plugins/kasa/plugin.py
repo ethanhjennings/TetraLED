@@ -764,7 +764,7 @@ class KasaPlugin(LightProviderPlugin):
             t_item["kelvin"] = warmth_to_kelvin(eff.warm_white.warmth, dev.min_kelvin, dev.max_kelvin)
         return t_item
 
-    def sync_static_snapshot(self) -> None:
+    def sync_static_snapshot(self, urgent: bool = False) -> None:
         eng = self.engine
         with eng._cfg_lock:
             cfg = eng.config
