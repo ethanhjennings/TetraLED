@@ -1281,11 +1281,11 @@ class _HueZigbeePacer:
         with self._lock:
             self._refill_unlocked(now_m)
             if gc > 0:
-                self._group_tokens = max(-1.0, self._group_tokens - float(gc))
-                self._light_tokens = max(-2.0, self._light_tokens - float(gc) * 0.5)
+                self._group_tokens -= float(gc)
+                self._light_tokens -= float(gc) * 0.5
                 self._last_group_end = now_m
             if lc > 0:
-                self._light_tokens = max(-2.5, self._light_tokens - float(lc))
+                self._light_tokens -= float(lc)
                 self._last_light_end = now_m
             if had_retry or max_put_rtt_s > self.rtt_thresh_s:
                 rtt_pen = max(0.0, (max_put_rtt_s - 0.10) * 1.8) if max_put_rtt_s > self.rtt_thresh_s else 0.0

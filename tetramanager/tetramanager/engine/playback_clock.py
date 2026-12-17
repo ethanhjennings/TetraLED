@@ -142,6 +142,10 @@ class ShowPlaybackClock:
             self.pause_started_us = None
             self.pll_err_ema_us = 0.0
             self.pll_big_err_streak = 0
+            # Pausing flushes the ESP32 jitter buffer via an immediate freeze frame, so any
+            # previously sent lookahead frames were discarded. Re-anchor `last_sent_frame`
+            # and re-enable sequential prefill so resume refills smoothly instead of stalling.
+            self._reanchor_after_positive_origin_shift(max(0, paused_dur_us), now_us)
 
     def should_launch_media(self, now_us: int) -> bool:
         return int(now_us) >= self.media_launch_pi_us

@@ -206,8 +206,11 @@ class DdpStreamer:
             return
 
         # Only pace when sending to multiple controllers (immediate freezes fire with zero delay)
-        eff_window = 0.0 if immediate else pace_window_sec
-        gap_sec = (eff_window / count) if count > 1 else 0.0
+        eff_window = 0.0 if immediate else max(0.0, float(pace_window_sec))
+        gap_sec = (eff_window / count) if (eff_window > 0.0 and count > 1) else 0.0
+        # 100 us sleep floor avoids busy syscall churn; accumulating `next_send` naturally
+        # staggers into micro-batches when controller count is high or the window is tight.
+        min_sleep_sec = 0.0001
         next_send = time.monotonic()
 
         for idx, (ctrl, data) in enumerate(active):
@@ -221,10 +224,10 @@ class DdpStreamer:
                 security_mode=ctrl.security_mode,
                 immediate=immediate,
             )
-            if gap_sec >= 0.001 and idx < count - 1:
+            if gap_sec > 0.0 and idx < count - 1:
                 next_send += gap_sec
                 sleep_time = next_send - time.monotonic()
-                if sleep_time > 0:
+                if sleep_time >= min_sleep_sec:
                     time.sleep(sleep_time)
 
         self.frames_sent += 1

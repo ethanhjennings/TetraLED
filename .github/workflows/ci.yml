@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tetramanager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tetramanager/requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Run Python test suite
+        run: python run_tests.py
+
+  cpp-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tetranode/tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run DDP receiver tests
+        run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_ddp_receiver.cpp -o /tmp/test_ddp_receiver && /tmp/test_ddp_receiver
+      - name: Build and run relay controller tests
+        run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_relay_controller.cpp -o /tmp/test_relay_controller && /tmp/test_relay_controller
+
+  js-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JavaScript syntax
+        run: |
+          set -euo pipefail
+          find tetramanager/tetramanager/static tetramanager/tetramanager/plugins \
+            -name '*.js' -not -path '*/vendor/*' | sort | while read -r f; do
+            echo "Checking $f"
+            node --check "$f"
+          done

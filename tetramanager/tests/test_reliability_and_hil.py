@@ -1407,8 +1407,15 @@ def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
             eng.plugins.enable("kasa")
             kasa_plg = eng.plugins.get_active("kasa")
             assert kasa_plg is not None
-            # Stop background worker thread so unit test inspects queued force/poll flags deterministically with zero LAN I/O
+            # Stop background worker threads so unit test inspects queued force/poll flags and
+            # simulated playback static mode deterministically (zero LAN I/O, no idle-loop race).
             kasa_plg.manager.stop()
+            eng._stop.set()
+            eng._seq_wake.set()
+            eng._idle_wake.set()
+            if eng._thread is not None:
+                eng._thread.join(timeout=3.0)
+                eng._thread = None
 
             ws_events: List[tuple] = []
 
@@ -2320,6 +2327,225 @@ def test_hue_zigbee_pacer_prevents_bufferbloat() -> None:
     # After being idle for 5s, burst tokens refill and next drag is instant again
     assert p4.wait_for_slider(405.5, expect_group=True) == 0.0
     assert p4.slider_duration_ms(405.5, expect_group=True) == 120
+
+    # 5. Full batch token debt is carried forward (no truncation at -2.5 / -1.0)
+    p5 = _HueZigbeePacer()
+    p5.record_batch(500.0, light_clusters=8, max_put_rtt_s=0.03)
+    assert abs(p5._light_tokens - (-5.0)) < 1e-6, f"expected -5.0 debt, got {p5._light_tokens}"
+    assert abs(p5.wait_for_slider(500.0, expect_group=False) - 1.0) < 1e-6
+
+    p6 = _HueZigbeePacer()
+    t = 600.0
+    writes_6s = 0
+    while t < 606.0:
+        w = p6.wait_for_slider(t, expect_group=False)
+        if w > 0:
+            t += w
+            if t >= 606.0:
+                break
+        writes_6s += 8
+        p6.record_batch(t, light_clusters=8, max_put_rtt_s=0.0)
+    # 5 batches x 8 = 40 writes (vs 64+ when debt was clamped at -2.5)
+    assert writes_6s <= 40, f"8-bulb batch exceeded debt-carried budget: {writes_6s}"
+
+    p7 = _HueZigbeePacer()
+    p7.record_batch(700.0, group_clusters=4, max_put_rtt_s=0.03)
+    assert abs(p7._group_tokens - (-2.0)) < 1e-6, f"expected -2.0 group debt, got {p7._group_tokens}"
+    assert abs(p7._light_tokens - 1.0) < 1e-6
+
+
+def test_settings_corrupt_quarantine_and_partial_recovery() -> None:
+    """Verify damaged settings files are quarantined and valid fields/shows are salvaged."""
+    import json
+    from tetramanager.engine.configuration_store import ConfigurationStore
+    from tetramanager.models import AppConfig, ShowItem
+
+    # 1. Fresh empty directory initializes defaults without creating any .corrupt files
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "settings.json")
+        holder = [AppConfig()]
+        store = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=threading.Event())
+        cfg = store.load()
+        assert cfg.auto_groups_initialized is True
+        corrupt_files = [f for f in os.listdir(tmp) if ".corrupt." in f]
+        assert corrupt_files == [], f"unexpected quarantine on fresh init: {corrupt_files}"
+
+    # 2. Both settings.json and .bak fail validation on a single invalid field -> both quarantined, show preserved
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "settings.json")
+        bak_path = cfg_path + ".bak"
+        valid_show = ShowItem(id="s1", name="Holiday Finale", fseq_file="finale.fseq")
+        base = AppConfig(global_brightness=200, shows=[valid_show]).model_dump()
+        base["global_brightness"] = 9999  # invalid (max 255)
+        base["warm_white"]["brightness"] = -50  # invalid nested scalar; other warm_white fields stay intact
+        base["warm_white"]["kelvin"] = 2700
+        base["shows"].append({"id": "bad_show", "name": "Broken", "av_offset_ms": 999999})
+        raw_payload = json.dumps(base)
+        for p in (cfg_path, bak_path):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(raw_payload)
+
+        holder = [AppConfig()]
+        store = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=threading.Event())
+        recovered = store.load()
+        assert [s.id for s in recovered.shows] == ["s1"], f"saved show lost: {recovered.shows}"
+        assert recovered.shows[0].name == "Holiday Finale"
+        assert recovered.global_brightness == AppConfig().global_brightness
+        assert recovered.warm_white.kelvin == 2700
+        assert recovered.warm_white.brightness == AppConfig().warm_white.brightness
+
+        files = sorted(os.listdir(tmp))
+        primary_q = [f for f in files if f.startswith("settings.json.corrupt.")]
+        bak_q = [f for f in files if f.startswith("settings.json.bak.corrupt.")]
+        assert len(primary_q) == 1 and len(bak_q) == 1, f"expected both files quarantined, got {files}"
+        with open(os.path.join(tmp, primary_q[0]), "r", encoding="utf-8") as f:
+            assert json.load(f)["global_brightness"] == 9999
+        # Subsequent load succeeds cleanly without creating extra quarantine copies
+        store2 = ConfigurationStore(cfg_path, get_current_config=lambda: recovered, stop_event=threading.Event())
+        reloaded = store2.load()
+        assert [s.id for s in reloaded.shows] == ["s1"]
+
+    # 3. Both files unparseable JSON -> quarantined and defaults initialized safely
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = os.path.join(tmp, "settings.json")
+        bak_path = cfg_path + ".bak"
+        for p in (cfg_path, bak_path):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("{truncated")
+        holder = [AppConfig()]
+        store = ConfigurationStore(cfg_path, get_current_config=lambda: holder[0], stop_event=threading.Event())
+        recovered = store.load()
+        assert isinstance(recovered, AppConfig)
+        files = os.listdir(tmp)
+        assert any(f.startswith("settings.json.corrupt.") for f in files)
+        assert any(f.startswith("settings.json.bak.corrupt.") for f in files)
+
+
+def test_playback_clock_pause_resume_resets_and_refills() -> None:
+    """Verify ShowPlaybackClock.on_resume resets last_sent_frame and refills flushed lookahead frames."""
+    from tetramanager.engine.playback_clock import ShowPlaybackClock
+
+    # 40 FPS (25 ms step), 250 ms lookahead (10 frames)
+    step_ms = 25
+    lookahead_us = 250_000
+    clk = ShowPlaybackClock(
+        step_time_ms=step_ms,
+        frame_count=200,
+        duration_sec=5.0,
+        t0_us=0,
+        init_lookahead_us=lookahead_us,
+        init_total_av_offset_us=0,
+    )
+    # Advance to t=625ms (show_pos=375ms -> frame 15 playing, frames 0..25 sent)
+    now_us = 625_000
+    for _ in range(30):
+        dec = clk.next_frame_decision(now_us, lookahead_us=lookahead_us)
+        if dec.action != "send":
+            break
+        clk.mark_frame_sent(dec.frame_idx)
+    assert clk.last_sent_frame == 25
+
+    # Pause for 1.0s (firmware flushes buffered lookahead frames 15..25)
+    clk.on_pause(now_us)
+    resume_us = now_us + 1_000_000
+    clk.on_resume(resume_us)
+    assert clk.last_sent_frame == 14
+    assert clk._prefilling is True
+
+    # Immediately at resume, frames 15..25 must refill sequentially with zero freeze or jump to 26
+    refilled = []
+    for _ in range(20):
+        dec = clk.next_frame_decision(resume_us, lookahead_us=lookahead_us)
+        if dec.action != "send":
+            break
+        refilled.append(dec.frame_idx)
+        assert dec.target_pi_us >= resume_us
+        clk.mark_frame_sent(dec.frame_idx)
+    assert refilled == list(range(15, 26)), f"expected 15..25 refill, got {refilled}"
+
+    # Pause & resume during startup preroll resets back to frame 0
+    clk_pre = ShowPlaybackClock(
+        step_time_ms=step_ms,
+        frame_count=40,
+        duration_sec=1.0,
+        t0_us=1_000_000,
+        init_lookahead_us=250_000,
+        init_total_av_offset_us=0,
+    )
+    for idx in range(4):
+        dec = clk_pre.next_frame_decision(1_075_000, lookahead_us=250_000)
+        assert dec.action == "send" and dec.frame_idx == idx
+        clk_pre.mark_frame_sent(idx)
+    clk_pre.on_pause(1_075_000)
+    clk_pre.on_resume(1_575_000)
+    dec_pre = clk_pre.next_frame_decision(1_575_000, lookahead_us=250_000)
+    assert dec_pre.action == "send" and dec_pre.frame_idx == 0
+
+
+def test_ddp_send_paced_frames_submillisecond_and_batch_stagger() -> None:
+    """Verify send_paced_frames still paces >=6 controllers on a 5 ms window and micro-batches large counts."""
+    from tetramanager import ddp_streamer as ds
+    from tetramanager.ddp_streamer import DdpStreamer
+
+    class _FakeClock:
+        def __init__(self) -> None:
+            self.now = 10.0
+            self.sleeps: List[float] = []
+
+        def monotonic(self) -> float:
+            return self.now
+
+        def sleep(self, sec: float) -> None:
+            self.sleeps.append(sec)
+            self.now += sec
+
+    streamer = DdpStreamer()
+    sent_count = 0
+    streamer.send_controller_frame = lambda **kw: 1  # type: ignore[method-assign]
+    try:
+        orig_mono = ds.time.monotonic
+        orig_sleep = ds.time.sleep
+
+        # 1. 8 controllers across a 5 ms window (gap = 625 us < 1 ms previously disabled pacing!)
+        fc8 = _FakeClock()
+        ds.time.monotonic = fc8.monotonic  # type: ignore[assignment]
+        ds.time.sleep = fc8.sleep  # type: ignore[assignment]
+        try:
+            ctrls8 = [
+                (ControllerConfig(id=f"c{i}", name=f"N{i}", ip=f"192.168.0.{10 + i}", strips=[StripConfig(count=5)]), b"\x11" * 15)
+                for i in range(8)
+            ]
+            streamer.send_paced_frames(ctrls8, target_ms=100, brightness=255, gamma=1.0, pace_window_sec=0.005)
+            assert len(fc8.sleeps) == 7, f"expected 7 sub-ms sleeps for 8 controllers, got {len(fc8.sleeps)}"
+            total8 = sum(fc8.sleeps)
+            assert 0.004 <= total8 <= 0.005, f"unexpected total 8-ctrl pace window: {total8}"
+
+            # 2. 40 controllers across a 2 ms window (gap = 50 us < 100 us floor -> micro-batch staggering)
+            fc40 = _FakeClock()
+            ds.time.monotonic = fc40.monotonic  # type: ignore[assignment]
+            ds.time.sleep = fc40.sleep  # type: ignore[assignment]
+            ctrls40 = [
+                (ControllerConfig(id=f"d{i}", name=f"M{i}", ip=f"192.168.1.{i + 1}", strips=[StripConfig(count=5)]), b"\x22" * 15)
+                for i in range(40)
+            ]
+            streamer.send_paced_frames(ctrls40, target_ms=200, brightness=255, gamma=1.0, pace_window_sec=0.002)
+            assert 10 <= len(fc40.sleeps) <= 25, f"expected micro-batch sleeps, got {len(fc40.sleeps)}"
+            total40 = sum(fc40.sleeps)
+            assert 0.0017 <= total40 <= 0.0021, f"unexpected total 40-ctrl pace window: {total40}"
+
+            # 3. Immediate mode still fires with zero sleep
+            fc_imm = _FakeClock()
+            ds.time.monotonic = fc_imm.monotonic  # type: ignore[assignment]
+            ds.time.sleep = fc_imm.sleep  # type: ignore[assignment]
+            streamer.send_paced_frames(ctrls8, target_ms=300, brightness=255, gamma=1.0, pace_window_sec=0.005, immediate=True)
+            assert fc_imm.sleeps == []
+            sent_count = streamer.frames_sent
+        finally:
+            ds.time.monotonic = orig_mono  # type: ignore[assignment]
+            ds.time.sleep = orig_sleep  # type: ignore[assignment]
+        assert sent_count == 3
+    finally:
+        streamer.close()
 
 
 def test_show_start_and_stop_use_toggle_fade_settings() -> None:
@@ -3625,6 +3851,9 @@ def run_all() -> None:
     test_light_disabled_locks_off_and_blocks_controls()
     test_home_lights_autopopulate_and_light_move()
     test_hue_zigbee_pacer_prevents_bufferbloat()
+    test_settings_corrupt_quarantine_and_partial_recovery()
+    test_playback_clock_pause_resume_resets_and_refills()
+    test_ddp_send_paced_frames_submillisecond_and_batch_stagger()
     test_show_start_and_stop_use_toggle_fade_settings()
     test_controller_configurable_channels_duplicate_and_swap()
     test_power_relay_config_api_and_wake_holdoff()

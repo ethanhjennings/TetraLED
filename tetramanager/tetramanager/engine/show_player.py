@@ -783,7 +783,10 @@ class ShowPlayerMixin:
                     self._seq_wake.clear()
                     continue
                 else:
-                    was_paused = False
+                    if was_paused:
+                        was_paused = False
+                        with self._state_lock:
+                            self._show_sent_targets.clear()
                     clock.on_resume(now_us)
 
                 # Launch deferred media right when frame 0's preroll reaches physical LED latch time

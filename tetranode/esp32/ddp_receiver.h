@@ -518,6 +518,11 @@ class DdpReceiver {
         _droppedLate++;
         continue;
       }
+      if (_lastFrameValid && (int32_t)(_slots[i].targetMs - _lastFrameTargetMs) <= 0) {
+        _slots[i].occupied = false;
+        _framesSuperseded++;
+        continue;
+      }
       if (deltaToStartUs <= 0) {
         if (latestDueIdx < 0 || (int32_t)(_slots[i].targetMs - latestDueTs) > 0) {
           if (latestDueIdx >= 0) {
@@ -857,6 +862,10 @@ class DdpReceiver {
 
     int reuse = 1;
     setsockopt(_sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#if defined(TETRA_HOST_TEST) && defined(SO_REUSEPORT)
+    // macOS/BSD require SO_REUSEPORT to host-test multiple DdpReceiver instances concurrently.
+    setsockopt(_sock, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+#endif
     int rcvBuf = 65536;
     setsockopt(_sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
@@ -939,6 +948,10 @@ class DdpReceiver {
 
   void commitTimestampedFrameLocked(uint32_t targetMs, const uint8_t* data) {
     if (!_slots) return;
+    if (_lastFrameValid && (int32_t)(targetMs - _lastFrameTargetMs) <= 0) {
+      _framesSuperseded++;
+      return;
+    }
 
     // 1. Overwrite if this exact timestamp is already queued; otherwise locate free slot & furthest-future slot
     int freeIdx = -1;

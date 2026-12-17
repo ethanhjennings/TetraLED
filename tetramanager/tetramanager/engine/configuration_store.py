@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..models import AppConfig
 
@@ -39,25 +40,152 @@ class ConfigurationStore:
         self.rev: int = 0
         self.disk_rev_written: int = 0
 
+    @staticmethod
+    def _quarantine_corrupt_file(path: str, tag: str) -> Optional[str]:
+        """Preserve a damaged settings file beside the original with 0600 permissions."""
+        if not os.path.isfile(path):
+            return None
+        dest = f"{path}.corrupt.{tag}"
+        suffix = 1
+        while os.path.exists(dest):
+            dest = f"{path}.corrupt.{tag}.{suffix}"
+            suffix += 1
+        try:
+            shutil.copy2(path, dest)
+            try:
+                os.chmod(dest, 0o600)
+            except OSError:
+                pass
+            try:
+                fd = os.open(dest, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            return dest
+        except OSError as exc:
+            logger.error("Failed to quarantine corrupt settings file %s -> %s (%s)", path, dest, exc)
+            return None
+
+    @staticmethod
+    def _recover_partial_config(raw: Dict[str, Any]) -> Tuple[AppConfig, List[str]]:
+        """Salvage valid top-level fields, list items, and nested mapping entries from a damaged dict."""
+        work: Dict[str, Any] = dict(raw)
+        try:
+            migrated = AppConfig._migrate_legacy_plugins(dict(work))
+            if isinstance(migrated, dict):
+                work = migrated
+        except Exception:
+            pass
+
+        recovered: Dict[str, Any] = {}
+        dropped: List[str] = []
+        valid_fields = AppConfig.model_fields
+
+        for key, val in work.items():
+            if key not in valid_fields:
+                continue
+            try:
+                AppConfig(**{key: val})
+                recovered[key] = val
+                continue
+            except Exception:
+                pass
+
+            if isinstance(val, list):
+                kept_items: List[Any] = []
+                bad_count = 0
+                for item in val:
+                    try:
+                        AppConfig(**{key: [item]})
+                        kept_items.append(item)
+                    except Exception:
+                        bad_count += 1
+                if kept_items or bad_count == 0:
+                    recovered[key] = kept_items
+                if bad_count > 0:
+                    dropped.append(f"{key}[{bad_count}/{len(val)}]")
+            elif isinstance(val, dict):
+                kept_map: Dict[str, Any] = {}
+                for sub_k, sub_v in val.items():
+                    try:
+                        AppConfig(**{key: {sub_k: sub_v}})
+                        kept_map[sub_k] = sub_v
+                    except Exception:
+                        dropped.append(f"{key}.{sub_k}")
+                if kept_map:
+                    recovered[key] = kept_map
+            else:
+                dropped.append(key)
+
+        recovered.setdefault("auto_groups_initialized", True)
+        recovered.setdefault("plugins_initialized", True)
+        try:
+            return AppConfig(**recovered), dropped
+        except Exception:
+            dropped.append("<cross-field>")
+            return AppConfig(auto_groups_initialized=True, plugins_initialized=True), dropped
+
     def load(self) -> AppConfig:
-        """Load `settings.json`, falling back to `.bak` on power-cut corruption."""
+        """Load `settings.json`, falling back to `.bak`, quarantine, and partial recovery on damage."""
         bak_path = self.config_path + ".bak"
+        failed_paths: List[str] = []
+        parsed_dicts: List[Tuple[str, Dict[str, Any]]] = []
+
         for cand in (self.config_path, bak_path):
             if os.path.isfile(cand):
+                raw: Any = None
                 try:
                     with open(cand, "r", encoding="utf-8") as f:
                         raw = json.load(f)
+                    if not isinstance(raw, dict):
+                        raise ValueError(f"Expected JSON object, got {type(raw).__name__}")
                     cfg = AppConfig(**raw)
                     if cand == bak_path:
+                        tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+                        saved_bad = [
+                            q for q in (self._quarantine_corrupt_file(p, tag) for p in failed_paths) if q
+                        ]
                         logger.warning(
-                            "Primary %s was unreadable after power loss; restored from %s",
+                            "Primary %s was unreadable after power loss; restored from %s%s",
                             self.config_path,
                             bak_path,
+                            f" (quarantined: {', '.join(saved_bad)})" if saved_bad else "",
                         )
                         self.save_obj(cfg)
                     return cfg
                 except Exception as exc:
                     logger.warning("Failed to load %s (%s)", cand, exc)
+                    failed_paths.append(cand)
+                    if isinstance(raw, dict):
+                        parsed_dicts.append((cand, raw))
+
+        if failed_paths:
+            tag = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+            quarantined = [
+                q for q in (self._quarantine_corrupt_file(p, tag) for p in failed_paths) if q
+            ]
+            if parsed_dicts:
+                src_path, raw_dict = parsed_dicts[0]
+                cfg, dropped = self._recover_partial_config(raw_dict)
+                logger.warning(
+                    "Both settings files failed validation; partially recovered from %s "
+                    "(dropped: %s; quarantined: %s)",
+                    src_path,
+                    ", ".join(dropped) if dropped else "none",
+                    ", ".join(quarantined) if quarantined else "none",
+                )
+            else:
+                logger.warning(
+                    "Both settings files were unparseable; quarantined %s and initializing defaults",
+                    ", ".join(quarantined) if quarantined else "none",
+                )
+                cfg = AppConfig(auto_groups_initialized=True, plugins_initialized=True)
+            self.save_obj(cfg)
+            return cfg
+
         logger.warning("No valid settings file found; initializing defaults")
         cfg = AppConfig(auto_groups_initialized=True, plugins_initialized=True)
         self.save_obj(cfg)

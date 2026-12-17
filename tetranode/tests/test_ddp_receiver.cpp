@@ -409,12 +409,82 @@ static void testInterpolationOrderedDithering() {
   assert(interpCount >= 8 && onesSeen >= 2 && zerosSeen >= 2 && rgbOscillations >= 1);
 }
 
+static void testSupersededTimestampedFramesRejectedAndWrapSafe() {
+  DdpReceiver rx;
+  assert(rx.begin(15));
+  rx.setInterpEnabled(false);
+
+  std::vector<uint8_t> out(15, 0);
+  int32_t waitUs = 0, errUs = 0;
+  uint32_t outTs = 0;
+  bool hasTs = false, isInterp = false;
+
+  // 1. Reproduce 1025 -> delayed 1000 (still inside 120 ms late window) -> 1050
+  std::vector<uint8_t> f1025(15, 0x25);
+  std::vector<uint8_t> f1000(15, 0x10);
+  std::vector<uint8_t> f1050(15, 0x50);
+  sendFullFrame(rx, 1025, f1025, 1000);
+  assert(rx.popDueFrame(1025000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 1025 && out[0] == 0x25);
+
+  // Delayed 1000 and duplicate 1025 arrive at 1030 ms -> MUST be rejected as superseded
+  sendFullFrame(rx, 1000, f1000, 1030);
+  sendFullFrame(rx, 1025, f1025, 1030);
+  assert(!rx.popDueFrame(1030000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  auto st = rx.getStats();
+  assert(st.framesSuperseded >= 2 && st.bufDepth == 0);
+
+  // Newer 1050 still plays normally
+  sendFullFrame(rx, 1050, f1050, 1035);
+  assert(rx.popDueFrame(1050000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 1050 && out[0] == 0x50);
+
+  // 2. Immediate frame flush resets lastFrameValid so an earlier timestamp after pause/seek is accepted
+  std::vector<uint8_t> imm(10 + 15, 0);
+  imm[0] = DDP_FLAG1_VER1 | DDP_FLAG1_PUSH;
+  imm[2] = 1;
+  imm[3] = 1;
+  imm[9] = 15;
+  std::memset(imm.data() + 10, 0x77, 15);
+  rx.processPacket(imm.data(), imm.size(), 1060, true);
+  assert(rx.popDueFrame(1060000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(!hasTs && out[0] == 0x77);
+
+  sendFullFrame(rx, 1000, f1000, 990);
+  assert(rx.popDueFrame(1000000, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == 1000 && out[0] == 0x10);
+
+  // 3. 32-bit uint32_t timestamp wraparound: 0xFFFFFFF0 -> reject 0xFFFFFFE0 -> accept 0x00000005 -> reject 0xFFFFFFF0
+  rx.clearQueue();
+  const uint32_t tsPre = 0xFFFFFFF0U;
+  const uint32_t tsOld = 0xFFFFFFE0U;
+  const uint32_t tsPost = 0x00000005U;
+  std::vector<uint8_t> fPre(15, 0xA1);
+  std::vector<uint8_t> fOld(15, 0xA2);
+  std::vector<uint8_t> fPost(15, 0xA3);
+  sendFullFrame(rx, tsPre, fPre, tsPre - 10);
+  assert(rx.popDueFrame((int64_t)tsPre * 1000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == tsPre && out[0] == 0xA1);
+
+  sendFullFrame(rx, tsOld, fOld, tsPre + 2);
+  assert(!rx.popDueFrame((int64_t)(tsPre + 2) * 1000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+
+  sendFullFrame(rx, tsPost, fPost, tsPre + 5);
+  int64_t wrappedNowUs = ((int64_t)0x100000000LL + (int64_t)tsPost) * 1000LL;
+  assert(rx.popDueFrame(wrappedNowUs, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+  assert(hasTs && outTs == tsPost && out[0] == 0xA3);
+
+  sendFullFrame(rx, tsPre, fPre, tsPost + 5);
+  assert(!rx.popDueFrame(wrappedNowUs + 5000LL, true, 0, out.data(), out.size(), waitUs, outTs, hasTs, errUs, isInterp));
+}
+
 int main() {
   testFragmentRejectionAndReassembly();
   testHighFpsOverflowNoStarvationAndSafeLookahead();
   testImmediatePushClearsStaleQueuedFrames();
   testImmediateFragmentCoverageAndPartialUpdates();
   testInterpolationOrderedDithering();
+  testSupersededTimestampedFramesRejectedAndWrapSafe();
   std::printf("tetranode/tests/test_ddp_receiver.cpp OK (ALL C++ assertions passed)\n");
   return 0;
 }
