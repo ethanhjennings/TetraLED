@@ -110,6 +110,7 @@
 
   const BUILTIN_DISCRETE_PALETTES = [
     { id: "pal_christmas", name: "Holiday Classic", colors: [[217, 4, 41], [0, 148, 50], [255, 209, 102], [255, 245, 224]] },
+    { id: "pal_jills", name: "Jill's Palette", colors: [[255, 25, 135], [0, 225, 95], [255, 110, 185], [80, 245, 140]] },
     { id: "pal_candy_cane", name: "Candy Cane", colors: [[230, 12, 32], [255, 250, 245]] },
     { id: "pal_winter", name: "Winter Frost", colors: [[255, 255, 255], [140, 220, 255], [24, 96, 220]] },
     { id: "pal_halloween", name: "Halloween", colors: [[255, 102, 0], [132, 24, 212], [48, 204, 16]] },

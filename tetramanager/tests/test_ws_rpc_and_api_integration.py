@@ -487,6 +487,8 @@ const allSaved = tc.getSavedPalettes();
 const hasLocal = allSaved.some((p) => p.id === savedG.id && p.localOnly === true);
 const hasLocalPal = allSaved.some((p) => p.id === savedP.id && p.localOnly === true && p.kind === "palette");
 const hasSrv = allSaved.some((p) => p.id === "cp_srv" && p.serverOnly === true);
+const hasJills = tc.BUILTIN_DISCRETE_PALETTES.some((p) => p.id === "pal_jills" && p.name === "Jill's Palette");
+const jillsSynced = tc.isServerSyncedSource("pal_jills");
 // Guest cannot modify/delete admin server palette
 const canModSrv = tc.canModifySavedPalette("cp_srv");
 const canModLoc = tc.canModifySavedPalette(savedG.id);
@@ -506,12 +508,15 @@ const sentLocal = tc.inlineLocalSourcesForSend({
 });
 store.set("tetra_saved_colors", JSON.stringify(["#ff2a85"]));
 const savedCols = tc.getSavedColors();
-const res = { savedG, savedP, hasLocal, hasLocalPal, hasSrv, canModSrv, canModLoc, updSrv, sentLocal, savedCols };
+const res = { savedG, savedP, hasLocal, hasLocalPal, hasSrv, hasJills, jillsSynced, canModSrv, canModLoc, updSrv, sentLocal, savedCols };
 process.stdout.write(JSON.stringify(res));
 """
         proc = subprocess.run([node_bin, "-e", script, str(cp_path)], capture_output=True, text=True)
         assert proc.returncode == 0, f"node failed: {proc.stderr}"
         out = json.loads(proc.stdout)
+        from tetramanager.patterns import BUILTIN_DISCRETE_PALETTES
+        assert "pal_jills" in BUILTIN_DISCRETE_PALETTES and BUILTIN_DISCRETE_PALETTES["pal_jills"][0] == "Jill's Palette"
+        assert out["hasJills"] is True and out["jillsSynced"] is True
         assert out["hasLocal"] is True and out["hasLocalPal"] is True and out["hasSrv"] is True
         assert out["canModSrv"] is False and out["canModLoc"] is True and out["updSrv"] is None
         assert out["sentLocal"]["palette_id"] == "custom"
