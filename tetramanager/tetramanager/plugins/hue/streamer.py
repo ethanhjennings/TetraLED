@@ -51,6 +51,11 @@ if not any(isinstance(f, _SuppressHueKeepaliveFilter) for f in _httpx_logger.fil
 
 HUE_DTLS_PORT = 2100
 HUESTREAM_MAGIC = b"HueStream"
+# Managed companion Entertainment Area holding only the currently-animated subset of bulbs
+# so static Entertainment bulbs remain in true native CLIP v2 full-brightness idle mode.
+MANAGED_ACTIVE_AREA_NAME = "TetraLED: Active"
+_SUBSET_SWITCH_DEBOUNCE_S = 0.40
+_SUBSET_RETRY_BACKOFF_S = 30.0
 BIO_NOCLOSE = 0
 BIO_CTRL_DGRAM_SET_CONNECTED = 32
 SSL_ERROR_WANT_READ = 2
@@ -660,6 +665,8 @@ async def list_hue_areas_and_lights(
         for area in configs:
             area_id = area.get("id", "")
             area_name = (area.get("metadata") or {}).get("name") or area.get("name") or "Entertainment Area"
+            if area_name.strip().lower() == MANAGED_ACTIVE_AREA_NAME.lower():
+                continue
             channels_out = []
             for ch in area.get("channels") or []:
                 ch_id = int(ch.get("channel_id", 0))
@@ -1466,11 +1473,24 @@ class HueEntertainmentStreamer:
 
         self._dtls: Optional[OpenSslDtlsClient] = None
         self._http: Optional[httpx.Client] = None
-        self._active_key: Tuple[str, str, str] = ("", "", "")
+        self._active_key: Tuple[str, str, str, Optional[frozenset[int]]] = ("", "", "", None)
+        self._active_stream_area_id: str = ""
+        self._active_stream_channels: Optional[frozenset[int]] = None
+        self._stream_channel_remap: Dict[int, int] = {}
+        self._desired_stream_channels: Optional[frozenset[int]] = None
+        self._desired_stream_since_mono: float = 0.0
+        # Cached source Entertainment Area channel -> service_location map and managed companion area
+        self._source_area_cache: Optional[
+            Tuple[Tuple[str, str], str, Dict[int, List[Tuple[str, int]]], Dict[str, Dict[str, Any]], List[str]]
+        ] = None
+        self._managed_subset_cache: Optional[Tuple[Tuple[str, str], str, frozenset[int], Dict[int, int]]] = None
+        self._subset_retry_after_mono: float = 0.0
         self._seq: int = 0
         self._prev_frame: Optional[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = None
         self._smooth_state: Dict[int, Tuple[float, float, float]] = {}
         self._last_xyb_out: List[Tuple[int, float, float, float]] = []
+        self._last_sent_ch_xyb: Dict[int, Tuple[float, float, float]] = {}
+        self._last_sent_ch_us: Dict[int, int] = {}
         self._last_send_us: int = 0
         self._last_sample_us: int = 0
         self._next_tick_us: int = 0
@@ -1627,6 +1647,9 @@ class HueEntertainmentStreamer:
         self._invalidate_bridge_topology_cache()
         self._channel_lights_key = ("", "")
         self._channel_lights = {}
+        self._source_area_cache = None
+        self._managed_subset_cache = None
+        self._subset_retry_after_mono = 0.0
         self._wake.set()
         self._extra_wake.set()
 
@@ -1646,15 +1669,38 @@ class HueEntertainmentStreamer:
         with self._lock:
             return self._desired_mode == "native_idle" and bool(self._native_targets)
 
+    def _set_desired_stream_channels_locked(
+        self, active_channels: Optional[frozenset[int]], immediate: bool = False
+    ) -> bool:
+        """Update desired DTLS channel subset under `self._lock`. Returns True if immediate wakeup needed."""
+        norm_sub: Optional[frozenset[int]] = None
+        if active_channels is not None:
+            cleaned = frozenset(int(c) for c in active_channels if 0 <= int(c) < 20)
+            if cleaned:
+                norm_sub = cleaned
+        if norm_sub == self._desired_stream_channels:
+            if immediate and self._desired_stream_since_mono > 0.0:
+                self._desired_stream_since_mono = 0.0
+                return True
+            return False
+        self._desired_stream_channels = norm_sub
+        if norm_sub is None or immediate or self._dtls is None:
+            self._desired_stream_since_mono = 0.0
+            return True
+        self._desired_stream_since_mono = time.monotonic()
+        return False
+
     def prepare_entertainment(self) -> None:
-        """Request immediate transition into Entertainment DTLS mode (e.g. before a show starts)."""
+        """Request immediate transition into full Entertainment DTLS mode (e.g. before a show starts)."""
         cfg: HueConfig = self._get_hue_config()
         if not cfg.enabled or not cfg.area_id or (cfg.channels and not cfg.entertainment_channels()):
             return
         with self._lock:
             changed = self._desired_mode != "entertainment"
             self._desired_mode = "entertainment"
-        if changed or self.mode != "entertainment":
+            sub_wake = self._set_desired_stream_channels_locked(None, immediate=True)
+            was_subset = self._active_stream_channels is not None
+        if changed or sub_wake or was_subset or self.mode != "entertainment":
             self._wake.set()
             self._extra_wake.set()
 
@@ -1708,6 +1754,8 @@ class HueEntertainmentStreamer:
                 mode_changed = self._desired_mode != "native_idle"
                 ent_changed = q_ent != self._native_targets
                 self._desired_mode = "native_idle"
+                self._desired_stream_channels = None
+                self._desired_stream_since_mono = 0.0
                 if ent_changed:
                     self._native_targets = q_ent
                     self._last_target_submit_mono = now_m
@@ -1806,11 +1854,21 @@ class HueEntertainmentStreamer:
             turn_on_lead_ms=turn_on_lead_ms,
         )
 
-    def submit_frame(self, target_us: int, channels: List[Tuple[int, ...]]) -> None:
+    def submit_frame(
+        self,
+        target_us: int,
+        channels: List[Tuple[int, ...]],
+        active_channels: Optional[frozenset[int]] = None,
+    ) -> None:
         """Queue a timestamped Hue RGBCCT frame for Entertainment Area DTLS resampling.
 
         Strictly filters to Entertainment Area channel IDs (`0..19`) so extra non-Entertainment
         Hue lights are NEVER sent inside HueStream DTLS packets.
+
+        When `active_channels` is a strict non-empty subset of the Entertainment Area (idle
+        mixed animated + static lights), the streamer uses a managed companion area so static
+        bulbs remain in true native CLIP v2 full-brightness idle. Pass `None` (default) for
+        the full Entertainment Area (shows, fades, or all-animated idle).
         """
         cfg: HueConfig = self._get_hue_config()
         if not cfg.enabled or not cfg.bridge_ip or not cfg.area_id or not cfg.client_key:
@@ -1829,6 +1887,7 @@ class HueEntertainmentStreamer:
         with self._lock:
             mode_changed = self._desired_mode != "entertainment"
             self._desired_mode = "entertainment"
+            sub_wake = self._set_desired_stream_channels_locked(active_channels, immediate=mode_changed)
             # Keep timestamps monotonic on seek/PLL re-anchor without discarding `_prev_frame`
             # (prevents a blanked DTLS tick during small media-clock PLL adjustments!)
             if self._queue and target_us <= self._queue[-1][0]:
@@ -1838,12 +1897,16 @@ class HueEntertainmentStreamer:
                     self._prev_frame = None
             self._queue.append((target_us, norm))
             self._last_submit_mono = time.monotonic()
-        if mode_changed or not self.connected:
+        if mode_changed or sub_wake or not self.connected:
             self._wake.set()
         if mode_changed:
             self._extra_wake.set()
 
-    def flush_and_hold(self, channels: List[Tuple[int, ...]]) -> None:
+    def flush_and_hold(
+        self,
+        channels: List[Tuple[int, ...]],
+        active_channels: Optional[frozenset[int]] = None,
+    ) -> None:
         """Immediately discard queued future DTLS frames and snap Hue bulbs to `channels`.
 
         Used by realtime Sequencer pause & paused scrubbing so Hue bulbs freeze in <5 ms
@@ -1867,6 +1930,7 @@ class HueEntertainmentStreamer:
         with self._lock:
             mode_changed = self._desired_mode != "entertainment"
             self._desired_mode = "entertainment"
+            self._set_desired_stream_channels_locked(active_channels, immediate=mode_changed)
             self._queue.clear()
             self._prev_frame = (now_us, norm)
             self._last_submit_mono = 0.0
@@ -1960,9 +2024,14 @@ class HueEntertainmentStreamer:
             eff_mode = "native_only"
         else:
             eff_mode = "disconnected"
+        with self._lock:
+            active_sub = self._active_stream_channels
+        subset_active = bool(self.mode == "entertainment" and active_sub is not None)
         return {
             "connected": eff_connected,
             "mode": eff_mode,
+            "stream_subset_active": subset_active,
+            "active_stream_channels": sorted(active_sub) if subset_active and active_sub is not None else None,
             "extra_connected": self.extra_connected,
             "ent_count": ent_count,
             "extra_count": extra_count,
@@ -3614,6 +3683,8 @@ class HueEntertainmentStreamer:
         urgent_seq: Optional[int] = None,
         force_all: bool = False,
         force_ch_ids: Optional[set[int]] = None,
+        managed_ch_ids: Optional[set[int]] = None,
+        expected_stream_subset: Optional[frozenset[int]] = None,
     ) -> bool:
         """Push changed native CLIP v2 states to extra Hue lights via grouped multicast + parallel fallback."""
         try:
@@ -3683,6 +3754,16 @@ class HueEntertainmentStreamer:
             else:
                 start_urgent_seq = int(urgent_seq)
 
+            has_released_ent = any(c.in_entertainment for c in extra_channels)
+
+            def _subset_changed_locked() -> bool:
+                if not has_released_ent:
+                    return False
+                return (
+                    self._desired_mode != "entertainment"
+                    or self._active_stream_channels != expected_stream_subset
+                )
+
             def _abort_extra_hard() -> bool:
                 if self._stop.is_set():
                     return True
@@ -3691,16 +3772,20 @@ class HueEntertainmentStreamer:
                         self._urgent_commit_seq != start_urgent_seq
                         or self._force_resync_all
                         or bool(self._force_resync_chs)
+                        or _subset_changed_locked()
                     )
 
             def _abort_extra() -> bool:
                 if self._stop.is_set():
                     return True
                 with self._lock:
-                    return (
-                        self._urgent_commit_seq != start_urgent_seq
-                        or (from_loop and self._extra_targets != targets)
-                    )
+                    if self._urgent_commit_seq != start_urgent_seq or _subset_changed_locked():
+                        return True
+                    if not from_loop:
+                        return False
+                    if managed_ch_ids is not None:
+                        return {k: v for k, v in self._extra_targets.items() if k in managed_ch_ids} != targets
+                    return self._extra_targets != targets
 
             explicit_force_lids: set[str] = set()
             if not force_all and force_ch_ids:
@@ -3789,7 +3874,20 @@ class HueEntertainmentStreamer:
             # Clear _extra_wake BEFORE reading config & shared state so wakeups are never lost or spun
             self._extra_wake.clear()
             cfg: HueConfig = self._get_hue_config()
+            with self._lock:
+                cur_desired_mode = self._desired_mode
+                active_stream_sub = self._active_stream_channels
+            subset_released = bool(
+                cfg.native_static_idle
+                and cur_desired_mode == "entertainment"
+                and self.mode == "entertainment"
+                and active_stream_sub is not None
+            )
             extra_chs = [c for c in cfg.channels if (not c.in_entertainment) and c.light_id]
+            if subset_released and active_stream_sub is not None:
+                for c in cfg.channels:
+                    if c.in_entertainment and c.channel_id not in active_stream_sub and c.light_id:
+                        extra_chs.append(c)
             ready = bool(cfg.enabled and cfg.bridge_ip and cfg.username and extra_chs)
 
             if not ready:
@@ -3809,9 +3907,13 @@ class HueEntertainmentStreamer:
                 continue
 
             extra_ids_set = {c.channel_id for c in extra_chs}
+            # Drop cached applied state for any channel no longer owned by this worker
+            # (e.g. an Entertainment bulb returning from static subset back into DTLS).
+            for stale_cid in [k for k in self._last_applied_extra if k not in extra_ids_set]:
+                self._last_applied_extra.pop(stale_cid, None)
             with self._lock:
-                targets = dict(self._extra_targets)
-                anim_chs = set(self._extra_animated_channels)
+                targets = {k: v for k, v in self._extra_targets.items() if k in extra_ids_set}
+                anim_chs = {k for k in self._extra_animated_channels if k in extra_ids_set}
                 force_extra_all = self._force_resync_all
                 force_extra_chs = {cid for cid in self._force_resync_chs if cid in extra_ids_set}
                 urgent_extra = self._extra_urgent_commit
@@ -3875,8 +3977,13 @@ class HueEntertainmentStreamer:
                         if self._stop.is_set() or self._is_unified_native_active(cfg):
                             return True
                         with self._lock:
+                            if subset_released and (
+                                self._desired_mode != "entertainment"
+                                or self._active_stream_channels != active_stream_sub
+                            ):
+                                return True
                             return (
-                                self._extra_targets != c_ext
+                                {k: v for k, v in self._extra_targets.items() if k in extra_ids_set} != c_ext
                                 or self._force_resync_all
                                 or bool(self._force_resync_chs & extra_ids_set)
                             )
@@ -3919,8 +4026,13 @@ class HueEntertainmentStreamer:
                         if self._stop.is_set() or self._is_unified_native_active(cfg):
                             return True
                         with self._lock:
+                            if subset_released and (
+                                self._desired_mode != "entertainment"
+                                or self._active_stream_channels != active_stream_sub
+                            ):
+                                return True
                             return (
-                                self._extra_targets != v_ext
+                                {k: v for k, v in self._extra_targets.items() if k in extra_ids_set} != v_ext
                                 or self._force_resync_all
                                 or bool(self._force_resync_chs & extra_ids_set)
                             )
@@ -4024,6 +4136,8 @@ class HueEntertainmentStreamer:
                 urgent_seq=urgent_seq,
                 force_all=force_extra_all,
                 force_ch_ids=force_extra_chs or None,
+                managed_ch_ids=extra_ids_set,
+                expected_stream_subset=active_stream_sub if subset_released else None,
             ):
                 if urgent_extra:
                     with self._lock:
@@ -4037,17 +4151,318 @@ class HueEntertainmentStreamer:
 
             with self._lock:
                 newer_arrived = (
-                    self._extra_targets != targets
+                    {k: v for k, v in self._extra_targets.items() if k in extra_ids_set} != targets
                     or self._extra_urgent_commit
                     or self._urgent_commit_seq != urgent_seq
+                    or (subset_released and self._active_stream_channels != active_stream_sub)
                 )
             if newer_arrived:
                 continue
 
             self._extra_wake.wait(timeout=0.20 if defer_unreach else (0.15 if anim_chs else 0.5))
 
-    def _set_bridge_stream_state(self, cfg: HueConfig, action: str) -> None:
-        url = f"https://{cfg.bridge_ip}/clip/v2/resource/entertainment_configuration/{cfg.area_id}"
+    @staticmethod
+    def _sanitize_service_location(sl: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        svc = sl.get("service") or {}
+        rid = str(svc.get("rid") or "").strip()
+        if not rid:
+            return None
+        raw_positions = sl.get("positions")
+        if not isinstance(raw_positions, list) or not raw_positions:
+            single_pos = sl.get("position")
+            raw_positions = [single_pos] if isinstance(single_pos, dict) else [{"x": 0.0, "y": 0.5, "z": 0.0}]
+        positions = []
+        for pos in raw_positions:
+            if isinstance(pos, dict):
+                positions.append(
+                    {
+                        "x": max(-1.0, min(1.0, float(pos.get("x", 0.0)))),
+                        "y": max(-1.0, min(1.0, float(pos.get("y", 0.0)))),
+                        "z": max(-1.0, min(1.0, float(pos.get("z", 0.0)))),
+                    }
+                )
+        if not positions:
+            positions = [{"x": 0.0, "y": 0.5, "z": 0.0}]
+        eq = sl.get("equalization_factor", 1.0)
+        try:
+            eq_f = max(0.0, min(1.0, float(eq)))
+        except Exception:
+            eq_f = 1.0
+        return {
+            "service": {"rtype": "entertainment", "rid": rid},
+            "positions": positions,
+            "equalization_factor": eq_f,
+        }
+
+    def _load_source_area_layout(
+        self, cfg: HueConfig, client: httpx.Client
+    ) -> Optional[Tuple[str, Dict[int, List[Tuple[str, int]]], Dict[str, Dict[str, Any]], List[str]]]:
+        """Fetch & cache channel -> entertainment service_location mapping for `cfg.area_id`."""
+        key = (cfg.bridge_ip, cfg.area_id)
+        cached = self._source_area_cache
+        if cached is not None and cached[0] == key:
+            return (cached[1], cached[2], cached[3], cached[4])
+
+        base = f"https://{cfg.bridge_ip}"
+        headers = {"hue-application-key": cfg.username}
+        resp = client.get(f"{base}/clip/v2/resource/entertainment_configuration/{cfg.area_id}", headers=headers)
+        resp.raise_for_status()
+        rows = resp.json().get("data") or []
+        if not rows:
+            return None
+        area = rows[0]
+        cfg_type = str(area.get("configuration_type") or "other")
+        if cfg_type not in ("screen", "monitor", "music", "3dspace", "other"):
+            cfg_type = "other"
+
+        svc_to_loc: Dict[str, Dict[str, Any]] = {}
+        svc_order: List[str] = []
+        for sl in (area.get("locations") or {}).get("service_locations") or []:
+            clean = self._sanitize_service_location(sl)
+            if clean is None:
+                continue
+            rid = clean["service"]["rid"]
+            if rid not in svc_to_loc:
+                svc_to_loc[rid] = clean
+                svc_order.append(rid)
+
+        ch_to_members: Dict[int, List[Tuple[str, int]]] = {}
+        for ch in area.get("channels") or []:
+            cid = int(ch.get("channel_id", -1))
+            if cid < 0:
+                continue
+            members: List[Tuple[str, int]] = []
+            for m in ch.get("members") or []:
+                rid = str((m.get("service") or {}).get("rid") or "").strip()
+                if rid:
+                    members.append((rid, int(m.get("index", 0))))
+            if members:
+                ch_to_members[cid] = members
+
+        if not ch_to_members or not svc_to_loc:
+            return None
+        self._source_area_cache = (key, cfg_type, ch_to_members, svc_to_loc, svc_order)
+        return (cfg_type, ch_to_members, svc_to_loc, svc_order)
+
+    @staticmethod
+    def _build_subset_channel_remap(
+        sub_area: Dict[str, Any],
+        subset: frozenset[int],
+        ch_to_members: Dict[int, List[Tuple[str, int]]],
+    ) -> Optional[Dict[int, int]]:
+        """Map logical `cfg.area_id` channel IDs -> companion area's re-indexed channel IDs."""
+        member_to_logical: Dict[Tuple[str, int], int] = {}
+        rid_to_logical: Dict[str, int] = {}
+        for lcid in subset:
+            members = ch_to_members.get(lcid) or []
+            for rid, idx in members:
+                member_to_logical[(rid, idx)] = lcid
+            if len(members) == 1:
+                rid_to_logical[members[0][0]] = lcid
+
+        remap: Dict[int, int] = {}
+        for ch in sub_area.get("channels") or []:
+            sub_cid = int(ch.get("channel_id", -1))
+            if sub_cid < 0:
+                continue
+            members = ch.get("members") or []
+            matched: Optional[int] = None
+            for m in members:
+                rid = str((m.get("service") or {}).get("rid") or "").strip()
+                idx = int(m.get("index", 0))
+                if (rid, idx) in member_to_logical:
+                    matched = member_to_logical[(rid, idx)]
+                    break
+            if matched is None and len(members) == 1:
+                rid = str((members[0].get("service") or {}).get("rid") or "").strip()
+                matched = rid_to_logical.get(rid)
+            if matched is not None and matched in subset:
+                remap[matched] = sub_cid
+        if set(remap.keys()) != set(subset):
+            return None
+        return remap
+
+    def _ensure_subset_area(
+        self, cfg: HueConfig, subset: frozenset[int]
+    ) -> Optional[Tuple[str, Dict[int, int]]]:
+        """Create or update the managed companion Entertainment Area for `subset`.
+
+        Never modifies the user's primary `cfg.area_id`. Returns `(area_id, logical_to_sub_remap)`
+        or `None` to fall back cleanly to streaming the full `cfg.area_id`.
+        """
+        key = (cfg.bridge_ip, cfg.area_id)
+        cached = self._managed_subset_cache
+        if cached is not None and cached[0] == key and cached[2] == subset:
+            return (cached[1], dict(cached[3]))
+
+        base = f"https://{cfg.bridge_ip}"
+        headers = {"hue-application-key": cfg.username}
+        try:
+            with httpx.Client(verify=False, timeout=5.0) as client:
+                layout = self._load_source_area_layout(cfg, client)
+                if layout is None:
+                    self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+                    return None
+                cfg_type, ch_to_members, svc_to_loc, svc_order = layout
+
+                wanted_rids: set[str] = set()
+                for cid in subset:
+                    members = ch_to_members.get(cid)
+                    if not members:
+                        self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+                        return None
+                    for rid, _idx in members:
+                        if rid not in svc_to_loc:
+                            self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+                            return None
+                        wanted_rids.add(rid)
+
+                # Guard against multi-segment strips (e.g. Play Gradient) sharing one entertainment
+                # service across both an animated channel and a static channel.
+                excluded_rids = {
+                    rid
+                    for cid, members in ch_to_members.items()
+                    if cid not in subset
+                    for rid, _idx in members
+                }
+                if wanted_rids & excluded_rids:
+                    self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+                    return None
+
+                ordered_rids = [rid for rid in svc_order if rid in wanted_rids]
+                subset_locs = [svc_to_loc[rid] for rid in ordered_rids]
+
+                list_resp = client.get(f"{base}/clip/v2/resource/entertainment_configuration", headers=headers)
+                list_resp.raise_for_status()
+                existing: Optional[Dict[str, Any]] = None
+                for area in list_resp.json().get("data") or []:
+                    if area.get("id") == cfg.area_id:
+                        continue
+                    aname = str((area.get("metadata") or {}).get("name") or "").strip()
+                    if aname.lower() == MANAGED_ACTIVE_AREA_NAME.lower():
+                        existing = area
+                        break
+
+                sub_id = ""
+                if existing is not None and existing.get("id"):
+                    sub_id = str(existing["id"])
+                    existing_rids = {
+                        str((sl.get("service") or {}).get("rid") or "").strip()
+                        for sl in (existing.get("locations") or {}).get("service_locations") or []
+                        if (sl.get("service") or {}).get("rid")
+                    }
+                    if existing_rids == wanted_rids:
+                        remap = self._build_subset_channel_remap(existing, subset, ch_to_members)
+                        if remap is not None:
+                            self._managed_subset_cache = (key, sub_id, subset, dict(remap))
+                            return (sub_id, remap)
+                    # Hue Bridge rejects location edits on an active Entertainment Area.
+                    if self._active_stream_area_id == sub_id and self._dtls is not None:
+                        self._disconnect(cfg)
+                    elif str(existing.get("status") or "") == "active":
+                        stop_r = client.put(
+                            f"{base}/clip/v2/resource/entertainment_configuration/{sub_id}",
+                            headers=headers,
+                            json={"action": "stop"},
+                        )
+                        if stop_r.status_code >= 400:
+                            logger.warning(
+                                "Hue subset area stop returned HTTP %s: %s",
+                                stop_r.status_code,
+                                stop_r.text[:240],
+                            )
+                    put_r = client.put(
+                        f"{base}/clip/v2/resource/entertainment_configuration/{sub_id}",
+                        headers=headers,
+                        json={
+                            "metadata": {"name": MANAGED_ACTIVE_AREA_NAME},
+                            "configuration_type": cfg_type,
+                            "locations": {"service_locations": subset_locs},
+                        },
+                    )
+                    if put_r.status_code >= 400:
+                        logger.warning(
+                            "Hue subset area update failed (HTTP %s): %s",
+                            put_r.status_code,
+                            put_r.text[:240],
+                        )
+                        put_r.raise_for_status()
+                else:
+                    post_r = client.post(
+                        f"{base}/clip/v2/resource/entertainment_configuration",
+                        headers=headers,
+                        json={
+                            "metadata": {"name": MANAGED_ACTIVE_AREA_NAME},
+                            "configuration_type": cfg_type,
+                            "locations": {"service_locations": subset_locs},
+                        },
+                    )
+                    if post_r.status_code >= 400:
+                        logger.warning(
+                            "Hue subset area create failed (HTTP %s): %s",
+                            post_r.status_code,
+                            post_r.text[:240],
+                        )
+                        post_r.raise_for_status()
+                    pdata = post_r.json().get("data") or []
+                    if not pdata:
+                        raise RuntimeError("Empty response creating managed Hue subset area")
+                    sub_id = str(pdata[0].get("rid") or pdata[0].get("id") or "").strip()
+                    if not sub_id:
+                        raise RuntimeError("Missing area ID creating managed Hue subset area")
+
+                get_r = client.get(f"{base}/clip/v2/resource/entertainment_configuration/{sub_id}", headers=headers)
+                get_r.raise_for_status()
+                gdata = get_r.json().get("data") or []
+                if not gdata:
+                    raise RuntimeError("Managed Hue subset area missing after save")
+                remap = self._build_subset_channel_remap(gdata[0], subset, ch_to_members)
+                if remap is None:
+                    raise RuntimeError("Could not map managed Hue subset channels back to source area")
+                self._managed_subset_cache = (key, sub_id, subset, dict(remap))
+                logger.info(
+                    "Prepared managed Hue subset area '%s' (%s) for channels %s (remap=%s)",
+                    MANAGED_ACTIVE_AREA_NAME,
+                    sub_id[:8],
+                    sorted(subset),
+                    remap,
+                )
+                return (sub_id, remap)
+        except Exception as exc:
+            logger.warning("Hue subset area unavailable, falling back to full area: %s", exc)
+            self._managed_subset_cache = None
+            self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+            return None
+
+    def _filter_dirty_xyb(
+        self,
+        channels_xyb: List[Tuple[int, float, float, float]],
+        now_us: int,
+        force_all: bool = False,
+    ) -> List[Tuple[int, float, float, float]]:
+        """Return only channels whose xy/bri changed since last DTLS send or hit 1 Hz keepalive."""
+        if force_all:
+            return list(channels_xyb)
+        dirty: List[Tuple[int, float, float, float]] = []
+        for item in channels_xyb:
+            cid, x, y, b = item
+            prev = self._last_sent_ch_xyb.get(cid)
+            last_ts = self._last_sent_ch_us.get(cid, 0)
+            if (
+                prev is None
+                or (now_us - last_ts) >= 1_000_000
+                or abs(x - prev[0]) > 0.00003
+                or abs(y - prev[1]) > 0.00003
+                or abs(b - prev[2]) > 0.000015
+            ):
+                dirty.append(item)
+        return dirty
+
+    def _set_bridge_stream_state(
+        self, cfg: HueConfig, action: str, area_id: Optional[str] = None
+    ) -> None:
+        target_id = area_id or cfg.area_id
+        url = f"https://{cfg.bridge_ip}/clip/v2/resource/entertainment_configuration/{target_id}"
         with httpx.Client(verify=False, timeout=4.0) as client:
             resp = client.put(
                 url,
@@ -4056,10 +4471,18 @@ class HueEntertainmentStreamer:
             )
             resp.raise_for_status()
 
-    def _connect(self, cfg: HueConfig) -> bool:
+    def _connect(
+        self,
+        cfg: HueConfig,
+        target_area_id: Optional[str] = None,
+        channel_remap: Optional[Dict[int, int]] = None,
+        active_channels: Optional[frozenset[int]] = None,
+    ) -> bool:
+        stream_area_id = target_area_id or cfg.area_id
+        remap = dict(channel_remap) if channel_remap else {}
         self._disconnect()
         try:
-            self._set_bridge_stream_state(cfg, "start")
+            self._set_bridge_stream_state(cfg, "start", area_id=stream_area_id)
         except Exception as exc:
             self.last_error = f"Bridge start failed: {exc}"
             logger.warning("Hue Entertainment start failed: %s", exc)
@@ -4078,11 +4501,16 @@ class HueEntertainmentStreamer:
             try:
                 client.connect(timeout=3.0)
                 self._dtls = client
-                self._active_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key)
+                self._active_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, active_channels)
+                self._active_stream_area_id = stream_area_id
+                self._stream_channel_remap = remap
                 self._last_xyb_out = []
+                self._last_sent_ch_xyb.clear()
+                self._last_sent_ch_us.clear()
                 self._last_send_us = 0
                 self._last_sample_us = 0
                 with self._lock:
+                    self._active_stream_channels = active_channels
                     self._dtls_send_ts_us.clear()
                     self._dtls_gap_ms.clear()
                     self._dtls_ssl_write_ms.clear()
@@ -4092,31 +4520,59 @@ class HueEntertainmentStreamer:
                 self.connected = True
                 self.mode = "entertainment"
                 self.last_error = ""
-                logger.info("Hue Entertainment DTLS connected to %s (area=%s)", cfg.bridge_ip, cfg.area_id)
+                if active_channels is not None:
+                    self._extra_wake.set()
+                    logger.info(
+                        "Hue Entertainment DTLS connected to %s (subset area=%s, channels=%s)",
+                        cfg.bridge_ip,
+                        stream_area_id,
+                        sorted(active_channels),
+                    )
+                else:
+                    logger.info("Hue Entertainment DTLS connected to %s (area=%s)", cfg.bridge_ip, stream_area_id)
                 return True
             except Exception as exc:
                 last_exc = exc
                 client.close()
 
+        # Release the started Entertainment Area on the Bridge if DTLS handshake failed
+        try:
+            self._set_bridge_stream_state(cfg, "stop", area_id=stream_area_id)
+        except Exception:
+            pass
         self.last_error = f"DTLS connect failed: {last_exc}"
         logger.warning("Hue DTLS connect failed: %s", last_exc)
         return False
 
     def _disconnect(self, prev_cfg: Optional[HueConfig] = None) -> None:
         was_connected = self._dtls is not None
+        stop_area_id = self._active_stream_area_id
+        with self._lock:
+            was_subset = self._active_stream_channels is not None
+            self._active_stream_channels = None
+            if was_subset:
+                self._pending_extra_group_confirm = None
+                self._pending_extra_state_verify = None
         if self._dtls:
             self._dtls.close()
             self._dtls = None
         if self.mode == "entertainment":
             self.connected = False
             self.mode = "disconnected"
-        self._active_key = ("", "", "")
+        self._active_key = ("", "", "", None)
+        self._active_stream_area_id = ""
+        self._stream_channel_remap = {}
         self._last_xyb_out = []
+        self._last_sent_ch_xyb.clear()
+        self._last_sent_ch_us.clear()
+        if was_subset:
+            self._extra_wake.set()
         if was_connected:
             cfg = prev_cfg or self._get_hue_config()
-            if cfg.bridge_ip and cfg.area_id and cfg.username:
+            target_stop = stop_area_id or cfg.area_id
+            if cfg.bridge_ip and target_stop and cfg.username:
                 try:
-                    self._set_bridge_stream_state(cfg, "stop")
+                    self._set_bridge_stream_state(cfg, "stop", area_id=target_stop)
                 except Exception:
                     pass
 
@@ -4254,11 +4710,20 @@ class HueEntertainmentStreamer:
                 self._wake.wait(timeout=0.5)
                 continue
 
+            non_ent_extra_ids = {c.channel_id for c in cfg.channels if (not c.in_entertainment) and c.light_id}
             with self._lock:
                 desired_mode = self._desired_mode
                 native_targets = dict(self._native_targets) if desired_mode == "native_idle" else {}
-                extra_targets = dict(self._extra_targets) if desired_mode == "native_idle" else {}
-                extra_anim_chs = set(self._extra_animated_channels) if desired_mode == "native_idle" else set()
+                extra_targets = (
+                    {k: v for k, v in self._extra_targets.items() if k in non_ent_extra_ids}
+                    if desired_mode == "native_idle"
+                    else {}
+                )
+                extra_anim_chs = (
+                    {k for k in self._extra_animated_channels if k in non_ent_extra_ids}
+                    if desired_mode == "native_idle"
+                    else set()
+                )
                 force_all = self._force_resync_all if desired_mode == "native_idle" else False
                 force_chs = set(self._force_resync_chs) if desired_mode == "native_idle" else set()
                 urgent_commit = self._urgent_commit if desired_mode == "native_idle" else False
@@ -4467,7 +4932,7 @@ class HueEntertainmentStreamer:
                         with self._lock:
                             newer_arrived = (
                                 self._native_targets != native_targets
-                                or self._extra_targets != extra_targets
+                                or {k: v for k, v in self._extra_targets.items() if k in non_ent_extra_ids} != extra_targets
                                 or self._force_resync_all
                                 or bool(self._force_resync_chs)
                                 or self._urgent_commit
@@ -4490,7 +4955,7 @@ class HueEntertainmentStreamer:
                                         return (
                                             self._desired_mode != "native_idle"
                                             or self._native_targets != c_ent
-                                            or self._extra_targets != c_ext
+                                            or {k: v for k, v in self._extra_targets.items() if k in non_ent_extra_ids} != c_ext
                                             or self._force_resync_all
                                             or bool(self._force_resync_chs)
                                         )
@@ -4510,7 +4975,7 @@ class HueEntertainmentStreamer:
                                         return (
                                             self._desired_mode != "native_idle"
                                             or self._native_targets != v_ent
-                                            or self._extra_targets != v_ext
+                                            or {k: v for k, v in self._extra_targets.items() if k in non_ent_extra_ids} != v_ext
                                             or self._force_resync_all
                                             or bool(self._force_resync_chs)
                                         )
@@ -4588,15 +5053,62 @@ class HueEntertainmentStreamer:
                 self.mode = "disconnected"
                 self._extra_wake.set()
 
-            desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key)
+            with self._lock:
+                des_sub = self._desired_stream_channels
+                des_since = self._desired_stream_since_mono
+                cur_active_sub = self._active_stream_channels
+            now_sub_m = time.monotonic()
+            all_ent_ids = frozenset(c.channel_id for c in cfg.channels if c.in_entertainment)
+            if (
+                des_sub is not None
+                and (not all_ent_ids or len(all_ent_ids) <= 1 or des_sub >= all_ent_ids)
+            ):
+                des_sub = None
+            if (not cfg.native_static_idle) or (not cfg.username) or now_sub_m < self._subset_retry_after_mono:
+                want_subset: Optional[frozenset[int]] = None
+            elif des_sub is None:
+                want_subset = None
+            elif des_sub == cur_active_sub:
+                want_subset = des_sub
+            elif des_since <= 0.0 or (now_sub_m - des_since) >= _SUBSET_SWITCH_DEBOUNCE_S:
+                want_subset = des_sub
+            else:
+                want_subset = cur_active_sub
+
+            desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, want_subset)
             if self._dtls is None or self._active_key != desired_key:
                 if time.monotonic() < retry_after:
                     self._stop.wait(timeout=0.25)
                     continue
-                if not self._connect(cfg):
-                    retry_after = time.monotonic() + 5.0
-                    continue
-                self._next_tick_us = 0
+                target_area_id = cfg.area_id
+                target_remap: Dict[int, int] = {}
+                effective_subset: Optional[frozenset[int]] = None
+                if want_subset is not None:
+                    resolved = self._ensure_subset_area(cfg, want_subset)
+                    if resolved is not None:
+                        target_area_id, target_remap = resolved
+                        effective_subset = want_subset
+                    else:
+                        fallback_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, None)
+                        if self._dtls is not None and self._active_key == fallback_key:
+                            target_area_id = ""
+                if target_area_id:
+                    if not self._connect(
+                        cfg,
+                        target_area_id=target_area_id,
+                        channel_remap=target_remap,
+                        active_channels=effective_subset,
+                    ):
+                        if effective_subset is not None:
+                            self._managed_subset_cache = None
+                            self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
+                            if not self._connect(cfg):
+                                retry_after = time.monotonic() + 5.0
+                                continue
+                        else:
+                            retry_after = time.monotonic() + 5.0
+                            continue
+                    self._next_tick_us = 0
 
             with self._lock:
                 force_instant = self._force_instant_send
@@ -4620,6 +5132,7 @@ class HueEntertainmentStreamer:
             play_target_us = now_us + lead_us
             sampled = self._sample_interpolated_frame(play_target_us)
 
+            stream_area_id = self._active_stream_area_id or cfg.area_id
             if sampled is not None:
                 dt_ms = (
                     (now_us - self._last_sample_us) / 1000.0
@@ -4629,17 +5142,26 @@ class HueEntertainmentStreamer:
                 self._last_sample_us = now_us
                 eff_smooth = 0.0 if force_instant else float(cfg.smoothing_ms)
                 xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=eff_smooth)
-                # Static-frame deduplication: only transmit when changed, forced instant, or 1 Hz keepalive
-                if force_instant or _xyb_changed(xyb, self._last_xyb_out) or (now_us - self._last_send_us) >= 1_000_000:
-                    self._send_xyb(cfg.area_id, xyb, now_us=now_us)
-                    self._last_xyb_out = xyb
+                remap = self._stream_channel_remap
+                out_xyb = [(remap[cid], x, y, b) for cid, x, y, b in xyb if cid in remap] if remap else xyb
+                # Per-channel dirty deduplication: transmit only channels that changed, forced instant, or hit 1 Hz keepalive
+                dirty_xyb = self._filter_dirty_xyb(out_xyb, now_us=now_us, force_all=force_instant)
+                if dirty_xyb:
+                    self._send_xyb(stream_area_id, dirty_xyb, now_us=now_us)
+                    for cid, x, y, b in dirty_xyb:
+                        self._last_sent_ch_xyb[cid] = (x, y, b)
+                        self._last_sent_ch_us[cid] = now_us
+                    self._last_xyb_out = out_xyb
                     self._last_send_us = now_us
                 else:
                     with self._lock:
                         self._dtls_dedup_skips += 1
             elif self._last_xyb_out and (now_us - self._last_send_us) >= 1_000_000:
                 # 1 Hz keepalive so Bridge does not auto-close the 10s Entertainment session
-                self._send_xyb(cfg.area_id, self._last_xyb_out, now_us=now_us)
+                self._send_xyb(stream_area_id, self._last_xyb_out, now_us=now_us)
+                for cid, x, y, b in self._last_xyb_out:
+                    self._last_sent_ch_xyb[cid] = (x, y, b)
+                    self._last_sent_ch_us[cid] = now_us
                 self._last_send_us = now_us
 
             # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config/flush)
@@ -4652,6 +5174,8 @@ class HueEntertainmentStreamer:
                         break
                     if self._desired_mode == "native_idle":
                         break
+                    if self._desired_stream_channels is None and self._active_stream_channels is not None:
+                        break
                 wait_us = self._next_tick_us - master_clock_us()
                 if wait_us <= 1500:
                     break
@@ -4662,6 +5186,8 @@ class HueEntertainmentStreamer:
                             woke_instant = True
                             break
                         if self._desired_mode == "native_idle":
+                            break
+                        if self._desired_stream_channels is None and self._active_stream_channels is not None:
                             break
                     if not self._get_hue_config().enabled:
                         break

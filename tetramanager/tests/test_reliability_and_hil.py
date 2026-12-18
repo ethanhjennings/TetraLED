@@ -5291,6 +5291,436 @@ def test_third_audit_regression_suite():
             eng.streamer.close()
 
 
+def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
+    """Verify mixed animated+static Hue Entertainment subsets use a managed companion area,
+    keep static bulbs in native CLIP v2, filter unchanged DTLS channels, and deduplicate effects."""
+    import asyncio
+    import tempfile
+    from unittest.mock import patch
+
+    import httpx
+
+    from tetramanager.models import EffectOverride, ShimmerConfig, WarmWhiteConfig
+    from tetramanager.plugins.hue import streamer as hue_streamer_mod
+    from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
+    from tetramanager.plugins.hue.streamer import (
+        MANAGED_ACTIVE_AREA_NAME,
+        HueEntertainmentStreamer,
+        list_hue_areas_and_lights,
+    )
+    from tetramanager.server import create_app
+    from tetramanager.time_sync import master_clock_us
+
+    src_area = "11111111-1111-1111-1111-111111111111"
+    sub_area = "22222222-2222-2222-2222-222222222222"
+
+    def _make_fake_bridge(fail_post: bool = False, shared_strip: bool = False):
+        if shared_strip:
+            areas: dict[str, dict] = {
+                src_area: {
+                    "id": src_area,
+                    "metadata": {"name": "TetraLED"},
+                    "configuration_type": "screen",
+                    "status": "inactive",
+                    "locations": {
+                        "service_locations": [
+                            {"service": {"rtype": "entertainment", "rid": "ent-strip"}, "positions": [{"x": 0.0, "y": 0.5, "z": 0.0}], "equalization_factor": 1.0}
+                        ]
+                    },
+                    "channels": [
+                        {"channel_id": 0, "members": [{"service": {"rtype": "entertainment", "rid": "ent-strip"}, "index": 0}]},
+                        {"channel_id": 1, "members": [{"service": {"rtype": "entertainment", "rid": "ent-strip"}, "index": 1}]},
+                    ],
+                }
+            }
+        else:
+            areas = {
+                src_area: {
+                    "id": src_area,
+                    "metadata": {"name": "TetraLED"},
+                    "configuration_type": "screen",
+                    "status": "inactive",
+                    "locations": {
+                        "service_locations": [
+                            {
+                                "service": {"rtype": "entertainment", "rid": f"ent-{i}"},
+                                "positions": [{"x": -0.5 + 0.2 * i, "y": 0.5, "z": 0.0}],
+                                "equalization_factor": 1.0,
+                            }
+                            for i in range(6)
+                        ]
+                    },
+                    "channels": [
+                        {"channel_id": i, "members": [{"service": {"rtype": "entertainment", "rid": f"ent-{i}"}, "index": 0}]}
+                        for i in range(6)
+                    ],
+                }
+            }
+
+        light_ids = [f"l{i}" for i in range(6)] + ["l100"]
+        lights = [
+            {
+                "id": lid,
+                "owner": {"rid": f"dev-{lid}", "rtype": "device"},
+                "metadata": {"name": f"Light {lid}"},
+                "on": {"on": True},
+                "dimming": {"brightness": 100.0},
+                "color": {},
+                "color_temperature": {"mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}},
+            }
+            for lid in light_ids
+        ]
+        ents = [
+            {"id": f"ent-{i}", "owner": {"rid": f"dev-l{i}", "rtype": "device"}}
+            for i in range(6)
+        ]
+        devs = [{"id": f"dev-{lid}", "metadata": {"name": f"Light {lid}"}} for lid in light_ids]
+        rooms = [
+            {
+                "id": "room-lounge",
+                "metadata": {"name": "TV Lounge"},
+                "children": [{"rid": f"dev-l{i}", "rtype": "device"} for i in range(4)],
+                "services": [{"rid": "gl-lounge", "rtype": "grouped_light"}],
+            }
+        ]
+        bridge_homes = [
+            {
+                "id": "home-1",
+                "services": [{"rid": "gl-home", "rtype": "grouped_light"}],
+            }
+        ]
+        puts: list[tuple[str, dict]] = []
+        created_count = 0
+
+        def _req(method: str, url: str, body=None) -> httpx.Response:
+            nonlocal created_count
+            path = httpx.URL(url).path
+            if method == "GET":
+                if path == "/clip/v2/resource/entertainment_configuration":
+                    return httpx.Response(200, json={"data": list(areas.values())}, request=httpx.Request(method, url))
+                if path.startswith("/clip/v2/resource/entertainment_configuration/"):
+                    aid = path.rsplit("/", 1)[-1]
+                    if aid in areas:
+                        return httpx.Response(200, json={"data": [areas[aid]]}, request=httpx.Request(method, url))
+                    return httpx.Response(404, json={"errors": [{"description": "not found"}]}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/light":
+                    return httpx.Response(200, json={"data": lights}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/entertainment":
+                    return httpx.Response(200, json={"data": ents}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/device":
+                    return httpx.Response(200, json={"data": devs}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/room":
+                    return httpx.Response(200, json={"data": rooms}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/zone":
+                    return httpx.Response(200, json={"data": []}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/bridge_home":
+                    return httpx.Response(200, json={"data": bridge_homes}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/zigbee_connectivity":
+                    return httpx.Response(200, json={"data": []}, request=httpx.Request(method, url))
+                if path == "/clip/v2/resource/bridge":
+                    return httpx.Response(200, json={"data": []}, request=httpx.Request(method, url))
+            elif method == "POST" and path == "/clip/v2/resource/entertainment_configuration":
+                if fail_post:
+                    return httpx.Response(500, json={"errors": [{"description": "unsupported"}]}, request=httpx.Request(method, url))
+                created_count += 1
+                locs = (body.get("locations") or {}).get("service_locations") or []
+                areas[sub_area] = {
+                    "id": sub_area,
+                    "metadata": dict(body.get("metadata") or {}),
+                    "configuration_type": body.get("configuration_type", "screen"),
+                    "status": "inactive",
+                    "locations": {"service_locations": list(locs)},
+                    "channels": [
+                        {"channel_id": idx, "members": [{"service": dict(sl["service"]), "index": 0}]}
+                        for idx, sl in enumerate(locs)
+                    ],
+                }
+                return httpx.Response(201, json={"data": [{"rid": sub_area, "rtype": "entertainment_configuration"}]}, request=httpx.Request(method, url))
+            elif method == "PUT":
+                puts.append((path, dict(body or {})))
+                if path.startswith("/clip/v2/resource/entertainment_configuration/"):
+                    aid = path.rsplit("/", 1)[-1]
+                    if aid not in areas:
+                        return httpx.Response(404, json={"errors": []}, request=httpx.Request(method, url))
+                    a = areas[aid]
+                    if "action" in body:
+                        act = body["action"]
+                        if act == "start":
+                            for other_id, other in areas.items():
+                                if other_id != aid and other["status"] == "active":
+                                    return httpx.Response(400, json={"errors": [{"description": "another active"}]}, request=httpx.Request(method, url))
+                            a["status"] = "active"
+                        elif act == "stop":
+                            a["status"] = "inactive"
+                    if "locations" in body:
+                        if a["status"] == "active":
+                            return httpx.Response(400, json={"errors": [{"description": "cannot edit active"}]}, request=httpx.Request(method, url))
+                        locs = (body.get("locations") or {}).get("service_locations") or []
+                        a["locations"] = {"service_locations": list(locs)}
+                        a["channels"] = [
+                            {"channel_id": idx, "members": [{"service": dict(sl["service"]), "index": 0}]}
+                            for idx, sl in enumerate(locs)
+                        ]
+                    return httpx.Response(200, json={"data": [{"rid": aid, "rtype": "entertainment_configuration"}]}, request=httpx.Request(method, url))
+                if path.startswith("/clip/v2/resource/light/") or path.startswith("/clip/v2/resource/grouped_light/"):
+                    return httpx.Response(200, json={"data": []}, request=httpx.Request(method, url))
+            return httpx.Response(404, json={"errors": []}, request=httpx.Request(method, url))
+
+        class _FakeSyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def get(self, url, **kwargs):
+                return _req("GET", url)
+            def post(self, url, json=None, **kwargs):
+                return _req("POST", url, json)
+            def put(self, url, json=None, **kwargs):
+                return _req("PUT", url, json)
+            def close(self):
+                pass
+
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def get(self, url, **kwargs):
+                return _req("GET", url)
+
+        return areas, puts, lambda: created_count, _FakeSyncClient, _FakeAsyncClient
+
+    def _decode_pkt(pkt: bytes) -> tuple[str, list[int]]:
+        aid = pkt[16:52].decode("ascii")
+        ch_ids = [pkt[off] for off in range(52, len(pkt), 7)]
+        return aid, ch_ids
+
+    sent_pkts: list[bytes] = []
+
+    class _FakeDtls:
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+        def connect(self, timeout=3.0):
+            return None
+        def send(self, pkt: bytes):
+            sent_pkts.append(pkt)
+        def close(self):
+            self.closed = True
+
+    cfg = HueConfig(
+        enabled=True,
+        bridge_ip="192.168.0.245",
+        username="u",
+        application_id="app-id",
+        client_key="00" * 16,
+        area_id=src_area,
+        max_fps=50,
+        smoothing_ms=0,
+        native_static_idle=True,
+        channels=[
+            HueChannelConfig(channel_id=i, name=f"Ent {i}", light_id=f"l{i}", in_entertainment=True, power=True)
+            for i in range(6)
+        ] + [
+            HueChannelConfig(channel_id=100, name="Desk", light_id="l100", in_entertainment=False, power=True)
+        ],
+    )
+
+    areas, puts, get_created, FakeSync, FakeAsync = _make_fake_bridge()
+    with patch.object(hue_streamer_mod.httpx, "Client", FakeSync), \
+         patch.object(hue_streamer_mod.httpx, "AsyncClient", FakeAsync), \
+         patch.object(hue_streamer_mod, "OpenSslDtlsClient", _FakeDtls):
+        st = HueEntertainmentStreamer(lambda: cfg)
+        try:
+            # 1. Per-channel dirty filtering helper
+            d1 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_000_000)
+            assert [c[0] for c in d1] == [0, 1]
+            for cid, x, y, b in d1:
+                st._last_sent_ch_xyb[cid] = (x, y, b)
+                st._last_sent_ch_us[cid] = 1_000_000
+            d2 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.5), (1, 0.4, 0.4, 0.8)], now_us=1_020_000)
+            assert [c[0] for c in d2] == [0], f"expected only dirty ch 0, got {d2}"
+            d3 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_040_000)
+            assert d3 == []
+            d4 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=2_050_000)
+            assert [c[0] for c in d4] == [0, 1], "expected 1 Hz keepalive for both channels"
+            d5 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_040_000, force_all=True)
+            assert [c[0] for c in d5] == [0, 1]
+
+            # 2. Mixed idle: 0..3 static native CLIP v2, 4..5 animated DTLS subset
+            st.start()
+            static_targets = {i: {"on": True, "brightness": 100.0, "mirek": 153} for i in range(4)}
+            static_targets[100] = {"on": True, "brightness": 80.0, "mirek": 370}
+            st.submit_extra_native(static_targets)
+            frame = [(i, 255, 255, 255, 0, 0) for i in range(4)] + [(4, 255, 180, 40, 0, 0), (5, 255, 120, 20, 0, 0)]
+            st.submit_frame(master_clock_us(), frame, active_channels=frozenset({4, 5}))
+
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                status = st.get_status()
+                lounge_synced = any(
+                    p.endswith("/grouped_light/gl-lounge") or p.endswith("/light/l0")
+                    for p, _ in puts
+                )
+                if status["stream_subset_active"] and sent_pkts and lounge_synced:
+                    break
+                time.sleep(0.02)
+
+            status = st.get_status()
+            assert status["stream_subset_active"] is True, f"subset not active: {status}"
+            assert status["active_stream_channels"] == [4, 5], status
+            assert areas[sub_area]["status"] == "active"
+            assert areas[src_area]["status"] == "inactive"
+            assert len(areas[src_area]["channels"]) == 6
+            assert get_created() == 1
+            decoded = [_decode_pkt(p) for p in sent_pkts]
+            assert all(aid == sub_area for aid, _ in decoded), f"unexpected packet area IDs: {decoded}"
+            assert set(decoded[0][1]) == {0, 1}, f"expected remapped channels 0,1; got {decoded[0][1]}"
+            for path, _ in puts:
+                assert not path.endswith("/light/l4"), f"native PUT touched streaming l4: {puts}"
+                assert not path.endswith("/light/l5"), f"native PUT touched streaming l5: {puts}"
+                assert not path.endswith("/grouped_light/gl-home"), f"native PUT used Home multicast while streaming: {puts}"
+
+            # 3. list_hue_areas_and_lights hides the managed companion area
+            listed_areas, _ = asyncio.run(list_hue_areas_and_lights("192.168.0.245", "u"))
+            assert [a["id"] for a in listed_areas] == [src_area], f"companion area leaked: {listed_areas}"
+            assert all(a["name"] != MANAGED_ACTIVE_AREA_NAME for a in listed_areas)
+
+            # 4. Subset {4, 5} -> {5} stops active companion area before editing locations
+            st.submit_frame(master_clock_us() + 10_000, frame, active_channels=frozenset({5}))
+            with st._lock:
+                st._desired_stream_since_mono = time.monotonic() - 1.0
+            st._wake.set()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and st.get_status()["active_stream_channels"] != [5]:
+                time.sleep(0.02)
+            assert st.get_status()["active_stream_channels"] == [5], st.get_status()
+            assert get_created() == 1
+            assert len(areas[sub_area]["channels"]) == 1
+
+            # 5. prepare_entertainment() immediately returns to full primary area
+            st.prepare_entertainment()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and (st.get_status()["stream_subset_active"] or areas[src_area]["status"] != "active"):
+                time.sleep(0.02)
+            assert st.get_status()["stream_subset_active"] is False, st.get_status()
+            assert areas[src_area]["status"] == "active"
+            assert areas[sub_area]["status"] == "inactive"
+        finally:
+            st.stop()
+        assert areas[src_area]["status"] == "inactive"
+        assert areas[sub_area]["status"] == "inactive"
+
+    # 6. Companion area failure falls back cleanly to full primary area
+    areas_f, _, _, FakeSyncFail, _ = _make_fake_bridge(fail_post=True)
+    with patch.object(hue_streamer_mod.httpx, "Client", FakeSyncFail), \
+         patch.object(hue_streamer_mod, "OpenSslDtlsClient", _FakeDtls):
+        st_f = HueEntertainmentStreamer(lambda: cfg)
+        try:
+            st_f.start()
+            st_f.submit_frame(master_clock_us(), [(i, 100, 100, 100, 0, 0) for i in range(6)], active_channels=frozenset({4, 5}))
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and not st_f.connected:
+                time.sleep(0.02)
+            assert st_f.connected is True
+            assert st_f.get_status()["stream_subset_active"] is False
+            assert areas_f[src_area]["status"] == "active"
+            assert st_f._subset_retry_after_mono > time.monotonic()
+        finally:
+            st_f.stop()
+
+    # 7. Multi-segment strip sharing one entertainment service.rid declines partial subset
+    _, _, _, FakeSyncStrip, _ = _make_fake_bridge(shared_strip=True)
+    with patch.object(hue_streamer_mod.httpx, "Client", FakeSyncStrip):
+        st_s = HueEntertainmentStreamer(lambda: cfg)
+        assert st_s._ensure_subset_area(cfg, frozenset({0})) is None
+
+    # 8. HuePlugin on_idle_tick + sync_static_snapshot + unique_effs value deduplication + on_fseq_frame
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        hue_p = eng.plugins.get("hue")
+        assert hue_p is not None
+        ww_eff = EffectOverride(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(kelvin=6500, shimmer_amount=0.0))
+        sh_eff_a = EffectOverride(mode="shimmer", shimmer=ShimmerConfig(speed=12.0))
+        sh_eff_b = EffectOverride(mode="shimmer", shimmer=ShimmerConfig(speed=12.0))
+        assert sh_eff_a is not sh_eff_b
+        hue_p.config = HueConfig(
+            enabled=True,
+            bridge_ip="192.168.0.245",
+            username="u",
+            client_key="00" * 16,
+            area_id=src_area,
+            native_static_idle=True,
+            channels=[
+                HueChannelConfig(channel_id=i, name=f"L{i}", light_id=f"l{i}", in_entertainment=True, power=True, effect=ww_eff.model_copy(deep=True))
+                for i in range(4)
+            ] + [
+                HueChannelConfig(channel_id=4, name="K1", light_id="l4", in_entertainment=True, power=True, effect=sh_eff_a),
+                HueChannelConfig(channel_id=5, name="K2", light_id="l5", in_entertainment=True, power=True, effect=sh_eff_b),
+            ],
+        )
+        hue_p._refresh_hot_cache()
+        eng._mode = "idle"
+        frame_calls: list[tuple] = []
+        batch_calls: list[dict] = []
+        render_calls = 0
+        orig_render = eng.rich_shimmer_effect.render_hue_channels
+
+        def _spy_render(*args, **kwargs):
+            nonlocal render_calls
+            render_calls += 1
+            return orig_render(*args, **kwargs)
+
+        def _spy_submit_frame(target_us, channels, active_channels=None):
+            frame_calls.append((target_us, channels, active_channels))
+
+        def _spy_submit_batch(**kwargs):
+            batch_calls.append(kwargs)
+
+        with patch.object(eng.rich_shimmer_effect, "render_hue_channels", side_effect=_spy_render), \
+             patch.object(hue_p.streamer, "submit_frame", side_effect=_spy_submit_frame), \
+             patch.object(hue_p.streamer, "submit_native_batch", side_effect=_spy_submit_batch):
+            hue_p.on_idle_tick(
+                cfg=eng.config,
+                t_sec=1.0,
+                target_us=1_000_000,
+                fps=50,
+                interactive=False,
+                global_eff=ww_eff,
+                group_map={},
+                group_tr_map={},
+                global_brightness=255,
+                raw_global_brightness=255,
+                gamma=1.0,
+                is_fading=False,
+                global_on_ms=650,
+                global_off_ms=800,
+            )
+            assert len(frame_calls) == 1
+            assert frame_calls[0][2] == frozenset({4, 5}), f"wrong active_channels: {frame_calls[0][2]}"
+            assert len(batch_calls) == 1
+            assert set((batch_calls[0]["extra_targets"] or {}).keys()) == {0, 1, 2, 3}
+            assert render_calls == 1, f"expected shimmer rendered once via dedup, got {render_calls}"
+
+            # sync_static_snapshot(urgent=True) sends static 0..3 as extra_targets with ent_targets=None
+            batch_calls.clear()
+            hue_p.sync_static_snapshot(urgent=True)
+            assert len(batch_calls) == 1
+            assert batch_calls[0]["ent_targets"] is None
+            assert set((batch_calls[0]["extra_targets"] or {}).keys()) == {0, 1, 2, 3}
+            assert batch_calls[0]["urgent_commit"] is True
+
+            # on_fseq_frame always requests full area (active_channels=None)
+            frame_calls.clear()
+            hue_p.on_fseq_frame(bytes(30), 2_000_000, 255, 1.0)
+            assert len(frame_calls) == 1
+            assert frame_calls[0][2] is None, f"show frame must use full area, got {frame_calls[0][2]}"
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -5329,7 +5759,8 @@ def run_all() -> None:
     test_effect_stack_layering_and_presets()
     test_virtual_combo_strips()
     test_third_audit_regression_suite()
-    print("tests/test_reliability_and_hil.py OK (37 tests)")
+    test_hue_subset_entertainment_area_and_dirty_filter()
+    print("tests/test_reliability_and_hil.py OK (38 tests)")
 
 
 if __name__ == "__main__":

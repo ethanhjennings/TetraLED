@@ -685,8 +685,7 @@ class HuePlugin(LightProviderPlugin):
             virt_ov_sync = getattr(eng, "_virtual_light_overrides", None) or {}
             has_virt_sync = bool(virt_ov_sync) and any(f"hue:{ch.channel_id}" in virt_ov_sync for ch in ent_channels)
             if (not has_virt_sync) and all(
-                (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
-                for ch, eff in zip(ent_channels, ent_effs)
+                self._is_static_ent_channel(ch, eff) for ch, eff in zip(ent_channels, ent_effs)
             ):
                 ent_targets = {}
                 for ch, eff in zip(ent_channels, ent_effs):
@@ -694,6 +693,20 @@ class HuePlugin(LightProviderPlugin):
                     ent_transitions[ch.channel_id] = eng._resolve_transition(
                         ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
                     )
+            elif (not has_virt_sync) and len(ent_channels) > 1:
+                static_pairs = [
+                    (ch, eff)
+                    for ch, eff in zip(ent_channels, ent_effs)
+                    if self._is_static_ent_channel(ch, eff) and ch.light_id
+                ]
+                if static_pairs and len(static_pairs) < len(ent_channels):
+                    if extra_targets is None:
+                        extra_targets = {}
+                    for ch, eff in static_pairs:
+                        extra_targets[ch.channel_id] = self._compute_static_native_target(ch, eff, native_gb, lut)
+                        extra_transitions[ch.channel_id] = eng._resolve_transition(
+                            ch.transition, f"hue:{ch.channel_id}", group_tr_map, global_on_ms, global_off_ms
+                        )
 
         force_all, force_chs = self._consume_pending_resync()
         if ent_targets is not None or extra_targets is not None:
@@ -715,6 +728,15 @@ class HuePlugin(LightProviderPlugin):
     # ------------------------------------------------------------------
     # Zero-Overhead 50 Hz Idle & Extra-Light Rendering
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_static_ent_channel(ch: HueChannelConfig, eff: EffectOverride) -> bool:
+        """Return True when an Entertainment bulb can run in static native CLIP v2 idle mode."""
+        return bool(
+            ch.disabled
+            or (not ch.power)
+            or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
+        )
+
     @staticmethod
     def _compute_extra_static_target(
         ch: HueChannelConfig, eff: EffectOverride, global_bri: int, lut: bytes
@@ -911,8 +933,7 @@ class HuePlugin(LightProviderPlugin):
         }
 
         if hue_cfg.native_static_idle and (not is_fading) and (not has_virt_ent) and all(
-            (not ch.power) or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
-            for ch, eff in zip(channels, bulb_effs)
+            self._is_static_ent_channel(ch, eff) for ch, eff in zip(channels, bulb_effs)
         ):
             lut = build_brightness_gamma_lut(native_gb, gamma)
             targets: Dict[int, Dict[str, Any]] = {}
@@ -943,6 +964,28 @@ class HuePlugin(LightProviderPlugin):
 
         self._last_static_idle_sig = None
 
+        # Mixed animated + static idle: stream only the animated subset in a managed companion
+        # Entertainment Area so static bulbs stay in true native CLIP v2 full-brightness idle.
+        active_stream_subset: Optional[frozenset[int]] = None
+        if hue_cfg.native_static_idle and (not is_fading) and (not has_virt_ent) and n > 1:
+            static_ent_idx = [
+                i for i, (ch, eff) in enumerate(zip(channels, bulb_effs))
+                if self._is_static_ent_channel(ch, eff) and ch.light_id
+            ]
+            if static_ent_idx and len(static_ent_idx) < n:
+                static_idx_set = set(static_ent_idx)
+                active_stream_subset = frozenset(
+                    channels[i].channel_id for i in range(n) if i not in static_idx_set
+                )
+                lut_s = build_brightness_gamma_lut(native_gb, gamma)
+                if extra_targets is None:
+                    extra_targets = {}
+                for i in static_ent_idx:
+                    ch_s = channels[i]
+                    eff_s = bulb_effs[i]
+                    extra_targets[ch_s.channel_id] = self._compute_static_native_target(ch_s, eff_s, native_gb, lut_s)
+                    extra_transitions[ch_s.channel_id] = ent_transitions[ch_s.channel_id]
+
         if extra_targets is not None:
             if not is_fading:
                 with eng._state_lock:
@@ -959,6 +1002,7 @@ class HuePlugin(LightProviderPlugin):
         bulb_scales: List[float] = []
         render_effs: List[EffectOverride] = []
         unique_effs: Dict[int, EffectOverride] = {}
+        eff_canon_id: Dict[int, int] = {}
         for ch, eff in zip(channels, bulb_effs):
             tid = f"hue:{ch.channel_id}"
             is_on = bool((not ch.disabled) and ch.power and eff.mode != "off")
@@ -978,14 +1022,23 @@ class HuePlugin(LightProviderPlugin):
             )
             render_effs.append(r_eff)
             if scale_f > 0.001:
-                unique_effs[id(r_eff)] = r_eff
+                rid = id(r_eff)
+                if rid not in eff_canon_id:
+                    canon = rid
+                    for cid, existing in unique_effs.items():
+                        if existing.mode == r_eff.mode and existing == r_eff:
+                            canon = cid
+                            break
+                    eff_canon_id[rid] = canon
+                    if canon == rid:
+                        unique_effs[rid] = r_eff
 
         if not unique_effs and not has_virt_ent:
             zeros = [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels]
             if flush_immediate:
-                self.streamer.flush_and_hold(zeros)
+                self.streamer.flush_and_hold(zeros, active_channels=active_stream_subset)
             else:
-                self.streamer.submit_frame(target_us, zeros)
+                self.streamer.submit_frame(target_us, zeros, active_channels=active_stream_subset)
             return
 
         full_channels = self._full_ent_channels or [
@@ -1007,9 +1060,9 @@ class HuePlugin(LightProviderPlugin):
                     for row, s in zip(raw_f, bulb_scales)
                 ]
                 if flush_immediate:
-                    self.streamer.flush_and_hold(out_f)
+                    self.streamer.flush_and_hold(out_f, active_channels=active_stream_subset)
                 else:
-                    self.streamer.submit_frame(target_us, out_f)
+                    self.streamer.submit_frame(target_us, out_f, active_channels=active_stream_subset)
                 return
 
         vctrl: Optional[ControllerConfig] = None
@@ -1168,7 +1221,7 @@ class HuePlugin(LightProviderPlugin):
             if bulb_scales[idx] <= 0.001:
                 row = (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0)
             else:
-                table = rendered_tables.get(id(eff))
+                table = rendered_tables.get(eff_canon_id.get(id(eff), id(eff)))
                 row = table[idx] if table is not None else (ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0)
             if has_virt_ent and not ch.disabled:
                 v_pix = virt_ov.get(f"hue:{ch.channel_id}")
@@ -1196,9 +1249,9 @@ class HuePlugin(LightProviderPlugin):
                         )
             out.append(row)
         if flush_immediate:
-            self.streamer.flush_and_hold(out)
+            self.streamer.flush_and_hold(out, active_channels=active_stream_subset)
         else:
-            self.streamer.submit_frame(target_us, out)
+            self.streamer.submit_frame(target_us, out, active_channels=active_stream_subset)
 
     # ------------------------------------------------------------------
     # Real-Time Show, FSEQ, Sequencer & xLights Hooks
