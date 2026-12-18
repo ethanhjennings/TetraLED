@@ -463,22 +463,87 @@
     writeLs(LS_RECENT, next);
   }
 
-  function getSavedColors() {
+  function isBuiltinSourceId(id) {
+    const pid = String(id || "");
+    if (!pid || pid === "custom") return false;
+    return BUILTIN_PALETTES.some((p) => p.id === pid) || BUILTIN_DISCRETE_PALETTES.some((p) => p.id === pid);
+  }
+
+  function _getServerColorList() {
     const srv = typeof persist.getServerColors === "function" ? persist.getServerColors() : null;
-    if (Array.isArray(srv) && srv.length > 0) {
-      return srv.filter((x) => typeof x === "string" && parseHex(x)).slice(0, 32);
-    }
+    return Array.isArray(srv) ? srv.filter((x) => typeof x === "string" && parseHex(x)).slice(0, 32) : [];
+  }
+
+  function _getServerPaletteRaw() {
+    const srv = typeof persist.getServerPalettes === "function" ? persist.getServerPalettes() : null;
+    return Array.isArray(srv) ? srv : [];
+  }
+
+  function _getServerPaletteIds() {
+    return new Set(_getServerPaletteRaw().map((p) => (p && typeof p.id === "string" ? p.id : "")).filter(Boolean));
+  }
+
+  function isServerSyncedSource(idOrEntry) {
+    const id = typeof idOrEntry === "string" ? idOrEntry : String(idOrEntry?.id || idOrEntry?.palette_id || "");
+    if (!id || id === "custom") return false;
+    if (isBuiltinSourceId(id)) return true;
+    if (typeof idOrEntry === "object" && idOrEntry && idOrEntry.custom === false) return true;
+    if (persist.canSyncServer()) return true;
+    return _getServerPaletteIds().has(id);
+  }
+
+  function canModifySavedPalette(id) {
+    const pid = String(id || "");
+    if (!pid) return false;
+    if (persist.canSyncServer()) return true;
+    if (_getServerPaletteIds().has(pid)) return false;
+    const loc = readLs(LS_SAVED_PALETTES, []);
+    return Array.isArray(loc) && loc.some((p) => p && p.id === pid);
+  }
+
+  function canModifySavedColor(hex) {
+    const target = String(hex || "").toLowerCase();
+    if (!target) return false;
+    if (persist.canSyncServer()) return true;
+    if (_getServerColorList().some((x) => x.toLowerCase() === target)) return false;
     const loc = readLs(LS_SAVED_COLORS, []);
-    return Array.isArray(loc) ? loc.filter((x) => typeof x === "string" && parseHex(x)).slice(0, 32) : [];
+    return Array.isArray(loc) && loc.some((x) => String(x || "").toLowerCase() === target);
+  }
+
+  function getSavedColors() {
+    const srv = _getServerColorList();
+    const locRaw = readLs(LS_SAVED_COLORS, []);
+    const loc = Array.isArray(locRaw) ? locRaw.filter((x) => typeof x === "string" && parseHex(x)).slice(0, 32) : [];
+    if (persist.canSyncServer()) {
+      return srv.length > 0 ? srv : loc;
+    }
+    const seen = new Set();
+    const out = [];
+    for (const hex of [...loc, ...srv]) {
+      const k = hex.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(hex);
+      if (out.length >= 32) break;
+    }
+    return out;
   }
 
   function saveColor(rgb) {
     const hex = rgbToHex(rgb).toLowerCase();
+    if (!persist.canSyncServer()) {
+      const locRaw = readLs(LS_SAVED_COLORS, []);
+      const loc = Array.isArray(locRaw) ? locRaw.filter((x) => typeof x === "string" && parseHex(x)) : [];
+      if (!_getServerColorList().some((x) => x.toLowerCase() === hex) && !loc.some((x) => x.toLowerCase() === hex)) {
+        writeLs(LS_SAVED_COLORS, [hex, ...loc].slice(0, 32));
+      }
+      return getSavedColors();
+    }
     const cur = getSavedColors();
     if (cur.some((x) => x.toLowerCase() === hex)) return cur;
     const next = [hex, ...cur].slice(0, 32);
     writeLs(LS_SAVED_COLORS, next);
-    if (persist.canSyncServer() && typeof persist.onSaveColors === "function") {
+    if (typeof persist.onSaveColors === "function") {
       persist.onSaveColors(next);
     }
     return next;
@@ -486,9 +551,19 @@
 
   function removeSavedColor(hex) {
     const target = String(hex || "").toLowerCase();
+    if (!persist.canSyncServer()) {
+      if (!canModifySavedColor(target)) {
+        persist.toast("Shared color cannot be removed in Guest Mode");
+        return getSavedColors();
+      }
+      const locRaw = readLs(LS_SAVED_COLORS, []);
+      const loc = Array.isArray(locRaw) ? locRaw.filter((x) => typeof x === "string" && x.toLowerCase() !== target) : [];
+      writeLs(LS_SAVED_COLORS, loc);
+      return getSavedColors();
+    }
     const next = getSavedColors().filter((x) => x.toLowerCase() !== target);
     writeLs(LS_SAVED_COLORS, next);
-    if (persist.canSyncServer() && typeof persist.onSaveColors === "function") {
+    if (typeof persist.onSaveColors === "function") {
       persist.onSaveColors(next);
     }
     return next;
@@ -502,26 +577,69 @@
     return { id: p.id, name: p.name, kind: "gradient", stops: normStops(p.stops) };
   }
 
+  function _parseSavedPaletteEntry(p, flags = {}) {
+    if (!p || typeof p.id !== "string") return null;
+    const kind = p.kind === "palette" ? "palette" : "gradient";
+    const meta = {
+      id: p.id,
+      name: String(p.name || "Custom"),
+      kind,
+      custom: true,
+      localOnly: !!flags.localOnly,
+      serverOnly: !!flags.serverOnly,
+    };
+    if (kind === "palette") {
+      const cols = Array.isArray(p.colors) && p.colors.length
+        ? normColors(p.colors)
+        : (Array.isArray(p.stops) && p.stops.length ? colorsFromStops(p.stops) : null);
+      if (!cols) return null;
+      return { ...meta, colors: cols, stops: stopsFromColors(cols) };
+    }
+    if (!Array.isArray(p.stops) || !p.stops.length) return null;
+    const st = normStops(p.stops);
+    return { ...meta, stops: st, colors: colorsFromStops(st) };
+  }
+
+  function _readLocalOnlyPalettesRaw() {
+    const loc = readLs(LS_SAVED_PALETTES, []);
+    return Array.isArray(loc) ? loc.filter((p) => p && typeof p.id === "string") : [];
+  }
+
   function getSavedPalettes() {
-    const srv = typeof persist.getServerPalettes === "function" ? persist.getServerPalettes() : null;
-    const raw = Array.isArray(srv) && srv.length > 0 ? srv : readLs(LS_SAVED_PALETTES, []);
-    if (!Array.isArray(raw)) return [];
+    const srv = _getServerPaletteRaw();
+    const loc = _readLocalOnlyPalettesRaw();
     const out = [];
-    for (const p of raw) {
-      if (!p || typeof p.id !== "string") continue;
-      const kind = p.kind === "palette" ? "palette" : "gradient";
-      if (kind === "palette") {
-        const cols = Array.isArray(p.colors) && p.colors.length
-          ? normColors(p.colors)
-          : (Array.isArray(p.stops) && p.stops.length ? colorsFromStops(p.stops) : null);
-        if (!cols) continue;
-        out.push({ id: p.id, name: String(p.name || "Custom"), kind: "palette", colors: cols, stops: stopsFromColors(cols), custom: true });
-      } else {
-        if (!Array.isArray(p.stops) || !p.stops.length) continue;
-        const st = normStops(p.stops);
-        out.push({ id: p.id, name: String(p.name || "Custom"), kind: "gradient", stops: st, colors: colorsFromStops(st), custom: true });
+    if (persist.canSyncServer()) {
+      const raw = srv.length > 0 ? srv : loc;
+      for (const p of raw) {
+        const parsed = _parseSavedPaletteEntry(p, { localOnly: false, serverOnly: false });
+        if (parsed) out.push(parsed);
+        if (out.length >= 64) break;
+      }
+      return out;
+    }
+    const srvIds = new Set();
+    const srvParsed = [];
+    for (const p of srv) {
+      const parsed = _parseSavedPaletteEntry(p, { localOnly: false, serverOnly: true });
+      if (parsed && !srvIds.has(parsed.id)) {
+        srvIds.add(parsed.id);
+        srvParsed.push(parsed);
+      }
+    }
+    const seen = new Set(srvIds);
+    for (const p of loc) {
+      if (seen.has(p.id)) continue;
+      const parsed = _parseSavedPaletteEntry(p, { localOnly: true, serverOnly: false });
+      if (parsed) {
+        seen.add(parsed.id);
+        out.push(parsed);
       }
       if (out.length >= 64) break;
+    }
+    for (const p of srvParsed) {
+      if (out.length >= 64) break;
+      out.push(p);
     }
     return out;
   }
@@ -552,15 +670,33 @@
     const entry = k === "palette"
       ? { id, name: cleanName, kind: "palette", colors: normColors(data) }
       : { id, name: cleanName, kind: "gradient", stops: normStops(data) };
+    if (!persist.canSyncServer()) {
+      const srvIds = _getServerPaletteIds();
+      const loc = _readLocalOnlyPalettesRaw().filter((p) => !srvIds.has(p.id) && p.id !== id);
+      writeLs(LS_SAVED_PALETTES, [entry, ...loc.map(_serializeSavedEntry)].slice(0, 64));
+      return { ...entry, custom: true, localOnly: true, serverOnly: false };
+    }
     const next = [entry, ...getSavedPalettes().map(_serializeSavedEntry)].slice(0, 64);
     writeLs(LS_SAVED_PALETTES, next);
-    if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
+    if (typeof persist.onSavePalettes === "function") {
       persist.onSavePalettes(next);
     }
-    return entry;
+    return { ...entry, custom: true, localOnly: false, serverOnly: false };
   }
 
   function updateSavedPalette(id, data, kind) {
+    if (!canModifySavedPalette(id)) return null;
+    if (!persist.canSyncServer()) {
+      const loc = _readLocalOnlyPalettesRaw();
+      const hit = loc.find((p) => p.id === id);
+      if (!hit) return null;
+      const k = kind === "palette" ? "palette" : (kind === "gradient" ? "gradient" : (hit.kind === "palette" ? "palette" : "gradient"));
+      const updated = k === "palette"
+        ? { id: hit.id, name: hit.name, kind: "palette", colors: normColors(data) }
+        : { id: hit.id, name: hit.name, kind: "gradient", stops: normStops(data) };
+      writeLs(LS_SAVED_PALETTES, loc.map((p) => (p.id === id ? updated : _serializeSavedEntry(p))).slice(0, 64));
+      return { ...updated, custom: true, localOnly: true, serverOnly: false };
+    }
     const cur = getSavedPalettes();
     const hit = cur.find((p) => p.id === id);
     if (!hit) return null;
@@ -570,21 +706,55 @@
       : { id: hit.id, name: hit.name, kind: "gradient", stops: normStops(data) };
     const next = cur.map((p) => (p.id === id ? updated : _serializeSavedEntry(p))).slice(0, 64);
     writeLs(LS_SAVED_PALETTES, next);
-    if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
+    if (typeof persist.onSavePalettes === "function") {
       persist.onSavePalettes(next);
     }
-    return updated;
+    return { ...updated, custom: true, localOnly: false, serverOnly: false };
   }
 
   function removeSavedPalette(id) {
+    if (!persist.canSyncServer()) {
+      if (!canModifySavedPalette(id)) return getSavedPalettes().map(_serializeSavedEntry);
+      const loc = _readLocalOnlyPalettesRaw().filter((p) => p.id !== id).map(_serializeSavedEntry);
+      writeLs(LS_SAVED_PALETTES, loc);
+      return loc;
+    }
     const next = getSavedPalettes()
       .filter((p) => p.id !== id)
       .map(_serializeSavedEntry);
     writeLs(LS_SAVED_PALETTES, next);
-    if (persist.canSyncServer() && typeof persist.onSavePalettes === "function") {
+    if (typeof persist.onSavePalettes === "function") {
       persist.onSavePalettes(next);
     }
     return next;
+  }
+
+  function _inlineSingleSourceForSend(obj) {
+    if (!obj || typeof obj !== "object") return obj;
+    const pid = String(obj.palette_id || "");
+    if (!pid || pid === "custom" || isServerSyncedSource(pid)) return obj;
+    const src = resolveSourceForConfig(obj);
+    const out = { ...obj, palette_id: "custom" };
+    if ("linked" in obj) out.linked = false;
+    if (src.kind === "palette" || obj.source_kind === "palette") {
+      out.source_kind = "palette";
+      out.colors = src.colors.map((c) => [...c]);
+      out.stops = [];
+    } else {
+      out.source_kind = "gradient";
+      out.stops = src.stops.map((s) => ({ pos: s.pos, color: [...s.color] }));
+      out.colors = [];
+    }
+    return out;
+  }
+
+  function inlineLocalSourcesForSend(cfx) {
+    if (!cfx || typeof cfx !== "object") return cfx;
+    const out = _inlineSingleSourceForSend(cfx);
+    if (Array.isArray(out.layers)) {
+      out.layers = out.layers.map((ly) => _inlineSingleSourceForSend(ly));
+    }
+    return out;
   }
 
   function getPaletteName(id) {
@@ -737,9 +907,10 @@
     function renderSaved() {
       const cols = getSavedColors();
       savedSec.classList.toggle("hidden", !cols.length);
-      savedRow.innerHTML = cols.map(
-        (hex) => `<button type="button" class="tcp-swatch" data-hex="${escHtml(hex)}" title="${escHtml(hex.toUpperCase())} (right-click to remove)" style="background:${escHtml(hex)};"></button>`
-      ).join("");
+      savedRow.innerHTML = cols.map((hex) => {
+        const hint = canModifySavedColor(hex) ? " (right-click to remove)" : " (shared)";
+        return `<button type="button" class="tcp-swatch" data-hex="${escHtml(hex)}" title="${escHtml(hex.toUpperCase())}${hint}" style="background:${escHtml(hex)};"></button>`;
+      }).join("");
       savedRow.querySelectorAll(".tcp-swatch").forEach((btn) => {
         btn.addEventListener("click", () => {
           [h, s, v] = rgbToHsv(...hexToRgb(btn.dataset.hex));
@@ -1256,7 +1427,7 @@
     }
 
     function emit(isFinal) {
-      onChange(cloneCfgOut(), isFinal);
+      onChange(inlineLocalSourcesForSend(cloneCfgOut()), isFinal);
     }
 
     function getActiveColors() {
@@ -1360,8 +1531,11 @@
       palStrip.innerHTML = pals
         .map((p) => {
           const bg = p.kind === "palette" ? colorsToCssSwatches(p.colors) : stopsToCssGradient(p.stops);
+          const hint = p.serverOnly
+            ? " (shared)"
+            : (p.localOnly ? " (saved in this browser · right-click to delete)" : (p.custom ? " (right-click to delete)" : ""));
           return `
-            <button type="button" class="tgfx-pal-chip ${cfg.palette_id === p.id ? "active" : ""}" data-pid="${escHtml(p.id)}" title="${escHtml(p.name)}${p.custom ? " (right-click to delete)" : ""}">
+            <button type="button" class="tgfx-pal-chip ${cfg.palette_id === p.id ? "active" : ""}" data-pid="${escHtml(p.id)}" title="${escHtml(p.name)}${hint}">
               <span class="tgfx-pal-bar" style="background:${bg};"></span>
               <span class="tgfx-pal-name">${escHtml(p.name)}</span>
             </button>`;
@@ -1371,14 +1545,20 @@
         btn.addEventListener("click", () => {
           const p = getAllPalettes().find((x) => x.id === btn.dataset.pid);
           if (!p) return;
-          cfg.palette_id = p.id;
           cfg.source_kind = p.kind === "palette" ? "palette" : "gradient";
-          if (cfg.source_kind === "palette") {
+          if (isServerSyncedSource(p)) {
+            cfg.palette_id = p.id;
             cfg.colors = [];
             cfg.stops = [];
           } else {
-            cfg.stops = [];
-            cfg.colors = [];
+            cfg.palette_id = "custom";
+            if (cfg.source_kind === "palette") {
+              cfg.colors = normColors(p.colors || colorsFromStops(p.stops));
+              cfg.stops = [];
+            } else {
+              cfg.stops = normStops(p.stops);
+              cfg.colors = [];
+            }
           }
           selectedIdx = 0;
           syncShell();
@@ -1391,6 +1571,10 @@
           const p = getSavedPalettes().find((x) => x.id === btn.dataset.pid);
           if (!p) return;
           ev.preventDefault();
+          if (!canModifySavedPalette(p.id)) {
+            persist.toast(`Shared ${p.kind === "palette" ? "palette" : "gradient"} cannot be deleted in Guest Mode`);
+            return;
+          }
           removeSavedPalette(p.id);
           if (cfg.palette_id === p.id) cfg.palette_id = "custom";
           renderPalettes();
@@ -1610,12 +1794,18 @@
       const name = prompt("Name this custom gradient:", "My Gradient");
       if (!name) return;
       const entry = savePalette(name, getActiveStops(), "gradient");
-      cfg.palette_id = entry.id;
-      cfg.stops = [];
+      if (isServerSyncedSource(entry)) {
+        cfg.palette_id = entry.id;
+        cfg.stops = [];
+        if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
+      } else {
+        cfg.palette_id = "custom";
+        cfg.stops = normStops(entry.stops);
+        if (linkHint) linkHint.textContent = `Saved locally: ${entry.name}`;
+      }
       renderPalettes();
-      if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
       emit(true);
-      persist.toast(`Saved gradient "${entry.name}"`);
+      persist.toast(entry.localOnly ? `Saved gradient "${entry.name}" (this browser)` : `Saved gradient "${entry.name}"`);
     });
 
     kindPills.querySelectorAll(".pill").forEach((btn) => {
@@ -1625,9 +1815,16 @@
         cfg.source_kind = nextKind;
         const list = getAllSources(nextKind);
         if (list.length) {
-          cfg.palette_id = list[0].id;
-          cfg.stops = [];
-          cfg.colors = [];
+          const first = list.find((x) => isServerSyncedSource(x)) || list[0];
+          if (isServerSyncedSource(first)) {
+            cfg.palette_id = first.id;
+            cfg.stops = [];
+            cfg.colors = [];
+          } else {
+            cfg.palette_id = "custom";
+            cfg.colors = nextKind === "palette" ? normColors(first.colors) : [];
+            cfg.stops = nextKind === "gradient" ? normStops(first.stops) : [];
+          }
         }
         syncShell();
         renderPalettes();
@@ -1668,13 +1865,20 @@
       const name = prompt("Name this custom palette:", "My Palette");
       if (!name) return;
       const entry = savePalette(name, getActiveColors(), "palette");
-      cfg.palette_id = entry.id;
-      cfg.colors = [];
-      cfg.stops = [];
+      if (isServerSyncedSource(entry)) {
+        cfg.palette_id = entry.id;
+        cfg.colors = [];
+        cfg.stops = [];
+        if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
+      } else {
+        cfg.palette_id = "custom";
+        cfg.colors = normColors(entry.colors);
+        cfg.stops = [];
+        if (linkHint) linkHint.textContent = `Saved locally: ${entry.name}`;
+      }
       renderPalettes();
-      if (linkHint) linkHint.textContent = `Linked: ${entry.name}`;
       emit(true);
-      persist.toast(`Saved palette "${entry.name}"`);
+      persist.toast(entry.localOnly ? `Saved palette "${entry.name}" (this browser)` : `Saved palette "${entry.name}"`);
     });
 
     const bindRange = (el, setter) => {
@@ -1904,6 +2108,10 @@
     savePalette,
     updateSavedPalette,
     removeSavedPalette,
+    canModifySavedPalette,
+    canModifySavedColor,
+    isServerSyncedSource,
+    inlineLocalSourcesForSend,
     getSavedColors,
     getPaletteName,
     setPersistenceCallbacks,

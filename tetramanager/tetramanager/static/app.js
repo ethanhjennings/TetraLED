@@ -1768,8 +1768,9 @@ function ensureHomeSolidPicker() {
         scheduleSettingsPatch({ solid_color: nextRgb }, !isFinal);
       },
       onUseAsGradient(stops, paletteId) {
-        const pid = paletteId || "custom";
-        const linked = pid !== "custom";
+        const rawPid = paletteId || "custom";
+        const linked = rawPid !== "custom" && (!window.TetraColor.isServerSyncedSource || window.TetraColor.isServerSyncedSource(rawPid));
+        const pid = linked ? rawPid : "custom";
         const nextCfx = {
           ...window.TetraColor.normalizeColorFx(appConfig?.color_fx),
           source_kind: "gradient",
@@ -6914,7 +6915,7 @@ function renderEffPresetsBar(force = false) {
   strip.dataset.sig = sig;
 
   if (!presets.length) {
-    strip.innerHTML = `<span class="eff-presets-empty">No saved presets</span>`;
+    strip.innerHTML = isAdmin ? `<span class="eff-presets-empty">No saved presets</span>` : "";
     return;
   }
   strip.innerHTML = presets
@@ -7035,6 +7036,22 @@ async function _deleteEffPreset(presetId) {
   }
 }
 
+function _syncEffModePillsActive(draft) {
+  const mode = draft?.mode || "global";
+  const pillMode = window.TetraColor ? window.TetraColor.canonicalColorFxMode(mode) : mode;
+  let pillSrcKind = "";
+  if (pillMode === "pattern") {
+    const layers = Array.isArray(draft?.color_fx?.layers) ? draft.color_fx.layers : [];
+    const base = layers.find((l) => l && l.enabled !== false) || layers[0];
+    pillSrcKind = (base ? base.source_kind : draft?.color_fx?.source_kind) === "palette" ? "palette" : "gradient";
+  }
+  document.querySelectorAll("#effModePills .pill").forEach((p) => {
+    const sameMode = p.dataset.mode === pillMode;
+    const sameKind = !p.dataset.sourceKind || p.dataset.sourceKind === pillSrcKind;
+    p.classList.toggle("active", sameMode && sameKind);
+  });
+}
+
 function syncEffectModalUi(opts = {}) {
   if (!effModalDraft || !effModalTarget) return;
   const deferHeavy = !!(opts && opts.deferHeavy);
@@ -7045,10 +7062,7 @@ function syncEffectModalUi(opts = {}) {
   if (inheritPillEl) {
     inheritPillEl.classList.toggle("hidden", effModalTarget.kind === "global" || effModalLayers.length > 1);
   }
-  const pillMode = window.TetraColor ? window.TetraColor.canonicalColorFxMode(mode) : mode;
-  document.querySelectorAll("#effModePills .pill").forEach((p) => {
-    p.classList.toggle("active", p.dataset.mode === pillMode);
-  });
+  _syncEffModePillsActive(d);
 
   document.getElementById("effGlobalNote").classList.toggle("hidden", mode !== "global");
   document.getElementById("effWarmWhiteControls").classList.toggle("hidden", mode !== "warm_white_shimmer");
@@ -7082,8 +7096,9 @@ function syncEffectModalUi(opts = {}) {
             },
             onUseAsGradient(stops, paletteId) {
               if (!effModalDraft) return;
-              const pid = paletteId || "custom";
-              const linked = pid !== "custom";
+              const rawPid = paletteId || "custom";
+              const linked = rawPid !== "custom" && (!window.TetraColor.isServerSyncedSource || window.TetraColor.isServerSyncedSource(rawPid));
+              const pid = linked ? rawPid : "custom";
               effModalDraft.mode = "pattern";
               effModalDraft.color_fx = {
                 ...window.TetraColor.normalizeColorFx(effModalDraft.color_fx),
@@ -7124,6 +7139,7 @@ function syncEffectModalUi(opts = {}) {
                 effModalDraft.mode = "pattern";
               }
               effModalDraft.color_fx = nextCfg;
+              _syncEffModePillsActive(effModalDraft);
               pushEffectModalLive(isFinal);
             },
           });
@@ -7681,16 +7697,20 @@ document.getElementById("btnEffDeleteGroup")?.addEventListener("click", async ()
 function _applyMemberEffectClearOptimistic(memberIds, clearEff, clearTr) {
   const set = new Set(memberIds || []);
   if (!set.size) return;
+  const isGuest = authRole === "guest";
+  const isPriv = (obj) => !!(obj && (obj.private || (obj.visibility && obj.visibility !== "public")));
   for (const item of controllersCache) {
     const c = item?.config;
-    if (!c) continue;
+    if (!c || (isGuest && isPriv(c))) continue;
     (c.strips || []).forEach((s, sIdx) => {
+      if (isGuest && isPriv(s)) return;
       const sid = s.strip_idx ?? sIdx;
       if (set.has(`strip:${c.id}:${sid}`)) {
         if (clearEff) s.effect = null;
         if (clearTr) s.transition = null;
       }
       (s.zones || []).forEach((z, zIdx) => {
+        if (isGuest && isPriv(z)) return;
         const zid = z.zone_idx ?? zIdx;
         if (set.has(`zone:${c.id}:${sid}:${zid}`)) {
           if (clearEff) z.effect = null;
@@ -7700,6 +7720,7 @@ function _applyMemberEffectClearOptimistic(memberIds, clearEff, clearTr) {
     });
   }
   for (const vs of (appConfig?.virtual_strips || [])) {
+    if (isGuest && isPriv(vs)) continue;
     if (set.has(`virtual:${vs.id}`)) {
       if (clearEff) vs.effect = null;
       if (clearTr) vs.transition = null;
@@ -7728,14 +7749,27 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
       appConfig.custom_effect_params = { ...(effObj.custom_effect_params || {}) };
       appConfig.effect_layers = Array.isArray(effObj.layers) ? JSON.parse(JSON.stringify(effObj.layers)) : [];
       if (applyMembers) {
-        for (const g of appConfig.groups || []) g.effect = null;
+        const isGuest = authRole === "guest";
+        const isPriv = (obj) => !!(obj && (obj.private || (obj.visibility && obj.visibility !== "public")));
+        for (const g of appConfig.groups || []) {
+          if (isGuest && isPriv(g)) continue;
+          g.effect = null;
+        }
         for (const item of controllersCache) {
+          if (isGuest && isPriv(item?.config)) continue;
           for (const s of item?.config?.strips || []) {
-            s.effect = null;
-            for (const z of s.zones || []) z.effect = null;
+            if (isGuest && isPriv(s)) continue;
+            if (!isGuest || !(s.zones && s.zones.length)) s.effect = null;
+            for (const z of s.zones || []) {
+              if (isGuest && isPriv(z)) continue;
+              z.effect = null;
+            }
           }
         }
-        for (const vs of appConfig.virtual_strips || []) vs.effect = null;
+        for (const vs of appConfig.virtual_strips || []) {
+          if (isGuest && isPriv(vs)) continue;
+          vs.effect = null;
+        }
       }
     }
     refreshStaticHueCardColors();
@@ -7750,9 +7784,11 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
       if (touchEff) grp.effect = effObj ? JSON.parse(JSON.stringify(effObj)) : null;
       if (touchTr) grp.transition = trObj;
       if (applyMembers) {
+        const isGuest = authRole === "guest";
+        const isPriv = (obj) => !!(obj && (obj.private || (obj.visibility && obj.visibility !== "public")));
         for (const did of getGroupDescendantIds(grp.id, childrenByParent)) {
           const dg = byId.get(did);
-          if (!dg) continue;
+          if (!dg || (isGuest && isPriv(dg))) continue;
           if (touchEff) dg.effect = null;
           if (touchTr) dg.transition = null;
         }
@@ -8301,8 +8337,13 @@ window.openGlobalEffectEditor = function () {
   const applyCb = document.getElementById("effGroupApplyMembers");
   const applyLbl = document.getElementById("effGroupApplyLabel");
   applyRow?.classList.remove("hidden");
-  if (applyCb) applyCb.checked = false;
-  if (applyLbl) applyLbl.innerHTML = `Also update all groups &amp; individual lights <small class="muted">(clears all custom overrides)</small>`;
+  const isGuest = authRole === "guest";
+  if (applyCb) applyCb.checked = isGuest;
+  if (applyLbl) {
+    applyLbl.innerHTML = isGuest
+      ? `Also update all public groups &amp; lights <small class="muted">(clears public overrides; private rooms stay untouched)</small>`
+      : `Also update all groups &amp; individual lights <small class="muted">(clears all custom overrides)</small>`;
+  }
 
   setEffectModalTab("effect");
   renderEffPresetsBar(true);
@@ -8330,6 +8371,37 @@ document.querySelectorAll("#effModePills .pill").forEach((pill) => {
   pill.addEventListener("click", () => {
     if (!effModalDraft) return;
     effModalDraft.mode = pill.dataset.mode;
+    const wantKind = pill.dataset.sourceKind;
+    if (pill.dataset.mode === "pattern" && (wantKind === "gradient" || wantKind === "palette") && window.TetraColor) {
+      const cfx = window.TetraColor.normalizeColorFx(effModalDraft.color_fx);
+      const layers = window.TetraPattern && typeof window.TetraPattern.ensureLayers === "function"
+        ? window.TetraPattern.ensureLayers(cfx)
+        : (Array.isArray(cfx.layers) ? cfx.layers : []);
+      const activeIdx = layers.length ? Math.max(0, layers.findIndex((l) => l && l.enabled !== false)) : -1;
+      const curKind = activeIdx >= 0 ? layers[activeIdx].source_kind : cfx.source_kind;
+      if (curKind !== wantKind) {
+        const list = window.TetraColor.getAllSources(wantKind);
+        const first = list.find((x) => window.TetraColor.isServerSyncedSource(x)) || list[0];
+        const defPid = first && window.TetraColor.isServerSyncedSource(first)
+          ? first.id
+          : (wantKind === "palette" ? "pal_christmas" : "sunset");
+        cfx.source_kind = wantKind;
+        cfx.palette_id = defPid;
+        cfx.stops = [];
+        cfx.colors = [];
+        if (window.TetraPattern && typeof window.TetraPattern.defaultLayer === "function") {
+          const nextLayer = window.TetraPattern.defaultLayer(activeIdx >= 0 ? activeIdx : 0, {
+            source_kind: wantKind,
+            palette_id: defPid,
+            linked: true,
+          });
+          if (activeIdx >= 0) layers[activeIdx] = nextLayer;
+          else layers.push(nextLayer);
+          cfx.layers = layers;
+        }
+        effModalDraft.color_fx = cfx;
+      }
+    }
     syncEffectModalUi();
     pushEffectModalLive(true);
   });

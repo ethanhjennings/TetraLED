@@ -911,10 +911,33 @@
       cfg.layers = layers.map(cloneLayer);
     }
 
+    function applyEntryToLayer(ly, entry, c) {
+      if (!entry) return;
+      if (c.isServerSyncedSource(entry)) {
+        ly.palette_id = entry.id;
+        ly.linked = true;
+        ly.stops = [];
+        ly.colors = [];
+      } else {
+        ly.palette_id = "custom";
+        ly.linked = false;
+        if (ly.source_kind === "palette") {
+          ly.colors = c.normColors(entry.colors || c.colorsFromStops(entry.stops));
+          ly.stops = [];
+        } else {
+          ly.stops = c.normStops(entry.stops || c.stopsFromColors(entry.colors));
+          ly.colors = [];
+        }
+      }
+    }
+
     function emit(isFinal) {
       syncTopLevelFromBase();
       if (previewPaused) startPreview();
-      onChange({ ...cfg, layers: layers.map(cloneLayer) }, isFinal);
+      const c = tc();
+      const raw = { ...cfg, layers: layers.map(cloneLayer) };
+      const out = c && typeof c.inlineLocalSourcesForSend === "function" ? c.inlineLocalSourcesForSend(raw) : raw;
+      onChange(out, isFinal);
     }
 
     function detachLayerSourceForEdit(ly) {
@@ -1074,8 +1097,11 @@
         .map((p) => {
           const bg = p.kind === "palette" ? c.colorsToCssSwatches(p.colors) : c.stopsToCssGradient(p.stops);
           const active = ly.linked && ly.palette_id === p.id;
+          const hint = p.serverOnly
+            ? " (shared)"
+            : (p.localOnly ? " (saved in this browser · right-click to delete)" : (p.custom ? " (saved · right-click to delete)" : ""));
           return `
-            <button type="button" class="tgfx-pal-chip ${active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(p.name)}${p.custom ? " (saved · right-click to delete)" : ""}">
+            <button type="button" class="tgfx-pal-chip ${active ? "active" : ""}" data-pid="${esc(p.id)}" title="${esc(p.name)}${hint}">
               <span class="tgfx-pal-bar" style="background:${bg};"></span>
               <span class="tgfx-pal-name">${esc(p.name)}</span>
             </button>`;
@@ -1085,10 +1111,7 @@
         btn.addEventListener("click", () => {
           const hit = list.find((x) => x.id === btn.dataset.pid);
           if (!hit) return;
-          ly.palette_id = hit.id;
-          ly.linked = true;
-          ly.stops = [];
-          ly.colors = [];
+          applyEntryToLayer(ly, hit, c);
           customEditBaseId = "";
           if (ly.source_kind === "palette") {
             const pDef = PALETTE_PATTERN_PRESETS.find((x) => x.id === ly.preset && x.matchLen);
@@ -1101,6 +1124,10 @@
           const saved = c.getSavedPalettes().find((x) => x.id === btn.dataset.pid);
           if (!saved) return;
           ev.preventDefault();
+          if (typeof c.canModifySavedPalette === "function" && !c.canModifySavedPalette(saved.id)) {
+            c.toast(`Shared ${saved.kind === "palette" ? "palette" : "gradient"} cannot be deleted in Guest Mode`);
+            return;
+          }
           c.removeSavedPalette(saved.id);
           for (const item of layers) {
             if (item.palette_id === saved.id) {
@@ -1122,7 +1149,7 @@
       const c = tc();
       const src = c.resolveSourceForConfig(ly);
       const cols = src.colors;
-      const canUpdate = !!customEditBaseId && c.getSavedPalettes().some((p) => p.id === customEditBaseId);
+      const canUpdate = !!customEditBaseId && c.getSavedPalettes().some((p) => p.id === customEditBaseId) && (typeof c.canModifySavedPalette !== "function" || c.canModifySavedPalette(customEditBaseId));
       btnUpdatePal.classList.toggle("hidden", !canUpdate);
       swatchList.innerHTML = cols
         .map((col, idx) => {
@@ -1170,7 +1197,7 @@
       gradSrcBar.style.background = css;
       btnToggleSrc.textContent = srcEditorOpen ? "Hide Editor" : "Edit Gradient";
       gradSrcEdit.classList.toggle("hidden", !srcEditorOpen);
-      const canUpdate = !!customEditBaseId && c.getSavedPalettes().some((p) => p.id === customEditBaseId);
+      const canUpdate = !!customEditBaseId && c.getSavedPalettes().some((p) => p.id === customEditBaseId) && (typeof c.canModifySavedPalette !== "function" || c.canModifySavedPalette(customEditBaseId));
       btnUpdateGrad.classList.toggle("hidden", !canUpdate);
       if (!srcEditorOpen) return;
       if (selectedSrcIdx >= stops.length) selectedSrcIdx = Math.max(0, stops.length - 1);
@@ -1558,11 +1585,17 @@
         const nk = btn.dataset.skind === "palette" ? "palette" : "gradient";
         if (ly.source_kind === nk) return;
         ly.source_kind = nk;
-        const list = tc().getAllSources(nk);
-        ly.palette_id = list[0]?.id || (nk === "palette" ? "pal_christmas" : "sunset");
-        ly.linked = true;
-        ly.stops = [];
-        ly.colors = [];
+        const c = tc();
+        const list = c.getAllSources(nk);
+        const first = list.find((x) => c.isServerSyncedSource(x)) || list[0];
+        if (first) {
+          applyEntryToLayer(ly, first, c);
+        } else {
+          ly.palette_id = nk === "palette" ? "pal_christmas" : "sunset";
+          ly.linked = true;
+          ly.stops = [];
+          ly.colors = [];
+        }
         customEditBaseId = "";
         if (nk === "palette") {
           ly.preset = "alt";
@@ -1599,28 +1632,26 @@
     btnUpdatePal.addEventListener("click", () => {
       const ly = curLayer();
       if (!customEditBaseId) return;
-      const upd = tc().updateSavedPalette(customEditBaseId, tc().resolveSourceForConfig(ly).colors, "palette");
+      const c = tc();
+      const upd = c.updateSavedPalette(customEditBaseId, c.resolveSourceForConfig(ly).colors, "palette");
       if (!upd) return;
-      ly.palette_id = upd.id;
-      ly.linked = true;
-      ly.colors = [];
+      applyEntryToLayer(ly, upd, c);
       customEditBaseId = "";
       renderAll();
       emit(true);
-      tc().toast(`Updated linked palette "${upd.name}"`);
+      c.toast(upd.localOnly ? `Updated palette "${upd.name}" (this browser)` : `Updated linked palette "${upd.name}"`);
     });
     q(".tpat-btn-save-pal").addEventListener("click", () => {
       const ly = curLayer();
       const name = prompt("Name this discrete palette:", "My Palette");
       if (!name) return;
-      const entry = tc().savePalette(name, tc().resolveSourceForConfig(ly).colors, "palette");
-      ly.palette_id = entry.id;
-      ly.linked = true;
-      ly.colors = [];
+      const c = tc();
+      const entry = c.savePalette(name, c.resolveSourceForConfig(ly).colors, "palette");
+      applyEntryToLayer(ly, entry, c);
       customEditBaseId = "";
       renderAll();
       emit(true);
-      tc().toast(`Saved palette "${entry.name}"`);
+      c.toast(entry.localOnly ? `Saved palette "${entry.name}" (this browser)` : `Saved palette "${entry.name}"`);
     });
 
     // Gradient source buttons
@@ -1693,28 +1724,26 @@
     btnUpdateGrad.addEventListener("click", () => {
       const ly = curLayer();
       if (!customEditBaseId) return;
-      const upd = tc().updateSavedPalette(customEditBaseId, tc().resolveSourceForConfig(ly).stops, "gradient");
+      const c = tc();
+      const upd = c.updateSavedPalette(customEditBaseId, c.resolveSourceForConfig(ly).stops, "gradient");
       if (!upd) return;
-      ly.palette_id = upd.id;
-      ly.linked = true;
-      ly.stops = [];
+      applyEntryToLayer(ly, upd, c);
       customEditBaseId = "";
       renderAll();
       emit(true);
-      tc().toast(`Updated linked gradient "${upd.name}"`);
+      c.toast(upd.localOnly ? `Updated gradient "${upd.name}" (this browser)` : `Updated linked gradient "${upd.name}"`);
     });
     q(".tpat-btn-save-grad").addEventListener("click", () => {
       const ly = curLayer();
       const name = prompt("Name this gradient:", "My Gradient");
       if (!name) return;
-      const entry = tc().savePalette(name, tc().resolveSourceForConfig(ly).stops, "gradient");
-      ly.palette_id = entry.id;
-      ly.linked = true;
-      ly.stops = [];
+      const c = tc();
+      const entry = c.savePalette(name, c.resolveSourceForConfig(ly).stops, "gradient");
+      applyEntryToLayer(ly, entry, c);
       customEditBaseId = "";
       renderAll();
       emit(true);
-      tc().toast(`Saved gradient "${entry.name}"`);
+      c.toast(entry.localOnly ? `Saved gradient "${entry.name}" (this browser)` : `Saved gradient "${entry.name}"`);
     });
 
     // Token toolbar

@@ -334,11 +334,202 @@ def test_master_power_remembers_last_state_and_no_off_pills():
         eng.streamer.close()
 
 
+def test_guest_effects_and_reset_overrides():
+    """Verify Guest Mode can apply solid/gradient/palette/layered effects, reset public overrides only, and keep private overrides intact."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from tetramanager.effects import render_color_fx_samples
+    from tetramanager.models import ColorFxConfig, EffectOverride
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        eng.security.set_ui_password("GuestFx!2026", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        eng.upsert_controller(ControllerConfig(
+            id="gfx_c",
+            name="Living",
+            ip="192.168.0.63",
+            enabled=True,
+            strips=[
+                StripConfig(
+                    pin=16,
+                    count=10,
+                    strip_type="ws281x",
+                    start_channel=0,
+                    effect=EffectOverride(mode="warm_white_shimmer"),
+                ),
+            ],
+        ))
+        eng.upsert_group(LightGroup(
+            id="gfx_pub",
+            name="Main Room",
+            members=["strip:gfx_c:0"],
+            effect=EffectOverride(mode="warm_white_shimmer"),
+        ))
+        eng.upsert_group(LightGroup(
+            id="gfx_priv",
+            name="Bedroom",
+            members=[],
+            private=True,
+            visibility="private",
+            effect=EffectOverride(mode="warm_white_shimmer"),
+        ))
+
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # 1. Guest can set solid, gradient pattern, discrete palette pattern, color fx, and effect_layers
+        for body in (
+            {"idle_mode": "solid", "solid_color": [238, 0, 138]},
+            {"idle_mode": "pattern", "color_fx": {"source_kind": "gradient", "palette_id": "berry", "stops": [], "colors": []}},
+            {"idle_mode": "pattern", "color_fx": {"source_kind": "palette", "palette_id": "pal_pastel", "stops": [], "colors": []}},
+            {"idle_mode": "pattern", "color_fx": {
+                "source_kind": "gradient",
+                "palette_id": "custom",
+                "stops": [{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 1.0, "color": [0, 0, 255]}],
+            }},
+            {"idle_mode": "twinkle", "color_fx": {"source_kind": "palette", "palette_id": "custom", "colors": [[255, 0, 128], [0, 255, 255]]}},
+            {"idle_mode": "solid", "effect_layers": [
+                {"mode": "solid", "solid_color": [255, 0, 128]},
+                {"mode": "twinkle", "blend_mode": "add", "opacity": 0.6},
+            ]},
+        ):
+            r = guest.patch("/api/settings", json=body)
+            assert r.status_code == 200, (body, r.status_code, r.text)
+
+        # Inline custom gradient/palette renders exact colors (unlike an unsynced cp_* id)
+        cfg_inline = ColorFxConfig(
+            source_kind="gradient",
+            palette_id="custom",
+            stops=[{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 1.0, "color": [0, 0, 255]}],
+        )
+        px = render_color_fx_samples(2, "pattern", 0.0, cfg_inline)[0]
+        assert px[0] < 0.05 and px[1] < 0.05 and px[2] > 0.95, f"Expected pure blue inline gradient, got {px}"
+
+        # 2. Server custom_colors / custom_palettes remain protected from guest mutation
+        assert guest.patch("/api/settings", json={"custom_colors": ["#ff0088"]}).status_code == 403
+        assert guest.patch("/api/settings", json={"custom_palettes": []}).status_code == 403
+
+        # 3. Reset overrides clears public group & strip overrides while preserving private Bedroom override
+        assert guest.post("/api/effects/reset-overrides").status_code == 200
+        cfg = eng.get_config()
+        g_pub = next(g for g in cfg.groups if g.id == "gfx_pub")
+        g_priv = next(g for g in cfg.groups if g.id == "gfx_priv")
+        assert g_pub.effect is None
+        assert cfg.controllers[0].strips[0].effect is None
+        assert g_priv.effect is not None and g_priv.effect.mode == "warm_white_shimmer"
+
+        # 4. WS RPC accepts solid/gradient/palette and blocks custom_palettes
+        with guest.websocket_connect("/ws", headers={"origin": "http://testserver"}) as gws:
+            gws.receive_json()
+            assert _ws_rpc(gws, "g_sol", "settings.patch", {"idle_mode": "solid", "solid_color": [255, 20, 147]})["ok"] is True
+            assert _ws_rpc(gws, "g_pat", "group.state", {
+                "group_id": "gfx_pub",
+                "effect": {"mode": "pattern", "color_fx": {"source_kind": "palette", "palette_id": "pal_neon"}},
+                "apply_to_members": True,
+            })["ok"] is True
+            assert _ws_rpc(gws, "g_cp", "settings.patch", {"custom_palettes": []})["status"] == 403
+
+        eng.streamer.close()
+
+    # 5. JS TetraColor guest-mode local palette merging & inline-for-send guard
+    node_bin = shutil.which("node")
+    if node_bin:
+        cp_path = Path(__file__).resolve().parent.parent / "tetramanager" / "static" / "color_picker.js"
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const store = new Map();
+const toasts = [];
+const sandbox = {
+  window: {},
+  document: { addEventListener() {} },
+  localStorage: {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  },
+  console,
+  Math,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  RegExp,
+  parseInt,
+  parseFloat,
+  isFinite,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const tc = sandbox.window.TetraColor;
+const srvPalettes = [
+  { id: "cp_srv", name: "Admin Grad", kind: "gradient", stops: [{ pos: 0, color: [10, 20, 30] }, { pos: 1, color: [40, 50, 60] }] },
+];
+tc.setPersistenceCallbacks({
+  getServerColors: () => ["#112233"],
+  getServerPalettes: () => srvPalettes,
+  canSyncServer: () => false,
+  toast: (m) => toasts.push(m),
+});
+// Guest saves a local palette while server palettes exist -> both visible, local marked localOnly, server marked serverOnly
+const savedG = tc.savePalette("Mom Pink", [{ pos: 0, color: [255, 0, 128] }, { pos: 1, color: [255, 180, 220] }], "gradient");
+const savedP = tc.savePalette("Mom Dots", [[255, 0, 128], [255, 255, 255]], "palette");
+const allSaved = tc.getSavedPalettes();
+const hasLocal = allSaved.some((p) => p.id === savedG.id && p.localOnly === true);
+const hasLocalPal = allSaved.some((p) => p.id === savedP.id && p.localOnly === true && p.kind === "palette");
+const hasSrv = allSaved.some((p) => p.id === "cp_srv" && p.serverOnly === true);
+// Guest cannot modify/delete admin server palette
+const canModSrv = tc.canModifySavedPalette("cp_srv");
+const canModLoc = tc.canModifySavedPalette(savedG.id);
+const updSrv = tc.updateSavedPalette("cp_srv", [{ pos: 0, color: [0, 0, 0] }], "gradient");
+// inlineLocalSourcesForSend converts local-only IDs to custom + inline stops/colors, keeps built-in & server IDs linked
+const sentLocal = tc.inlineLocalSourcesForSend({
+  source_kind: "gradient",
+  palette_id: savedG.id,
+  stops: [],
+  colors: [],
+  layers: [
+    { source_kind: "gradient", palette_id: savedG.id, linked: true, stops: [], colors: [] },
+    { source_kind: "palette", palette_id: savedP.id, linked: true, stops: [], colors: [] },
+    { source_kind: "gradient", palette_id: "cp_srv", linked: true, stops: [], colors: [] },
+    { source_kind: "palette", palette_id: "pal_neon", linked: true, stops: [], colors: [] },
+  ],
+});
+store.set("tetra_saved_colors", JSON.stringify(["#ff2a85"]));
+const savedCols = tc.getSavedColors();
+const res = { savedG, savedP, hasLocal, hasLocalPal, hasSrv, canModSrv, canModLoc, updSrv, sentLocal, savedCols };
+process.stdout.write(JSON.stringify(res));
+"""
+        proc = subprocess.run([node_bin, "-e", script, str(cp_path)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"node failed: {proc.stderr}"
+        out = json.loads(proc.stdout)
+        assert out["hasLocal"] is True and out["hasLocalPal"] is True and out["hasSrv"] is True
+        assert out["canModSrv"] is False and out["canModLoc"] is True and out["updSrv"] is None
+        assert out["sentLocal"]["palette_id"] == "custom"
+        assert len(out["sentLocal"]["stops"]) == 2 and out["sentLocal"]["stops"][0]["color"] == [255, 0, 128]
+        assert out["sentLocal"]["layers"][0]["palette_id"] == "custom" and out["sentLocal"]["layers"][0]["linked"] is False
+        assert out["sentLocal"]["layers"][1]["palette_id"] == "custom" and out["sentLocal"]["layers"][1]["linked"] is False
+        assert out["sentLocal"]["layers"][1]["colors"] == [[255, 0, 128], [255, 255, 255]]
+        assert out["sentLocal"]["layers"][2]["palette_id"] == "cp_srv" and out["sentLocal"]["layers"][2]["linked"] is True
+        assert out["sentLocal"]["layers"][3]["palette_id"] == "pal_neon" and out["sentLocal"]["layers"][3]["linked"] is True
+        assert "#ff2a85" in out["savedCols"] and "#112233" in out["savedCols"]
+
+
 def run_all() -> None:
     test_ws_auth_cswsh_and_admin_guest_rbac()
     test_extracted_routers_admin_access_and_guest_isolation()
     test_master_power_remembers_last_state_and_no_off_pills()
-    print("tests/test_ws_rpc_and_api_integration.py OK (3 tests)")
+    test_guest_effects_and_reset_overrides()
+    print("tests/test_ws_rpc_and_api_integration.py OK (4 tests)")
 
 
 if __name__ == "__main__":
