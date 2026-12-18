@@ -1473,7 +1473,7 @@ class HueEntertainmentStreamer:
 
         self._dtls: Optional[OpenSslDtlsClient] = None
         self._http: Optional[httpx.Client] = None
-        self._active_key: Tuple[str, str, str, Optional[frozenset[int]]] = ("", "", "", None)
+        self._active_key: Tuple[str, str, str, Optional[frozenset[int]], str] = ("", "", "", None, "")
         self._active_stream_area_id: str = ""
         self._active_stream_channels: Optional[frozenset[int]] = None
         self._stream_channel_remap: Dict[int, int] = {}
@@ -1483,14 +1483,12 @@ class HueEntertainmentStreamer:
         self._source_area_cache: Optional[
             Tuple[Tuple[str, str], str, Dict[int, List[Tuple[str, int]]], Dict[str, Dict[str, Any]], List[str]]
         ] = None
-        self._managed_subset_cache: Optional[Tuple[Tuple[str, str], str, frozenset[int], Dict[int, int]]] = None
+        self._managed_subset_cache: Optional[Tuple[Tuple[str, str, str], str, frozenset[int], Dict[int, int]]] = None
         self._subset_retry_after_mono: float = 0.0
         self._seq: int = 0
         self._prev_frame: Optional[Tuple[int, List[Tuple[int, int, int, int, int, int]]]] = None
         self._smooth_state: Dict[int, Tuple[float, float, float]] = {}
         self._last_xyb_out: List[Tuple[int, float, float, float]] = []
-        self._last_sent_ch_xyb: Dict[int, Tuple[float, float, float]] = {}
-        self._last_sent_ch_us: Dict[int, int] = {}
         self._last_send_us: int = 0
         self._last_sample_us: int = 0
         self._next_tick_us: int = 0
@@ -4290,7 +4288,8 @@ class HueEntertainmentStreamer:
         Never modifies the user's primary `cfg.area_id`. Returns `(area_id, logical_to_sub_remap)`
         or `None` to fall back cleanly to streaming the full `cfg.area_id`.
         """
-        key = (cfg.bridge_ip, cfg.area_id)
+        proxy_id = str(getattr(cfg, "stream_proxy_id", "") or "").strip()
+        key = (cfg.bridge_ip, cfg.area_id, proxy_id)
         cached = self._managed_subset_cache
         if cached is not None and cached[0] == key and cached[2] == subset:
             return (cached[1], dict(cached[3]))
@@ -4343,6 +4342,18 @@ class HueEntertainmentStreamer:
                         existing = area
                         break
 
+                desired_proxy: Dict[str, Any] = (
+                    {"mode": "manual", "node": {"rtype": "entertainment", "rid": proxy_id}}
+                    if proxy_id
+                    else {"mode": "auto"}
+                )
+                area_payload: Dict[str, Any] = {
+                    "metadata": {"name": MANAGED_ACTIVE_AREA_NAME},
+                    "configuration_type": cfg_type,
+                    "locations": {"service_locations": subset_locs},
+                    "stream_proxy": desired_proxy,
+                }
+
                 sub_id = ""
                 if existing is not None and existing.get("id"):
                     sub_id = str(existing["id"])
@@ -4351,12 +4362,16 @@ class HueEntertainmentStreamer:
                         for sl in (existing.get("locations") or {}).get("service_locations") or []
                         if (sl.get("service") or {}).get("rid")
                     }
-                    if existing_rids == wanted_rids:
+                    ex_proxy = existing.get("stream_proxy") or {}
+                    ex_mode = str(ex_proxy.get("mode") or "auto")
+                    ex_rid = str((ex_proxy.get("node") or {}).get("rid") or "").strip()
+                    proxy_matches = (ex_mode == "manual" and ex_rid == proxy_id) if proxy_id else (ex_mode == "auto")
+                    if existing_rids == wanted_rids and proxy_matches:
                         remap = self._build_subset_channel_remap(existing, subset, ch_to_members)
                         if remap is not None:
                             self._managed_subset_cache = (key, sub_id, subset, dict(remap))
                             return (sub_id, remap)
-                    # Hue Bridge rejects location edits on an active Entertainment Area.
+                    # Hue Bridge rejects location/proxy edits on an active Entertainment Area.
                     if self._active_stream_area_id == sub_id and self._dtls is not None:
                         self._disconnect(cfg)
                     elif str(existing.get("status") or "") == "active":
@@ -4374,12 +4389,21 @@ class HueEntertainmentStreamer:
                     put_r = client.put(
                         f"{base}/clip/v2/resource/entertainment_configuration/{sub_id}",
                         headers=headers,
-                        json={
-                            "metadata": {"name": MANAGED_ACTIVE_AREA_NAME},
-                            "configuration_type": cfg_type,
-                            "locations": {"service_locations": subset_locs},
-                        },
+                        json=area_payload,
                     )
+                    if put_r.status_code >= 400 and proxy_id:
+                        logger.warning(
+                            "Hue subset area update with manual stream_proxy=%s failed (HTTP %s): %s; retrying with auto",
+                            proxy_id[:8],
+                            put_r.status_code,
+                            put_r.text[:240],
+                        )
+                        area_payload["stream_proxy"] = {"mode": "auto"}
+                        put_r = client.put(
+                            f"{base}/clip/v2/resource/entertainment_configuration/{sub_id}",
+                            headers=headers,
+                            json=area_payload,
+                        )
                     if put_r.status_code >= 400:
                         logger.warning(
                             "Hue subset area update failed (HTTP %s): %s",
@@ -4391,12 +4415,21 @@ class HueEntertainmentStreamer:
                     post_r = client.post(
                         f"{base}/clip/v2/resource/entertainment_configuration",
                         headers=headers,
-                        json={
-                            "metadata": {"name": MANAGED_ACTIVE_AREA_NAME},
-                            "configuration_type": cfg_type,
-                            "locations": {"service_locations": subset_locs},
-                        },
+                        json=area_payload,
                     )
+                    if post_r.status_code >= 400 and proxy_id:
+                        logger.warning(
+                            "Hue subset area create with manual stream_proxy=%s failed (HTTP %s): %s; retrying with auto",
+                            proxy_id[:8],
+                            post_r.status_code,
+                            post_r.text[:240],
+                        )
+                        area_payload["stream_proxy"] = {"mode": "auto"}
+                        post_r = client.post(
+                            f"{base}/clip/v2/resource/entertainment_configuration",
+                            headers=headers,
+                            json=area_payload,
+                        )
                     if post_r.status_code >= 400:
                         logger.warning(
                             "Hue subset area create failed (HTTP %s): %s",
@@ -4421,11 +4454,12 @@ class HueEntertainmentStreamer:
                     raise RuntimeError("Could not map managed Hue subset channels back to source area")
                 self._managed_subset_cache = (key, sub_id, subset, dict(remap))
                 logger.info(
-                    "Prepared managed Hue subset area '%s' (%s) for channels %s (remap=%s)",
+                    "Prepared managed Hue subset area '%s' (%s) for channels %s (remap=%s, proxy=%s)",
                     MANAGED_ACTIVE_AREA_NAME,
                     sub_id[:8],
                     sorted(subset),
                     remap,
+                    (gdata[0].get("stream_proxy") or {}).get("mode", "auto"),
                 )
                 return (sub_id, remap)
         except Exception as exc:
@@ -4433,30 +4467,6 @@ class HueEntertainmentStreamer:
             self._managed_subset_cache = None
             self._subset_retry_after_mono = time.monotonic() + _SUBSET_RETRY_BACKOFF_S
             return None
-
-    def _filter_dirty_xyb(
-        self,
-        channels_xyb: List[Tuple[int, float, float, float]],
-        now_us: int,
-        force_all: bool = False,
-    ) -> List[Tuple[int, float, float, float]]:
-        """Return only channels whose xy/bri changed since last DTLS send or hit 1 Hz keepalive."""
-        if force_all:
-            return list(channels_xyb)
-        dirty: List[Tuple[int, float, float, float]] = []
-        for item in channels_xyb:
-            cid, x, y, b = item
-            prev = self._last_sent_ch_xyb.get(cid)
-            last_ts = self._last_sent_ch_us.get(cid, 0)
-            if (
-                prev is None
-                or (now_us - last_ts) >= 1_000_000
-                or abs(x - prev[0]) > 0.00003
-                or abs(y - prev[1]) > 0.00003
-                or abs(b - prev[2]) > 0.000015
-            ):
-                dirty.append(item)
-        return dirty
 
     def _set_bridge_stream_state(
         self, cfg: HueConfig, action: str, area_id: Optional[str] = None
@@ -4501,12 +4511,11 @@ class HueEntertainmentStreamer:
             try:
                 client.connect(timeout=3.0)
                 self._dtls = client
-                self._active_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, active_channels)
+                proxy_key = str(getattr(cfg, "stream_proxy_id", "") or "").strip() if active_channels is not None else ""
+                self._active_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, active_channels, proxy_key)
                 self._active_stream_area_id = stream_area_id
                 self._stream_channel_remap = remap
                 self._last_xyb_out = []
-                self._last_sent_ch_xyb.clear()
-                self._last_sent_ch_us.clear()
                 self._last_send_us = 0
                 self._last_sample_us = 0
                 with self._lock:
@@ -4559,12 +4568,10 @@ class HueEntertainmentStreamer:
         if self.mode == "entertainment":
             self.connected = False
             self.mode = "disconnected"
-        self._active_key = ("", "", "", None)
+        self._active_key = ("", "", "", None, "")
         self._active_stream_area_id = ""
         self._stream_channel_remap = {}
         self._last_xyb_out = []
-        self._last_sent_ch_xyb.clear()
-        self._last_sent_ch_us.clear()
         if was_subset:
             self._extra_wake.set()
         if was_connected:
@@ -5075,7 +5082,8 @@ class HueEntertainmentStreamer:
             else:
                 want_subset = cur_active_sub
 
-            desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, want_subset)
+            want_proxy_key = str(getattr(cfg, "stream_proxy_id", "") or "").strip() if want_subset is not None else ""
+            desired_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, want_subset, want_proxy_key)
             if self._dtls is None or self._active_key != desired_key:
                 if time.monotonic() < retry_after:
                     self._stop.wait(timeout=0.25)
@@ -5089,7 +5097,7 @@ class HueEntertainmentStreamer:
                         target_area_id, target_remap = resolved
                         effective_subset = want_subset
                     else:
-                        fallback_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, None)
+                        fallback_key = (cfg.bridge_ip, cfg.area_id, cfg.client_key, None, "")
                         if self._dtls is not None and self._active_key == fallback_key:
                             target_area_id = ""
                 if target_area_id:
@@ -5144,13 +5152,14 @@ class HueEntertainmentStreamer:
                 xyb = self._apply_smoothing(sampled, dt_ms=dt_ms, smoothing_ms=eff_smooth)
                 remap = self._stream_channel_remap
                 out_xyb = [(remap[cid], x, y, b) for cid, x, y, b in xyb if cid in remap] if remap else xyb
-                # Per-channel dirty deduplication: transmit only channels that changed, forced instant, or hit 1 Hz keepalive
-                dirty_xyb = self._filter_dirty_xyb(out_xyb, now_us=now_us, force_all=force_instant)
-                if dirty_xyb:
-                    self._send_xyb(stream_area_id, dirty_xyb, now_us=now_us)
-                    for cid, x, y, b in dirty_xyb:
-                        self._last_sent_ch_xyb[cid] = (x, y, b)
-                        self._last_sent_ch_us[cid] = now_us
+                # Whole-frame deduplication (HueStream v2 expects a complete stateless snapshot of
+                # all active-area channels whenever transmitting, plus 1 Hz keepalive).
+                if out_xyb and (
+                    force_instant
+                    or _xyb_changed(out_xyb, self._last_xyb_out)
+                    or (now_us - self._last_send_us) >= 1_000_000
+                ):
+                    self._send_xyb(stream_area_id, out_xyb, now_us=now_us)
                     self._last_xyb_out = out_xyb
                     self._last_send_us = now_us
                 else:
@@ -5159,9 +5168,6 @@ class HueEntertainmentStreamer:
             elif self._last_xyb_out and (now_us - self._last_send_us) >= 1_000_000:
                 # 1 Hz keepalive so Bridge does not auto-close the 10s Entertainment session
                 self._send_xyb(stream_area_id, self._last_xyb_out, now_us=now_us)
-                for cid, x, y, b in self._last_xyb_out:
-                    self._last_sent_ch_xyb[cid] = (x, y, b)
-                    self._last_sent_ch_us[cid] = now_us
                 self._last_send_us = now_us
 
             # Sleep precisely until next fixed-cadence tick (or wake immediately on mode/config/flush)

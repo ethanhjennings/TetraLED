@@ -5428,6 +5428,7 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
                     "id": sub_area,
                     "metadata": dict(body.get("metadata") or {}),
                     "configuration_type": body.get("configuration_type", "screen"),
+                    "stream_proxy": dict(body.get("stream_proxy") or {"mode": "auto"}),
                     "status": "inactive",
                     "locations": {"service_locations": list(locs)},
                     "channels": [
@@ -5452,6 +5453,13 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
                             a["status"] = "active"
                         elif act == "stop":
                             a["status"] = "inactive"
+                    if "stream_proxy" in body:
+                        if a["status"] == "active":
+                            return httpx.Response(400, json={"errors": [{"description": "cannot edit active"}]}, request=httpx.Request(method, url))
+                        sp = body["stream_proxy"]
+                        if sp.get("mode") == "manual" and (sp.get("node") or {}).get("rid") == "ent-bad":
+                            return httpx.Response(400, json={"errors": [{"description": "invalid proxy"}]}, request=httpx.Request(method, url))
+                        a["stream_proxy"] = dict(sp)
                     if "locations" in body:
                         if a["status"] == "active":
                             return httpx.Response(400, json={"errors": [{"description": "cannot edit active"}]}, request=httpx.Request(method, url))
@@ -5535,22 +5543,7 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
          patch.object(hue_streamer_mod, "OpenSslDtlsClient", _FakeDtls):
         st = HueEntertainmentStreamer(lambda: cfg)
         try:
-            # 1. Per-channel dirty filtering helper
-            d1 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_000_000)
-            assert [c[0] for c in d1] == [0, 1]
-            for cid, x, y, b in d1:
-                st._last_sent_ch_xyb[cid] = (x, y, b)
-                st._last_sent_ch_us[cid] = 1_000_000
-            d2 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.5), (1, 0.4, 0.4, 0.8)], now_us=1_020_000)
-            assert [c[0] for c in d2] == [0], f"expected only dirty ch 0, got {d2}"
-            d3 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_040_000)
-            assert d3 == []
-            d4 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=2_050_000)
-            assert [c[0] for c in d4] == [0, 1], "expected 1 Hz keepalive for both channels"
-            d5 = st._filter_dirty_xyb([(0, 0.4, 0.4, 0.8), (1, 0.4, 0.4, 0.8)], now_us=1_040_000, force_all=True)
-            assert [c[0] for c in d5] == [0, 1]
-
-            # 2. Mixed idle: 0..3 static native CLIP v2, 4..5 animated DTLS subset
+            # 1. Mixed idle: 0..3 static native CLIP v2, 4..5 animated DTLS subset
             st.start()
             static_targets = {i: {"on": True, "brightness": 100.0, "mirek": 153} for i in range(4)}
             static_targets[100] = {"on": True, "brightness": 80.0, "mirek": 370}
@@ -5583,6 +5576,32 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
                 assert not path.endswith("/light/l4"), f"native PUT touched streaming l4: {puts}"
                 assert not path.endswith("/light/l5"), f"native PUT touched streaming l5: {puts}"
                 assert not path.endswith("/grouped_light/gl-home"), f"native PUT used Home multicast while streaming: {puts}"
+
+            # 2b. Full-snapshot DTLS invariant: changing only ch 4 still sends BOTH remapped channels [0, 1]
+            prev_n = len(sent_pkts)
+            frame_only_4 = [(i, 255, 255, 255, 0, 0) for i in range(4)] + [(4, 40, 200, 255, 0, 0), (5, 255, 120, 20, 0, 0)]
+            st.submit_frame(master_clock_us(), frame_only_4, active_channels=frozenset({4, 5}))
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and len(sent_pkts) <= prev_n:
+                time.sleep(0.01)
+            assert len(sent_pkts) > prev_n
+            assert set(_decode_pkt(sent_pkts[-1])[1]) == {0, 1}, "HueStream v2 must send full active channel snapshot"
+
+            # 2c. Manual stream_proxy_id updates active companion area (stopping first) and falls back to auto on 400
+            cfg.stream_proxy_id = "ent-2"
+            st.notify_config_changed()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and (areas[sub_area].get("stream_proxy") or {}).get("mode") != "manual":
+                time.sleep(0.02)
+            assert areas[sub_area]["stream_proxy"] == {"mode": "manual", "node": {"rtype": "entertainment", "rid": "ent-2"}}
+            cfg.stream_proxy_id = "ent-bad"
+            st.notify_config_changed()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline and (areas[sub_area].get("stream_proxy") or {}).get("mode") != "auto":
+                time.sleep(0.02)
+            assert areas[sub_area]["stream_proxy"] == {"mode": "auto"}
+            cfg.stream_proxy_id = ""
+            st.notify_config_changed()
 
             # 3. list_hue_areas_and_lights hides the managed companion area
             listed_areas, _ = asyncio.run(list_hue_areas_and_lights("192.168.0.245", "u"))

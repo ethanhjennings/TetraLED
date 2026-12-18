@@ -36,6 +36,7 @@ class HueConfigUpdate(BaseModel):
     bridge_ip: Optional[str] = None
     area_id: Optional[str] = None
     area_name: Optional[str] = None
+    stream_proxy_id: Optional[str] = None
     fseq_start_channel: Optional[int] = None
     fseq_mode: Optional[str] = None
     latency_offset_ms: Optional[int] = None
