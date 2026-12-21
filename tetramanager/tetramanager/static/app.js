@@ -1366,12 +1366,19 @@ function renderDynamicEffectSliders(containerEl, effObj, valuesMap, onChangeFn) 
   }
 }
 
+function _resolveValidCustomEffectId(rawId) {
+  const id = String(rawId || "").trim();
+  if (id && customEffectsCache.some((e) => e.id === id)) return id;
+  if (customEffectsCache.length) return customEffectsCache[0].id || "";
+  return authRole === "guest" ? "" : id;
+}
+
 function syncHomeCustomEffectUi() {
   const sel = document.getElementById("homeCustomEffectSelect");
   const bpmEl = document.getElementById("homeBpmVal");
   if (bpmEl && appConfig) bpmEl.textContent = Math.round(appConfig.home_bpm || 120);
   if (!sel) return;
-  const curId = (appConfig && appConfig.custom_effect_id) || (customEffectsCache[0]?.id || "");
+  const curId = _resolveValidCustomEffectId(appConfig && appConfig.custom_effect_id);
   const optsSig = customEffectsCache.map((e) => `${e.id}:${e.name}`).join("|");
   if (sel.dataset.optsSig !== optsSig) {
     sel.dataset.optsSig = optsSig;
@@ -6621,7 +6628,7 @@ function buildDefaultEffectFromGlobal(mode = "global") {
       strobe_burst: Number(g.shimmer?.strobe_burst ?? 0.0),
     },
     color_fx: window.TetraColor ? window.TetraColor.normalizeColorFx(g.color_fx) : { ...(g.color_fx || {}) },
-    custom_effect_id: g.custom_effect_id || (customEffectsCache[0]?.id || ""),
+    custom_effect_id: _resolveValidCustomEffectId(g.custom_effect_id),
     custom_effect_params: { ...(g.custom_effect_params || {}) },
   };
 }
@@ -6629,6 +6636,11 @@ function buildDefaultEffectFromGlobal(mode = "global") {
 function mergeEffectDraft(existing) {
   const base = buildDefaultEffectFromGlobal("global");
   if (!existing) return base;
+  const resolvedCid = existing.custom_effect_id
+    ? (customEffectsCache.length && !customEffectsCache.some((e) => e.id === existing.custom_effect_id)
+      ? base.custom_effect_id
+      : existing.custom_effect_id)
+    : base.custom_effect_id;
   return {
     mode: existing.mode || "global",
     solid_color: [...(existing.solid_color || base.solid_color)],
@@ -6646,7 +6658,7 @@ function mergeEffectDraft(existing) {
     color_fx: window.TetraColor
       ? window.TetraColor.normalizeColorFx(existing.color_fx || base.color_fx)
       : { ...(base.color_fx || {}), ...(existing.color_fx || {}) },
-    custom_effect_id: existing.custom_effect_id || base.custom_effect_id,
+    custom_effect_id: resolvedCid,
     custom_effect_params: { ...(existing.custom_effect_params || {}) },
   };
 }
@@ -7174,7 +7186,7 @@ function syncEffectModalUi(opts = {}) {
           ? customEffectsCache.map((e) => `<option value="${esc(e.id)}">[${esc(e.category || "Custom")}] ${esc(e.name)}</option>`).join("")
           : `<option value="">No Studio Effects</option>`;
       }
-      if (!d.custom_effect_id && customEffectsCache.length) d.custom_effect_id = customEffectsCache[0].id;
+      d.custom_effect_id = _resolveValidCustomEffectId(d.custom_effect_id);
       cSel.value = d.custom_effect_id || "";
       const cObj = customEffectsCache.find((e) => e.id === cSel.value);
       const cVals = { ...(cObj?.slider_values || {}), ...(d.custom_effect_params || {}) };

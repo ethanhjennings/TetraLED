@@ -854,21 +854,81 @@ class ShowEngine(
             return None
         return effect
 
+    def _is_private_custom_effect_id(self, cid: str) -> bool:
+        c = str(cid or "").strip()
+        if not c:
+            return False
+        ceff = self.sequencer.custom_effects.get_effect_readonly(c)
+        return bool(ceff is not None and ceff.private)
+
+    def _private_custom_effect_ids(self) -> set[str]:
+        return {
+            e.id
+            for e in self.sequencer.custom_effects.list_effects(include_private=True)
+            if e.private and e.id
+        }
+
+    def redact_effect_dict_for_guest(
+        self, eff_dict: Optional[Dict[str, Any]], priv_cids: Optional[set[str]] = None
+    ) -> Optional[Dict[str, Any]]:
+        if not isinstance(eff_dict, dict):
+            return eff_dict
+        pcids = self._private_custom_effect_ids() if priv_cids is None else priv_cids
+        if not pcids:
+            return eff_dict
+        out_e = dict(eff_dict)
+        if str(out_e.get("custom_effect_id") or "").strip() in pcids:
+            out_e["custom_effect_id"] = ""
+            out_e["custom_effect_params"] = {}
+        if isinstance(out_e.get("layers"), list):
+            new_layers = []
+            for ly in out_e["layers"]:
+                if isinstance(ly, dict) and str(ly.get("custom_effect_id") or "").strip() in pcids:
+                    ly2 = dict(ly)
+                    ly2["custom_effect_id"] = ""
+                    ly2["custom_effect_params"] = {}
+                    new_layers.append(ly2)
+                else:
+                    new_layers.append(ly)
+            out_e["layers"] = new_layers
+        return out_e
+
     def _ensure_guest_effect_allowed(self, effect: Optional[EffectOverride]) -> None:
+        """Raise PermissionError if a guest attempts to actively use a private custom effect."""
         if effect is None:
             return
-        cids = []
-        if effect.custom_effect_id:
-            cids.append(str(effect.custom_effect_id).strip())
+        if effect.mode == "custom_effect" and self._is_private_custom_effect_id(effect.custom_effect_id):
+            raise PermissionError("This custom effect is private")
         for ly in effect.layers or []:
-            if ly.custom_effect_id:
-                cids.append(str(ly.custom_effect_id).strip())
-        for cid in cids:
-            if not cid:
-                continue
-            ceff = self.sequencer.custom_effects.get_effect_readonly(cid)
-            if ceff is not None and ceff.private:
+            if ly.mode == "custom_effect" and self._is_private_custom_effect_id(ly.custom_effect_id):
                 raise PermissionError("This custom effect is private")
+
+    def _sanitize_guest_effect_override(self, effect: Optional[EffectOverride]) -> Optional[EffectOverride]:
+        """Validate guest access and scrub any inert/stale private custom_effect_id on non-custom modes."""
+        if effect is None:
+            return None
+        self._ensure_guest_effect_allowed(effect)
+        dirty = False
+        top_stale = effect.mode != "custom_effect" and self._is_private_custom_effect_id(effect.custom_effect_id)
+        if top_stale:
+            dirty = True
+        layer_stale = [
+            (ly.mode != "custom_effect" and self._is_private_custom_effect_id(ly.custom_effect_id))
+            for ly in (effect.layers or [])
+        ]
+        if any(layer_stale):
+            dirty = True
+        if not dirty:
+            return effect
+        clean = effect.model_copy(deep=True)
+        if top_stale:
+            clean.custom_effect_id = ""
+            clean.custom_effect_params = {}
+        for idx, is_stale in enumerate(layer_stale):
+            if is_stale:
+                clean.layers[idx].custom_effect_id = ""
+                clean.layers[idx].custom_effect_params = {}
+        return clean
 
     # ------------------------------------------------------------------
     # Global Settings, Controllers, Strips, & Zones CRUD
@@ -1476,7 +1536,7 @@ class ShowEngine(
             norm_eff = None
             if clear_effect or effect is not None:
                 if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
+                    effect = self._sanitize_guest_effect_override(effect)
                 norm_eff = self._normalize_effect(effect, clear_effect)
             norm_tr = None
             if clear_transition or transition is not None:
@@ -1554,7 +1614,7 @@ class ShowEngine(
                     norm_eff = None
                     if clear_effect or effect is not None:
                         if not clear_effect:
-                            self._ensure_guest_effect_allowed(effect)
+                            effect = self._sanitize_guest_effect_override(effect)
                         norm_eff = self._normalize_effect(effect, clear_effect)
                     if power is not None:
                         if power:
@@ -1595,7 +1655,7 @@ class ShowEngine(
             norm_eff = None
             if clear_effect or effect is not None:
                 if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
+                    effect = self._sanitize_guest_effect_override(effect)
                 norm_eff = self._normalize_effect(effect, clear_effect)
             norm_tr = None
             if clear_transition or transition is not None:
@@ -2774,7 +2834,7 @@ class ShowEngine(
                 grp.brightness = max(0, min(255, int(brightness)))
             if clear_effect or effect is not None:
                 if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
+                    effect = self._sanitize_guest_effect_override(effect)
                 grp.effect = self._normalize_effect(effect, clear_effect)
             if clear_transition or transition is not None:
                 grp.transition = self._normalize_transition(transition, clear_transition)
@@ -3221,7 +3281,7 @@ class ShowEngine(
             norm_eff = None
             if clear_effect or effect is not None:
                 if guest_mode and not clear_effect:
-                    self._ensure_guest_effect_allowed(effect)
+                    effect = self._sanitize_guest_effect_override(effect)
                 norm_eff = self._normalize_effect(effect, clear_effect)
             norm_tr = None
             if (clear_transition or transition is not None) and not guest_mode:

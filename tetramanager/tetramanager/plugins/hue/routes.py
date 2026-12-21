@@ -72,10 +72,17 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
         cfg_safe["client_key"] = "***" if h.client_key else ""
         cfg_safe["username"] = "***" if h.username else ""
         if is_guest:
+            priv_cids = plugin.engine._private_custom_effect_ids()
             cfg_safe["bridge_ip"] = ""
-            cfg_safe["channels"] = [
-                plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels if ch.visibility != "invisible"
-            ]
+            chs = []
+            for ch in h.channels:
+                if ch.visibility == "invisible":
+                    continue
+                cd = plugin._channel_dict_with_playback_overlay(ch)
+                if cd.get("effect"):
+                    cd["effect"] = plugin.engine.redact_effect_dict_for_guest(cd["effect"], priv_cids)
+                chs.append(cd)
+            cfg_safe["channels"] = chs
         else:
             cfg_safe["channels"] = [
                 plugin._channel_dict_with_playback_overlay(ch) for ch in h.channels
@@ -233,6 +240,11 @@ def create_hue_router(plugin: "HuePlugin", ws_hub: Any) -> APIRouter:
             ch_cur = next((c for c in h_cur.channels if c.channel_id == channel_id), None)
             if ch_cur is not None and ch_cur.private:
                 raise HTTPException(status_code=403, detail="This light is private")
+            if req.effect is not None and not req.clear_effect:
+                try:
+                    req.effect = plugin.engine._sanitize_guest_effect_override(req.effect)
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc))
         try:
             kwargs = dict(
                 channel_id=channel_id,

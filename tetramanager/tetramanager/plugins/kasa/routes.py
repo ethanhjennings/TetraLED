@@ -58,11 +58,16 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
         creds = plugin.get_credentials_public_status()
         cfg_safe = k.model_dump()
         if is_guest:
-            cfg_safe["devices"] = [
-                plugin._device_dict_with_playback_overlay(d, strip_ip=True)
-                for d in k.devices
-                if d.visibility != "invisible"
-            ]
+            priv_cids = plugin.engine._private_custom_effect_ids()
+            devs = []
+            for d in k.devices:
+                if d.visibility == "invisible":
+                    continue
+                dd = plugin._device_dict_with_playback_overlay(d, strip_ip=True)
+                if dd.get("effect"):
+                    dd["effect"] = plugin.engine.redact_effect_dict_for_guest(dd["effect"], priv_cids)
+                devs.append(dd)
+            cfg_safe["devices"] = devs
             creds = {"username": "", "has_password": False, "has_credentials": False}
             inv_ids = {d.id for d in k.devices if d.visibility == "invisible"}
             st = dict(st)
@@ -176,6 +181,11 @@ def create_kasa_router(plugin: "KasaPlugin", ws_hub: Any) -> APIRouter:
             d_cur = next((d for d in k_cur.devices if d.id == device_id), None)
             if d_cur is not None and d_cur.private:
                 raise HTTPException(status_code=403, detail="This light is private")
+            if req.effect is not None and not req.clear_effect:
+                try:
+                    req.effect = plugin.engine._sanitize_guest_effect_override(req.effect)
+                except PermissionError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc))
         try:
             kwargs = dict(
                 device_id=device_id,

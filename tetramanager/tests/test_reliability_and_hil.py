@@ -5904,6 +5904,136 @@ def test_stateful_blink_palette_gradient_solid_and_hue() -> None:
             assert float(arr0.min()) > 0.99 and float(arr1.max()) == 0.0
 
 
+def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> None:
+    """Verify inert/stale private custom_effect_id never blocks Guest Mode from using non-custom or public effects."""
+    from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride, EffectStackLayer, LightGroup
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.upsert_controller(
+                ControllerConfig(
+                    id="gbug_c1",
+                    name="LivingStrip",
+                    ip="192.168.0.191",
+                    enabled=True,
+                    fseq_start_channel=1,
+                    strips=[StripConfig(pin=16, count=10, strip_type="ws281x", start_channel=0, power=True)],
+                )
+            )
+            grp = eng.upsert_group(LightGroup(id="gbug_lr", name="Living Room", members=["strip:gbug_c1:0"]))
+
+            # Create 1 private custom effect and 1 public custom effect
+            eng.sequencer.custom_effects.upsert_effect(
+                CustomEffectDef(
+                    id="priv_secret_fx",
+                    name="Secret FX",
+                    private=True,
+                    layers=[EffectLayerDef(id="l1", name="L1", source_kind="builtin", effect_type="solid")],
+                )
+            )
+            eng.sequencer.custom_effects.upsert_effect(
+                CustomEffectDef(
+                    id="pub_open_fx",
+                    name="Public FX",
+                    private=False,
+                    layers=[EffectLayerDef(id="l1", name="L1", source_kind="builtin", effect_type="solid")],
+                )
+            )
+
+            # Admin leaves stale private custom_effect_id on root settings, group, and strip while mode != custom_effect
+            eng.update_settings({"idle_mode": "fire", "custom_effect_id": "priv_secret_fx"})
+            eng.update_group_state(
+                grp.id,
+                effect=EffectOverride(mode="pattern", custom_effect_id="priv_secret_fx"),
+            )
+            eng.update_strip_state(
+                "gbug_c1",
+                0,
+                effect=EffectOverride(mode="solid", solid_color=[255, 100, 50], custom_effect_id="priv_secret_fx"),
+            )
+            eng.save_effect_preset(
+                "Cozy Fire",
+                EffectOverride(mode="fire", custom_effect_id="priv_secret_fx"),
+                private=False,
+            )
+
+            # Enable Guest Mode & log in as Guest
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            guest = TestClient(app)
+            assert guest.post("/api/auth/guest").status_code == 200
+
+            # 1. Guest config / groups / controllers / presets redact stale private custom_effect_id
+            g_cfg = guest.get("/api/config").json()
+            assert g_cfg["custom_effect_id"] == ""
+            assert g_cfg["groups"][0]["effect"]["custom_effect_id"] == ""
+            assert g_cfg["controllers"][0]["strips"][0]["effect"]["custom_effect_id"] == ""
+            assert len(g_cfg["effect_presets"]) == 1
+            assert g_cfg["effect_presets"][0]["effect"]["custom_effect_id"] == ""
+
+            # 2. Guest can apply non-custom modes EVEN if payload carries stale private custom_effect_id
+            r_set = guest.patch(
+                "/api/settings",
+                json={"idle_mode": "solid", "solid_color": [12, 200, 90], "custom_effect_id": "priv_secret_fx"},
+            )
+            assert r_set.status_code == 200, r_set.text
+            assert r_set.json()["idle_mode"] == "solid"
+            assert r_set.json()["custom_effect_id"] == ""
+
+            r_grp = guest.patch(
+                f"/api/groups/{grp.id}/state",
+                json={"effect": {"mode": "shimmer", "custom_effect_id": "priv_secret_fx"}},
+            )
+            assert r_grp.status_code == 200, r_grp.text
+            assert r_grp.json()["group"]["effect"]["mode"] == "shimmer"
+            assert r_grp.json()["group"]["effect"]["custom_effect_id"] == ""
+
+            r_stp = guest.patch(
+                "/api/controllers/gbug_c1/strips/0",
+                json={"effect": {"mode": "twinkle", "custom_effect_id": "priv_secret_fx"}},
+            )
+            assert r_stp.status_code == 200, r_stp.text
+
+            # 3. Guest CAN run public custom effects
+            r_pub = guest.patch(
+                f"/api/groups/{grp.id}/state",
+                json={"effect": {"mode": "custom_effect", "custom_effect_id": "pub_open_fx"}},
+            )
+            assert r_pub.status_code == 200, r_pub.text
+
+            # 4. Guest is STILL strictly blocked (403) when actively selecting the private custom effect
+            r_blk_set = guest.patch(
+                "/api/settings",
+                json={"idle_mode": "custom_effect", "custom_effect_id": "priv_secret_fx"},
+            )
+            assert r_blk_set.status_code == 403
+            r_blk_grp = guest.patch(
+                f"/api/groups/{grp.id}/state",
+                json={"effect": {"mode": "custom_effect", "custom_effect_id": "priv_secret_fx"}},
+            )
+            assert r_blk_grp.status_code == 403
+            r_blk_ly = guest.patch(
+                f"/api/groups/{grp.id}/state",
+                json={
+                    "effect": {
+                        "mode": "solid",
+                        "layers": [
+                            {"mode": "solid", "solid_color": [255, 0, 0]},
+                            {"mode": "custom_effect", "custom_effect_id": "priv_secret_fx"},
+                        ],
+                    }
+                },
+            )
+            assert r_blk_ly.status_code == 403
+
+            # 5. Private custom effect remains hidden from Guest /api/effects/custom
+            g_fx = guest.get("/api/effects/custom").json()["effects"]
+            assert any(e["id"] == "pub_open_fx" for e in g_fx)
+            assert all(e["id"] != "priv_secret_fx" for e in g_fx)
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -5944,7 +6074,8 @@ def run_all() -> None:
     test_third_audit_regression_suite()
     test_hue_subset_entertainment_area_and_dirty_filter()
     test_stateful_blink_palette_gradient_solid_and_hue()
-    print("tests/test_reliability_and_hil.py OK (39 tests)")
+    test_guest_stale_private_custom_effect_id_does_not_block_other_effects()
+    print("tests/test_reliability_and_hil.py OK (40 tests)")
 
 
 if __name__ == "__main__":
