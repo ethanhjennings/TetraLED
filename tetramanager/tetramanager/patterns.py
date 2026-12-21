@@ -18,6 +18,7 @@ MapStopTuple = Tuple[float, float, float]  # (pos, val, alpha)
 BUILTIN_DISCRETE_PALETTES: Dict[str, Tuple[str, List[RgbTuple]]] = {
     "pal_christmas": ("Holiday Classic", [(217, 4, 41), (0, 148, 50), (255, 209, 102), (255, 245, 224)]),
     "pal_jills": ("Jill's Palette", [(255, 25, 135), (0, 225, 95), (255, 110, 185), (80, 245, 140)]),
+    "pal_90s_mini": ("90s Mini Lights", [(255, 92, 78), (255, 186, 66), (82, 245, 162), (86, 198, 255), (255, 102, 178)]),
     "pal_candy_cane": ("Candy Cane", [(230, 12, 32), (255, 250, 245)]),
     "pal_winter": ("Winter Frost", [(255, 255, 255), (140, 220, 255), (24, 96, 220)]),
     "pal_halloween": ("Halloween", [(255, 102, 0), (132, 24, 212), (48, 204, 16)]),
