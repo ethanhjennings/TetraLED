@@ -344,7 +344,10 @@
     }
     switch (eff.mode) {
       case "solid":
-        return { stops: [normRgb(eff.solid_color, [255, 190, 100])], isAnimated: false };
+        return {
+          stops: [normRgb(eff.solid_color, [255, 190, 100])],
+          isAnimated: !!(eff.solid_blink && eff.solid_blink.enabled),
+        };
       case "warm_white_shimmer": {
         const ww = eff.warm_white || {};
         let kelvin = ww.kelvin;
@@ -367,8 +370,12 @@
         if (!stops) stops = [[255, 90, 54], [255, 196, 86]];
         const layers = Array.isArray(cfx.layers) && cfx.layers.length ? cfx.layers : null;
         const isAnimated = layers
-          ? layers.some((l) => l && l.enabled !== false && l.anim && l.anim !== "static" && Number(l.speed ?? 0.6) > 0.01)
-          : Number(cfx.speed ?? 0.8) > 0.01;
+          ? layers.some((l) => l && l.enabled !== false && (
+              l.anim === "blink" ||
+              !!(l.blink && l.blink.enabled) ||
+              (l.anim && l.anim !== "static" && Number(l.speed ?? 0.6) > 0.01)
+            ))
+          : (!!(cfx.blink && cfx.blink.enabled) || Number(cfx.speed ?? 0.8) > 0.01);
         return { stops, isAnimated };
       }
       case "gradient":
@@ -392,7 +399,8 @@
           }
         }
         const spd = eff.color_fx && eff.color_fx.speed != null ? Number(eff.color_fx.speed) : 0.8;
-        const isAnimated = eff.mode === "gradient" ? spd > 0.01 : spd > 0;
+        const hasBlink = !!(eff.color_fx && eff.color_fx.blink && eff.color_fx.blink.enabled);
+        const isAnimated = hasBlink || (eff.mode === "gradient" ? spd > 0.01 : spd > 0);
         return { stops, isAnimated };
       }
       case "rainbow":

@@ -19,8 +19,15 @@ from .dither import (
     quantize_pixel_u8,
     round_pwm_u8,
 )
-from .models import COLOR_FX_MODES, ColorFxConfig, ControllerConfig, ShimmerConfig, WarmWhiteConfig
-from .patterns import BUILTIN_DISCRETE_PALETTES, render_pattern_samples, resolve_color_source
+from .models import (
+    COLOR_FX_MODES,
+    BlinkConfig,
+    ColorFxConfig,
+    ControllerConfig,
+    ShimmerConfig,
+    WarmWhiteConfig,
+)
+from .patterns import BUILTIN_DISCRETE_PALETTES, STATEFUL_BLINK, render_pattern_samples, resolve_color_source
 
 KELVIN_MIN: int = 1500
 KELVIN_MAX: int = 10000
@@ -860,6 +867,9 @@ def render_solid_controller(
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     min_lit: float = MIN_LIT_PWM,
+    t_sec: float = 0.0,
+    blink: Optional[BlinkConfig] = None,
+    state_key: str = "",
 ) -> bytes:
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -868,6 +878,8 @@ def render_solid_controller(
     g = max(0, min(255, rgb[1] if len(rgb) > 1 else 190))
     b = max(0, min(255, rgb[2] if len(rgb) > 2 else 100))
     w_auto = min(r, g, b)
+    blink_on = bool(blink is not None and blink.enabled)
+    skey_base = state_key or controller.id
 
     buf = bytearray(total_ch)
     if frame_idx is not None:
@@ -907,7 +919,20 @@ def render_solid_controller(
                 )
                 use_wash4 = dither_on and n_pix >= 8
                 white_ch_start = 3 if bpp >= 4 else 99
-                if px_s is None:
+                blink_lum = (
+                    STATEFUL_BLINK.step(
+                        f"{skey_base}:solid:s{si}",
+                        n_pix,
+                        t_sec,
+                        off_chance=blink.off_chance,
+                        on_chance=blink.on_chance,
+                        on_speed=blink.on_speed,
+                        off_speed=blink.off_speed,
+                    )
+                    if blink_on and blink is not None
+                    else None
+                )
+                if px_s is None and blink_lum is None:
                     sc = base_scale * (1.0 if uni_s is None else uni_s)
                     if sc > 0.0:
                         if use_wash4:
@@ -942,8 +967,17 @@ def render_solid_controller(
                             )
                             buf[start : start + n_pix * bpp] = pix * n_pix
                 else:
+                    uni_f = 1.0 if uni_s is None else uni_s
                     for p in range(n_pix):
-                        sc = base_scale * px_s[p]
+                        ps = px_s[p] if px_s is not None else uni_f
+                        if blink_lum is not None:
+                            bl = float(blink_lum[p])
+                            if bl <= 1e-6:
+                                continue
+                            if gam > 1.01:
+                                bl = bl ** gam
+                            ps *= bl
+                        sc = base_scale * ps
                         if sc <= 0.0:
                             continue
                         t_p = thresh_4[p & 3] if use_wash4 else thresh_1
@@ -960,31 +994,52 @@ def render_solid_controller(
         return bytes(buf)
 
     cursor = 0
-    for strip in controller.strips:
+    for si, strip in enumerate(controller.strips):
         if not strip.enabled or strip.count <= 0:
             continue
         bpp = strip.ddp_channels_per_led()
         start = strip.start_channel if strip.start_channel >= 0 else cursor
-        for p in range(strip.count):
+        n_pix = min(strip.count, max(0, (total_ch - start) // bpp))
+        blink_lum = (
+            STATEFUL_BLINK.step(
+                f"{skey_base}:solid:s{si}",
+                n_pix,
+                t_sec,
+                off_chance=blink.off_chance,
+                on_chance=blink.on_chance,
+                on_speed=blink.on_speed,
+                off_speed=blink.off_speed,
+            )
+            if blink_on and blink is not None and n_pix > 0
+            else None
+        )
+        for p in range(n_pix):
             off = start + p * bpp
             if off + bpp > total_ch:
                 break
+            bl = float(blink_lum[p]) if blink_lum is not None else 1.0
+            if bl <= 1e-6:
+                continue
+            rp = int(round(r * bl)) if blink_lum is not None else r
+            gp = int(round(g * bl)) if blink_lum is not None else g
+            bp = int(round(b * bl)) if blink_lum is not None else b
+            wp = min(rp, gp, bp) if blink_lum is not None else w_auto
             if bpp >= 5:
                 # Extract neutral white into WW/CW on RGBCCT strips
-                buf[off]     = r - w_auto
-                buf[off + 1] = g - w_auto
-                buf[off + 2] = b - w_auto
-                buf[off + 3] = w_auto
-                buf[off + 4] = round_pwm_u8(w_auto * 0.65, min_lit=min_lit)
+                buf[off]     = rp - wp
+                buf[off + 1] = gp - wp
+                buf[off + 2] = bp - wp
+                buf[off + 3] = wp
+                buf[off + 4] = round_pwm_u8(wp * 0.65, min_lit=min_lit)
             elif bpp == 4:
-                buf[off]     = r - w_auto
-                buf[off + 1] = g - w_auto
-                buf[off + 2] = b - w_auto
-                buf[off + 3] = w_auto
+                buf[off]     = rp - wp
+                buf[off + 1] = gp - wp
+                buf[off + 2] = bp - wp
+                buf[off + 3] = wp
             else:
-                buf[off]     = r
-                buf[off + 1] = g
-                buf[off + 2] = b
+                buf[off]     = rp
+                buf[off + 1] = gp
+                buf[off + 2] = bp
         cursor = start + strip.count * bpp
     return bytes(buf)
 
@@ -1771,6 +1826,7 @@ def render_color_fx_samples(
     t_sec: float,
     cfg: ColorFxConfig,
     custom_palettes: Optional[List[Dict[str, Any]]] = None,
+    state_key: str = "",
 ) -> List[Tuple[float, float, float]]:
     """Return `count` normalized linear-ready sRGB `(r, g, b)` floats in `[0.0, 1.0]`."""
     if count <= 0:
@@ -1785,6 +1841,7 @@ def render_color_fx_samples(
             sample_lut_fn=_sample_lut_clamped,
             pixel_hashes_fn=_color_fx_pixel_hashes,
             custom_palettes=custom_palettes,
+            state_key=state_key,
         )
     stops = resolve_color_fx_stops(cfg, custom_palettes=custom_palettes)
     blend = cfg.blend if cfg.blend in ("smooth", "linear", "hard") else "smooth"
@@ -1812,6 +1869,20 @@ def render_color_fx_samples(
     if mode == "gradient":
         is_static_span = (speed <= 1e-6 and scale <= 1.0 and offset <= 1e-6)
         phase = t_sec * speed * 0.22 * dir_sign - offset
+        blink_cfg = getattr(cfg, "blink", None)
+        blink_lum = (
+            STATEFUL_BLINK.step(
+                f"{state_key or 'cfx'}:gradient",
+                count,
+                t_sec,
+                off_chance=blink_cfg.off_chance,
+                on_chance=blink_cfg.on_chance,
+                on_speed=blink_cfg.on_speed,
+                off_speed=blink_cfg.off_speed,
+            )
+            if blink_cfg is not None and blink_cfg.enabled
+            else None
+        )
         for p in range(count):
             ub = (p / denom) if count > 1 else 0.5
             if mirror:
@@ -1820,7 +1891,12 @@ def render_color_fx_samples(
                 u = max(0.0, min(1.0, ub * scale))
             else:
                 u = _fold_or_wrap(ub * scale - phase, seamless_fold)
-            out[p] = _sample_lut_clamped(lut, u)
+            r, g, b = _sample_lut_clamped(lut, u)
+            if blink_lum is not None:
+                bl = float(blink_lum[p])
+                out[p] = (r * bl, g * bl, b * bl)
+            else:
+                out[p] = (r, g, b)
         return out
 
     if mode == "palette":
@@ -1831,6 +1907,20 @@ def render_color_fx_samples(
         k2 = scale * 1.73 * tau
         k3 = scale * 0.61 * tau
         kl = scale * 1.15 * tau
+        blink_cfg = getattr(cfg, "blink", None)
+        blink_lum = (
+            STATEFUL_BLINK.step(
+                f"{state_key or 'cfx'}:palette",
+                count,
+                t_sec,
+                off_chance=blink_cfg.off_chance,
+                on_chance=blink_cfg.on_chance,
+                on_speed=blink_cfg.on_speed,
+                off_speed=blink_cfg.off_speed,
+            )
+            if blink_cfg is not None and blink_cfg.enabled
+            else None
+        )
         for p in range(count):
             ub = (p / denom) if count > 1 else 0.5
             if mirror:
@@ -1838,6 +1928,8 @@ def render_color_fx_samples(
             u_raw = 0.5 + 0.24 * math.sin(ub * k1 + ph) + 0.16 * math.sin(ub * k2 - ph * 1.31 + 1.1) + 0.10 * math.cos(ub * k3 + ph * 0.77) + offset
             u = _fold_or_wrap(u_raw, seamless_fold)
             lum = base_lum + depth * (0.5 + 0.5 * math.sin(ub * kl - ph * 0.9))
+            if blink_lum is not None:
+                lum *= float(blink_lum[p])
             r, g, b = _sample_lut_clamped(lut, u)
             out[p] = (r * lum, g * lum, b * lum)
         return out
@@ -2000,6 +2092,7 @@ def render_color_fx_controller(
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     min_lit: float = MIN_LIT_PWM,
     custom_palettes: Optional[List[Dict[str, Any]]] = None,
+    state_key: str = "",
 ) -> bytes:
     """Render any built-in `COLOR_FX_MODES` effect with float gamma, white balance & optional dithering."""
     total_ch = controller.total_channels()
@@ -2030,7 +2123,14 @@ def render_color_fx_controller(
             continue
         has_wb = not strip.is_white_balance_identity()
         wb_r, wb_g, wb_b, _, _ = _wb_factors_5(strip) if has_wb else (1.0, 1.0, 1.0, 1.0, 1.0)
-        samples = render_color_fx_samples(strip.count, mode, t_sec, cfg, custom_palettes=custom_palettes)
+        samples = render_color_fx_samples(
+            strip.count,
+            mode,
+            t_sec,
+            cfg,
+            custom_palettes=custom_palettes,
+            state_key=f"{state_key or controller.id}:s{si}",
+        )
         for p, (rf, gf, bf) in enumerate(samples):
             off = start + p * bpp
             if off + bpp > total_ch:

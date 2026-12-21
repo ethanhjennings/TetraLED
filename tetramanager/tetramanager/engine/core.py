@@ -896,7 +896,7 @@ class ShowEngine(
                     "light_icons",
                     "default_open_lights",
                 ):
-                    if key in ("warm_white", "shimmer", "color_fx") and isinstance(val, dict):
+                    if key in ("warm_white", "shimmer", "color_fx", "solid_blink") and isinstance(val, dict):
                         merged[key].update(val)
                     else:
                         merged[key] = val
@@ -960,6 +960,7 @@ class ShowEngine(
                 "black_floor",
                 "idle_mode",
                 "solid_color",
+                "solid_blink",
                 "warm_white",
                 "shimmer",
                 "color_fx",
@@ -3349,6 +3350,7 @@ class ShowEngine(
                 global_brightness=int(cfg.global_brightness) if include_global_brightness else None,
                 idle_mode=cfg.idle_mode,
                 solid_color=list(cfg.solid_color),
+                solid_blink=cfg.solid_blink.model_copy(deep=True),
                 test_speed=float(cfg.test_speed),
                 warm_white=cfg.warm_white.model_copy(deep=True),
                 shimmer=cfg.shimmer.model_copy(deep=True),
@@ -3504,6 +3506,7 @@ class ShowEngine(
             before_plugins = self._snapshot_sync_plugins_unlocked(guest_mode=guest_mode)
             cfg.idle_mode = sc.idle_mode
             cfg.solid_color = list(sc.solid_color)
+            cfg.solid_blink = sc.solid_blink.model_copy(deep=True)
             cfg.test_speed = float(sc.test_speed)
             cfg.warm_white = sc.warm_white.model_copy(deep=True)
             cfg.shimmer = sc.shimmer.model_copy(deep=True)

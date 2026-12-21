@@ -1974,6 +1974,95 @@
     return s >= 10 ? `${s.toFixed(1)}x` : `${s.toFixed(2)}x`;
   }
 
+  function normalizeBlink(raw) {
+    const r = raw && typeof raw === "object" ? raw : {};
+    return {
+      enabled: !!r.enabled,
+      off_chance: clamp(r.off_chance != null ? Number(r.off_chance) : 3.0, 0, 100),
+      on_chance: clamp(r.on_chance != null ? Number(r.on_chance) : 15.0, 0, 100),
+      on_speed: clamp(r.on_speed != null ? Number(r.on_speed) : 1.0, 0.1, 20.0),
+      off_speed: clamp(r.off_speed != null ? Number(r.off_speed) : 1.0, 0.1, 20.0),
+    };
+  }
+
+  function blinkChanceFromSlider(v) {
+    const t = clamp(Number(v) || 0, 0, 100);
+    if (t <= 0) return 0;
+    if (t >= 100) return 100;
+    const raw = 0.1 * Math.pow(1000, (t - 1) / 99);
+    if (raw < 10) return Math.round(raw * 10) / 10;
+    if (raw < 20) return Math.round(raw * 2) / 2;
+    return Math.round(raw);
+  }
+
+  function blinkChanceToSlider(pct) {
+    const p = clamp(Number(pct) || 0, 0, 100);
+    if (p <= 0) return 0;
+    if (p >= 100) return 100;
+    return Math.round(1 + (Math.log(Math.max(0.1, p) / 0.1) / Math.log(1000)) * 99);
+  }
+
+  function fmtBlinkChance(pct) {
+    const p = clamp(Number(pct) || 0, 0, 100);
+    if (p <= 0) return "0%/s";
+    if (p < 10) return `${p.toFixed(1)}%/s`;
+    return Number.isInteger(p) ? `${p}%/s` : `${p.toFixed(1)}%/s`;
+  }
+
+  function stepBlinkState(stateMap, key, count, tSec, blinkCfg) {
+    if (!stateMap || count <= 0) return null;
+    const bc = normalizeBlink(blinkCfg);
+    const k = String(key || "default");
+    let st = stateMap.get(k);
+    if (!st || st.count !== count || (tSec - st.lastT) > 10.0) {
+      const targetOn = new Uint8Array(count);
+      const level = new Float32Array(count);
+      const lum = new Float32Array(count);
+      targetOn.fill(1);
+      level.fill(1);
+      lum.fill(1);
+      st = { count, targetOn, level, lum, lastT: tSec };
+      stateMap.set(k, st);
+      return lum;
+    }
+    const dt = tSec - st.lastT;
+    if (dt <= 1e-6) {
+      if (dt < -0.5) st.lastT = tSec;
+      return st.lum;
+    }
+    const dtStep = Math.min(dt, 0.25);
+    const pOff = bc.off_chance <= 0 ? 0 : (bc.off_chance >= 99.99 ? 1 : 1 - Math.pow(1 - bc.off_chance * 0.01, dtStep));
+    const pOn = bc.on_chance <= 0 ? 0 : (bc.on_chance >= 99.99 ? 1 : 1 - Math.pow(1 - bc.on_chance * 0.01, dtStep));
+    const stepUp = dtStep / (0.75 / bc.on_speed);
+    const stepDn = dtStep / (0.75 / bc.off_speed);
+    const { targetOn, level, lum } = st;
+    for (let i = 0; i < count; i++) {
+      let tgt = targetOn[i];
+      let lv = level[i];
+      if (tgt === 1 && lv >= 0.999) {
+        if (pOff > 0 && (pOff >= 1 || Math.random() < pOff)) {
+          tgt = 0;
+          targetOn[i] = 0;
+        }
+      } else if (tgt === 0 && lv <= 0.001) {
+        if (pOn > 0 && (pOn >= 1 || Math.random() < pOn)) {
+          tgt = 1;
+          targetOn[i] = 1;
+        }
+      }
+      if (tgt === 1 && lv < 1) {
+        lv = Math.min(1, lv + stepUp);
+        level[i] = lv;
+      } else if (tgt === 0 && lv > 0) {
+        lv = Math.max(0, lv - stepDn);
+        level[i] = lv;
+      }
+      lum[i] = lv * lv * lv * (lv * (lv * 6 - 15) + 10);
+    }
+    st.lastT = tSec;
+    return lum;
+  }
+
   function normalizeColorFx(raw) {
     const r = raw || {};
     const source_kind = r.source_kind === "palette" ? "palette" : "gradient";
@@ -2003,6 +2092,7 @@
       blend: ["smooth", "linear", "hard"].includes(r.blend) ? r.blend : "smooth",
       offset: clamp(r.offset != null ? Number(r.offset) : 0, 0, 1),
       color_space: ["rgb", "hsv", "oklab"].includes(r.color_space) ? r.color_space : "rgb",
+      blink: normalizeBlink(r.blink),
       layers,
     };
   }
@@ -2101,6 +2191,14 @@
     colorsToCssSwatches,
     randomVividRgb,
     randomHarmonyStops,
+    normalizeBlink,
+    blinkChanceFromSlider,
+    blinkChanceToSlider,
+    fmtBlinkChance,
+    twinkleSpeedFromSlider,
+    twinkleSpeedToSlider,
+    fmtTwinkleSpeed,
+    stepBlinkState,
     normalizeColorFx,
     computeHarmonies,
     getAllPalettes,

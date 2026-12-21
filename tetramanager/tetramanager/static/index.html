@@ -2120,6 +2120,34 @@
         <div id="effSolidControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
           <input id="effSolidColorPicker" type="color" value="#ffbe64" class="hidden" />
           <div id="effSolidColorPickerMount"></div>
+          <div id="effSolidBlinkBox" class="eff-blink-box">
+            <div class="eff-blink-head">
+              <label class="checkbox-row" style="margin:0;">
+                <input type="checkbox" id="effSolidBlinkEnabled" />
+                <span><strong>Stateful Blink</strong></span>
+              </label>
+              <span class="muted" style="font-size:0.72rem;">Steady LEDs randomly fade off &amp; stay off, then fade back on</span>
+            </div>
+            <canvas id="effSolidBlinkPreview" class="tpat-preview-canvas hidden" width="360" height="18" style="margin-top:8px;"></canvas>
+            <div id="effSolidBlinkSliders" class="inline-sliders tpat-sliders-compact hidden" style="margin-top:6px; padding-top:8px;">
+              <label>
+                <span>Fade-Off Chance <strong id="effSolidBlinkOffChanceVal">3.0%/s</strong></span>
+                <input id="effSolidBlinkOffChance" type="range" min="0" max="100" step="1" value="50" />
+              </label>
+              <label>
+                <span>Fade-On Chance <strong id="effSolidBlinkOnChanceVal">15%/s</strong></span>
+                <input id="effSolidBlinkOnChance" type="range" min="0" max="100" step="1" value="73" />
+              </label>
+              <label>
+                <span>Fade-On Speed <strong id="effSolidBlinkOnSpeedVal">1.00x</strong></span>
+                <input id="effSolidBlinkOnSpeed" type="range" min="0" max="100" step="1" value="50" />
+              </label>
+              <label>
+                <span>Fade-Off Speed <strong id="effSolidBlinkOffSpeedVal">1.00x</strong></span>
+                <input id="effSolidBlinkOffSpeed" type="range" min="0" max="100" step="1" value="50" />
+              </label>
+            </div>
+          </div>
         </div>
 
         <div id="effColorFxControls" class="hidden" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">

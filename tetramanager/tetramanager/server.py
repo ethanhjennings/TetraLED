@@ -573,6 +573,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "global_brightness",
         "idle_mode",
         "solid_color",
+        "solid_blink",
         "test_speed",
         "warm_white",
         "shimmer",

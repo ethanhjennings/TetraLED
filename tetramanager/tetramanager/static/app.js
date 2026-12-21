@@ -394,6 +394,7 @@ window.closeModal = function (id) {
   }
   if (id === "effectModal") {
     if (typeof _flushEffModalPendingMeta === "function") _flushEffModalPendingMeta(true);
+    if (typeof _stopSolidBlinkPreview === "function") _stopSolidBlinkPreview();
     effModalTarget = null;
     effModalDraft = null;
     effModalLayers = [];
@@ -564,7 +565,7 @@ function liveDispatch(key, value, sendFn, opts = {}) {
 
 function _mergeSettingsPatch(base, add) {
   const out = { ...(base || {}), ...(add || {}) };
-  for (const nested of ["warm_white", "shimmer"]) {
+  for (const nested of ["warm_white", "shimmer", "solid_blink"]) {
     if (base && base[nested] && add && add[nested]) {
       out[nested] = { ...base[nested], ...add[nested] };
     }
@@ -576,13 +577,14 @@ function _applySettingsOptimistic(patch) {
   if (!appConfig || !patch) return;
   let colorTouched = false;
   for (const [k, v] of Object.entries(patch)) {
-    if ((k === "warm_white" || k === "shimmer") && v && typeof v === "object") {
+    if ((k === "warm_white" || k === "shimmer" || k === "solid_blink") && v && typeof v === "object") {
       appConfig[k] = { ...(appConfig[k] || {}), ...v };
       colorTouched = true;
     } else if (k !== "live") {
       appConfig[k] = v;
       if (
         k === "solid_color" ||
+        k === "solid_blink" ||
         k === "idle_mode" ||
         k === "color_fx" ||
         k === "custom_effect_id" ||
@@ -2931,6 +2933,9 @@ function describeEffect(eff) {
     return hit ? hit.name : "Studio FX";
   }
   const base = EFFECT_MODE_LABELS[eff.mode] || eff.mode;
+  if (eff.mode === "solid" && eff.solid_blink && eff.solid_blink.enabled) {
+    return "Solid Blink";
+  }
   if (eff.mode === "shimmer" && eff.shimmer && eff.shimmer.palette) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
     return `${base} · ${pal}`;
@@ -2941,9 +2946,11 @@ function describeEffect(eff) {
     if (canon === "pattern" && layers.length > 1) {
       return `Pattern · ${layers.length} layers`;
     }
-    const pid = canon === "pattern" && layers.length === 1 ? layers[0].palette_id : eff.color_fx.palette_id;
+    const ly0 = canon === "pattern" && layers.length === 1 ? layers[0] : null;
+    const pid = ly0 ? ly0.palette_id : eff.color_fx.palette_id;
     const pname = window.TetraColor.getPaletteName(pid);
-    return `${base} · ${pname}`;
+    const hasBlink = ly0 ? (ly0.anim === "blink" || !!(ly0.blink && ly0.blink.enabled)) : !!(eff.color_fx.blink && eff.color_fx.blink.enabled);
+    return hasBlink ? `${base} · ${pname} · Blink` : `${base} · ${pname}`;
   }
   return base;
 }
@@ -3606,6 +3613,7 @@ function _getGlobalEffectiveEffect() {
   return {
     mode: c.idle_mode || "warm_white_shimmer",
     solid_color: c.solid_color,
+    solid_blink: window.TetraColor ? window.TetraColor.normalizeBlink(c.solid_blink) : { ...(c.solid_blink || {}) },
     test_speed: c.test_speed,
     warm_white: c.warm_white,
     shimmer: c.shimmer,
@@ -6588,6 +6596,9 @@ function buildDefaultEffectFromGlobal(mode = "global") {
   return {
     mode,
     solid_color: [...(g.solid_color || [255, 190, 100])],
+    solid_blink: window.TetraColor
+      ? window.TetraColor.normalizeBlink(g.solid_blink)
+      : { enabled: false, off_chance: 3.0, on_chance: 15.0, on_speed: 1.0, off_speed: 1.0, ...(g.solid_blink || {}) },
     test_speed: Number(g.test_speed ?? 1.0),
     test_fps: Number(g.warm_white?.fps ?? 40),
     warm_white: {
@@ -6621,6 +6632,9 @@ function mergeEffectDraft(existing) {
   return {
     mode: existing.mode || "global",
     solid_color: [...(existing.solid_color || base.solid_color)],
+    solid_blink: window.TetraColor
+      ? window.TetraColor.normalizeBlink(existing.solid_blink || base.solid_blink)
+      : { ...base.solid_blink, ...(existing.solid_blink || {}) },
     test_speed: Number(existing.test_speed ?? base.test_speed),
     test_fps: Number(existing.test_fps >= 10 ? existing.test_fps : base.test_fps),
     warm_white: { ...base.warm_white, ...(existing.warm_white || {}) },
@@ -7201,6 +7215,20 @@ function syncEffectModalUi(opts = {}) {
   const effFps = Math.max(10, Math.min(200, Math.round(Number(d.test_fps >= 10 ? d.test_fps : (appConfig?.warm_white?.fps || 40)))));
   setSliderIfIdle(document.getElementById("effTestFpsSlider"), effFps, document.getElementById("effTestFpsVal"), effFps + " Hz");
   setSliderIfIdle(document.getElementById("effSolidColorPicker"), rgbToHex(d.solid_color, "#ffbe64"));
+  if (window.TetraColor) {
+    d.solid_blink = window.TetraColor.normalizeBlink(d.solid_blink);
+    const sb = d.solid_blink;
+    const cbSb = document.getElementById("effSolidBlinkEnabled");
+    if (cbSb) cbSb.checked = !!sb.enabled;
+    document.getElementById("effSolidBlinkSliders")?.classList.toggle("hidden", !sb.enabled);
+    document.getElementById("effSolidBlinkPreview")?.classList.toggle("hidden", !sb.enabled);
+    setSliderIfIdle(document.getElementById("effSolidBlinkOffChance"), window.TetraColor.blinkChanceToSlider(sb.off_chance), document.getElementById("effSolidBlinkOffChanceVal"), window.TetraColor.fmtBlinkChance(sb.off_chance));
+    setSliderIfIdle(document.getElementById("effSolidBlinkOnChance"), window.TetraColor.blinkChanceToSlider(sb.on_chance), document.getElementById("effSolidBlinkOnChanceVal"), window.TetraColor.fmtBlinkChance(sb.on_chance));
+    setSliderIfIdle(document.getElementById("effSolidBlinkOnSpeed"), window.TetraColor.twinkleSpeedToSlider(sb.on_speed), document.getElementById("effSolidBlinkOnSpeedVal"), window.TetraColor.fmtTwinkleSpeed(sb.on_speed));
+    setSliderIfIdle(document.getElementById("effSolidBlinkOffSpeed"), window.TetraColor.twinkleSpeedToSlider(sb.off_speed), document.getElementById("effSolidBlinkOffSpeedVal"), window.TetraColor.fmtTwinkleSpeed(sb.off_speed));
+    if (mode === "solid" && sb.enabled) _startSolidBlinkPreview();
+    else _stopSolidBlinkPreview();
+  }
 
   // Per-light / Per-group On/Off Fade Speed (Admin only)
   const trSec = document.getElementById("effTransitionSection");
@@ -7741,6 +7769,7 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
     if (appConfig && touchEff && effObj) {
       appConfig.idle_mode = effObj.mode || "warm_white_shimmer";
       appConfig.solid_color = [...(effObj.solid_color || appConfig.solid_color || [255, 190, 100])];
+      if (effObj.solid_blink) appConfig.solid_blink = { ...(appConfig.solid_blink || {}), ...effObj.solid_blink };
       if (effObj.warm_white) appConfig.warm_white = { ...(appConfig.warm_white || {}), ...effObj.warm_white };
       if (effObj.shimmer) appConfig.shimmer = { ...(appConfig.shimmer || {}), ...effObj.shimmer };
       if (effObj.color_fx) appConfig.color_fx = JSON.parse(JSON.stringify(effObj.color_fx));
@@ -7875,6 +7904,7 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
           const patch = {
             idle_mode: d.mode || "warm_white_shimmer",
             solid_color: d.solid_color,
+            solid_blink: d.solid_blink,
             warm_white: d.warm_white,
             shimmer: d.shimmer,
             color_fx: d.color_fx,
@@ -8602,6 +8632,90 @@ document.getElementById("effSolidColorPicker")?.addEventListener("change", (e) =
   effModalDraft.solid_color = hexToRgb(e.target.value);
   pushEffectModalLive(true);
 });
+
+let _solidBlinkPreviewRaf = 0;
+let _solidBlinkPreviewT0 = 0;
+const _solidBlinkPreviewStore = new Map();
+
+function _stopSolidBlinkPreview() {
+  if (_solidBlinkPreviewRaf) {
+    cancelAnimationFrame(_solidBlinkPreviewRaf);
+    _solidBlinkPreviewRaf = 0;
+  }
+}
+
+function _drawSolidBlinkPreview(now) {
+  _solidBlinkPreviewRaf = 0;
+  const canvas = document.getElementById("effSolidBlinkPreview");
+  if (
+    !canvas ||
+    !canvas.isConnected ||
+    canvas.offsetParent === null ||
+    document.visibilityState !== "visible" ||
+    !effModalDraft ||
+    effModalDraft.mode !== "solid" ||
+    !(effModalDraft.solid_blink && effModalDraft.solid_blink.enabled) ||
+    !window.TetraColor
+  ) {
+    return;
+  }
+  if (!_solidBlinkPreviewT0) _solidBlinkPreviewT0 = now;
+  const tSec = (now - _solidBlinkPreviewT0) / 1000;
+  const n = 48;
+  const lum = window.TetraColor.stepBlinkState(_solidBlinkPreviewStore, "solid_preview", n, tSec, effModalDraft.solid_blink);
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.fillStyle = "#080b12";
+  ctx.fillRect(0, 0, w, h);
+  const rgb = effModalDraft.solid_color || [255, 190, 100];
+  const cell = w / n;
+  for (let i = 0; i < n; i++) {
+    const l = lum ? lum[i] : 1;
+    const r = Math.round((rgb[0] ?? 255) * l);
+    const g = Math.round((rgb[1] ?? 190) * l);
+    const b = Math.round((rgb[2] ?? 100) * l);
+    ctx.fillStyle = `rgb(${r},${g},${b})`;
+    ctx.fillRect(Math.floor(i * cell), 2, Math.max(1, Math.ceil(cell) - 1), h - 4);
+  }
+  _solidBlinkPreviewRaf = requestAnimationFrame(_drawSolidBlinkPreview);
+}
+
+function _startSolidBlinkPreview() {
+  if (_solidBlinkPreviewRaf) return;
+  _solidBlinkPreviewRaf = requestAnimationFrame(_drawSolidBlinkPreview);
+}
+
+document.getElementById("effSolidBlinkEnabled")?.addEventListener("change", (e) => {
+  if (!effModalDraft || !window.TetraColor) return;
+  effModalDraft.solid_blink = window.TetraColor.normalizeBlink(effModalDraft.solid_blink);
+  effModalDraft.solid_blink.enabled = !!e.target.checked;
+  if (!effModalDraft.solid_blink.enabled) _solidBlinkPreviewStore.clear();
+  syncEffectModalUi();
+  pushEffectModalLive(true);
+});
+
+const _bindSolidBlinkRange = (id, valId, fromSlider, fmt, field) => {
+  const el = document.getElementById(id);
+  const vl = document.getElementById(valId);
+  if (!el) return;
+  const apply = (isFinal) => {
+    if (!effModalDraft || !window.TetraColor) return;
+    effModalDraft.solid_blink = window.TetraColor.normalizeBlink(effModalDraft.solid_blink);
+    const next = fromSlider(+el.value);
+    effModalDraft.solid_blink[field] = next;
+    if (vl) vl.textContent = fmt(next);
+    pushEffectModalLive(isFinal);
+  };
+  el.addEventListener("input", () => apply(false));
+  el.addEventListener("change", () => apply(true));
+};
+if (window.TetraColor) {
+  _bindSolidBlinkRange("effSolidBlinkOffChance", "effSolidBlinkOffChanceVal", window.TetraColor.blinkChanceFromSlider, window.TetraColor.fmtBlinkChance, "off_chance");
+  _bindSolidBlinkRange("effSolidBlinkOnChance", "effSolidBlinkOnChanceVal", window.TetraColor.blinkChanceFromSlider, window.TetraColor.fmtBlinkChance, "on_chance");
+  _bindSolidBlinkRange("effSolidBlinkOnSpeed", "effSolidBlinkOnSpeedVal", window.TetraColor.twinkleSpeedFromSlider, window.TetraColor.fmtTwinkleSpeed, "on_speed");
+  _bindSolidBlinkRange("effSolidBlinkOffSpeed", "effSolidBlinkOffSpeedVal", window.TetraColor.twinkleSpeedFromSlider, window.TetraColor.fmtTwinkleSpeed, "off_speed");
+}
 
 document.getElementById("effCustomEffectSelect")?.addEventListener("change", (e) => {
   if (!effModalDraft) return;

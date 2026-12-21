@@ -870,10 +870,17 @@ class KasaPlugin(LightProviderPlugin):
             )
             eff = eng._resolve_effect(eff_override, tid, group_map, global_eff)
             is_on = bool((not eff_dev.disabled) and eff_dev.power and native_gb > 0 and eff.mode != "off")
+            is_static_eff = (
+                (not eff.has_stack())
+                and (
+                    eff.mode in ("off", "warm_white_shimmer")
+                    or (eff.mode == "solid" and not bool(eff.solid_blink.enabled))
+                )
+            )
             if (
                 (not is_on)
                 or (not self._can_animate_device(kasa_cfg, eff_dev))
-                or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
+                or is_static_eff
             ):
                 targets[dev.id] = self._compute_steady_target(eff_dev, eff, native_gb)
             else:
@@ -892,12 +899,24 @@ class KasaPlugin(LightProviderPlugin):
             )
             anim_lut = build_brightness_gamma_lut(global_brightness, gamma)
             rendered: Dict[int, List[Tuple[float, float, float, float, float]]] = {}
-            unique_effs = {id(item[2]): item[2] for item in animated_items}
+            unique_effs: Dict[int, EffectOverride] = {}
+            eff_state_owner: Dict[int, str] = {}
+            for _, d_item, e_item in animated_items:
+                eid_k = id(e_item)
+                if eid_k not in unique_effs:
+                    unique_effs[eid_k] = e_item
+                    eff_state_owner[eid_k] = d_item.id
 
             for eid, eff in unique_effs.items():
+                kasa_skey = f"kasa:{eff_state_owner.get(eid, 'anim')}"
                 if eff.has_stack():
                     rgb_f = eng._render_effect_stack_rgb(
-                        eff, n_anim, t_sec, fps=20, target_ids=[f"kasa:{d.id}" for d in anim_devs]
+                        eff,
+                        n_anim,
+                        t_sec,
+                        fps=20,
+                        target_ids=[f"kasa:{d.id}" for d in anim_devs],
+                        state_key=kasa_skey,
                     )
                     bri_g = float(global_brightness)
                     rendered[eid] = [
@@ -953,7 +972,12 @@ class KasaPlugin(LightProviderPlugin):
                     raw = render_rainbow_controller(vctrl, t_sec)
                 elif eff.mode in COLOR_FX_MODES:
                     raw = render_color_fx_controller(
-                        vctrl, eff.mode, t_sec, eff.color_fx, custom_palettes=cfg.custom_palettes
+                        vctrl,
+                        eff.mode,
+                        t_sec,
+                        eff.color_fx,
+                        custom_palettes=cfg.custom_palettes,
+                        state_key=kasa_skey,
                     )
                 elif eff.mode == "fast_chase":
                     chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
@@ -964,7 +988,13 @@ class KasaPlugin(LightProviderPlugin):
                     chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
                     raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
                 else:
-                    raw = render_solid_controller(vctrl, eff.solid_color)
+                    raw = render_solid_controller(
+                        vctrl,
+                        eff.solid_color,
+                        t_sec=t_sec,
+                        blink=eff.solid_blink,
+                        state_key=kasa_skey,
+                    )
 
                 scaled = raw.translate(anim_lut)
                 rows: List[Tuple[float, float, float, float, float]] = []

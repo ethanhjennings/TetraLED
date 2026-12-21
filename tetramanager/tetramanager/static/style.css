@@ -4504,6 +4504,29 @@ input[type="range"].kelvin-slider {
   padding-top: 8px;
   border-top: 1px solid var(--border);
 }
+.tpat-blink-box,
+.eff-blink-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.eff-blink-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tpat-btn-blink.active {
+  background: var(--accent, #56c6ff);
+  color: #080d16;
+  border-color: transparent;
+}
 @media (max-width: 600px) {
   .tpat-inp-name { max-width: none; flex: 1 1 100%; }
   .tpat-link-badge { margin-left: 0; }

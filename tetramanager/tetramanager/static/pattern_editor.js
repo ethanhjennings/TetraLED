@@ -4,6 +4,7 @@
 
   const ANIM_MODES = [
     { id: "static", label: "Static" },
+    { id: "blink", label: "Blink" },
     { id: "scroll", label: "Scroll" },
     { id: "bounce", label: "Bounce" },
     { id: "wave", label: "Wave" },
@@ -133,6 +134,7 @@
         intensity: 0.75,
         reverse: idx % 2 === 1,
         mirror: false,
+        blink: c ? c.normalizeBlink() : { enabled: false, off_chance: 3, on_chance: 15, on_speed: 1, off_speed: 1 },
         opacity: idx === 0 ? 1.0 : 0.85,
         blend_mode: idx === 0 ? "normal" : (isPal ? "normal" : "add"),
         ...overrides,
@@ -184,6 +186,15 @@
       intensity: clamp(r.intensity != null ? Number(r.intensity) : 0.75, 0.05, 1),
       reverse: !!r.reverse,
       mirror: !!r.mirror,
+      blink: c
+        ? c.normalizeBlink(r.blink)
+        : {
+            enabled: !!(r.blink && r.blink.enabled),
+            off_chance: Number(r.blink?.off_chance ?? 3),
+            on_chance: Number(r.blink?.on_chance ?? 15),
+            on_speed: Number(r.blink?.on_speed ?? 1),
+            off_speed: Number(r.blink?.off_speed ?? 1),
+          },
       opacity: clamp(r.opacity != null ? Number(r.opacity) : 1, 0, 1),
       blend_mode: BLEND_IDS.has(r.blend_mode) ? r.blend_mode : "normal",
     };
@@ -196,6 +207,7 @@
       colors: (ly.colors || []).map((c) => [...c]),
       tokens: [...(ly.tokens || ["0", "1"])],
       grad_map: (ly.grad_map || []).map((s) => ({ pos: s.pos, val: s.val, alpha: s.alpha })),
+      blink: ly.blink ? { ...ly.blink } : { enabled: false, off_chance: 3, on_chance: 15, on_speed: 1, off_speed: 1 },
     };
   }
 
@@ -223,13 +235,16 @@
           preset: sk === "palette" ? "cycle" : "sweep",
           tokens: ["0", "1", "2", "3"],
           grad_map: mapPresetStops("sweep"),
-          anim: Number(r.speed ?? 0.8) <= 0.005 ? "static" : "scroll",
+          anim: (r.blink && r.blink.enabled && Number(r.speed ?? 0.8) <= 0.005)
+            ? "blink"
+            : (Number(r.speed ?? 0.8) <= 0.005 ? "static" : "scroll"),
           speed: r.speed != null ? Number(r.speed) : 0.6,
           scale: r.scale != null ? Number(r.scale) : 1.0,
           offset: r.offset != null ? Number(r.offset) : 0,
           intensity: r.intensity != null ? Number(r.intensity) : 0.75,
           reverse: !!r.reverse,
           mirror: !!r.mirror,
+          blink: r.blink,
           opacity: 1.0,
           blend_mode: "normal",
         },
@@ -475,18 +490,23 @@
     }
   }
 
-  function evalPatternFrame(layers, count, tSec) {
+  function evalPatternFrame(layers, count, tSec, blinkStore = null) {
     const c = tc();
     const acc = new Float32Array(count * 3);
     if (!c || count <= 0) return acc;
     const denom = count > 1 ? count - 1 : 1;
     const tau = Math.PI * 2;
-    for (const ly of layers) {
+    for (let li = 0; li < layers.length; li++) {
+      const ly = layers[li];
       if (!ly || !ly.enabled) continue;
       const opacity = clamp(ly.opacity ?? 1, 0, 1);
       if (opacity <= 1e-4 && ly.blend_mode !== "mask") continue;
       const anim = ly.anim || "static";
-      const speed = anim === "static" ? 0 : Math.max(0, Number(ly.speed ?? 0));
+      const blinkActive = anim === "blink" || !!(ly.blink && ly.blink.enabled);
+      const blinkLum = (blinkActive && blinkStore && typeof c.stepBlinkState === "function")
+        ? c.stepBlinkState(blinkStore, `${ly.id || li}`, count, tSec, ly.blink)
+        : null;
+      const speed = (anim === "static" || anim === "blink") ? 0 : Math.max(0, Number(ly.speed ?? 0));
       const depth = clamp(Number(ly.intensity ?? 0.75), 0.05, 1);
       const dir = ly.reverse ? -1 : 1;
       const mirror = !!ly.mirror;
@@ -543,7 +563,7 @@
               sa = nr[3] + (sa - nr[3]) * f;
             }
           }
-          const bm = animBri(anim, ub, tSec, speed, depth, dir, p);
+          const bm = animBri(anim, ub, tSec, speed, depth, dir, p) * (blinkLum ? blinkLum[p] : 1);
           composite(acc, p * 3, sr * bm, sg * bm, sb * bm, sa * opacity, ly.blend_mode);
         }
       } else {
@@ -562,7 +582,7 @@
         const cycShift = anim === "cycle" && speed > 1e-6 ? tSec * speed * 0.22 * dir : 0;
         const waveOn = anim === "wave" && speed > 1e-6;
         const wavePh = tSec * speed * 0.55 * dir;
-        const isStaticSpan = (["static", "breathe", "pulse", "twinkle", "cycle", "strobe"].includes(anim) || speed <= 1e-6) && scale <= 1 && offset <= 1e-6;
+        const isStaticSpan = (["static", "blink", "breathe", "pulse", "twinkle", "cycle", "strobe"].includes(anim) || speed <= 1e-6) && scale <= 1 && offset <= 1e-6;
         for (let p = 0; p < count; p++) {
           let ub = count > 1 ? p / denom : 0.5;
           if (mirror) ub = 1 - Math.abs(2 * ub - 1);
@@ -581,7 +601,7 @@
             sv = srcFold ? 1 - Math.abs(2 * cw - 1) : cw;
           }
           const rgb = sampleSourceRgb(stops, sv, ly.blend, ly.color_space);
-          const bm = animBri(anim, ub, tSec, speed, depth, dir, p);
+          const bm = animBri(anim, ub, tSec, speed, depth, dir, p) * (blinkLum ? blinkLum[p] : 1);
           composite(acc, p * 3, rgb[0] * bm, rgb[1] * bm, rgb[2] * bm, sa * opacity, ly.blend_mode);
         }
       }
@@ -625,6 +645,7 @@
     let previewPaused = false;
     let previewRaf = 0;
     let previewT0 = performance.now();
+    const blinkStore = new Map();
 
     const root = document.createElement("div");
     root.className = "tpat-root";
@@ -793,9 +814,12 @@
             </select>
           </label>
           <label>
-            <span style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <span style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
               <span>Speed <strong class="tpat-val-speed">0.60x</strong></span>
-              <button type="button" class="btn btn-sm btn-subtle tpat-btn-static" style="padding:1px 6px; font-size:0.66rem;">Static</button>
+              <span style="display:inline-flex; gap:4px;">
+                <button type="button" class="btn btn-sm btn-subtle tpat-btn-static" style="padding:1px 6px; font-size:0.66rem;">Static</button>
+                <button type="button" class="btn btn-sm btn-subtle tpat-btn-blink" style="padding:1px 6px; font-size:0.66rem;" title="Static colors with stateful random fade-off / fade-on">Blink</button>
+              </span>
             </span>
             <input type="range" class="tpat-sl-speed" min="0" max="800" step="5" value="60" />
           </label>
@@ -817,9 +841,36 @@
               ${BLEND_MODES.map((b) => `<option value="${b.id}">${b.label}</option>`).join("")}
             </select>
           </label>
-          <div class="btn-row" style="align-items:center; gap:12px; padding-top:10px;">
+          <div class="btn-row" style="align-items:center; gap:12px; padding-top:10px; flex-wrap:wrap;">
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="tpat-cb-rev" /><span>Reverse</span></label>
             <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="tpat-cb-mir" /><span>Mirror</span></label>
+            <label class="checkbox-row" style="margin:0;" title="LEDs stay steady and randomly fade off &amp; back on"><input type="checkbox" class="tpat-cb-blink" /><span>Blink</span></label>
+          </div>
+        </div>
+
+        <!-- Stateful Blink Settings -->
+        <div class="tpat-blink-box hidden">
+          <div class="tpat-subhead">
+            <strong>Stateful Blink</strong>
+            <span class="muted" style="font-size:0.72rem;">Steady LEDs randomly fade off &amp; stay off, then fade back on</span>
+          </div>
+          <div class="inline-sliders tpat-sliders-compact" style="margin-top:4px; padding-top:6px;">
+            <label>
+              <span>Fade-Off Chance <strong class="tpat-val-boff-ch">3.0%/s</strong></span>
+              <input type="range" class="tpat-sl-boff-ch" min="0" max="100" step="1" value="50" />
+            </label>
+            <label>
+              <span>Fade-On Chance <strong class="tpat-val-bon-ch">15%/s</strong></span>
+              <input type="range" class="tpat-sl-bon-ch" min="0" max="100" step="1" value="73" />
+            </label>
+            <label>
+              <span>Fade-On Speed <strong class="tpat-val-bon-spd">1.00x</strong></span>
+              <input type="range" class="tpat-sl-bon-spd" min="0" max="100" step="1" value="50" />
+            </label>
+            <label>
+              <span>Fade-Off Speed <strong class="tpat-val-boff-spd">1.00x</strong></span>
+              <input type="range" class="tpat-sl-boff-spd" min="0" max="100" step="1" value="50" />
+            </label>
           </div>
         </div>
       </div>
@@ -890,6 +941,17 @@
     const selBmode = q(".tpat-sel-bmode");
     const cbRev = q(".tpat-cb-rev");
     const cbMir = q(".tpat-cb-mir");
+    const cbBlink = q(".tpat-cb-blink");
+    const btnBlink = q(".tpat-btn-blink");
+    const blinkBox = q(".tpat-blink-box");
+    const slBoffCh = q(".tpat-sl-boff-ch");
+    const valBoffCh = q(".tpat-val-boff-ch");
+    const slBonCh = q(".tpat-sl-bon-ch");
+    const valBonCh = q(".tpat-val-bon-ch");
+    const slBonSpd = q(".tpat-sl-bon-spd");
+    const valBonSpd = q(".tpat-val-bon-spd");
+    const slBoffSpd = q(".tpat-sl-boff-spd");
+    const valBoffSpd = q(".tpat-val-boff-spd");
 
     let customEditBaseId = ""; // tracks original custom saved palette/gradient id when editing inline so "Update Linked" can overwrite it
 
@@ -907,7 +969,8 @@
       cfg.colors = base.linked ? [] : (base.colors || []).map((c) => [...c]);
       cfg.blend = base.blend;
       cfg.color_space = base.color_space;
-      cfg.speed = base.speed;
+      cfg.speed = base.anim === "blink" ? 0 : base.speed;
+      cfg.blink = tc().normalizeBlink(base.blink);
       cfg.layers = layers.map(cloneLayer);
     }
 
@@ -961,7 +1024,7 @@
       if (!canvas.isConnected || canvas.offsetParent === null || document.visibilityState !== "visible") return;
       const tSec = (now - previewT0) / 1000;
       const n = 72;
-      const buf = evalPatternFrame(layers, n, tSec);
+      const buf = evalPatternFrame(layers, n, tSec, blinkStore);
       const w = canvas.width;
       const h = canvas.height;
       ctx2d.fillStyle = "#080b12";
@@ -997,7 +1060,8 @@
       layersList.innerHTML = layers
         .map((ly, idx) => {
           const src = tc().resolveSourceForConfig(ly);
-          const animLbl = (ANIM_MODES.find((a) => a.id === ly.anim) || ANIM_MODES[0]).label;
+          const baseAnimLbl = (ANIM_MODES.find((a) => a.id === ly.anim) || ANIM_MODES[0]).label;
+          const animLbl = (ly.blink && ly.blink.enabled && ly.anim !== "blink") ? `${baseAnimLbl} + Blink` : baseAnimLbl;
           const bLbl = idx === 0 ? "Base" : (BLEND_MODES.find((b) => b.id === ly.blend_mode)?.label || ly.blend_mode);
           const meta = `${ly.source_kind === "palette" ? "Palette" : "Gradient"} · ${src.name} · ${animLbl} · ${bLbl}`;
           return `
@@ -1511,6 +1575,9 @@
 
     function renderMotionControls() {
       const ly = curLayer();
+      const c = tc();
+      if (!ly.blink) ly.blink = c.normalizeBlink();
+      const blinkOn = ly.anim === "blink" || !!ly.blink.enabled;
       if (document.activeElement !== inpName) inpName.value = ly.name;
       kindPills.querySelectorAll(".pill").forEach((b) => b.classList.toggle("active", b.dataset.skind === ly.source_kind));
       selAnim.value = ly.anim;
@@ -1521,14 +1588,25 @@
         slOffset.value = Math.round(ly.offset * 100);
         slDepth.value = Math.round(ly.intensity * 100);
         slOpacity.value = Math.round(ly.opacity * 100);
+        slBoffCh.value = c.blinkChanceToSlider(ly.blink.off_chance);
+        slBonCh.value = c.blinkChanceToSlider(ly.blink.on_chance);
+        slBonSpd.value = c.twinkleSpeedToSlider(ly.blink.on_speed);
+        slBoffSpd.value = c.twinkleSpeedToSlider(ly.blink.off_speed);
       }
-      valSpeed.textContent = ly.anim === "static" || ly.speed <= 0.005 ? "Static" : `${ly.speed.toFixed(2)}x`;
+      valSpeed.textContent = (ly.anim === "static" || ly.anim === "blink" || ly.speed <= 0.005) ? "Static" : `${ly.speed.toFixed(2)}x`;
       valOffset.textContent = `${Math.round(ly.offset * 100)}%`;
       valDepth.textContent = `${Math.round(ly.intensity * 100)}%`;
       valOpacity.textContent = `${Math.round(ly.opacity * 100)}%`;
+      valBoffCh.textContent = c.fmtBlinkChance(ly.blink.off_chance);
+      valBonCh.textContent = c.fmtBlinkChance(ly.blink.on_chance);
+      valBonSpd.textContent = c.fmtTwinkleSpeed(ly.blink.on_speed);
+      valBoffSpd.textContent = c.fmtTwinkleSpeed(ly.blink.off_speed);
       selBmode.value = ly.blend_mode;
       cbRev.checked = !!ly.reverse;
       cbMir.checked = !!ly.mirror;
+      cbBlink.checked = blinkOn;
+      btnBlink.classList.toggle("active", ly.anim === "blink");
+      blinkBox.classList.toggle("hidden", !blinkOn);
     }
 
     function renderAll() {
@@ -1880,17 +1958,63 @@
     bindRange(slSpeed, (v) => {
       const ly = curLayer();
       ly.speed = v / 100;
-      if (v > 0 && ly.anim === "static") { ly.anim = "scroll"; selAnim.value = "scroll"; renderLayersList(); }
-      valSpeed.textContent = ly.speed <= 0.005 ? "Static" : `${ly.speed.toFixed(2)}x`;
+      if (v > 0 && (ly.anim === "static" || ly.anim === "blink")) {
+        ly.anim = "scroll";
+        selAnim.value = "scroll";
+        renderLayersList();
+      }
+      valSpeed.textContent = (ly.anim === "static" || ly.anim === "blink" || ly.speed <= 0.005) ? "Static" : `${ly.speed.toFixed(2)}x`;
     });
     bindRange(slOffset, (v) => { curLayer().offset = v / 100; valOffset.textContent = `${v}%`; });
     bindRange(slDepth, (v) => { curLayer().intensity = v / 100; valDepth.textContent = `${v}%`; });
     bindRange(slOpacity, (v) => { curLayer().opacity = v / 100; valOpacity.textContent = `${v}%`; });
+    bindRange(slBoffCh, (v) => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink({ enabled: true });
+      ly.blink.off_chance = tc().blinkChanceFromSlider(v);
+      valBoffCh.textContent = tc().fmtBlinkChance(ly.blink.off_chance);
+    });
+    bindRange(slBonCh, (v) => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink({ enabled: true });
+      ly.blink.on_chance = tc().blinkChanceFromSlider(v);
+      valBonCh.textContent = tc().fmtBlinkChance(ly.blink.on_chance);
+    });
+    bindRange(slBonSpd, (v) => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink({ enabled: true });
+      ly.blink.on_speed = tc().twinkleSpeedFromSlider(v);
+      valBonSpd.textContent = tc().fmtTwinkleSpeed(ly.blink.on_speed);
+    });
+    bindRange(slBoffSpd, (v) => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink({ enabled: true });
+      ly.blink.off_speed = tc().twinkleSpeedFromSlider(v);
+      valBoffSpd.textContent = tc().fmtTwinkleSpeed(ly.blink.off_speed);
+    });
 
     q(".tpat-btn-static").addEventListener("click", () => {
       const ly = curLayer();
       ly.speed = 0;
       ly.anim = "static";
+      if (!ly.blink) ly.blink = tc().normalizeBlink();
+      ly.blink.enabled = false;
+      renderMotionControls();
+      renderLayersList();
+      emit(true);
+    });
+
+    btnBlink.addEventListener("click", () => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink();
+      if (ly.anim === "blink") {
+        ly.anim = "static";
+        ly.blink.enabled = false;
+      } else {
+        ly.speed = 0;
+        ly.anim = "blink";
+        ly.blink.enabled = true;
+      }
       renderMotionControls();
       renderLayersList();
       emit(true);
@@ -1901,8 +2025,16 @@
     selCspace.addEventListener("change", () => { curLayer().color_space = selCspace.value; renderGradientSourceEditor(); renderGradientPatternEditor(); renderLayersList(); emit(true); });
     selAnim.addEventListener("change", () => {
       const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink();
+      const prevAnim = ly.anim;
       ly.anim = selAnim.value;
-      if (ly.anim !== "static" && ly.speed <= 0.005) ly.speed = 0.6;
+      if (ly.anim === "blink") {
+        ly.speed = 0;
+        ly.blink.enabled = true;
+      } else {
+        if (prevAnim === "blink") ly.blink.enabled = false;
+        if (ly.anim !== "static" && ly.speed <= 0.005) ly.speed = 0.6;
+      }
       renderMotionControls();
       renderLayersList();
       emit(true);
@@ -1910,6 +2042,20 @@
     selBmode.addEventListener("change", () => { curLayer().blend_mode = selBmode.value; renderLayersList(); emit(true); });
     cbRev.addEventListener("change", () => { curLayer().reverse = cbRev.checked; emit(true); });
     cbMir.addEventListener("change", () => { curLayer().mirror = cbMir.checked; emit(true); });
+    cbBlink.addEventListener("change", () => {
+      const ly = curLayer();
+      if (!ly.blink) ly.blink = tc().normalizeBlink();
+      ly.blink.enabled = cbBlink.checked;
+      if (cbBlink.checked && ly.anim === "static") {
+        ly.anim = "blink";
+        ly.speed = 0;
+      } else if (!cbBlink.checked && ly.anim === "blink") {
+        ly.anim = "static";
+      }
+      renderMotionControls();
+      renderLayersList();
+      emit(true);
+    });
 
     renderAll();
 

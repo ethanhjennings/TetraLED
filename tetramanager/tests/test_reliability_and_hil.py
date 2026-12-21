@@ -5740,6 +5740,170 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
             assert frame_calls[0][2] is None, f"show frame must use full area, got {frame_calls[0][2]}"
 
 
+def test_stateful_blink_palette_gradient_solid_and_hue() -> None:
+    """Verify stateful Blink engine physics, Palette/Gradient/Solid rendering, scenes, guest API, and Hue DTLS routing."""
+    from tetramanager.effects import render_color_fx_samples, render_solid_controller
+    from tetramanager.models import BlinkConfig, ColorFxConfig, EffectOverride, EffectStackLayer, PatternLayer
+    from tetramanager.patterns import STATEFUL_BLINK, StatefulBlinkEngine
+    from tetramanager.plugins.hue.models import HueChannelConfig
+    from tetramanager.plugins.hue.plugin import HuePlugin
+
+    # 1. StatefulBlinkEngine physics: starts ON, stays ON at 0% off_chance, fades off & stays off, fades back on
+    eng_b = StatefulBlinkEngine(seed=42)
+    lum0 = eng_b.step("k1", 32, 0.0, off_chance=3.0, on_chance=15.0, on_speed=1.0, off_speed=1.0)
+    assert float(lum0.min()) == 1.0 and float(lum0.max()) == 1.0, "Blink must start all LEDs ON"
+
+    # Zero off_chance keeps every LED steady at 1.0
+    for step_i in range(1, 20):
+        lum = eng_b.step("k1", 32, step_i * 0.05, off_chance=0.0, on_chance=0.0, on_speed=1.0, off_speed=1.0)
+        assert float(lum.min()) == 1.0
+
+    # 100% off_chance + 0% on_chance fades all LEDs smoothly to 0 in ~0.75s / off_speed and STAYS off
+    eng_b.reset("k1", seed=42)
+    eng_b.step("k1", 16, 0.0, off_chance=100.0, on_chance=0.0, on_speed=1.0, off_speed=2.0)  # t_off = 0.375s
+    lum_mid = eng_b.step("k1", 16, 0.1875, off_chance=100.0, on_chance=0.0, on_speed=1.0, off_speed=2.0)
+    assert 0.35 < float(lum_mid.mean()) < 0.65, f"expected smooth mid-fade, got {float(lum_mid.mean())}"
+    lum_off = eng_b.step("k1", 16, 0.40, off_chance=100.0, on_chance=0.0, on_speed=1.0, off_speed=2.0)
+    assert float(lum_off.max()) == 0.0, f"expected fully faded off, got {float(lum_off.max())}"
+    # Stays off while on_chance == 0
+    for extra in (0.6, 0.8, 1.0, 1.2):
+        lum_stay = eng_b.step("k1", 16, extra, off_chance=100.0, on_chance=0.0, on_speed=1.0, off_speed=2.0)
+        assert float(lum_stay.max()) == 0.0, "LEDs must stay off when on_chance=0"
+
+    # 100% on_chance + 0% off_chance fades LEDs smoothly back ON at on_speed (t_on = 0.75 / 1.5 = 0.50s)
+    lum_rise_mid = eng_b.step("k1", 16, 1.45, off_chance=0.0, on_chance=100.0, on_speed=1.5, off_speed=2.0)
+    assert 0.35 < float(lum_rise_mid.mean()) < 0.65, f"expected smooth fade-on, got {float(lum_rise_mid.mean())}"
+    lum_rise_done = eng_b.step("k1", 16, 1.80, off_chance=0.0, on_chance=100.0, on_speed=1.5, off_speed=2.0)
+    assert float(lum_rise_done.min()) == 1.0, f"expected fully back on, got {float(lum_rise_done.min())}"
+
+    # 2. Frame-rate independence: 20 Hz vs 200 Hz produce matching 1-second off-transition fractions
+    e20 = StatefulBlinkEngine(seed=101)
+    e200 = StatefulBlinkEngine(seed=202)
+    e20.step("fps", 2000, 0.0, off_chance=25.0, on_chance=0.0, on_speed=1.0, off_speed=20.0)
+    e200.step("fps", 2000, 0.0, off_chance=25.0, on_chance=0.0, on_speed=1.0, off_speed=20.0)
+    for k in range(1, 21):
+        l20 = e20.step("fps", 2000, k * 0.05, off_chance=25.0, on_chance=0.0, on_speed=1.0, off_speed=20.0)
+    for k in range(1, 201):
+        l200 = e200.step("fps", 2000, k * 0.005, off_chance=25.0, on_chance=0.0, on_speed=1.0, off_speed=20.0)
+    frac_off_20 = float((l20 < 0.99).mean())
+    frac_off_200 = float((l200 < 0.99).mean())
+    assert 0.20 < frac_off_20 < 0.30, f"20Hz off fraction out of range: {frac_off_20}"
+    assert 0.20 < frac_off_200 < 0.30, f"200Hz off fraction out of range: {frac_off_200}"
+    assert abs(frac_off_20 - frac_off_200) < 0.04, f"FPS drift: 20Hz={frac_off_20} vs 200Hz={frac_off_200}"
+
+    # 3. Palette, Gradient, and Solid rendering integration with independent state keys
+    STATEFUL_BLINK.reset(seed=7)
+    pal_cfg = ColorFxConfig(
+        source_kind="palette",
+        palette_id="pal_90s_mini",
+        layers=[
+            PatternLayer(
+                id="p_ly",
+                source_kind="palette",
+                palette_id="pal_90s_mini",
+                tokens=["0", "1", "2", "3", "4"],
+                anim="blink",
+                speed=0.0,
+                blink=BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0),
+            )
+        ],
+    )
+    grad_cfg = ColorFxConfig(
+        source_kind="gradient",
+        palette_id="vintage_90s_mini",
+        layers=[
+            PatternLayer(
+                id="g_ly",
+                source_kind="gradient",
+                palette_id="vintage_90s_mini",
+                anim="blink",
+                speed=0.0,
+                blink=BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0),
+            )
+        ],
+    )
+    p_s0 = render_color_fx_samples(10, "pattern", 0.0, pal_cfg, state_key="test_pal")
+    g_s0 = render_color_fx_samples(10, "pattern", 0.0, grad_cfg, state_key="test_grad")
+    assert all(max(rgb) > 0.1 for rgb in p_s0) and all(max(rgb) > 0.1 for rgb in g_s0)
+    # After 0.25s at off_speed=4.0 (t_off = 0.1875s), all palette & gradient pixels fade cleanly to black
+    p_s1 = render_color_fx_samples(10, "pattern", 0.25, pal_cfg, state_key="test_pal")
+    g_s1 = render_color_fx_samples(10, "pattern", 0.25, grad_cfg, state_key="test_grad")
+    assert all(max(rgb) == 0.0 for rgb in p_s1), f"palette blink did not fade off: {p_s1}"
+    assert all(max(rgb) == 0.0 for rgb in g_s1), f"gradient blink did not fade off: {g_s1}"
+
+    # Solid controller (both frame_idx fast-path and frame_idx=None path)
+    ctrl = ControllerConfig(
+        id="blink_ctrl",
+        name="BlinkNode",
+        ip="192.168.0.199",
+        fseq_start_channel=1,
+        strips=[StripConfig(pin=16, count=8, strip_type="ws281x", color_order="RGB", start_channel=0)],
+    )
+    sb_cfg = BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0)
+    b0_ref = render_solid_controller(ctrl, [255, 120, 40], brightness=255, gamma=1.8, frame_idx=0)
+    b0 = render_solid_controller(ctrl, [255, 120, 40], brightness=255, gamma=1.8, frame_idx=0, t_sec=0.0, blink=sb_cfg, state_key="sb_fast")
+    assert b0 == b0_ref, f"initial blink frame must match solid exactly: {list(b0[:6])} vs {list(b0_ref[:6])}"
+    b1 = render_solid_controller(ctrl, [255, 120, 40], brightness=255, gamma=1.8, frame_idx=1, t_sec=0.25, blink=sb_cfg, state_key="sb_fast")
+    assert b1 == bytes(24), f"solid blink fast path did not fade off: {list(b1)}"
+    b_nf0 = render_solid_controller(ctrl, [200, 100, 50], t_sec=0.0, blink=sb_cfg, state_key="sb_nof")
+    assert b_nf0[:3] == bytes([200, 100, 50])
+    b_nf1 = render_solid_controller(ctrl, [200, 100, 50], t_sec=0.25, blink=sb_cfg, state_key="sb_nof")
+    assert b_nf1 == bytes(24), f"solid blink non-frame path did not fade off: {list(b_nf1)}"
+
+    # 4. Hue static classifier treats solid+blink as animated (DTLS streaming) and solid without blink as static
+    ch_on = HueChannelConfig(channel_id=0, name="Lamp", light_id="l0", power=True, brightness=255)
+    assert HuePlugin._is_static_ent_channel(ch_on, EffectOverride(mode="solid", solid_color=[255, 180, 90])) is True
+    assert HuePlugin._is_static_ent_channel(
+        ch_on, EffectOverride(mode="solid", solid_color=[255, 180, 90], solid_blink=BlinkConfig(enabled=True))
+    ) is False
+
+    # 5. Scene save/restore & Guest Mode settings PATCH preserve solid_blink and pattern blink
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng = app.state.engine
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            assert client.post("/api/auth/guest").status_code == 200
+
+            # Guest can update solid_blink via PATCH /api/settings
+            r_patch = client.patch(
+                "/api/settings",
+                json={
+                    "idle_mode": "solid",
+                    "solid_color": [255, 92, 78],
+                    "solid_blink": {"enabled": True, "off_chance": 5.5, "on_chance": 22.0, "on_speed": 2.5, "off_speed": 0.5},
+                },
+            )
+            assert r_patch.status_code == 200, r_patch.text
+            sb_saved = r_patch.json()["solid_blink"]
+            assert sb_saved["enabled"] is True and sb_saved["off_chance"] == 5.5 and sb_saved["on_speed"] == 2.5
+
+            # Scene capture & restore preserves solid_blink
+            sc = eng.capture_scene("Cozy Blink")
+            assert sc.solid_blink.enabled is True and sc.solid_blink.off_speed == 0.5
+            eng.update_settings({"solid_blink": {"enabled": False, "off_chance": 1.0}})
+            assert eng.config.solid_blink.enabled is False
+            eng.activate_scene(sc.id)
+            assert eng.config.solid_blink.enabled is True and eng.config.solid_blink.off_chance == 5.5
+
+            # Stacked EffectOverride layer with solid_blink renders through _render_effect_to_rgb
+            STATEFUL_BLINK.reset(seed=9)
+            stk_eff = EffectOverride(
+                mode="solid",
+                layers=[
+                    EffectStackLayer(
+                        mode="solid",
+                        solid_color=[255, 255, 255],
+                        solid_blink=BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0),
+                    )
+                ],
+            )
+            arr0 = eng._render_effect_to_rgb(stk_eff, 6, 0.0, 40, state_key="vs:test_blink")
+            arr1 = eng._render_effect_to_rgb(stk_eff, 6, 0.25, 40, state_key="vs:test_blink")
+            assert float(arr0.min()) > 0.99 and float(arr1.max()) == 0.0
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -5779,7 +5943,8 @@ def run_all() -> None:
     test_virtual_combo_strips()
     test_third_audit_regression_suite()
     test_hue_subset_entertainment_area_and_dirty_filter()
-    print("tests/test_reliability_and_hil.py OK (38 tests)")
+    test_stateful_blink_palette_gradient_solid_and_hue()
+    print("tests/test_reliability_and_hil.py OK (39 tests)")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ from ...models import (
     TransitionConfig,
     apply_visibility_update,
 )
+from ...patterns import STATEFUL_BLINK
 from ...plugin_host import LightProviderPlugin, PluginMetadata, ShowLayoutLight
 from .models import HueChannelConfig, HueConfig
 from .streamer import HueEntertainmentStreamer, rgbcct_to_hue_xy_bri, warmth_to_mirek
@@ -731,11 +732,15 @@ class HuePlugin(LightProviderPlugin):
     @staticmethod
     def _is_static_ent_channel(ch: HueChannelConfig, eff: EffectOverride) -> bool:
         """Return True when an Entertainment bulb can run in static native CLIP v2 idle mode."""
-        return bool(
-            ch.disabled
-            or (not ch.power)
-            or ((not eff.has_stack()) and eff.mode in ("off", "solid", "warm_white_shimmer"))
-        )
+        if ch.disabled or (not ch.power):
+            return True
+        if eff.has_stack():
+            return False
+        if eff.mode in ("off", "warm_white_shimmer"):
+            return True
+        if eff.mode == "solid":
+            return not bool(eff.solid_blink.enabled)
+        return False
 
     @staticmethod
     def _compute_extra_static_target(
@@ -1003,6 +1008,7 @@ class HuePlugin(LightProviderPlugin):
         render_effs: List[EffectOverride] = []
         unique_effs: Dict[int, EffectOverride] = {}
         eff_canon_id: Dict[int, int] = {}
+        eff_state_owner: Dict[int, int] = {}
         for ch, eff in zip(channels, bulb_effs):
             tid = f"hue:{ch.channel_id}"
             is_on = bool((not ch.disabled) and ch.power and eff.mode != "off")
@@ -1032,6 +1038,7 @@ class HuePlugin(LightProviderPlugin):
                     eff_canon_id[rid] = canon
                     if canon == rid:
                         unique_effs[rid] = r_eff
+                        eff_state_owner[rid] = ch.channel_id
 
         if not unique_effs and not has_virt_ent:
             zeros = [(ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0) for ch in channels]
@@ -1070,6 +1077,7 @@ class HuePlugin(LightProviderPlugin):
         rendered_tables: Dict[int, List[Tuple[int, float, float, float, float, float]]] = {}
 
         for eid, eff in unique_effs.items():
+            hue_skey = f"hue:ent:ch{eff_state_owner.get(eid, 0)}"
             if eff.has_stack():
                 rgb_f = eng._render_effect_stack_rgb(
                     eff,
@@ -1077,6 +1085,7 @@ class HuePlugin(LightProviderPlugin):
                     t_sec,
                     fps=50,
                     target_ids=self._ent_target_ids or [f"hue:{ch.channel_id}" for ch in channels],
+                    state_key=hue_skey,
                 )
                 bri_g = float(global_brightness)
                 gam = float(gamma)
@@ -1133,7 +1142,12 @@ class HuePlugin(LightProviderPlugin):
                 bri_g = float(global_brightness)
                 gam = float(gamma)
                 samples = render_color_fx_samples(
-                    n, eff.mode, t_sec, eff.color_fx, custom_palettes=cfg.custom_palettes
+                    n,
+                    eff.mode,
+                    t_sec,
+                    eff.color_fx,
+                    custom_palettes=cfg.custom_palettes,
+                    state_key=hue_skey,
                 )
                 rows_cfx: List[Tuple[int, float, float, float, float, float]] = []
                 for idx, (ch, s) in enumerate(zip(channels, bulb_scales)):
@@ -1171,6 +1185,41 @@ class HuePlugin(LightProviderPlugin):
                 rendered_tables[eid] = rows_rb
                 continue
 
+            if eff.mode == "solid" and eff.solid_blink.enabled:
+                bri_g = float(global_brightness)
+                gam = float(gamma)
+                sc_rgb = eff.solid_color
+                r0 = max(0, min(255, sc_rgb[0] if len(sc_rgb) > 0 else 255)) / 255.0
+                g0 = max(0, min(255, sc_rgb[1] if len(sc_rgb) > 1 else 190)) / 255.0
+                b0 = max(0, min(255, sc_rgb[2] if len(sc_rgb) > 2 else 100)) / 255.0
+                sb = eff.solid_blink
+                blink_lum = STATEFUL_BLINK.step(
+                    f"{hue_skey}:solid",
+                    n,
+                    t_sec,
+                    off_chance=sb.off_chance,
+                    on_chance=sb.on_chance,
+                    on_speed=sb.on_speed,
+                    off_speed=sb.off_speed,
+                )
+                rows_sb: List[Tuple[int, float, float, float, float, float]] = []
+                for idx, (ch, s) in enumerate(zip(channels, bulb_scales)):
+                    if s <= 0.001 or bri_g <= 0.0:
+                        rows_sb.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
+                        continue
+                    bl = float(blink_lum[idx])
+                    rf = r0 * bl
+                    gf = g0 * bl
+                    bf = b0 * bl
+                    if gam > 1.01:
+                        rf = rf ** gam if rf > 0.0 else 0.0
+                        gf = gf ** gam if gf > 0.0 else 0.0
+                        bf = bf ** gam if bf > 0.0 else 0.0
+                    sc = bri_g * s
+                    rows_sb.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
+                rendered_tables[eid] = rows_sb
+                continue
+
             if vctrl is None:
                 vctrl = ControllerConfig(
                     id="hue-virtual",
@@ -1192,7 +1241,13 @@ class HuePlugin(LightProviderPlugin):
                 chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
                 raw = render_chase_strobe_controller(vctrl, t_sec, eff.test_speed, gamma, target_fps=chase_fps)
             elif eff.mode == "solid":
-                raw = render_solid_controller(vctrl, eff.solid_color)
+                raw = render_solid_controller(
+                    vctrl,
+                    eff.solid_color,
+                    t_sec=t_sec,
+                    blink=eff.solid_blink,
+                    state_key=hue_skey,
+                )
             else:
                 raw = bytes(n * 5)
 

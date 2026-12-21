@@ -145,6 +145,7 @@ COLOR_FX_MODES = (
 
 PATTERN_ANIM_MODES = (
     "static",
+    "blink",
     "scroll",
     "bounce",
     "wave",
@@ -154,6 +155,15 @@ PATTERN_ANIM_MODES = (
     "cycle",
     "strobe",
 )
+
+
+class BlinkConfig(BaseModel):
+    """Stateful random fade-off / stay-off / fade-on blink overlay."""
+    enabled: bool = False
+    off_chance: float = Field(default=3.0, ge=0.0, le=100.0)   # %/sec chance an ON LED starts fading OFF
+    on_chance: float = Field(default=15.0, ge=0.0, le=100.0)   # %/sec chance an OFF LED starts fading ON
+    on_speed: float = Field(default=1.0, ge=0.1, le=20.0)      # Fade-in speed multiplier (0.75s / on_speed)
+    off_speed: float = Field(default=1.0, ge=0.1, le=20.0)     # Fade-out speed multiplier (0.75s / off_speed)
 
 PATTERN_BLEND_MODES = (
     "normal",
@@ -278,7 +288,7 @@ class PatternLayer(BaseModel):
     random_seed: int = Field(default=1, ge=0, le=999999)
     # Motion & animation
     anim: Literal[
-        "static", "scroll", "bounce", "wave", "breathe", "pulse", "twinkle", "cycle", "strobe"
+        "static", "blink", "scroll", "bounce", "wave", "breathe", "pulse", "twinkle", "cycle", "strobe"
     ] = "static"
     speed: float = Field(default=0.8, ge=0.0, le=8.0)
     scale: float = Field(default=1.0, ge=0.1, le=8.0)
@@ -286,6 +296,7 @@ class PatternLayer(BaseModel):
     intensity: float = Field(default=0.75, ge=0.05, le=1.0)
     reverse: bool = False
     mirror: bool = False
+    blink: BlinkConfig = Field(default_factory=BlinkConfig)
     # Layer compositing
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     blend_mode: Literal[
@@ -354,6 +365,7 @@ class ColorFxConfig(BaseModel):
     blend: Literal["smooth", "linear", "hard"] = "smooth"
     offset: float = Field(default=0.0, ge=0.0, le=1.0)      # Phase / alignment shift
     color_space: Literal["rgb", "hsv", "oklab"] = "rgb"
+    blink: BlinkConfig = Field(default_factory=BlinkConfig)
     # Stacked layers for `pattern` mode (up to 6). When empty, a default single layer
     # is synthesized from the top-level fields above.
     layers: List[PatternLayer] = Field(default_factory=list)
@@ -409,6 +421,7 @@ class EffectStackLayer(BaseModel):
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     mode: str = Field(default="warm_white_shimmer")
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    solid_blink: BlinkConfig = Field(default_factory=BlinkConfig)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     test_fps: int = Field(default=0, ge=0, le=200)
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
@@ -444,6 +457,7 @@ class EffectStackLayer(BaseModel):
         return EffectOverride(
             mode=self.mode,
             solid_color=self.solid_color,
+            solid_blink=self.solid_blink,
             test_speed=self.test_speed,
             test_fps=self.test_fps,
             warm_white=self.warm_white,
@@ -463,6 +477,7 @@ class EffectOverride(BaseModel):
     """
     mode: str = Field(default="global")
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    solid_blink: BlinkConfig = Field(default_factory=BlinkConfig)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     test_fps: int = Field(default=0, ge=0, le=200)  # 0 = inherit global Framerate slider; 10..200 = exact Hz override
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
@@ -616,6 +631,7 @@ class SceneItem(BaseModel):
     global_brightness: Optional[int] = Field(default=None, ge=0, le=255)
     idle_mode: str = Field(default="warm_white_shimmer")
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    solid_blink: BlinkConfig = Field(default_factory=BlinkConfig)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
@@ -1137,6 +1153,7 @@ class AppConfig(BaseModel):
     home_bpm: float = Field(default=120.0, ge=30.0, le=300.0)
     test_speed: float = Field(default=1.0, ge=0.25, le=3.0)
     solid_color: List[int] = Field(default_factory=lambda: [255, 190, 100])
+    solid_blink: BlinkConfig = Field(default_factory=BlinkConfig)
     warm_white: WarmWhiteConfig = Field(default_factory=WarmWhiteConfig)
     shimmer: ShimmerConfig = Field(default_factory=ShimmerConfig)
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)

@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import math
+import threading
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .models import ColorFxConfig, GradientMapStop, PatternLayer, _coerce_rgb_triplet, _sanitize_pattern_token
+import numpy as np
+
+from .models import (
+    BlinkConfig,
+    ColorFxConfig,
+    GradientMapStop,
+    PatternLayer,
+    _coerce_rgb_triplet,
+    _sanitize_pattern_token,
+)
 
 RgbTuple = Tuple[int, int, int]
 StopTuple = Tuple[float, RgbTuple]
@@ -275,6 +285,13 @@ def _hash_u32(a: int, b: int, c: int, d: int) -> int:
 
 
 def _default_layer_from_cfx(cfg: ColorFxConfig) -> PatternLayer:
+    blink_cfg = cfg.blink.model_copy(deep=True) if getattr(cfg, "blink", None) is not None else BlinkConfig()
+    if blink_cfg.enabled and cfg.speed <= 1e-6:
+        anim = "blink"
+    elif cfg.speed <= 1e-6:
+        anim = "static"
+    else:
+        anim = "scroll"
     return PatternLayer(
         id="ly_default",
         name="Base",
@@ -289,16 +306,140 @@ def _default_layer_from_cfx(cfg: ColorFxConfig) -> PatternLayer:
         preset="cycle" if cfg.source_kind == "palette" else "sweep",
         tokens=["0", "1", "2", "3"],
         grad_map=[GradientMapStop(pos=0.0, val=0.0, alpha=1.0), GradientMapStop(pos=1.0, val=1.0, alpha=1.0)],
-        anim="static" if cfg.speed <= 1e-6 else "scroll",
+        anim=anim,
         speed=cfg.speed,
         scale=cfg.scale,
         offset=cfg.offset,
         intensity=max(0.05, min(1.0, cfg.intensity)),
         reverse=cfg.reverse,
         mirror=cfg.mirror,
+        blink=blink_cfg,
         opacity=1.0,
         blend_mode="normal",
     )
+
+
+class StatefulBlinkEngine:
+    """Frame-rate-independent per-pixel stateful fade-off / stay-off / fade-on blink engine.
+
+    Every LED starts fully ON (`target_on=1, level=1.0`). Settled ON LEDs (`level >= 0.999`)
+    have an `off_chance` %/sec probability of beginning to fade OFF and staying OFF; settled
+    OFF LEDs (`level <= 0.001`) have an `on_chance` %/sec probability of fading back ON.
+    Fade transitions ramp linearly at `0.75 / speed` seconds and output C2 quintic smootherstep.
+    """
+
+    def __init__(self, *, max_keys: int = 256, stale_sec: float = 10.0, seed: Optional[int] = None) -> None:
+        self._lock = threading.Lock()
+        self._max_keys = max(16, int(max_keys))
+        self._stale_sec = float(stale_sec)
+        self._rng = np.random.default_rng(seed)
+        # state_key -> (target_on: uint8[N], level: float32[N], lum: float32[N], last_t: float)
+        self._states: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+
+    def reset(self, state_key: Optional[str] = None, *, seed: Optional[int] = None) -> None:
+        with self._lock:
+            if state_key is None:
+                self._states.clear()
+            else:
+                self._states.pop(state_key, None)
+            if seed is not None:
+                self._rng = np.random.default_rng(seed)
+
+    @staticmethod
+    def _step_prob(chance_pct: float, dt: float) -> float:
+        c = max(0.0, min(100.0, float(chance_pct)))
+        if c <= 0.0 or dt <= 0.0:
+            return 0.0
+        if c >= 99.99:
+            return 1.0
+        return 1.0 - ((1.0 - c * 0.01) ** dt)
+
+    @staticmethod
+    def _quintic(lvl: np.ndarray) -> np.ndarray:
+        return (lvl * lvl * lvl * (lvl * (lvl * np.float32(6.0) - np.float32(15.0)) + np.float32(10.0))).astype(
+            np.float32, copy=False
+        )
+
+    def step(
+        self,
+        state_key: str,
+        count: int,
+        t_sec: float,
+        off_chance: float = 3.0,
+        on_chance: float = 15.0,
+        on_speed: float = 1.0,
+        off_speed: float = 1.0,
+    ) -> np.ndarray:
+        if count <= 0:
+            return np.zeros(0, dtype=np.float32)
+        key = str(state_key or "default")
+        t_now = float(t_sec)
+
+        with self._lock:
+            entry = self._states.get(key)
+            if entry is None or len(entry[0]) != count or (t_now - entry[3]) > self._stale_sec:
+                if len(self._states) >= self._max_keys and key not in self._states:
+                    stale_keys = [k for k, v in self._states.items() if (t_now - v[3]) > 60.0]
+                    for sk in stale_keys:
+                        self._states.pop(sk, None)
+                    while len(self._states) >= self._max_keys:
+                        oldest = min(self._states.items(), key=lambda kv: kv[1][3])[0]
+                        self._states.pop(oldest, None)
+                target_on = np.ones(count, dtype=np.uint8)
+                level = np.ones(count, dtype=np.float32)
+                lum = np.ones(count, dtype=np.float32)
+                self._states[key] = (target_on, level, lum, t_now)
+                return lum
+
+            target_on, level, lum, last_t = entry
+            dt = t_now - last_t
+            if dt <= 1e-9:
+                if dt < -0.5:
+                    self._states[key] = (target_on, level, lum, t_now)
+                return lum
+
+            dt_step = min(dt, 0.25)
+            p_off = self._step_prob(off_chance, dt_step)
+            p_on = self._step_prob(on_chance, dt_step)
+
+            if p_off > 0.0 or p_on > 0.0:
+                settled_on = (target_on == 1) & (level >= np.float32(0.999))
+                settled_off = (target_on == 0) & (level <= np.float32(0.001))
+                if p_off > 0.0 and bool(np.any(settled_on)):
+                    if p_off >= 1.0:
+                        target_on[settled_on] = 0
+                    else:
+                        idx_on = np.flatnonzero(settled_on)
+                        flips = self._rng.random(len(idx_on)) < p_off
+                        if bool(np.any(flips)):
+                            target_on[idx_on[flips]] = 0
+                if p_on > 0.0 and bool(np.any(settled_off)):
+                    if p_on >= 1.0:
+                        target_on[settled_off] = 1
+                    else:
+                        idx_off = np.flatnonzero(settled_off)
+                        flips = self._rng.random(len(idx_off)) < p_on
+                        if bool(np.any(flips)):
+                            target_on[idx_off[flips]] = 1
+
+            t_on = 0.75 / max(0.1, min(20.0, float(on_speed)))
+            t_off = 0.75 / max(0.1, min(20.0, float(off_speed)))
+            step_up = np.float32(dt_step / t_on)
+            step_dn = np.float32(dt_step / t_off)
+
+            rising = (target_on == 1) & (level < np.float32(1.0))
+            if bool(np.any(rising)):
+                level[rising] = np.minimum(np.float32(1.0), level[rising] + step_up)
+            falling = (target_on == 0) & (level > np.float32(0.0))
+            if bool(np.any(falling)):
+                level[falling] = np.maximum(np.float32(0.0), level[falling] - step_dn)
+
+            lum = self._quintic(level)
+            self._states[key] = (target_on, level, lum, t_now)
+            return lum
+
+
+STATEFUL_BLINK = StatefulBlinkEngine()
 
 
 def _eval_token_rgba(
@@ -339,7 +480,7 @@ def _anim_brightness(
     hashes: Sequence[Tuple[float, float, float]],
     p: int,
 ) -> float:
-    if speed <= 1e-6 or anim in ("static", "scroll", "bounce", "wave", "cycle"):
+    if speed <= 1e-6 or anim in ("static", "blink", "scroll", "bounce", "wave", "cycle"):
         return 1.0
     floor_v = max(0.0, 1.0 - depth)
     span = 1.0 - floor_v
@@ -403,6 +544,7 @@ def render_pattern_samples(
     sample_lut_fn: Callable[[Tuple[Tuple[float, float, float], ...], float], Tuple[float, float, float]],
     pixel_hashes_fn: Callable[[int], Tuple[Tuple[float, float, float], ...]],
     custom_palettes: Optional[Sequence[Dict[str, Any]]] = None,
+    state_key: str = "",
 ) -> List[Tuple[float, float, float]]:
     """Render the stacked multi-layer `pattern` effect into normalized `[0, 1]` sRGB floats."""
     if count <= 0:
@@ -413,7 +555,7 @@ def render_pattern_samples(
     tau = math.tau
     hashes: Optional[Tuple[Tuple[float, float, float], ...]] = None
 
-    for layer in layers:
+    for li, layer in enumerate(layers):
         if not layer.enabled:
             continue
         opacity = max(0.0, min(1.0, float(layer.opacity)))
@@ -422,7 +564,23 @@ def render_pattern_samples(
             continue
 
         anim = layer.anim
-        speed = 0.0 if anim == "static" else max(0.0, float(layer.speed))
+        blink_cfg = getattr(layer, "blink", None)
+        blink_active = (anim == "blink") or bool(blink_cfg is not None and blink_cfg.enabled)
+        blink_lum: Optional[np.ndarray] = None
+        if blink_active:
+            bc = blink_cfg if blink_cfg is not None else BlinkConfig(enabled=True)
+            b_key = f"{state_key or 'pat'}:ly{li}:{layer.id or li}"
+            blink_lum = STATEFUL_BLINK.step(
+                b_key,
+                count,
+                t_sec,
+                off_chance=bc.off_chance,
+                on_chance=bc.on_chance,
+                on_speed=bc.on_speed,
+                off_speed=bc.off_speed,
+            )
+
+        speed = 0.0 if anim in ("static", "blink") else max(0.0, float(layer.speed))
         depth = max(0.05, min(1.0, float(layer.intensity)))
         dir_sign = -1.0 if layer.reverse else 1.0
         mirror = bool(layer.mirror)
@@ -508,6 +666,11 @@ def render_pattern_samples(
                     sr *= bm
                     sg *= bm
                     sb *= bm
+                if blink_lum is not None and sa > 1e-5:
+                    bl = float(blink_lum[p])
+                    sr *= bl
+                    sg *= bl
+                    sb *= bl
                 dr, dg, db = acc[p]
                 nr, ng, nb = _composite_pixel(dr, dg, db, sr, sg, sb, sa * opacity, bmode)
                 acc[p][0], acc[p][1], acc[p][2] = nr, ng, nb
@@ -545,7 +708,7 @@ def render_pattern_samples(
             wave_on = anim == "wave" and speed > 1e-6
             wave_ph = t_sec * speed * 0.55 * dir_sign
             is_static_span = (
-                anim in ("static", "breathe", "pulse", "twinkle", "cycle", "strobe") or speed <= 1e-6
+                anim in ("static", "blink", "breathe", "pulse", "twinkle", "cycle", "strobe") or speed <= 1e-6
             ) and scale <= 1.0 and offset <= 1e-6
 
             for p in range(count):
@@ -582,6 +745,11 @@ def render_pattern_samples(
                     sr *= bm
                     sg *= bm
                     sb *= bm
+                if blink_lum is not None and sa > 1e-5:
+                    bl = float(blink_lum[p])
+                    sr *= bl
+                    sg *= bl
+                    sb *= bl
                 dr, dg, db = acc[p]
                 nr, ng, nb = _composite_pixel(dr, dg, db, sr, sg, sb, sa * opacity, bmode)
                 acc[p][0], acc[p][1], acc[p][2] = nr, ng, nb
