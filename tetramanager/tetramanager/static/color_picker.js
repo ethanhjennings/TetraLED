@@ -85,7 +85,7 @@
 
   const BUILTIN_PALETTES = [
     { id: "sunset", name: "Sunset Glow", stops: [{ pos: 0, color: [255, 59, 31] }, { pos: 0.5, color: [255, 140, 43] }, { pos: 1, color: [255, 209, 102] }] },
-    { id: "vintage_90s_mini", name: "90s Mini Lights", stops: [{ pos: 0, color: [255, 92, 78] }, { pos: 0.2, color: [255, 186, 66] }, { pos: 0.4, color: [82, 245, 162] }, { pos: 0.6, color: [86, 198, 255] }, { pos: 0.8, color: [255, 102, 178] }, { pos: 1, color: [255, 92, 78] }] },
+    { id: "vintage_90s_mini", name: "90s Mini Lights", stops: [{ pos: 0, color: [255, 68, 51] }, { pos: 0.2, color: [255, 155, 38] }, { pos: 0.4, color: [42, 232, 120] }, { pos: 0.6, color: [41, 182, 255] }, { pos: 0.8, color: [255, 45, 139] }, { pos: 1, color: [255, 68, 51] }] },
     { id: "aurora", name: "Northern Aurora", stops: [{ pos: 0, color: [0, 245, 160] }, { pos: 0.35, color: [0, 217, 245] }, { pos: 0.72, color: [123, 44, 191] }, { pos: 1, color: [36, 0, 70] }] },
     { id: "ocean", name: "Deep Ocean", stops: [{ pos: 0, color: [3, 4, 94] }, { pos: 0.35, color: [0, 119, 182] }, { pos: 0.7, color: [0, 180, 216] }, { pos: 1, color: [144, 224, 239] }] },
     { id: "cyberpunk", name: "Cyberpunk", stops: [{ pos: 0, color: [255, 0, 127] }, { pos: 0.5, color: [123, 44, 191] }, { pos: 1, color: [0, 245, 255] }] },
@@ -112,7 +112,7 @@
   const BUILTIN_DISCRETE_PALETTES = [
     { id: "pal_christmas", name: "Holiday Classic", colors: [[217, 4, 41], [0, 148, 50], [255, 209, 102], [255, 245, 224]] },
     { id: "pal_jills", name: "Jill's Palette", colors: [[255, 25, 135], [0, 225, 95], [255, 110, 185], [80, 245, 140]] },
-    { id: "pal_90s_mini", name: "90s Mini Lights", colors: [[255, 92, 78], [255, 186, 66], [82, 245, 162], [86, 198, 255], [255, 102, 178]] },
+    { id: "pal_90s_mini", name: "90s Mini Lights", colors: [[255, 68, 51], [255, 155, 38], [42, 232, 120], [41, 182, 255], [255, 45, 139]] },
     { id: "pal_candy_cane", name: "Candy Cane", colors: [[230, 12, 32], [255, 250, 245]] },
     { id: "pal_winter", name: "Winter Frost", colors: [[255, 255, 255], [140, 220, 255], [24, 96, 220]] },
     { id: "pal_halloween", name: "Halloween", colors: [[255, 102, 0], [132, 24, 212], [48, 204, 16]] },
