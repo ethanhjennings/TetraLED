@@ -140,6 +140,7 @@ let effModalDraft = null;
 let effModalLayers = [];
 let effModalLayerIdx = 0;
 let effModalStackOpen = false;
+let effModalRgbOnly = false;
 let effModalInheritedBase = null;
 let effModalTransition = null;
 let effModalTimer = null;
@@ -2921,6 +2922,7 @@ function hasCustomEffect(eff) {
 
 function describeEffect(eff) {
   if (!hasCustomEffect(eff)) return "Global";
+  const rgbTag = eff.rgb_only ? " · RGB" : "";
   if (Array.isArray(eff.layers) && eff.layers.length > 1) {
     const active = eff.layers.filter((l) => l && l.enabled !== false);
     const list = active.length ? active : eff.layers;
@@ -2931,35 +2933,35 @@ function describeEffect(eff) {
       }
       return EFFECT_MODE_LABELS[l.mode] || l.mode || "Effect";
     };
-    if (list.length === 1) return `${shortLbl(list[0])} (${eff.layers.length} layers)`;
-    if (list.length === 2) return `${shortLbl(list[0])} + ${shortLbl(list[1])}`;
-    return `${shortLbl(list[0])} + ${list.length - 1} more`;
+    if (list.length === 1) return `${shortLbl(list[0])} (${eff.layers.length} layers)${rgbTag}`;
+    if (list.length === 2) return `${shortLbl(list[0])} + ${shortLbl(list[1])}${rgbTag}`;
+    return `${shortLbl(list[0])} + ${list.length - 1} more${rgbTag}`;
   }
   if (eff.mode === "custom_effect") {
     const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
-    return hit ? hit.name : "Studio FX";
+    return (hit ? hit.name : "Studio FX") + rgbTag;
   }
   const base = EFFECT_MODE_LABELS[eff.mode] || eff.mode;
   if (eff.mode === "solid" && eff.solid_blink && eff.solid_blink.enabled) {
-    return "Solid Blink";
+    return "Solid Blink" + rgbTag;
   }
   if (eff.mode === "shimmer" && eff.shimmer && eff.shimmer.palette) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
-    return `${base} · ${pal}`;
+    return `${base} · ${pal}${rgbTag}`;
   }
   if (window.TetraColor && window.TetraColor.isColorFxMode(eff.mode) && eff.color_fx) {
     const canon = window.TetraColor.canonicalColorFxMode(eff.mode);
     const layers = Array.isArray(eff.color_fx.layers) ? eff.color_fx.layers : [];
     if (canon === "pattern" && layers.length > 1) {
-      return `Pattern · ${layers.length} layers`;
+      return `Pattern · ${layers.length} layers${rgbTag}`;
     }
     const ly0 = canon === "pattern" && layers.length === 1 ? layers[0] : null;
     const pid = ly0 ? ly0.palette_id : eff.color_fx.palette_id;
     const pname = window.TetraColor.getPaletteName(pid);
     const hasBlink = ly0 ? (ly0.anim === "blink" || !!(ly0.blink && ly0.blink.enabled)) : !!(eff.color_fx.blink && eff.color_fx.blink.enabled);
-    return hasBlink ? `${base} · ${pname} · Blink` : `${base} · ${pname}`;
+    return (hasBlink ? `${base} · ${pname} · Blink` : `${base} · ${pname}`) + rgbTag;
   }
-  return base;
+  return base + rgbTag;
 }
 
 function effectDotStyle(eff) {
@@ -3627,6 +3629,7 @@ function _getGlobalEffectiveEffect() {
     color_fx: c.color_fx,
     custom_effect_id: c.custom_effect_id,
     custom_effect_params: c.custom_effect_params,
+    rgb_only: !!c.rgb_only,
     layers: Array.isArray(c.effect_layers) ? c.effect_layers : [],
   };
 }
@@ -6630,6 +6633,7 @@ function buildDefaultEffectFromGlobal(mode = "global") {
     color_fx: window.TetraColor ? window.TetraColor.normalizeColorFx(g.color_fx) : { ...(g.color_fx || {}) },
     custom_effect_id: _resolveValidCustomEffectId(g.custom_effect_id),
     custom_effect_params: { ...(g.custom_effect_params || {}) },
+    rgb_only: !!g.rgb_only,
   };
 }
 
@@ -6660,6 +6664,7 @@ function mergeEffectDraft(existing) {
       : { ...(base.color_fx || {}), ...(existing.color_fx || {}) },
     custom_effect_id: resolvedCid,
     custom_effect_params: { ...(existing.custom_effect_params || {}) },
+    rgb_only: existing.rgb_only !== undefined ? !!existing.rgb_only : !!base.rgb_only,
   };
 }
 
@@ -6699,11 +6704,23 @@ function _serializeEffLayer(ly, idx = 0) {
 function _initEffModalLayers(effObj, inheritedBase = null, keepOpen = false) {
   effModalInheritedBase = inheritedBase ? JSON.parse(JSON.stringify(inheritedBase)) : null;
   const rawLayers = effObj && Array.isArray(effObj.layers) ? effObj.layers : [];
+  const hasOwn = !!(effObj && effObj.mode && effObj.mode !== "global");
+  if (hasOwn) {
+    effModalRgbOnly = Boolean(effObj.rgb_only || (rawLayers.length && rawLayers.some((ly) => ly && ly.rgb_only)));
+  } else {
+    const inhLayers = Array.isArray(effModalInheritedBase?.layers) ? effModalInheritedBase.layers : [];
+    effModalRgbOnly = Boolean(
+      effModalInheritedBase?.rgb_only || (inhLayers.length && inhLayers.some((ly) => ly && ly.rgb_only))
+    );
+  }
   if (rawLayers.length > 0 && effObj.mode !== "global") {
     effModalLayers = rawLayers.slice(0, MAX_EFFECT_STACK_LAYERS).map((ly, i) => _effLayerFromFlat(ly, i, ly));
   } else {
     effModalLayers = [_effLayerFromFlat(effObj || buildDefaultEffectFromGlobal("global"), 0, { blend_mode: "normal", opacity: 1.0, enabled: true })];
   }
+  effModalLayers.forEach((ly) => {
+    if (ly) ly.rgb_only = effModalRgbOnly;
+  });
   effModalLayerIdx = 0;
   effModalDraft = effModalLayers[0];
   if (!keepOpen) effModalStackOpen = false;
@@ -6712,18 +6729,23 @@ function _initEffModalLayers(effObj, inheritedBase = null, keepOpen = false) {
 }
 
 function _buildEffModalPayload() {
+  const rgbOnly = !!effModalRgbOnly;
   if (!effModalLayers.length) {
-    return effModalDraft ? { ..._stripEffLayerMeta(effModalDraft), layers: [] } : null;
+    return effModalDraft ? { ..._stripEffLayerMeta(effModalDraft), rgb_only: rgbOnly, layers: [] } : null;
   }
   if (effModalLayers.length === 1) {
     const only = effModalLayers[0];
     if (!only.mode || only.mode === "global") {
-      return { ..._stripEffLayerMeta(only), mode: "global", layers: [] };
+      return { ..._stripEffLayerMeta(only), mode: "global", rgb_only: false, layers: [] };
     }
     if (only.enabled !== false && (only.opacity ?? 1) >= 0.999) {
-      return { ..._stripEffLayerMeta(only), layers: [] };
+      return { ..._stripEffLayerMeta(only), rgb_only: rgbOnly, layers: [] };
     }
-    return { ..._stripEffLayerMeta(only), layers: [_serializeEffLayer(only, 0)] };
+    return {
+      ..._stripEffLayerMeta(only),
+      rgb_only: rgbOnly,
+      layers: [{ ..._serializeEffLayer(only, 0), rgb_only: rgbOnly }],
+    };
   }
   const base =
     effModalLayers.find((l) => l.enabled !== false && l.mode && l.mode !== "off" && l.mode !== "global") ||
@@ -6731,7 +6753,71 @@ function _buildEffModalPayload() {
     effModalLayers[0];
   const flat = _stripEffLayerMeta(base);
   if (!flat.mode || flat.mode === "global") flat.mode = "warm_white_shimmer";
-  return { ...flat, layers: effModalLayers.map(_serializeEffLayer) };
+  return {
+    ...flat,
+    rgb_only: rgbOnly,
+    layers: effModalLayers.map((ly, idx) => ({ ..._serializeEffLayer(ly, idx), rgb_only: rgbOnly })),
+  };
+}
+
+function _isWwCwStripType(stripType) {
+  const meta = STRIP_TYPES.find((t) => t.id === stripType);
+  return !!(meta && meta.ch >= 5);
+}
+
+function _lightIdHasWwCwStrip(lightId, visitedVirtual = null) {
+  if (!lightId || typeof lightId !== "string") return false;
+  if (lightId.startsWith("strip:") || lightId.startsWith("zone:")) {
+    const parts = lightId.split(":");
+    const ctrlId = parts[1];
+    const stripIdx = parseInt(parts[2], 10);
+    const item = controllersCache.find((x) => x.config?.id === ctrlId);
+    const st = item?.config?.strips?.[stripIdx];
+    return !!(st && st.enabled !== false && _isWwCwStripType(st.strip_type));
+  }
+  if (lightId.startsWith("virtual:")) {
+    const vid = lightId.slice("virtual:".length);
+    const seen = visitedVirtual || new Set();
+    if (seen.has(vid)) return false;
+    seen.add(vid);
+    const vs = (appConfig?.virtual_strips || []).find((v) => v.id === vid);
+    if (!vs || !Array.isArray(vs.segments)) return false;
+    return vs.segments.some((seg) => _lightIdHasWwCwStrip(seg?.target_id, seen));
+  }
+  return false;
+}
+
+function _effTargetHasWwCwStrip(target) {
+  if (!target) return false;
+  if (target.kind === "strip" || target.kind === "zone") {
+    const item = controllersCache.find((x) => x.config?.id === target.ctrlId);
+    const st = item?.config?.strips?.[target.stripIdx];
+    return !!(st && _isWwCwStripType(st.strip_type));
+  }
+  if (target.kind === "virtual") {
+    return _lightIdHasWwCwStrip(`virtual:${target.virtualId}`);
+  }
+  if (target.kind === "group") {
+    const groups = (appConfig && appConfig.groups) || [];
+    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
+    const grp = byId.get(target.groupId);
+    if (!grp) return false;
+    const gids = [grp.id, ...getGroupDescendantIds(grp.id, childrenByParent)];
+    for (const gid of gids) {
+      const g = byId.get(gid);
+      if (!g) continue;
+      for (const mid of g.members || []) {
+        if (_lightIdHasWwCwStrip(mid)) return true;
+      }
+    }
+    return false;
+  }
+  if (target.kind === "global") {
+    return controllersCache.some((c) =>
+      (c.config?.strips || []).some((s) => s && s.enabled !== false && _isWwCwStripType(s.strip_type))
+    );
+  }
+  return false;
 }
 
 function _applyEffStackOpenUi() {
@@ -6757,7 +6843,8 @@ function _applyEffStackOpenUi() {
       const txt = document.getElementById("effActiveLayerText");
       if (dot) dot.setAttribute("style", effectDotStyle(_stripEffLayerMeta(ly)));
       if (txt) {
-        const name = ly.name || describeEffect(_stripEffLayerMeta(ly));
+        const flatLy = { ..._stripEffLayerMeta(ly), rgb_only: false };
+        const name = ly.name || describeEffect(flatLy);
         const tag = effModalLayerIdx === 0 ? "Base" : `${EFFECT_BLEND_LABELS[ly.blend_mode] || ly.blend_mode} · ${Math.round((ly.opacity ?? 1) * 100)}%`;
         txt.textContent = `Layer ${effModalLayerIdx + 1}/${n}: ${name} (${tag})`;
       }
@@ -6793,7 +6880,7 @@ function renderEffStackPanel() {
     listEl.innerHTML = effModalLayers
       .map((ly, idx) => {
         const flat = _stripEffLayerMeta(ly);
-        const label = ly.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
+        const label = ly.name || (flat.mode === "global" ? "Inherited" : describeEffect({ ...flat, rgb_only: false }));
         const opPct = Math.round((ly.opacity ?? 1) * 100);
         const meta = idx === 0
           ? (opPct < 100 ? `Base · ${opPct}%` : "Base")
@@ -7240,6 +7327,19 @@ function syncEffectModalUi(opts = {}) {
     setSliderIfIdle(document.getElementById("effSolidBlinkOffSpeed"), window.TetraColor.twinkleSpeedToSlider(sb.off_speed), document.getElementById("effSolidBlinkOffSpeedVal"), window.TetraColor.fmtTwinkleSpeed(sb.off_speed));
     if (mode === "solid" && sb.enabled) _startSolidBlinkPreview();
     else _stopSolidBlinkPreview();
+  }
+
+  const rgbOnlyBox = document.getElementById("effRgbOnlyBox");
+  const rgbOnlyCb = document.getElementById("effRgbOnlyToggle");
+  if (rgbOnlyBox) {
+    const showRgbOnly =
+      mode !== "global" &&
+      mode !== "off" &&
+      _effTargetHasWwCwStrip(effModalTarget);
+    rgbOnlyBox.classList.toggle("hidden", !showRgbOnly);
+  }
+  if (rgbOnlyCb) {
+    rgbOnlyCb.checked = !!effModalRgbOnly;
   }
 
   // Per-light / Per-group On/Off Fade Speed (Admin only)
@@ -7788,6 +7888,7 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
       if (effObj.test_speed !== undefined) appConfig.test_speed = effObj.test_speed;
       appConfig.custom_effect_id = effObj.custom_effect_id || "";
       appConfig.custom_effect_params = { ...(effObj.custom_effect_params || {}) };
+      appConfig.rgb_only = !!effObj.rgb_only;
       appConfig.effect_layers = Array.isArray(effObj.layers) ? JSON.parse(JSON.stringify(effObj.layers)) : [];
       if (applyMembers) {
         const isGuest = authRole === "guest";
@@ -7896,7 +7997,7 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
       const dot = activeRow.querySelector(".effect-dot");
       const nameEl = activeRow.querySelector(".eff-stack-name");
       if (dot) dot.setAttribute("style", effectDotStyle(flat));
-      if (nameEl) nameEl.textContent = cur.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
+      if (nameEl) nameEl.textContent = cur.name || (flat.mode === "global" ? "Inherited" : describeEffect({ ...flat, rgb_only: false }));
     }
   }
   const key = `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId || "global"}`;
@@ -7923,6 +8024,7 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
             test_speed: d.test_speed,
             custom_effect_id: d.custom_effect_id || "",
             custom_effect_params: d.custom_effect_params || {},
+            rgb_only: !!d.rgb_only,
             effect_layers: Array.isArray(d.layers) ? d.layers : [],
           };
           if (isLive) patch.live = true;
@@ -8478,6 +8580,7 @@ document.getElementById("btnEffAddLayer")?.addEventListener("click", () => {
     opacity: 1.0,
     enabled: true,
   });
+  added.rgb_only = !!effModalRgbOnly;
   effModalLayers.push(added);
   effModalLayerIdx = effModalLayers.length - 1;
   effModalDraft = effModalLayers[effModalLayerIdx];
@@ -8522,7 +8625,7 @@ document.getElementById("effLayerBlend")?.addEventListener("change", (e) => {
     if (!cur) return;
     cur.name = inp.value.slice(0, 48);
     const activeName = document.querySelector(`#effStackList .eff-stack-row[data-sidx="${effModalLayerIdx}"] .eff-stack-name`);
-    if (activeName) activeName.textContent = cur.name || describeEffect(_stripEffLayerMeta(cur));
+    if (activeName) activeName.textContent = cur.name || describeEffect({ ..._stripEffLayerMeta(cur), rgb_only: false });
     pushEffectModalLive(false);
   });
   inp.addEventListener("change", () => {
@@ -8704,6 +8807,16 @@ document.getElementById("effSolidBlinkEnabled")?.addEventListener("change", (e) 
   effModalDraft.solid_blink.enabled = !!e.target.checked;
   if (!effModalDraft.solid_blink.enabled) _solidBlinkPreviewStore.clear();
   syncEffectModalUi();
+  pushEffectModalLive(true);
+});
+
+document.getElementById("effRgbOnlyToggle")?.addEventListener("change", (e) => {
+  if (!effModalDraft) return;
+  effModalRgbOnly = !!e.target.checked;
+  effModalDraft.rgb_only = effModalRgbOnly;
+  effModalLayers.forEach((ly) => {
+    if (ly) ly.rgb_only = effModalRgbOnly;
+  });
   pushEffectModalLive(true);
 });
 

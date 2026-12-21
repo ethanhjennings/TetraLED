@@ -429,6 +429,7 @@ class EffectStackLayer(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    rgb_only: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -465,6 +466,7 @@ class EffectStackLayer(BaseModel):
             color_fx=self.color_fx,
             custom_effect_id=self.custom_effect_id,
             custom_effect_params=self.custom_effect_params,
+            rgb_only=self.rgb_only,
         )
 
 
@@ -485,6 +487,7 @@ class EffectOverride(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    rgb_only: bool = False
     layers: List[EffectStackLayer] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -492,6 +495,11 @@ class EffectOverride(BaseModel):
         if len(self.layers) > MAX_EFFECT_STACK_LAYERS:
             self.layers = self.layers[:MAX_EFFECT_STACK_LAYERS]
         return self
+
+    def is_rgb_only(self) -> bool:
+        if self.rgb_only:
+            return True
+        return any(ly.rgb_only for ly in self.layers if ly.enabled)
 
     def has_stack(self) -> bool:
         n = len(self.layers)
@@ -638,6 +646,7 @@ class SceneItem(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    rgb_only: bool = False
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
@@ -1161,6 +1170,7 @@ class AppConfig(BaseModel):
     custom_palettes: List[Dict[str, Any]] = Field(default_factory=list)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
+    rgb_only: bool = False
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     effect_presets: List[EffectPreset] = Field(default_factory=list)
     virtual_strips: List[VirtualStrip] = Field(default_factory=list)

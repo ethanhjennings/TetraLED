@@ -6034,6 +6034,233 @@ def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> 
             assert all(e["id"] != "priv_secret_fx" for e in g_fx)
 
 
+def test_effect_rgb_only_toggle_for_ww_cw_strips() -> None:
+    """Verify per-effect `rgb_only` suppresses WW/CW and mixes white via RGB only on 5-ch WW+CW strips."""
+    from pathlib import Path
+    import numpy as np
+    from fastapi.testclient import TestClient
+    from tetramanager.engine import ShowEngine
+    from tetramanager.effects import (
+        ShimmerEffect,
+        WarmWhiteShimmerEffect,
+        render_chase_strobe_controller,
+        render_fast_chase_controller,
+        render_solid_controller,
+        render_sync_strobe_controller,
+    )
+    from tetramanager.engine.channel_mapper import pack_rgb_float_dithered, pack_rgb_u8_for_strip
+    from tetramanager.models import (
+        ControllerConfig,
+        EffectOverride,
+        EffectStackLayer,
+        ShimmerConfig,
+        StripConfig,
+        StripZone,
+        VirtualStrip,
+        VirtualStripSegment,
+        WarmWhiteConfig,
+    )
+    from tetramanager.server import create_app
+
+    fw_strip = StripConfig(id="st_fw", name="Wall", pin=16, count=6, strip_type="fw1906", start_channel=0)
+    ws_strip = StripConfig(id="st_ws", name="RGBW", pin=17, count=2, strip_type="sk6812_rgbw", start_channel=30)
+    ctrl = ControllerConfig(id="c_rgbonly", name="WallNode", ip="192.168.0.215", strips=[fw_strip, ws_strip])
+
+    # 1. WarmWhiteShimmerEffect (both frame_idx and legacy paths)
+    ww_eff = WarmWhiteShimmerEffect()
+    ww_cfg = WarmWhiteConfig(brightness=255, kelvin=4000)
+    for fidx in (0, None):
+        buf_def = ww_eff.render_controller(ctrl, 0.0, ww_cfg, brightness=255, frame_idx=fidx, eff_fps=200.0, rgb_only=False)
+        buf_rgb = ww_eff.render_controller(ctrl, 0.0, ww_cfg, brightness=255, frame_idx=fidx, eff_fps=200.0, rgb_only=True)
+        # Default FW1906 at 4000K uses dedicated WW+CW (RGB == 0)
+        assert buf_def[0] == 0 and buf_def[1] == 0 and buf_def[2] == 0
+        assert buf_def[3] > 0 and buf_def[4] > 0
+        # RGB Only on FW1906 zeroes WW & CW on every pixel and drives R/G/B > 0
+        for p in range(6):
+            off = p * 5
+            assert buf_rgb[off] > 0 and buf_rgb[off + 1] > 0 and buf_rgb[off + 2] > 0
+            assert buf_rgb[off + 3] == 0 and buf_rgb[off + 4] == 0
+        # 4-ch RGBW strip (no WW+CW) is unaffected by rgb_only
+        assert buf_rgb[30 + 3] > 0
+
+    # 2. Solid color (both frame_idx and legacy paths)
+    for fidx in (0, None):
+        s_def = render_solid_controller(ctrl, [255, 255, 255], brightness=255, gamma=1.0, frame_idx=fidx, eff_fps=200.0, rgb_only=False)
+        s_rgb = render_solid_controller(ctrl, [255, 255, 255], brightness=255, gamma=1.0, frame_idx=fidx, eff_fps=200.0, rgb_only=True)
+        assert s_def[0] == 0 and s_def[3] == 255 and s_def[4] > 0
+        for p in range(6):
+            off = p * 5
+            assert tuple(s_rgb[off : off + 5]) == (255, 255, 255, 0, 0)
+        assert s_rgb[30 + 3] == 255
+
+    # 3. Shimmer, Fast Chase, Sync Strobe, Chase+Strobe
+    sh = ShimmerEffect()
+    sh_cfg = ShimmerConfig(palette="warm_gold", intensity=0.5, speed=1.0)
+    sh_def = sh.render_controller(ctrl, 0.25, sh_cfg, brightness=255, frame_idx=0, enable_dither=False, rgb_only=False)
+    sh_rgb = sh.render_controller(ctrl, 0.25, sh_cfg, brightness=255, frame_idx=0, enable_dither=False, rgb_only=True)
+    assert any(sh_def[p * 5 + 3] > 0 or sh_def[p * 5 + 4] > 0 for p in range(6))
+    assert all(sh_rgb[p * 5 + 3] == 0 and sh_rgb[p * 5 + 4] == 0 for p in range(6))
+    assert any(sh_rgb[p * 5] > 0 for p in range(6))
+
+    fc_def = render_fast_chase_controller(ctrl, 0.1, speed=1.0, brightness=255, wire_ready=True, eff_fps=0.0, rgb_only=False)
+    fc_rgb = render_fast_chase_controller(ctrl, 0.1, speed=1.0, brightness=255, wire_ready=True, eff_fps=0.0, rgb_only=True)
+    assert any(fc_def[p * 5 + 3] > 0 or fc_def[p * 5 + 4] > 0 for p in range(6))
+    assert all(fc_rgb[p * 5 + 3] == 0 and fc_rgb[p * 5 + 4] == 0 for p in range(6))
+    assert any(fc_rgb[p * 5] > 0 for p in range(6))
+
+    ss_def = render_sync_strobe_controller(ctrl, 0.005, speed=1.0, rgb_only=False)
+    ss_rgb = render_sync_strobe_controller(ctrl, 0.005, speed=1.0, rgb_only=True)
+    assert tuple(ss_def[0:5]) == (0, 0, 0, 220, 255)
+    assert tuple(ss_rgb[0:5]) == (255, 255, 255, 0, 0)
+
+    cs_def = render_chase_strobe_controller(ctrl, 0.005, speed=1.0, brightness=255, wire_ready=True, eff_fps=0.0, rgb_only=False)
+    cs_rgb = render_chase_strobe_controller(ctrl, 0.005, speed=1.0, brightness=255, wire_ready=True, eff_fps=0.0, rgb_only=True)
+    assert cs_def[3] > 0 and cs_def[4] > 0 and cs_def[0] == 0
+    assert tuple(cs_rgb[0:5]) == (255, 255, 255, 0, 0)
+
+    # 4. Channel packers (Custom shaders, stacked effects, virtual strips)
+    white_f = np.ones((6, 3), dtype=np.float32)
+    pf_def = pack_rgb_float_dithered(white_f, fw_strip, frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, rgb_only=False)
+    pf_rgb = pack_rgb_float_dithered(white_f, fw_strip, frame_idx=0, brightness=255, gamma=1.0, enable_dither=False, rgb_only=True)
+    assert pf_def[0] == 0 and pf_def[3] == 255 and pf_def[4] > 0
+    assert all(tuple(pf_rgb[p * 5 : p * 5 + 5]) == (255, 255, 255, 0, 0) for p in range(6))
+
+    white_u8 = np.full((6, 3), 255, dtype=np.uint8)
+    pu_def = pack_rgb_u8_for_strip(white_u8, fw_strip, rgb_only=False)
+    pu_rgb = pack_rgb_u8_for_strip(white_u8, fw_strip, rgb_only=True)
+    assert pu_def[0] == 0 and pu_def[3] == 255 and pu_def[4] > 0
+    assert all(tuple(pu_rgb[p * 5 : p * 5 + 5]) == (255, 255, 255, 0, 0) for p in range(6))
+
+    # 5. Full ShowEngine + API: zoned mixed rgb_only, stacked effect, virtual strip, global + scenes + presets + guest
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as admin:
+            eng = app.state.engine
+            zoned_ctrl = ControllerConfig(
+                id="c_zoned_fw",
+                name="ZonedWall",
+                ip="192.168.0.216",
+                strips=[
+                    StripConfig(
+                        id="st_z0",
+                        name="Front Wall GPIO",
+                        pin=16,
+                        count=6,
+                        strip_type="fw1906",
+                        start_channel=0,
+                        zones=[
+                            StripZone(
+                                name="Column",
+                                start_led=0,
+                                stop_led=3,
+                                effect=EffectOverride(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(brightness=255, kelvin=4000), rgb_only=True),
+                            ),
+                            StripZone(
+                                name="Wall",
+                                start_led=3,
+                                stop_led=6,
+                                effect=EffectOverride(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(brightness=255, kelvin=4000), rgb_only=False),
+                            ),
+                        ],
+                    )
+                ],
+            )
+            eng.upsert_controller(zoned_ctrl)
+            frame = eng._render_controller_idle_frame(
+                zoned_ctrl,
+                t_sec=0.0,
+                global_brightness=255,
+                gamma=1.0,
+                wire_lut=None,
+                shimmer_frame=0,
+                current_tick=0,
+                fps=60,
+                group_map={},
+                global_eff=eng._global_effect_from_cfg(eng.get_config()),
+                ctrl_eff_fps=60.0,
+            )
+            # Zone 0 (pixels 0..2): RGB only (WW=0, CW=0, RGB>0)
+            for p in range(3):
+                off = p * 5
+                assert frame[off] > 0 and frame[off + 1] > 0 and frame[off + 2] > 0
+                assert frame[off + 3] == 0 and frame[off + 4] == 0
+            # Zone 1 (pixels 3..5): Native WW+CW (RGB=0, WW>0, CW>0)
+            for p in range(3, 6):
+                off = p * 5
+                assert frame[off] == 0 and frame[off + 1] == 0 and frame[off + 2] == 0
+                assert frame[off + 3] > 0 and frame[off + 4] > 0
+
+            # Stacked effect with rgb_only=True
+            stack_eff = EffectOverride(
+                mode="solid",
+                rgb_only=True,
+                layers=[
+                    EffectStackLayer(mode="solid", solid_color=[255, 255, 255], blend_mode="normal", opacity=1.0),
+                    EffectStackLayer(mode="solid", solid_color=[255, 255, 255], blend_mode="add", opacity=0.5),
+                ],
+            )
+            stack_buf = eng._render_effect_wire_buffer(
+                zoned_ctrl, stack_eff, 0.0, 255, 1.0, None, 0, 0, 60, ctrl_eff_fps=60.0
+            )
+            assert all(tuple(stack_buf[p * 5 : p * 5 + 5]) == (255, 255, 255, 0, 0) for p in range(6))
+
+            # Virtual combo strip with rgb_only=True
+            vs = VirtualStrip(
+                id="vs_fw",
+                name="Combo FW",
+                power=True,
+                brightness=255,
+                segments=[VirtualStripSegment(target_id="zone:c_zoned_fw:0:1")],
+                effect=EffectOverride(mode="solid", solid_color=[255, 255, 255], rgb_only=True),
+            )
+            cfg_vs = eng.get_config().model_copy(update={"virtual_strips": [vs]})
+            ctrl_ov, _ = eng._compute_virtual_strip_overlays(
+                cfg_vs, [(vs, 1.0, 255.0, vs.effect)], 0.0, 60, 0, 0, 60.0
+            )
+            ov_frame = eng._apply_virtual_overlays_to_frame(
+                zoned_ctrl,
+                bytes(zoned_ctrl.total_channels()),
+                ctrl_ov["c_zoned_fw"],
+                global_brightness=255,
+                gamma=1.0,
+                frame_idx=0,
+                eff_fps=60.0,
+                enable_dither=False,
+                min_lit=0.5,
+            )
+            for p in range(3, 6):
+                off = p * 5
+                assert tuple(ov_frame[off : off + 5]) == (255, 255, 255, 0, 0)
+
+            # Global settings + Scene save/restore + EffectPreset + Guest Mode API
+            eng.security.set_ui_password("adminpass123", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            assert admin.post("/api/auth/login", json={"password": "adminpass123"}).status_code == 200
+            guest = TestClient(app)
+            assert guest.post("/api/auth/guest").status_code == 200
+
+            r_g = guest.patch("/api/settings", json={"idle_mode": "warm_white_shimmer", "rgb_only": True})
+            assert r_g.status_code == 200, r_g.text
+            assert r_g.json()["rgb_only"] is True
+            assert eng.get_config().rgb_only is True
+
+            # Save scene with global rgb_only=True, flip off, then activate scene and verify restored
+            sc = eng.capture_scene(name="RGB White Scene", accent_color="#ffffff")
+            assert sc.rgb_only is True
+            eng.update_settings({"rgb_only": False})
+            assert eng.get_config().rgb_only is False
+            eng.activate_scene(sc.id)
+            assert eng.get_config().rgb_only is True
+
+            # Save EffectPreset with rgb_only=True
+            r_pre = admin.post(
+                "/api/effect-presets",
+                json={"name": "RGB Warm", "effect": {"mode": "warm_white_shimmer", "rgb_only": True}},
+            )
+            assert r_pre.status_code == 200, r_pre.text
+            assert r_pre.json()["preset"]["effect"]["rgb_only"] is True
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -6075,7 +6302,8 @@ def run_all() -> None:
     test_hue_subset_entertainment_area_and_dirty_filter()
     test_stateful_blink_palette_gradient_solid_and_hue()
     test_guest_stale_private_custom_effect_id_does_not_block_other_effects()
-    print("tests/test_reliability_and_hil.py OK (40 tests)")
+    test_effect_rgb_only_toggle_for_ww_cw_strips()
+    print("tests/test_reliability_and_hil.py OK (41 tests)")
 
 
 if __name__ == "__main__":

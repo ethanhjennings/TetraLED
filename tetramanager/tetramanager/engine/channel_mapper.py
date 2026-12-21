@@ -209,6 +209,7 @@ def pack_rgb_float_dithered(
     pixel_scales: Optional[List[float]] = None,
     uniform_scale: float = 1.0,
     min_lit: float = MIN_LIT_PWM,
+    rgb_only: bool = False,
 ) -> bytes:
     """Convert float32 `[0, 1]` RGB directly to standardized logical DDP bytes with float gamma,
     float global + strip/zone brightness, float white-extraction, and single-stage chroma-locked
@@ -254,6 +255,22 @@ def pack_rgb_float_dithered(
     r = pwm[:, 0]
     g = pwm[:, 1]
     b = pwm[:, 2]
+    use_rgb_only = bool(rgb_only and bpp >= 5)
+    if use_rgb_only:
+        out_f = np.zeros((cnt, bpp), dtype=np.float32)
+        out_f[:, 0] = r
+        out_f[:, 1] = g
+        out_f[:, 2] = b
+        if has_wb:
+            out_f[:, :3] *= np.asarray(wb[:3], dtype=np.float32)[None, :]
+        u8 = (
+            dither_float_to_u8(out_f, frame_idx, eff_fps=eff_fps)
+            if use_dither
+            else quantize_rgb_float_to_u8(out_f, min_lit=min_lit)
+        )
+        u8[:, 3:] = 0
+        return u8.tobytes()
+
     w = np.minimum(np.minimum(r, g), b)
     if bpp >= 5:
         out_f = np.empty((cnt, 5), dtype=np.float32)
@@ -295,7 +312,7 @@ def pack_rgb_float_dithered(
     return u8.tobytes()
 
 
-def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
+def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig, rgb_only: bool = False) -> bytes:
     """Pack (count, 3) uint8 RGB into one StripConfig's standardized logical DDP layout.
 
     DDP wire payloads are always logical RGB (3-ch), RGBW (4-ch), or RGBCCT (5-ch)
@@ -315,6 +332,12 @@ def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
     g = rgb_u8[:, 1]
     b = rgb_u8[:, 2]
     w = np.minimum(np.minimum(r, g), b)
+    if bpp >= 5 and rgb_only:
+        arr = np.zeros((cnt, bpp), dtype=np.uint8)
+        arr[:, 0] = r
+        arr[:, 1] = g
+        arr[:, 2] = b
+        return arr.tobytes()
     if bpp >= 5:
         # Native logical RGBCCT (FW1906 / 5-channel)
         arr = np.empty((cnt, 5), dtype=np.uint8)
@@ -610,8 +633,8 @@ class ChannelMapper:
         return get_strip_bri_lut(brightness, min_lit=min_lit)
 
     @staticmethod
-    def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig) -> bytes:
-        return pack_rgb_u8_for_strip(rgb_u8, strip)
+    def pack_rgb_u8_for_strip(rgb_u8: np.ndarray, strip: StripConfig, rgb_only: bool = False) -> bytes:
+        return pack_rgb_u8_for_strip(rgb_u8, strip, rgb_only=rgb_only)
 
     @staticmethod
     def pack_rgb_float_dithered(
@@ -622,6 +645,7 @@ class ChannelMapper:
         gamma: float = 1.0,
         enable_dither: bool = True,
         min_lit: float = MIN_LIT_PWM,
+        rgb_only: bool = False,
     ) -> bytes:
         return pack_rgb_float_dithered(
             rgb_f,
@@ -631,6 +655,7 @@ class ChannelMapper:
             gamma=gamma,
             enable_dither=enable_dither,
             min_lit=min_lit,
+            rgb_only=rgb_only,
         )
 
     @staticmethod

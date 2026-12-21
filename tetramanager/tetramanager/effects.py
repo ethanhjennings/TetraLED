@@ -191,6 +191,7 @@ class WarmWhiteShimmerEffect:
         eff_fps: float = 200.0,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
         min_lit: float = MIN_LIT_PWM,
+        rgb_only: bool = False,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -223,8 +224,9 @@ class WarmWhiteShimmerEffect:
                 start = strip.start_channel if strip.start_channel >= 0 else cursor
                 if start < total_ch:
                     n_pix = min(strip.count, (total_ch - start) // bpp)
+                    use_rgb_only = bool(rgb_only and bpp >= 5)
                     if bpp >= 5:
-                        ch_base = ch_5
+                        ch_base = (ch_rgb[0], ch_rgb[1], ch_rgb[2], 0.0, 0.0) if use_rgb_only else ch_5
                     elif bpp == 4:
                         ch_base = ch_4
                     elif strip.strip_type == "ws2812_wwa":
@@ -240,7 +242,10 @@ class WarmWhiteShimmerEffect:
                         else (1.0, None)
                     )
                     use_wash4 = dither_on and n_pix >= 8
-                    white_ch_start = 0 if strip.strip_type == "ws2812_wwa" else (3 if bpp >= 4 else 99)
+                    white_ch_start = (
+                        0 if strip.strip_type == "ws2812_wwa"
+                        else (99 if use_rgb_only else (3 if bpp >= 4 else 99))
+                    )
                     if px_s is None:
                         sc = base_scale255 * (1.0 if uni_s is None else uni_s)
                         if sc > 0.0:
@@ -306,7 +311,7 @@ class WarmWhiteShimmerEffect:
                 n_pix = min(strip.count, (total_ch - start) // bpp)
                 if n_pix > 0:
                     if bpp >= 5:
-                        raw_ch = ch_5
+                        raw_ch = (ch_rgb[0], ch_rgb[1], ch_rgb[2], 0.0, 0.0) if rgb_only else ch_5
                     elif bpp == 4:
                         raw_ch = ch_4
                     elif strip.strip_type == "ws2812_wwa":
@@ -451,6 +456,7 @@ class ShimmerEffect:
         enable_dither: bool = True,
         strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
         min_lit: float = MIN_LIT_PWM,
+        rgb_only: bool = False,
     ) -> bytes:
         total_ch = controller.total_channels()
         if total_ch <= 0:
@@ -595,7 +601,7 @@ class ShimmerEffect:
                 if diff_gain == 0.0:
                     er = eg = eb = eww = ecw = init_err if ((p & 1) == 0) else -init_err
 
-                if bpp >= 5:
+                if bpp >= 5 and not rgb_only:
                     if is_white_family:
                         if is_cool_ice:
                             ww_v = lvl * (0.35 + 0.30 * white_kiss)
@@ -870,6 +876,7 @@ def render_solid_controller(
     t_sec: float = 0.0,
     blink: Optional[BlinkConfig] = None,
     state_key: str = "",
+    rgb_only: bool = False,
 ) -> bytes:
     total_ch = controller.total_channels()
     if total_ch <= 0:
@@ -903,8 +910,9 @@ def render_solid_controller(
             start = strip.start_channel if strip.start_channel >= 0 else cursor
             if start < total_ch:
                 n_pix = min(strip.count, (total_ch - start) // bpp)
+                use_rgb_only = bool(rgb_only and bpp >= 5)
                 if bpp >= 5:
-                    ch_base = (rf - wf, gf - wf, bf - wf, wf, wf * 0.65)
+                    ch_base = (rf, gf, bf, 0.0, 0.0) if use_rgb_only else (rf - wf, gf - wf, bf - wf, wf, wf * 0.65)
                 elif bpp == 4:
                     ch_base = (rf - wf, gf - wf, bf - wf, wf)
                 else:
@@ -918,7 +926,7 @@ def render_solid_controller(
                     else (1.0, None)
                 )
                 use_wash4 = dither_on and n_pix >= 8
-                white_ch_start = 3 if bpp >= 4 else 99
+                white_ch_start = 99 if use_rgb_only else (3 if bpp >= 4 else 99)
                 blink_lum = (
                     STATEFUL_BLINK.step(
                         f"{skey_base}:solid:s{si}",
@@ -1024,13 +1032,19 @@ def render_solid_controller(
             gp = int(round(g * bl)) if blink_lum is not None else g
             bp = int(round(b * bl)) if blink_lum is not None else b
             wp = min(rp, gp, bp) if blink_lum is not None else w_auto
-            if bpp >= 5:
+            if bpp >= 5 and not rgb_only:
                 # Extract neutral white into WW/CW on RGBCCT strips
                 buf[off]     = rp - wp
                 buf[off + 1] = gp - wp
                 buf[off + 2] = bp - wp
                 buf[off + 3] = wp
                 buf[off + 4] = round_pwm_u8(wp * 0.65, min_lit=min_lit)
+            elif bpp >= 5:
+                buf[off]     = rp
+                buf[off + 1] = gp
+                buf[off + 2] = bp
+                buf[off + 3] = 0
+                buf[off + 4] = 0
             elif bpp == 4:
                 buf[off]     = rp - wp
                 buf[off + 1] = gp - wp
@@ -1171,6 +1185,7 @@ def render_fast_chase_controller(
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     min_lit: float = MIN_LIT_PWM,
+    rgb_only: bool = False,
 ) -> bytes:
     """Silky zero-cliff linear-light Gaussian sub-pixel comet chase synchronized across controllers.
 
@@ -1256,7 +1271,7 @@ def render_fast_chase_controller(
                 if -front_width < dist <= 0.0:
                     alpha = (exp(-0.5 * (dist / 0.95) ** 2) - front_floor) * front_norm
                     if alpha > 0.0:
-                        if bpp >= 5:
+                        if bpp >= 5 and not rgb_only:
                             r_lin += 0.25 * alpha
                             g_lin += 0.65 * alpha
                             b_lin += 1.00 * alpha
@@ -1278,7 +1293,7 @@ def render_fast_chase_controller(
                         red_mix = min(1.0, max(0.0, (dist - 2.2) / 4.2))
                         cyan_mix = max(0.0, (1.0 - core) * (1.0 - red_mix))
 
-                        if bpp >= 5:
+                        if bpp >= 5 and not rgb_only:
                             r_lin += env * (0.25 * core + 1.00 * red_mix)
                             g_lin += env * (0.65 * core + 0.85 * cyan_mix)
                             b_lin += env * (1.00 * core + 1.00 * cyan_mix)
@@ -1303,7 +1318,7 @@ def render_fast_chase_controller(
                     qr = 0 if fr <= 0.0 else (255 if fr >= 255.0 else min(255, int(fr + thresh)))
                     qg = 0 if fg <= 0.0 else (255 if fg >= 255.0 else min(255, int(fg + thresh)))
                     qb = 0 if fb <= 0.0 else (255 if fb >= 255.0 else min(255, int(fb + thresh)))
-                    if bpp >= 5:
+                    if bpp >= 5 and not rgb_only:
                         fww = ww_lin * scale255 * wb_ww
                         fcw = cw_lin * scale255 * wb_cw
                         qww = 0 if fww <= 0.0 else (255 if fww >= 255.0 else min(255, int(fww + thresh)))
@@ -1381,7 +1396,10 @@ def render_fast_chase_controller(
 
 
 def render_sync_strobe_controller(
-    controller: ControllerConfig, t_sec: float, speed: float = 1.0
+    controller: ControllerConfig,
+    t_sec: float,
+    speed: float = 1.0,
+    rgb_only: bool = False,
 ) -> bytes:
     """High-contrast synchronized strobe across all controllers for latency inspection.
 
@@ -1417,7 +1435,7 @@ def render_sync_strobe_controller(
                 break
             if color_slot in (0, 2):
                 # Crisp full white flash
-                if bpp >= 5:
+                if bpp >= 5 and not rgb_only:
                     _set_pixel(buf, off, bpp, 0, 0, 0, 220, 255)
                 elif bpp == 4:
                     _set_pixel(buf, off, bpp, 0, 0, 0, 255)
@@ -1443,6 +1461,7 @@ def render_chase_strobe_controller(
     eff_fps: float = 200.0,
     strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
     min_lit: float = MIN_LIT_PWM,
+    rgb_only: bool = False,
 ) -> bytes:
     """Combined latency test: silky zero-cliff comet chase + crisp 1-frame sync flash on every beat."""
     spd = max(0.25, min(3.0, float(speed)))
@@ -1483,7 +1502,7 @@ def render_chase_strobe_controller(
                 bri_f = (base_bri * px_s[p]) if px_s is not None else uni_bri
                 if bri_f <= 1e-6 or (min_lit > 0.0 and bri_f < min_lit):
                     continue
-                if bpp >= 5:
+                if bpp >= 5 and not rgb_only:
                     qww = round_pwm_u8(bri_f * (200.0 / 255.0) * wb[3], min_lit=min_lit)
                     qcw = round_pwm_u8(bri_f * wb[4], min_lit=min_lit)
                     _set_pixel(buf, off, bpp, 0, 0, 0, qww, qcw)
@@ -1513,6 +1532,7 @@ def render_chase_strobe_controller(
         eff_fps=eff_fps,
         strip_scales=strip_scales,
         min_lit=min_lit,
+        rgb_only=rgb_only,
     )
 
 
