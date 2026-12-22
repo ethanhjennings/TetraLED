@@ -580,7 +580,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "color_fx",
         "custom_effect_id",
         "custom_effect_params",
-        "rgb_only",
         "effect_layers",
         "home_bpm",
     }

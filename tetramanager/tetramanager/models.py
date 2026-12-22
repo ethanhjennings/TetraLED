@@ -429,7 +429,6 @@ class EffectStackLayer(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
-    rgb_only: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -466,7 +465,6 @@ class EffectStackLayer(BaseModel):
             color_fx=self.color_fx,
             custom_effect_id=self.custom_effect_id,
             custom_effect_params=self.custom_effect_params,
-            rgb_only=self.rgb_only,
         )
 
 
@@ -487,7 +485,6 @@ class EffectOverride(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
-    rgb_only: bool = False
     layers: List[EffectStackLayer] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -495,11 +492,6 @@ class EffectOverride(BaseModel):
         if len(self.layers) > MAX_EFFECT_STACK_LAYERS:
             self.layers = self.layers[:MAX_EFFECT_STACK_LAYERS]
         return self
-
-    def is_rgb_only(self) -> bool:
-        if self.rgb_only:
-            return True
-        return any(ly.rgb_only for ly in self.layers if ly.enabled)
 
     def has_stack(self) -> bool:
         n = len(self.layers)
@@ -646,7 +638,6 @@ class SceneItem(BaseModel):
     color_fx: ColorFxConfig = Field(default_factory=ColorFxConfig)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
-    rgb_only: bool = False
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
@@ -700,6 +691,8 @@ class StripConfig(VisibilitySyncMixin, BaseModel):
     # How xLights .fseq channels map onto 4-ch/5-ch strips:
     # "rgb_auto_white" (3ch xLights RGB -> auto WW/CW), "rgb_only" (3ch RGB), "native" (4ch/5ch direct)
     fseq_mode: str = Field(default="rgb_auto_white")
+    # For 5-ch WW+CW strips (fw1906, ws2805): mix white via RGB only and keep WW/CW channels at 0
+    rgb_only: bool = False
     reversed: bool = False
     start_channel: int = Field(default=0, ge=0)  # Local 0-based DDP byte offset on this TetraNode
     # Optional explicit 1-based xLights/FSEQ start channel override (None = auto-chain after previous GPIO)
@@ -751,6 +744,10 @@ class StripConfig(VisibilitySyncMixin, BaseModel):
 
     def ddp_channels_per_led(self) -> int:
         return STRIP_TYPE_DDP_CHANNELS.get(self.strip_type, 3)
+
+    def use_rgb_only(self) -> bool:
+        """Return True when a 5-ch WW+CW strip should mix white via RGB only (WW=0, CW=0)."""
+        return bool(self.rgb_only) and self.ddp_channels_per_led() >= 5
 
     def white_balance_factors(self) -> tuple[float, ...]:
         """Return per-DDP-channel trim tuple matching this strip's logical wire layout."""
@@ -1170,7 +1167,6 @@ class AppConfig(BaseModel):
     custom_palettes: List[Dict[str, Any]] = Field(default_factory=list)
     custom_effect_id: str = Field(default="")
     custom_effect_params: Dict[str, object] = Field(default_factory=dict)
-    rgb_only: bool = False
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     effect_presets: List[EffectPreset] = Field(default_factory=list)
     virtual_strips: List[VirtualStrip] = Field(default_factory=list)

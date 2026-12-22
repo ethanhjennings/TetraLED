@@ -1024,7 +1024,6 @@ class ShowEngine(
                 "warm_white",
                 "shimmer",
                 "color_fx",
-                "rgb_only",
             )
         )
         if defer_save or visual_changed or "test_speed" in updates:
@@ -1273,6 +1272,7 @@ class ShowEngine(
             self._wb_preview_overrides.pop(ctrl.id, None)
         with self._relay_wake_lock:
             self._ctrl_relay_wake_sent_mono.pop(ctrl.id, None)
+        self._notify_interactive_control()
         return saved
 
     def set_controller_security_mode(self, controller_id: str, mode: str) -> ControllerConfig:
@@ -3418,7 +3418,6 @@ class ShowEngine(
                 color_fx=cfg.color_fx.model_copy(deep=True),
                 custom_effect_id=str(cfg.custom_effect_id or ""),
                 custom_effect_params=dict(cfg.custom_effect_params or {}),
-                rgb_only=bool(cfg.rgb_only),
                 effect_layers=[ly.model_copy(deep=True) for ly in (cfg.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS],
                 lights=lights,
                 groups=groups,
@@ -3575,7 +3574,6 @@ class ShowEngine(
             cfg.color_fx = sc.color_fx.model_copy(deep=True)
             cfg.custom_effect_id = str(sc.custom_effect_id or "")
             cfg.custom_effect_params = dict(sc.custom_effect_params or {})
-            cfg.rgb_only = bool(sc.rgb_only)
             cfg.effect_layers = [ly.model_copy(deep=True) for ly in (sc.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS]
             if sc.global_brightness is not None:
                 cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))

@@ -140,7 +140,6 @@ let effModalDraft = null;
 let effModalLayers = [];
 let effModalLayerIdx = 0;
 let effModalStackOpen = false;
-let effModalRgbOnly = false;
 let effModalInheritedBase = null;
 let effModalTransition = null;
 let effModalTimer = null;
@@ -2922,7 +2921,6 @@ function hasCustomEffect(eff) {
 
 function describeEffect(eff) {
   if (!hasCustomEffect(eff)) return "Global";
-  const rgbTag = eff.rgb_only ? " · RGB" : "";
   if (Array.isArray(eff.layers) && eff.layers.length > 1) {
     const active = eff.layers.filter((l) => l && l.enabled !== false);
     const list = active.length ? active : eff.layers;
@@ -2933,35 +2931,35 @@ function describeEffect(eff) {
       }
       return EFFECT_MODE_LABELS[l.mode] || l.mode || "Effect";
     };
-    if (list.length === 1) return `${shortLbl(list[0])} (${eff.layers.length} layers)${rgbTag}`;
-    if (list.length === 2) return `${shortLbl(list[0])} + ${shortLbl(list[1])}${rgbTag}`;
-    return `${shortLbl(list[0])} + ${list.length - 1} more${rgbTag}`;
+    if (list.length === 1) return `${shortLbl(list[0])} (${eff.layers.length} layers)`;
+    if (list.length === 2) return `${shortLbl(list[0])} + ${shortLbl(list[1])}`;
+    return `${shortLbl(list[0])} + ${list.length - 1} more`;
   }
   if (eff.mode === "custom_effect") {
     const hit = customEffectsCache.find((e) => e.id === eff.custom_effect_id);
-    return (hit ? hit.name : "Studio FX") + rgbTag;
+    return hit ? hit.name : "Studio FX";
   }
   const base = EFFECT_MODE_LABELS[eff.mode] || eff.mode;
   if (eff.mode === "solid" && eff.solid_blink && eff.solid_blink.enabled) {
-    return "Solid Blink" + rgbTag;
+    return "Solid Blink";
   }
   if (eff.mode === "shimmer" && eff.shimmer && eff.shimmer.palette) {
     const pal = SHIMMER_PALETTE_LABELS[eff.shimmer.palette] || eff.shimmer.palette;
-    return `${base} · ${pal}${rgbTag}`;
+    return `${base} · ${pal}`;
   }
   if (window.TetraColor && window.TetraColor.isColorFxMode(eff.mode) && eff.color_fx) {
     const canon = window.TetraColor.canonicalColorFxMode(eff.mode);
     const layers = Array.isArray(eff.color_fx.layers) ? eff.color_fx.layers : [];
     if (canon === "pattern" && layers.length > 1) {
-      return `Pattern · ${layers.length} layers${rgbTag}`;
+      return `Pattern · ${layers.length} layers`;
     }
     const ly0 = canon === "pattern" && layers.length === 1 ? layers[0] : null;
     const pid = ly0 ? ly0.palette_id : eff.color_fx.palette_id;
     const pname = window.TetraColor.getPaletteName(pid);
     const hasBlink = ly0 ? (ly0.anim === "blink" || !!(ly0.blink && ly0.blink.enabled)) : !!(eff.color_fx.blink && eff.color_fx.blink.enabled);
-    return (hasBlink ? `${base} · ${pname} · Blink` : `${base} · ${pname}`) + rgbTag;
+    return hasBlink ? `${base} · ${pname} · Blink` : `${base} · ${pname}`;
   }
-  return base + rgbTag;
+  return base;
 }
 
 function effectDotStyle(eff) {
@@ -3629,7 +3627,6 @@ function _getGlobalEffectiveEffect() {
     color_fx: c.color_fx,
     custom_effect_id: c.custom_effect_id,
     custom_effect_params: c.custom_effect_params,
-    rgb_only: !!c.rgb_only,
     layers: Array.isArray(c.effect_layers) ? c.effect_layers : [],
   };
 }
@@ -6633,7 +6630,6 @@ function buildDefaultEffectFromGlobal(mode = "global") {
     color_fx: window.TetraColor ? window.TetraColor.normalizeColorFx(g.color_fx) : { ...(g.color_fx || {}) },
     custom_effect_id: _resolveValidCustomEffectId(g.custom_effect_id),
     custom_effect_params: { ...(g.custom_effect_params || {}) },
-    rgb_only: !!g.rgb_only,
   };
 }
 
@@ -6664,7 +6660,6 @@ function mergeEffectDraft(existing) {
       : { ...(base.color_fx || {}), ...(existing.color_fx || {}) },
     custom_effect_id: resolvedCid,
     custom_effect_params: { ...(existing.custom_effect_params || {}) },
-    rgb_only: existing.rgb_only !== undefined ? !!existing.rgb_only : !!base.rgb_only,
   };
 }
 
@@ -6704,23 +6699,11 @@ function _serializeEffLayer(ly, idx = 0) {
 function _initEffModalLayers(effObj, inheritedBase = null, keepOpen = false) {
   effModalInheritedBase = inheritedBase ? JSON.parse(JSON.stringify(inheritedBase)) : null;
   const rawLayers = effObj && Array.isArray(effObj.layers) ? effObj.layers : [];
-  const hasOwn = !!(effObj && effObj.mode && effObj.mode !== "global");
-  if (hasOwn) {
-    effModalRgbOnly = Boolean(effObj.rgb_only || (rawLayers.length && rawLayers.some((ly) => ly && ly.rgb_only)));
-  } else {
-    const inhLayers = Array.isArray(effModalInheritedBase?.layers) ? effModalInheritedBase.layers : [];
-    effModalRgbOnly = Boolean(
-      effModalInheritedBase?.rgb_only || (inhLayers.length && inhLayers.some((ly) => ly && ly.rgb_only))
-    );
-  }
   if (rawLayers.length > 0 && effObj.mode !== "global") {
     effModalLayers = rawLayers.slice(0, MAX_EFFECT_STACK_LAYERS).map((ly, i) => _effLayerFromFlat(ly, i, ly));
   } else {
     effModalLayers = [_effLayerFromFlat(effObj || buildDefaultEffectFromGlobal("global"), 0, { blend_mode: "normal", opacity: 1.0, enabled: true })];
   }
-  effModalLayers.forEach((ly) => {
-    if (ly) ly.rgb_only = effModalRgbOnly;
-  });
   effModalLayerIdx = 0;
   effModalDraft = effModalLayers[0];
   if (!keepOpen) effModalStackOpen = false;
@@ -6729,23 +6712,18 @@ function _initEffModalLayers(effObj, inheritedBase = null, keepOpen = false) {
 }
 
 function _buildEffModalPayload() {
-  const rgbOnly = !!effModalRgbOnly;
   if (!effModalLayers.length) {
-    return effModalDraft ? { ..._stripEffLayerMeta(effModalDraft), rgb_only: rgbOnly, layers: [] } : null;
+    return effModalDraft ? { ..._stripEffLayerMeta(effModalDraft), layers: [] } : null;
   }
   if (effModalLayers.length === 1) {
     const only = effModalLayers[0];
     if (!only.mode || only.mode === "global") {
-      return { ..._stripEffLayerMeta(only), mode: "global", rgb_only: false, layers: [] };
+      return { ..._stripEffLayerMeta(only), mode: "global", layers: [] };
     }
     if (only.enabled !== false && (only.opacity ?? 1) >= 0.999) {
-      return { ..._stripEffLayerMeta(only), rgb_only: rgbOnly, layers: [] };
+      return { ..._stripEffLayerMeta(only), layers: [] };
     }
-    return {
-      ..._stripEffLayerMeta(only),
-      rgb_only: rgbOnly,
-      layers: [{ ..._serializeEffLayer(only, 0), rgb_only: rgbOnly }],
-    };
+    return { ..._stripEffLayerMeta(only), layers: [_serializeEffLayer(only, 0)] };
   }
   const base =
     effModalLayers.find((l) => l.enabled !== false && l.mode && l.mode !== "off" && l.mode !== "global") ||
@@ -6753,71 +6731,7 @@ function _buildEffModalPayload() {
     effModalLayers[0];
   const flat = _stripEffLayerMeta(base);
   if (!flat.mode || flat.mode === "global") flat.mode = "warm_white_shimmer";
-  return {
-    ...flat,
-    rgb_only: rgbOnly,
-    layers: effModalLayers.map((ly, idx) => ({ ..._serializeEffLayer(ly, idx), rgb_only: rgbOnly })),
-  };
-}
-
-function _isWwCwStripType(stripType) {
-  const meta = STRIP_TYPES.find((t) => t.id === stripType);
-  return !!(meta && meta.ch >= 5);
-}
-
-function _lightIdHasWwCwStrip(lightId, visitedVirtual = null) {
-  if (!lightId || typeof lightId !== "string") return false;
-  if (lightId.startsWith("strip:") || lightId.startsWith("zone:")) {
-    const parts = lightId.split(":");
-    const ctrlId = parts[1];
-    const stripIdx = parseInt(parts[2], 10);
-    const item = controllersCache.find((x) => x.config?.id === ctrlId);
-    const st = item?.config?.strips?.[stripIdx];
-    return !!(st && st.enabled !== false && _isWwCwStripType(st.strip_type));
-  }
-  if (lightId.startsWith("virtual:")) {
-    const vid = lightId.slice("virtual:".length);
-    const seen = visitedVirtual || new Set();
-    if (seen.has(vid)) return false;
-    seen.add(vid);
-    const vs = (appConfig?.virtual_strips || []).find((v) => v.id === vid);
-    if (!vs || !Array.isArray(vs.segments)) return false;
-    return vs.segments.some((seg) => _lightIdHasWwCwStrip(seg?.target_id, seen));
-  }
-  return false;
-}
-
-function _effTargetHasWwCwStrip(target) {
-  if (!target) return false;
-  if (target.kind === "strip" || target.kind === "zone") {
-    const item = controllersCache.find((x) => x.config?.id === target.ctrlId);
-    const st = item?.config?.strips?.[target.stripIdx];
-    return !!(st && _isWwCwStripType(st.strip_type));
-  }
-  if (target.kind === "virtual") {
-    return _lightIdHasWwCwStrip(`virtual:${target.virtualId}`);
-  }
-  if (target.kind === "group") {
-    const groups = (appConfig && appConfig.groups) || [];
-    const { byId, childrenByParent } = buildGroupTreeMeta(groups);
-    const grp = byId.get(target.groupId);
-    if (!grp) return false;
-    const gids = [grp.id, ...getGroupDescendantIds(grp.id, childrenByParent)];
-    for (const gid of gids) {
-      const g = byId.get(gid);
-      if (!g) continue;
-      for (const mid of g.members || []) {
-        if (_lightIdHasWwCwStrip(mid)) return true;
-      }
-    }
-    return false;
-  }
-  if (target.kind === "global") {
-    return controllersCache.some((c) =>
-      (c.config?.strips || []).some((s) => s && s.enabled !== false && _isWwCwStripType(s.strip_type))
-    );
-  }
-  return false;
+  return { ...flat, layers: effModalLayers.map(_serializeEffLayer) };
 }
 
 function _applyEffStackOpenUi() {
@@ -6843,8 +6757,7 @@ function _applyEffStackOpenUi() {
       const txt = document.getElementById("effActiveLayerText");
       if (dot) dot.setAttribute("style", effectDotStyle(_stripEffLayerMeta(ly)));
       if (txt) {
-        const flatLy = { ..._stripEffLayerMeta(ly), rgb_only: false };
-        const name = ly.name || describeEffect(flatLy);
+        const name = ly.name || describeEffect(_stripEffLayerMeta(ly));
         const tag = effModalLayerIdx === 0 ? "Base" : `${EFFECT_BLEND_LABELS[ly.blend_mode] || ly.blend_mode} · ${Math.round((ly.opacity ?? 1) * 100)}%`;
         txt.textContent = `Layer ${effModalLayerIdx + 1}/${n}: ${name} (${tag})`;
       }
@@ -6880,7 +6793,7 @@ function renderEffStackPanel() {
     listEl.innerHTML = effModalLayers
       .map((ly, idx) => {
         const flat = _stripEffLayerMeta(ly);
-        const label = ly.name || (flat.mode === "global" ? "Inherited" : describeEffect({ ...flat, rgb_only: false }));
+        const label = ly.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
         const opPct = Math.round((ly.opacity ?? 1) * 100);
         const meta = idx === 0
           ? (opPct < 100 ? `Base · ${opPct}%` : "Base")
@@ -7327,19 +7240,6 @@ function syncEffectModalUi(opts = {}) {
     setSliderIfIdle(document.getElementById("effSolidBlinkOffSpeed"), window.TetraColor.twinkleSpeedToSlider(sb.off_speed), document.getElementById("effSolidBlinkOffSpeedVal"), window.TetraColor.fmtTwinkleSpeed(sb.off_speed));
     if (mode === "solid" && sb.enabled) _startSolidBlinkPreview();
     else _stopSolidBlinkPreview();
-  }
-
-  const rgbOnlyBox = document.getElementById("effRgbOnlyBox");
-  const rgbOnlyCb = document.getElementById("effRgbOnlyToggle");
-  if (rgbOnlyBox) {
-    const showRgbOnly =
-      mode !== "global" &&
-      mode !== "off" &&
-      _effTargetHasWwCwStrip(effModalTarget);
-    rgbOnlyBox.classList.toggle("hidden", !showRgbOnly);
-  }
-  if (rgbOnlyCb) {
-    rgbOnlyCb.checked = !!effModalRgbOnly;
   }
 
   // Per-light / Per-group On/Off Fade Speed (Admin only)
@@ -7888,7 +7788,6 @@ function _applyEffectModalOptimistic(target, draft, isClear, scope, trDraft, app
       if (effObj.test_speed !== undefined) appConfig.test_speed = effObj.test_speed;
       appConfig.custom_effect_id = effObj.custom_effect_id || "";
       appConfig.custom_effect_params = { ...(effObj.custom_effect_params || {}) };
-      appConfig.rgb_only = !!effObj.rgb_only;
       appConfig.effect_layers = Array.isArray(effObj.layers) ? JSON.parse(JSON.stringify(effObj.layers)) : [];
       if (applyMembers) {
         const isGuest = authRole === "guest";
@@ -7997,7 +7896,7 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
       const dot = activeRow.querySelector(".effect-dot");
       const nameEl = activeRow.querySelector(".eff-stack-name");
       if (dot) dot.setAttribute("style", effectDotStyle(flat));
-      if (nameEl) nameEl.textContent = cur.name || (flat.mode === "global" ? "Inherited" : describeEffect({ ...flat, rgb_only: false }));
+      if (nameEl) nameEl.textContent = cur.name || (flat.mode === "global" ? "Inherited" : describeEffect(flat));
     }
   }
   const key = `effModal:${scope}:${target.kind}:${target.id || target.groupId || target.channelId || target.kasaId || "global"}`;
@@ -8024,7 +7923,6 @@ function pushEffectModalLive(immediate = false, scope = "effect") {
             test_speed: d.test_speed,
             custom_effect_id: d.custom_effect_id || "",
             custom_effect_params: d.custom_effect_params || {},
-            rgb_only: !!d.rgb_only,
             effect_layers: Array.isArray(d.layers) ? d.layers : [],
           };
           if (isLive) patch.live = true;
@@ -8580,7 +8478,6 @@ document.getElementById("btnEffAddLayer")?.addEventListener("click", () => {
     opacity: 1.0,
     enabled: true,
   });
-  added.rgb_only = !!effModalRgbOnly;
   effModalLayers.push(added);
   effModalLayerIdx = effModalLayers.length - 1;
   effModalDraft = effModalLayers[effModalLayerIdx];
@@ -8625,7 +8522,7 @@ document.getElementById("effLayerBlend")?.addEventListener("change", (e) => {
     if (!cur) return;
     cur.name = inp.value.slice(0, 48);
     const activeName = document.querySelector(`#effStackList .eff-stack-row[data-sidx="${effModalLayerIdx}"] .eff-stack-name`);
-    if (activeName) activeName.textContent = cur.name || describeEffect({ ..._stripEffLayerMeta(cur), rgb_only: false });
+    if (activeName) activeName.textContent = cur.name || describeEffect(_stripEffLayerMeta(cur));
     pushEffectModalLive(false);
   });
   inp.addEventListener("change", () => {
@@ -8807,16 +8704,6 @@ document.getElementById("effSolidBlinkEnabled")?.addEventListener("change", (e) 
   effModalDraft.solid_blink.enabled = !!e.target.checked;
   if (!effModalDraft.solid_blink.enabled) _solidBlinkPreviewStore.clear();
   syncEffectModalUi();
-  pushEffectModalLive(true);
-});
-
-document.getElementById("effRgbOnlyToggle")?.addEventListener("change", (e) => {
-  if (!effModalDraft) return;
-  effModalRgbOnly = !!e.target.checked;
-  effModalDraft.rgb_only = effModalRgbOnly;
-  effModalLayers.forEach((ly) => {
-    if (ly) ly.rgb_only = effModalRgbOnly;
-  });
   pushEffectModalLive(true);
 });
 
@@ -10328,6 +10215,7 @@ window.applyNodeLiveConfigToEditor = function () {
         color_order: ls.color_order || "GRB",
         swap_white: ls.swap_white || "none",
         fseq_mode: prev.fseq_mode || "rgb_auto_white",
+        rgb_only: !!prev.rgb_only,
         reversed: !!ls.reversed,
         start_channel: ls.start_channel ?? 0,
         white_balance: prev.white_balance || normalizeWhiteBalance(null),
@@ -10472,6 +10360,7 @@ window.openControllerEditor = function (id) {
       color_order: s.color_order || "GRB",
       swap_white: s.swap_white || "none",
       fseq_mode: s.fseq_mode || "rgb_auto_white",
+      rgb_only: !!s.rgb_only,
       reversed: !!s.reversed,
       start_channel: sc,
       fseq_start_channel: s.fseq_start_channel != null && +s.fseq_start_channel >= 1 ? Math.floor(+s.fseq_start_channel) : null,
@@ -10494,7 +10383,7 @@ window.openControllerEditor = function (id) {
     };
   });
   if (!editingStrips.length) {
-    editingStrips.push({ id: "st_" + Math.random().toString(16).slice(2, 10), name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", reversed: false, start_channel: 0, fseq_start_channel: null, _custom_ddp_start: false, private: false, disabled: false, white_balance: normalizeWhiteBalance(null), zones: [] });
+    editingStrips.push({ id: "st_" + Math.random().toString(16).slice(2, 10), name: "", enabled: true, power: true, brightness: 255, pin: 16, count: 100, strip_type: "ws281x", color_order: "GRB", swap_white: "none", fseq_mode: "rgb_auto_white", rgb_only: false, reversed: false, start_channel: 0, fseq_start_channel: null, _custom_ddp_start: false, private: false, disabled: false, white_balance: normalizeWhiteBalance(null), zones: [] });
   }
   editorWbPreviewCtrlId = c.id || "";
   editorWbPreviewDirty = false;
@@ -10871,6 +10760,11 @@ function renderStripsEditor() {
               <option value="native" ${s.fseq_mode === "native" ? "selected" : ""}>Native (${meta.ch}ch)</option>
             </select>
           </label>` : ""}
+          ${meta.ch >= 5 ? `
+          <label class="checkbox-label" style="padding-top:18px;" title="Mix white using RGB only instead of dedicated WW/CW channels">
+            <input type="checkbox" ${s.rgb_only ? "checked" : ""} onchange="updateStrip(${i}, 'rgb_only', this.checked, true)" />
+            <span>RGB Only White</span>
+          </label>` : ""}
           <label title="Optional 1-based xLights/FSEQ start channel override for this GPIO (leave blank to auto-chain)">
             <span>xLights Start Ch</span>
             <input type="number" min="1" value="${hasCustomX ? gpioXStart : ""}" placeholder="Auto (${autoXStart})" onchange="updateStripFseqStart(${i}, this.value)" />
@@ -10895,16 +10789,17 @@ function renderStripsEditor() {
 
         <div class="wb-panel">
           <div class="wb-head">
-            <span>White Balance (GPIO ${s.pin} · ${meta.short})${ctrlId ? ` <span class="muted" style="font-weight:400;">· Live preview</span>` : ""}</span>
+            <span>White Balance (GPIO ${s.pin} · ${meta.short})${meta.ch >= 5 && s.rgb_only ? ` <span class="muted" style="font-weight:400;">· RGB Only White</span>` : ""}${ctrlId ? ` <span class="muted" style="font-weight:400;">· Live preview</span>` : ""}</span>
             <button type="button" class="btn btn-sm btn-subtle" onclick="resetStripWhiteBalance(${i})">Reset 100%</button>
           </div>
           <div class="wb-sliders">
             ${getWhiteBalanceChannelsForStrip(s.strip_type).map((ch) => {
               const wb = normalizeWhiteBalance(s.white_balance);
               const pctVal = Math.round(wb[ch.key] * 100);
+              const bypassed = meta.ch >= 5 && !!s.rgb_only && (ch.key === "ww" || ch.key === "cw");
               return `
-                <label class="wb-ch-row">
-                  <span><span class="wb-dot" style="background:${ch.color};"></span>${ch.label} <strong id="wbVal-${i}-${ch.key}">${pctVal}%</strong></span>
+                <label class="wb-ch-row"${bypassed ? ` style="opacity:0.45;" title="Bypassed while RGB Only White is enabled"` : ""}>
+                  <span><span class="wb-dot" style="background:${ch.color};"></span>${ch.label} <strong id="wbVal-${i}-${ch.key}">${pctVal}%</strong>${bypassed ? ` <small class="muted">(off)</small>` : ""}</span>
                   <input type="range" min="0" max="100" step="1" value="${pctVal}"
                     oninput="updateStripWhiteBalance(${i}, '${ch.key}', +this.value, true)"
                     onchange="updateStripWhiteBalance(${i}, '${ch.key}', +this.value, false)" />
@@ -11136,6 +11031,7 @@ document.getElementById("btnAddStrip").addEventListener("click", () => {
     color_order: editingStrips[0]?.color_order || "GRB",
     swap_white: editingStrips[0]?.swap_white || "none",
     fseq_mode: editingStrips[0]?.fseq_mode || "rgb_auto_white",
+    rgb_only: false,
     reversed: false,
     start_channel: 0,
     fseq_start_channel: null,
@@ -11165,6 +11061,7 @@ document.getElementById("controllerForm").addEventListener("submit", async (e) =
     copy.visibility = _normVis(copy.visibility, copy.private);
     copy.private = copy.visibility !== "public";
     copy.disabled = !!copy.disabled;
+    copy.rgb_only = !!(copy.rgb_only && stripTypeMeta(copy.strip_type).ch >= 5);
     if (copy.disabled) copy.power = false;
     if (Array.isArray(copy.zones)) {
       copy.zones = copy.zones.map((z) => {

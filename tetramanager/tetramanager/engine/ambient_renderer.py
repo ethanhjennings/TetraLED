@@ -84,7 +84,6 @@ class AmbientRendererMixin:
             color_fx=cfg.color_fx,
             custom_effect_id=cfg.custom_effect_id,
             custom_effect_params=dict(cfg.custom_effect_params or {}),
-            rgb_only=bool(cfg.rgb_only),
             layers=list(cfg.effect_layers or []),
         )
 
@@ -454,7 +453,6 @@ class AmbientRendererMixin:
                 pixel_scales=px_s,
                 uniform_scale=1.0 if uni_s is None else uni_s,
                 min_lit=ml,
-                rgb_only=eff.is_rgb_only(),
             )
             if start < total_ch:
                 copy_len = min(len(packed), end - start)
@@ -839,7 +837,6 @@ class AmbientRendererMixin:
                 pixel_scales=px_s,
                 uniform_scale=1.0 if uni_s is None else uni_s,
                 min_lit=ml,
-                rgb_only=eff.is_rgb_only(),
             )
             if start < total_ch:
                 copy_len = min(len(packed), end - start)
@@ -982,7 +979,6 @@ class AmbientRendererMixin:
             color_fx=eff.color_fx,
             custom_effect_id=eff.custom_effect_id,
             custom_effect_params=eff.custom_effect_params,
-            rgb_only=eff.is_rgb_only(),
         )
         return self._render_single_layer_rgb(
             ly, count, t_sec, fps, cfg=self.config, layer_idx=0,
@@ -1103,7 +1099,7 @@ class AmbientRendererMixin:
                     if disabled:
                         continue
                     ctrl_overlays.setdefault(cid, []).append(
-                        (si, p_start, p_stop, phys_rev, rgb_all[v_s:v_e], vs_scale, vs_alpha, eff.is_rgb_only())
+                        (si, p_start, p_stop, phys_rev, rgb_all[v_s:v_e], vs_scale, vs_alpha)
                     )
                 else:
                     _, tid, v_s, _ = ent
@@ -1164,9 +1160,7 @@ class AmbientRendererMixin:
                 log_offsets.append(st)
                 cur = max(cur, st + s.count * s.ddp_channels_per_led())
 
-        for ov in overlays:
-            si, p_start, p_stop, phys_rev, seg_rgb, vs_scale, vs_alpha = ov[:7]
-            vs_rgb_only = bool(ov[7]) if len(ov) > 7 else False
+        for si, p_start, p_stop, phys_rev, seg_rgb, vs_scale, vs_alpha in overlays:
             if si < 0 or si >= len(ctrl.strips):
                 continue
             strip = ctrl.strips[si]
@@ -1190,7 +1184,6 @@ class AmbientRendererMixin:
                 eff_fps=eff_fps,
                 uniform_scale=vs_scale,
                 min_lit=min_lit,
-                rgb_only=vs_rgb_only,
             )
             dst_off = strip_base + p_start * bpp
             nbytes = min(len(packed), total_len - dst_off)
@@ -1228,7 +1221,6 @@ class AmbientRendererMixin:
         dither_on = bool(getattr(self.config, "enable_dithering", False))
         dither_fps = node_fps if dither_on else 0.0
         min_lit = float(getattr(self.config, "black_floor", 0.5))
-        use_rgb_only = eff.is_rgb_only()
         if eff.layers:
             enabled_layers = [ly for ly in eff.layers if ly.enabled and float(ly.opacity) > 1e-4]
             if not enabled_layers:
@@ -1236,12 +1228,9 @@ class AmbientRendererMixin:
             if len(enabled_layers) == 1:
                 only = enabled_layers[0]
                 if float(only.opacity) >= 0.999 and only.blend_mode in ("normal", ""):
-                    only_eff = only.as_effect_override()
-                    if use_rgb_only and not only_eff.rgb_only:
-                        only_eff = only_eff.model_copy(update={"rgb_only": True})
                     return self._render_effect_wire_buffer(
                         ctrl,
-                        only_eff,
+                        only.as_effect_override(),
                         t_sec,
                         global_brightness,
                         gamma,
@@ -1280,7 +1269,6 @@ class AmbientRendererMixin:
                 enable_dither=dither_on,
                 strip_scales=strip_scales,
                 min_lit=min_lit,
-                rgb_only=use_rgb_only,
             )
         if mode == "off":
             return bytes(ctrl.total_channels())
@@ -1312,7 +1300,6 @@ class AmbientRendererMixin:
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
                 min_lit=min_lit,
-                rgb_only=use_rgb_only,
             )
         if mode == "fast_chase":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
@@ -1331,7 +1318,6 @@ class AmbientRendererMixin:
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
                 min_lit=min_lit,
-                rgb_only=use_rgb_only,
             )
         if mode == "chase_strobe":
             chase_fps = float(eff.test_fps if eff.test_fps >= 10 else self.config.warm_white.fps)
@@ -1348,7 +1334,6 @@ class AmbientRendererMixin:
                 eff_fps=dither_fps,
                 strip_scales=strip_scales,
                 min_lit=min_lit,
-                rgb_only=use_rgb_only,
             )
         if mode in COLOR_FX_MODES:
             return render_color_fx_controller(
@@ -1377,7 +1362,7 @@ class AmbientRendererMixin:
                 min_lit=min_lit,
             )
         if mode == "sync_strobe":
-            raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed, rgb_only=use_rgb_only)
+            raw = render_sync_strobe_controller(ctrl, t_sec, eff.test_speed)
         elif mode == "solid":
             return render_solid_controller(
                 ctrl,
@@ -1391,7 +1376,6 @@ class AmbientRendererMixin:
                 t_sec=t_sec,
                 blink=eff.solid_blink,
                 state_key=skey,
-                rgb_only=use_rgb_only,
             )
         else:
             raw = bytes(ctrl.total_channels())
