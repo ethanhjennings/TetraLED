@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("build", "flash", "all", "ota", "ota-fleet", "monitor", "chip", "save-wifi", "save-security", "provision")]
     [string]$Action = "all",
     [string]$Port = "COM4",
@@ -18,10 +18,57 @@ param(
 $ErrorActionPreference = "Stop"
 
 $ArduinoCli = "C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe"
-$Esptool = "C:\Users\ethan\AppData\Local\Arduino15\packages\esp32\tools\esptool_py\5.1.0\esptool.exe"
 $SketchDir = Join-Path $PSScriptRoot "esp32"
 $BuildDir = Join-Path $PSScriptRoot "build"
 $FirmwareBin = Join-Path $BuildDir "esp32.ino.bin"
+
+function Resolve-EsptoolPath {
+    $pkgRoot = Join-Path $env:LOCALAPPDATA "Arduino15\packages\esp32\tools\esptool_py"
+    if (Test-Path $pkgRoot) {
+        $found = Get-ChildItem -Path $pkgRoot -Recurse -Filter "esptool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    foreach ($candidate in @("esptool.exe", "esptool", "esptool.py")) {
+        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw "esptool executable not found in Arduino15 esp32 toolchain or PATH."
+}
+
+function Invoke-OtaCurl {
+    param(
+        [string]$Url,
+        [string]$FieldName,
+        [string]$FilePath,
+        [int]$TimeoutSec,
+        [string]$Token = ""
+    )
+    $tmpBody = [System.IO.Path]::GetTempFileName()
+    try {
+        $curlArgs = @("-sS", "--max-time", "$TimeoutSec", "-o", $tmpBody, "-w", "%{http_code}")
+        if ($Url.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $curlArgs += "-k"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Token)) {
+            $curlArgs += @("-H", "Authorization: Bearer $Token")
+        }
+        $curlArgs += @("-F", "$FieldName=@$FilePath", $Url)
+        $statusRaw = (& curl.exe @curlArgs | Out-String).Trim()
+        $curlExit = $LASTEXITCODE
+        $body = if (Test-Path $tmpBody) { Get-Content -Raw -Path $tmpBody -ErrorAction SilentlyContinue } else { "" }
+        $httpCode = 0
+        [void][int]::TryParse($statusRaw, [ref]$httpCode)
+        return @{
+            ExitCode = $curlExit
+            HttpCode = $httpCode
+            Body     = $body
+        }
+    } finally {
+        if (Test-Path $tmpBody) { Remove-Item -Force -Path $tmpBody -ErrorAction SilentlyContinue }
+    }
+}
 
 if ($Action -eq "save-wifi") {
     Write-Host "==> Saving DPAPI-encrypted Wi-Fi credentials to $WifiCredFile" -ForegroundColor Cyan
@@ -140,6 +187,7 @@ if (-not (Test-Path $ArduinoCli)) {
 }
 
 if ($Action -eq "chip") {
+    $Esptool = Resolve-EsptoolPath
     & $Esptool --port $Port chip-id
     exit $LASTEXITCODE
 }
@@ -168,14 +216,29 @@ if ($Action -eq "ota") {
     if (-not (Test-Path $FirmwareBin)) {
         throw "Compiled firmware binary not found at $FirmwareBin"
     }
+    $anyFailed = $false
     foreach ($ip in $Targets) {
-        Write-Host "==> Pushing TetraNode HTTP OTA firmware to http://$ip/api/ota ..." -ForegroundColor Green
-        & curl.exe -sS -f --max-time 60 -F "firmware=@$FirmwareBin" "http://$ip/api/ota"
-        Write-Host ""
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "OTA failed for $ip"
+        $url = "http://$ip/api/ota"
+        Write-Host "==> Pushing TetraNode HTTP OTA firmware to $url ..." -ForegroundColor Green
+        $res = Invoke-OtaCurl -Url $url -FieldName "firmware" -FilePath $FirmwareBin -TimeoutSec 60 -Token $ApiToken
+        if ($res.Body) { Write-Host $res.Body }
+        if ($res.ExitCode -ne 0 -or $res.HttpCode -lt 200 -or $res.HttpCode -ge 300) {
+            Write-Warning "OTA failed for $ip (curl=$($res.ExitCode), HTTP $($res.HttpCode))"
+            $anyFailed = $true
+            continue
+        }
+        try {
+            $parsed = $res.Body | ConvertFrom-Json
+            if ($null -ne $parsed.ok -and (-not [bool]$parsed.ok)) {
+                Write-Warning "OTA rejected by ${ip}: $($res.Body)"
+                $anyFailed = $true
+            }
+        } catch {
+            Write-Warning "Unexpected non-JSON OTA reply from $ip"
+            $anyFailed = $true
         }
     }
+    if ($anyFailed) { exit 1 }
 }
 
 if ($Action -eq "ota-fleet") {
@@ -184,16 +247,32 @@ if ($Action -eq "ota-fleet") {
     }
     $url = "$($PiUrl.TrimEnd('/'))/api/controllers/ota-all"
     Write-Host "==> Pushing TetraNode firmware to ALL online nodes via TetraManager ($url)..." -ForegroundColor Green
-    $curlArgs = @("-sS", "-f", "--max-time", "180")
-    if ($PiUrl.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        $curlArgs += "-k"
+    $res = Invoke-OtaCurl -Url $url -FieldName "file" -FilePath $FirmwareBin -TimeoutSec 180 -Token $ApiToken
+    if ($res.Body) { Write-Host $res.Body }
+    if ($res.ExitCode -ne 0) {
+        throw "Fleet OTA request failed (curl exit $($res.ExitCode))."
     }
-    if (-not [string]::IsNullOrWhiteSpace($ApiToken)) {
-        $curlArgs += @("-H", "Authorization: Bearer $ApiToken")
+    if ($res.HttpCode -ge 300 -and $res.HttpCode -lt 400) {
+        throw "Fleet OTA received HTTP $($res.HttpCode) redirect from $url — pass the final trusted HTTPS URL (e.g. -PiUrl https://<pi-ip>:8443 or https://<pi-domain>) and -ApiToken."
     }
-    $curlArgs += @("-F", "file=@$FirmwareBin", $url)
-    & curl.exe @curlArgs
-    Write-Host ""
+    if ($res.HttpCode -lt 200 -or $res.HttpCode -ge 300) {
+        throw "Fleet OTA failed with HTTP $($res.HttpCode) from $url."
+    }
+    $parsed = $res.Body | ConvertFrom-Json
+    if ($null -ne $parsed.ok -and (-not [bool]$parsed.ok)) {
+        throw "Fleet OTA reported ok=false."
+    }
+    $nodeFailures = @()
+    if ($parsed.results) {
+        foreach ($item in $parsed.results) {
+            if (-not [bool]$item.ok) {
+                $nodeFailures += "$($item.name) ($($item.ip)): $($item.error)"
+            }
+        }
+    }
+    if (($parsed.failed -and [int]$parsed.failed -gt 0) -or $nodeFailures.Count -gt 0) {
+        throw "Fleet OTA had partial/node failures: $($nodeFailures -join '; ')"
+    }
 }
 
 if ($Action -eq "monitor") {

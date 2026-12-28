@@ -111,7 +111,7 @@ inline bool getBool(const String& json, const char* key, bool& out, int start = 
 
 class NodeControlApi {
  public:
-  typedef void (*ApplyConfigCb)();
+  typedef bool (*ApplyConfigCb)();
   typedef void (*IdentifyCb)();
   typedef void (*OtaStateCb)(bool active);
   typedef void (*SecChangedCb)();
@@ -296,6 +296,8 @@ class NodeControlApi {
     j += ",\"total_channels\":" + String(_cfg.totalChannels());
     j += ",\"max_total_channels\":" + String(MAX_TOTAL_CHANNELS);
     j += ",\"max_strips\":" + String(MAX_STRIPS);
+    j += ",\"active_strips\":" + String(_led.activeStripCount());
+    j += ",\"rmt_init_ok\":" + String(_led.initOk() ? "true" : "false");
     j += ",\"max_brightness\":" + String(_cfg.maxBrightness);
     j += ",\"frame_interp\":" + String(_cfg.frameInterp ? "true" : "false");
     j += ",\"temporal_dither\":" + String(_cfg.temporalDither ? "true" : "false");
@@ -368,6 +370,8 @@ class NodeControlApi {
     j += ",\"relay_state\":\"" + String(_relay ? _relay->stateStr() : "disabled") + "\"";
     j += ",\"eth_off_pin\":" + String((int)_cfg.ethOffPin);
     j += ",\"max_strips\":" + String(MAX_STRIPS);
+    j += ",\"active_strips\":" + String(_led.activeStripCount());
+    j += ",\"rmt_init_ok\":" + String(_led.initOk() ? "true" : "false");
     j += ",\"sec_mode\":\"" + String(secModeName(_sec.mode())) + "\"";
     j += ",\"sec_paired\":" + String(_sec.isPaired() ? "true" : "false");
     j += ",\"key_fp\":\"" + _sec.keyFingerprint() + "\"";
@@ -656,158 +660,203 @@ class NodeControlApi {
         return;
       }
 
+      // Stage the entire update into `nextCfg` before mutating live `_cfg` / hardware!
+      NodeConfig prevCfg = _cfg;
+      NodeConfig nextCfg = _cfg;
       String sVal;
       long iVal = 0;
       if (MiniJson::getString(body, "name", sVal) && sVal.length() > 0) {
-        strlcpy(_cfg.nodeName, sVal.c_str(), sizeof(_cfg.nodeName));
+        strlcpy(nextCfg.nodeName, sVal.c_str(), sizeof(nextCfg.nodeName));
       }
+      bool piHostChanged = false;
+      IPAddress nextPiIp;
       if (MiniJson::getString(body, "pi_host", sVal)) {
-        strlcpy(_cfg.piHost, sVal.c_str(), sizeof(_cfg.piHost));
-        if (_cfg.piHost[0] != '\0') {
-          IPAddress ip;
-          if (ip.fromString(_cfg.piHost)) {
-            _piIp = ip;
-            _hasPiIp = true;
-            _sync.setServer(ip, SYNC_PORT_DEFAULT);
-          }
+        strlcpy(nextCfg.piHost, sVal.c_str(), sizeof(nextCfg.piHost));
+        if (nextCfg.piHost[0] != '\0' && nextPiIp.fromString(nextCfg.piHost)) {
+          piHostChanged = true;
         }
       }
       if (MiniJson::getInt(body, "sync_interval_s", iVal)) {
-        _cfg.syncIntervalSec = (uint16_t)constrain(iVal, 5, 600);
-        _sync.setSyncInterval(_cfg.syncIntervalSec);
+        nextCfg.syncIntervalSec = (uint16_t)constrain(iVal, 5, 600);
       }
       if (MiniJson::getInt(body, "max_brightness", iVal)) {
-        _cfg.maxBrightness = (uint8_t)constrain(iVal, 0, 255);
+        nextCfg.maxBrightness = (uint8_t)constrain(iVal, 0, 255);
       }
       bool bInterp = false;
       if (MiniJson::getBool(body, "frame_interp", bInterp)) {
-        _cfg.frameInterp = bInterp;
-        _ddp.setInterpEnabled(bInterp);
+        nextCfg.frameInterp = bInterp;
       }
       bool bTdither = false;
       if (MiniJson::getBool(body, "temporal_dither", bTdither)) {
-        _cfg.temporalDither = bTdither;
-        _ddp.setTemporalDither(bTdither);
+        nextCfg.temporalDither = bTdither;
       }
       bool bWdither = false;
       if (MiniJson::getBool(body, "white_dither", bWdither)) {
-        _cfg.whiteDither = bWdither;
-        _ddp.setWhiteDither(bWdither);
+        nextCfg.whiteDither = bWdither;
       }
 
       bool relayChanged = false;
       bool bRelay = false;
       if (MiniJson::getBool(body, "relay_enabled", bRelay)) {
-        _cfg.relayEnabled = bRelay;
+        nextCfg.relayEnabled = bRelay;
         relayChanged = true;
       }
       if (MiniJson::getInt(body, "relay_pin", iVal)) {
-        _cfg.relayPin = (uint8_t)constrain(iVal, 0, 48);
+        nextCfg.relayPin = (uint8_t)constrain(iVal, 0, 48);
         relayChanged = true;
       }
       if (MiniJson::getBool(body, "relay_invert", bRelay)) {
-        _cfg.relayInvert = bRelay;
+        nextCfg.relayInvert = bRelay;
         relayChanged = true;
       }
       if (MiniJson::getInt(body, "relay_idle_off_s", iVal)) {
         if (iVal <= 0) {
-          _cfg.relayPowerSave = false;
+          nextCfg.relayPowerSave = false;
         } else {
-          _cfg.relayIdleOffSec = (uint32_t)constrain(iVal, 5, 86400);
+          nextCfg.relayIdleOffSec = (uint32_t)constrain(iVal, 5, 86400);
         }
         relayChanged = true;
       }
       if (MiniJson::getBool(body, "relay_power_save", bRelay)) {
-        _cfg.relayPowerSave = bRelay;
+        nextCfg.relayPowerSave = bRelay;
         relayChanged = true;
       }
       if (MiniJson::getInt(body, "relay_boot_delay_ms", iVal)) {
-        _cfg.relayBootDelayMs = (uint16_t)constrain(iVal, 0, 5000);
+        nextCfg.relayBootDelayMs = (uint16_t)constrain(iVal, 0, 5000);
         relayChanged = true;
       }
       if (MiniJson::getInt(body, "eth_off_pin", iVal)) {
-        _cfg.ethOffPin = (iVal >= 0 && iVal <= 48) ? (int8_t)iVal : (int8_t)-1;
+        nextCfg.ethOffPin = (iVal >= 0 && iVal <= 48) ? (int8_t)iVal : (int8_t)-1;
         relayChanged = true;
       }
 
-      // Parse strips array if present
+      // Parse strips array completely before committing; reject oversized lists or malformed arrays!
       int stripsKey = MiniJson::findKey(body, "strips");
       if (stripsKey >= 0) {
         int arrStart = body.indexOf('[', stripsKey);
         int arrEnd = (arrStart >= 0) ? body.indexOf(']', arrStart) : -1;
-        if (arrStart >= 0 && arrEnd > arrStart) {
-          StripConfig parsedStrips[MAX_STRIPS];
-          uint8_t newCount = 0;
-          uint32_t rawMaxEnd = 0;
-          uint32_t rawCursor = 0;
-          int cursor = arrStart + 1;
-          while (cursor < arrEnd && newCount < MAX_STRIPS) {
-            int objStart = body.indexOf('{', cursor);
-            if (objStart < 0 || objStart >= arrEnd) break;
-            int objEnd = body.indexOf('}', objStart);
-            if (objEnd < 0 || objEnd > arrEnd) break;
-
-            StripConfig sc = {};
-            sc.enabled = true;
-            sc.pin = DEFAULT_DATA1_PIN;
-            sc.count = 0;
-            sc.stripType = STRIP_WS281X;
-            sc.colorOrder = ORDER_GRB;
-            sc.swapWhite = SWAP_NONE;
-            sc.reversed = false;
-            sc.startChannel = 0xFFFF;
-
-            bool bVal = false;
-            if (MiniJson::getBool(body, "enabled", bVal, objStart, objEnd)) sc.enabled = bVal;
-            if (MiniJson::getInt(body, "pin", iVal, objStart, objEnd)) sc.pin = (uint8_t)constrain(iVal, 0, 48);
-            if (MiniJson::getInt(body, "count", iVal, objStart, objEnd)) sc.count = (uint16_t)constrain(iVal, 0, 2048);
-            if (MiniJson::getString(body, "strip_type", sVal, objStart, objEnd)) {
-              sc.stripType = parseStripType(sVal);
-            } else if (MiniJson::getBool(body, "rgbw", bVal, objStart, objEnd) && bVal) {
-              sc.stripType = STRIP_SK6812_RGBW;
-            }
-            if (MiniJson::getString(body, "color_order", sVal, objStart, objEnd)) sc.colorOrder = parseColorOrder(sVal);
-            if (MiniJson::getString(body, "swap_white", sVal, objStart, objEnd)) sc.swapWhite = parseWhiteSwap(sVal);
-            if (MiniJson::getBool(body, "reversed", bVal, objStart, objEnd)) sc.reversed = bVal;
-            if (MiniJson::getInt(body, "start_channel", iVal, objStart, objEnd) && iVal >= 0) {
-              sc.startChannel = (uint16_t)iVal;
-            }
-
-            if (sc.enabled && sc.count > 0) {
-              uint32_t len = (uint32_t)sc.count * stripDdpChannels(sc.stripType);
-              uint32_t st = (sc.startChannel == 0xFFFF) ? rawCursor : (uint32_t)sc.startChannel;
-              uint32_t en = st + len;
-              if (en > rawMaxEnd) rawMaxEnd = en;
-              rawCursor = en;
-            }
-            parsedStrips[newCount++] = sc;
-            cursor = objEnd + 1;
+        if (arrStart < 0 || arrEnd <= arrStart) {
+          sendProtectedJson(
+              400, "POST", "/api/config", nonce,
+              "{\"error\":\"Malformed strips array\"}");
+          return;
+        }
+        StripConfig parsedStrips[MAX_STRIPS];
+        uint8_t newCount = 0;
+        uint16_t totalEntries = 0;
+        uint32_t rawMaxEnd = 0;
+        uint32_t rawCursor = 0;
+        int cursor = arrStart + 1;
+        while (cursor < arrEnd) {
+          int objStart = body.indexOf('{', cursor);
+          if (objStart < 0 || objStart >= arrEnd) break;
+          int objEnd = body.indexOf('}', objStart);
+          if (objEnd < 0 || objEnd > arrEnd) {
+            sendProtectedJson(
+                400, "POST", "/api/config", nonce,
+                "{\"error\":\"Malformed strip object in strips array\"}");
+            return;
           }
-          if (rawMaxEnd > MAX_TOTAL_CHANNELS) {
+          totalEntries++;
+          if (totalEntries > MAX_STRIPS) {
             sendProtectedJson(
                 400,
                 "POST",
                 "/api/config",
                 nonce,
-                "{\"error\":\"Strip layout exceeds max_total_channels (" + String(MAX_TOTAL_CHANNELS) + ")\"}");
+                "{\"error\":\"Strip count exceeds hardware max_strips (" + String(MAX_STRIPS) +
+                    ")\",\"max_strips\":" + String(MAX_STRIPS) +
+                    ",\"requested_strips\":" + String(totalEntries) + "}");
             return;
           }
-          if (newCount > 0) {
-            for (int i = 0; i < newCount; i++) {
-              _cfg.strips[i] = parsedStrips[i];
-            }
-            _cfg.stripCount = newCount;
-            for (int i = newCount; i < MAX_STRIPS; i++) {
-              _cfg.strips[i].enabled = false;
-            }
+
+          StripConfig sc = {};
+          sc.enabled = true;
+          sc.pin = DEFAULT_DATA1_PIN;
+          sc.count = 0;
+          sc.stripType = STRIP_WS281X;
+          sc.colorOrder = ORDER_GRB;
+          sc.swapWhite = SWAP_NONE;
+          sc.reversed = false;
+          sc.startChannel = 0xFFFF;
+
+          bool bVal = false;
+          if (MiniJson::getBool(body, "enabled", bVal, objStart, objEnd)) sc.enabled = bVal;
+          if (MiniJson::getInt(body, "pin", iVal, objStart, objEnd)) sc.pin = (uint8_t)constrain(iVal, 0, 48);
+          if (MiniJson::getInt(body, "count", iVal, objStart, objEnd)) sc.count = (uint16_t)constrain(iVal, 0, 2048);
+          if (MiniJson::getString(body, "strip_type", sVal, objStart, objEnd)) {
+            sc.stripType = parseStripType(sVal);
+          } else if (MiniJson::getBool(body, "rgbw", bVal, objStart, objEnd) && bVal) {
+            sc.stripType = STRIP_SK6812_RGBW;
           }
+          if (MiniJson::getString(body, "color_order", sVal, objStart, objEnd)) sc.colorOrder = parseColorOrder(sVal);
+          if (MiniJson::getString(body, "swap_white", sVal, objStart, objEnd)) sc.swapWhite = parseWhiteSwap(sVal);
+          if (MiniJson::getBool(body, "reversed", bVal, objStart, objEnd)) sc.reversed = bVal;
+          if (MiniJson::getInt(body, "start_channel", iVal, objStart, objEnd) && iVal >= 0) {
+            sc.startChannel = (uint16_t)iVal;
+          }
+
+          if (sc.enabled && sc.count > 0) {
+            for (int k = 0; k < newCount; k++) {
+              if (parsedStrips[k].enabled && parsedStrips[k].count > 0 && parsedStrips[k].pin == sc.pin) {
+                sendProtectedJson(
+                    400, "POST", "/api/config", nonce,
+                    "{\"error\":\"Duplicate enabled strip GPIO pin " + String(sc.pin) + "\"}");
+                return;
+              }
+            }
+            uint32_t len = (uint32_t)sc.count * stripDdpChannels(sc.stripType);
+            uint32_t st = (sc.startChannel == 0xFFFF) ? rawCursor : (uint32_t)sc.startChannel;
+            uint32_t en = st + len;
+            if (en > rawMaxEnd) rawMaxEnd = en;
+            rawCursor = en;
+          }
+          parsedStrips[newCount++] = sc;
+          cursor = objEnd + 1;
+        }
+        if (rawMaxEnd > MAX_TOTAL_CHANNELS) {
+          sendProtectedJson(
+              400,
+              "POST",
+              "/api/config",
+              nonce,
+              "{\"error\":\"Strip layout exceeds max_total_channels (" + String(MAX_TOTAL_CHANNELS) + ")\"}");
+          return;
+        }
+        // Explicit empty `strips: []` intentionally clears all configured strip outputs.
+        for (int i = 0; i < newCount; i++) {
+          nextCfg.strips[i] = parsedStrips[i];
+        }
+        nextCfg.stripCount = newCount;
+        for (int i = newCount; i < MAX_STRIPS; i++) {
+          nextCfg.strips[i].enabled = false;
+          nextCfg.strips[i].count = 0;
         }
       }
 
-      _cfg.normalizeChannels();
-      ConfigStore::save(_cfg);
+      nextCfg.normalizeChannels();
+      _cfg = nextCfg;
+      if (piHostChanged) {
+        _piIp = nextPiIp;
+        _hasPiIp = true;
+        _sync.setServer(nextPiIp, SYNC_PORT_DEFAULT);
+      }
+
       if (stripsKey >= 0) {
-        if (_onApplyConfig) _onApplyConfig();
+        bool applyOk = _onApplyConfig ? _onApplyConfig() : true;
+        if (!applyOk) {
+          // Roll back to previous working hardware configuration on RMT init failure!
+          _cfg = prevCfg;
+          if (_onApplyConfig) _onApplyConfig();
+          sendProtectedJson(
+              500,
+              "POST",
+              "/api/config",
+              nonce,
+              "{\"error\":\"RMT hardware initialization failed for requested strip layout; previous config restored\",\"max_strips\":" +
+                  String(MAX_STRIPS) + ",\"active_strips\":" + String(_led.activeStripCount()) + "}");
+          return;
+        }
       } else {
         _led.setMaxBrightness(_cfg.maxBrightness);
         _ddp.setInterpEnabled(_cfg.frameInterp);
@@ -816,6 +865,7 @@ class NodeControlApi {
         _sync.setSyncInterval(_cfg.syncIntervalSec);
         if (relayChanged && _onRelayConfig) _onRelayConfig();
       }
+      ConfigStore::save(_cfg);
 
       sendProtectedJson(200, "POST", "/api/config", nonce, buildConfigJson());
     });

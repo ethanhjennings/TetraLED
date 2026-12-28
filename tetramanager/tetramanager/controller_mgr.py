@@ -561,6 +561,25 @@ class ControllerManager:
                 resp.json(), "POST", path, nonce, [response_bundle, auth_bundle]
             )
 
+    @staticmethod
+    def _normalize_hw_strip_layout(strips: List[dict]) -> List[Tuple[int, int, str, str, str]]:
+        out: List[Tuple[int, int, str, str, str]] = []
+        for s in strips or []:
+            if not isinstance(s, dict):
+                continue
+            if not bool(s.get("enabled", True)) or int(s.get("count", 0) or 0) <= 0:
+                continue
+            out.append(
+                (
+                    int(s.get("pin", 16)),
+                    int(s.get("count", 0)),
+                    str(s.get("strip_type", "ws281x")).strip().lower(),
+                    str(s.get("color_order", "GRB")).strip().upper(),
+                    str(s.get("swap_white") or "none").strip().lower(),
+                )
+            )
+        return out
+
     async def push_config(self, ctrl: ControllerConfig) -> dict:
         from .engine.core import ShowEngine
         from .models import MAX_NODE_DDP_CHANNELS
@@ -570,6 +589,15 @@ class ControllerManager:
         if req_ch > MAX_NODE_DDP_CHANNELS:
             raise ValueError(
                 f"Controller requires {req_ch} DDP channels, exceeding node maximum of {MAX_NODE_DDP_CHANNELS}"
+            )
+        hw_strips = ctrl.hardware_strips()
+        with self._lock:
+            telem = self._telemetry.get(ctrl.id)
+            known_max_strips = int(getattr(telem, "max_strips", 0) or 0) if telem is not None else 0
+        if known_max_strips > 0 and len(hw_strips) > known_max_strips:
+            raise ValueError(
+                f"Controller '{ctrl.name}' requires {len(hw_strips)} physical GPIO outputs, "
+                f"exceeding this board's hardware max_strips ({known_max_strips})"
             )
         body = {
             "name": ctrl.name,
@@ -585,11 +613,42 @@ class ControllerManager:
             "relay_idle_off_s": int(ctrl.relay_idle_off_s),
             "relay_boot_delay_ms": int(ctrl.relay_boot_delay_ms),
             "eth_off_pin": int(ctrl.eth_off_pin),
-            "strips": ctrl.hardware_strips(),
+            "strips": hw_strips,
         }
         resp = await self._signed_post(ctrl.ip, "/api/config", body, node_id=ctrl.id, timeout=4.0)
-        applied = resp if (isinstance(resp, dict) and ("strips" in resp or "relay_enabled" in resp)) else body
-        self._apply_pushed_config_to_telemetry(ctrl.id, applied)
+        if isinstance(resp, dict) and ("strips" in resp or "relay_enabled" in resp or "max_strips" in resp):
+            # Reflect the node's ACTUAL confirmed hardware state in telemetry (never the unapplied request!)
+            self._apply_pushed_config_to_telemetry(ctrl.id, resp)
+        elif isinstance(resp, dict) and not resp.get("error"):
+            self._apply_pushed_config_to_telemetry(ctrl.id, body)
+
+        if isinstance(resp, dict):
+            if resp.get("error"):
+                raise RuntimeError(f"TetraNode rejected config: {resp.get('error')}")
+            if resp.get("rmt_init_ok") is False:
+                raise RuntimeError(
+                    f"TetraNode '{ctrl.name}' failed RMT initialization for requested outputs"
+                )
+            rep_max = int(resp.get("max_strips") or 0)
+            if rep_max > 0 and len(hw_strips) > rep_max:
+                raise RuntimeError(
+                    f"TetraNode '{ctrl.name}' supports at most {rep_max} physical outputs (requested {len(hw_strips)})"
+                )
+            if isinstance(resp.get("strips"), list):
+                req_norm = self._normalize_hw_strip_layout(hw_strips)
+                app_norm = self._normalize_hw_strip_layout(resp["strips"])
+                if app_norm != req_norm:
+                    raise RuntimeError(
+                        f"TetraNode '{ctrl.name}' applied {len(app_norm)} physical output(s) "
+                        f"that do not match the {len(req_norm)} requested output(s)"
+                    )
+            if "active_strips" in resp and resp.get("active_strips") is not None:
+                act = int(resp.get("active_strips") or 0)
+                want_en = len(self._normalize_hw_strip_layout(hw_strips))
+                if act < want_en:
+                    raise RuntimeError(
+                        f"TetraNode '{ctrl.name}' initialized only {act}/{want_en} RMT strip outputs"
+                    )
         return resp
 
     def _apply_pushed_config_to_telemetry(self, node_id: str, data: dict) -> None:
@@ -632,6 +691,8 @@ class ControllerManager:
                     for s in data["strips"]
                     if isinstance(s, dict)
                 ]
+            if "max_strips" in data and data.get("max_strips"):
+                t.max_strips = max(1, min(16, int(data.get("max_strips") or t.max_strips)))
             if "frame_interp" in data:
                 t.frame_interp = bool(data.get("frame_interp"))
             if "temporal_dither" in data:

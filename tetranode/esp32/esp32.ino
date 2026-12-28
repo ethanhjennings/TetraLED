@@ -61,7 +61,7 @@ static int64_t g_resetDropsAtUs = 0;
 static String g_serialLine;
 
 // Forward declarations
-static void applyConfigLive();
+static bool applyConfigLive();
 static void applyRelayConfig();
 static void onRelayWake();
 static void triggerIdentify();
@@ -184,11 +184,12 @@ static void onRelayWake() {
   }
 }
 
-static void applyConfigLive() {
+static bool applyConfigLive() {
+  bool ledOk = true;
   if (g_ledMutex) xSemaphoreTake(g_ledMutex, portMAX_DELAY);
   g_ledDriver.end();
   applyRelayConfigUnlocked(false);
-  g_ledDriver.begin(g_cfg, g_relay.isOutputReady());
+  ledOk = g_ledDriver.begin(g_cfg, g_relay.isOutputReady());
   g_ddp.reconfigure(g_cfg.totalChannels());
   g_ddp.setInterpEnabled(g_cfg.frameInterp);
   g_ddp.setTemporalDither(g_cfg.temporalDither);
@@ -197,12 +198,14 @@ static void applyConfigLive() {
   g_ddp.setWireTimeUs(g_ledDriver.maxWireTimeUs());
   g_clockSync.setSyncInterval(g_cfg.syncIntervalSec);
   if (g_ledMutex) xSemaphoreGive(g_ledMutex);
-  Serial.printf("[SYS] Config applied: %u strips, %u LEDs, %u channels, interp=%s tdither=%s wdither=%s (max %u Hz)\n",
-                g_cfg.stripCount, g_cfg.totalLeds(), g_cfg.totalChannels(),
+  Serial.printf("[SYS] Config applied (rmt_ok=%u): %u strips (%d active), %u LEDs, %u channels, interp=%s tdither=%s wdither=%s (max %u Hz)\n",
+                ledOk ? 1U : 0U, g_cfg.stripCount, g_ledDriver.activeStripCount(),
+                g_cfg.totalLeds(), g_cfg.totalChannels(),
                 g_cfg.frameInterp ? "ON" : "OFF",
                 g_cfg.temporalDither ? "ON" : "OFF",
                 g_cfg.whiteDither ? "ON" : "OFF",
                 (unsigned)g_ddp.getStats().maxInterpFps);
+  return ledOk;
 }
 
 static void triggerIdentify() {

@@ -571,15 +571,18 @@ def test_e2e_live_seek_no_oscillation_and_ambient_show_brightness_unity():
                 seek_start_us = master_clock_us()
                 eng.seek_show(3.0)  # Live seek while PLAYING to 3.0s = frame 120!
                 time.sleep(0.32)
+                stop_us = master_clock_us()
                 eng.stop_show()
             finally:
                 eng.stop()
 
+            # Exclude intentional stop_show() fade-out frames so we test only post-seek playback
+            live_pkts = [(t, p) for (t, p) in captured if t < stop_us]
             res = run_cpp_node_sim(
                 frame_bytes=12,
-                packets=captured,
+                packets=live_pkts,
                 tick_start_us=t0_us,
-                tick_end_us=master_clock_us() + 300_000,
+                tick_end_us=stop_us + 300_000,
                 tick_step_us=1_000,
                 wire_time_us=300,
                 interp_enabled=False,

@@ -14,6 +14,12 @@ jobs:
         working-directory: tetramanager
     steps:
       - uses: actions/checkout@v6.0.3
+      - name: Install system media tools (ffmpeg / ffprobe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -21,8 +27,19 @@ jobs:
           cache-dependency-path: tetramanager/requirements.txt
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
-      - name: Run Python test suite
-        run: python run_tests.py
+      - name: Run Python test suites independently
+        run: |
+          set +e
+          status=0
+          for mod in test_smoke tests.test_ddp_and_effects tests.test_engine_modules tests.test_sequencer_and_sandbox tests.test_ws_rpc_and_api_integration tests.test_jobs_media_and_sync tests.test_reliability_and_hil tests.test_e2e_wire_sim; do
+            echo "=== Running $mod ==="
+            if [ "$mod" = "test_smoke" ]; then
+              python test_smoke.py || status=1
+            else
+              python -m "$mod" || status=1
+            fi
+          done
+          exit $status
 
   cpp-tests:
     runs-on: ubuntu-latest
@@ -37,6 +54,28 @@ jobs:
         run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_relay_controller.cpp -o /tmp/test_relay_controller && /tmp/test_relay_controller
       - name: Build and run clock sync tests
         run: g++ -std=c++17 -O2 -Wall -Wextra -DTETRA_HOST_TEST -I../esp32 test_clock_sync.cpp -o /tmp/test_clock_sync && /tmp/test_clock_sync
+
+  firmware-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: esp32
+            fqbn: esp32:esp32:esp32
+          - name: esp32s3
+            fqbn: esp32:esp32:esp32s3
+    steps:
+      - uses: actions/checkout@v6.0.3
+      - name: Install arduino-cli & ESP32 core 3.3.3
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.3
+      - name: Compile TetraNode (${{ matrix.name }})
+        run: arduino-cli compile --fqbn ${{ matrix.fqbn }} --output-dir tetranode/build-${{ matrix.name }} tetranode/esp32
 
   js-syntax:
     runs-on: ubuntu-latest

@@ -944,8 +944,8 @@ class ShowPlayerMixin:
                         self._seek_media_if_owner(launch_owner, start_seek_sec)
                     elif not (cur_paused or start_paused):
                         # If HDMI/VLC took >150 ms to initialize while LEDs kept streaming smoothly,
-                        # seek media directly to the live show position before PLL fine-locks.
-                        elapsed_pos = clock.current_position_sec(master_clock_us())
+                        # seek media directly to the live MEDIA timeline position (not shifted LED time!).
+                        elapsed_pos = clock.current_media_position_sec(master_clock_us())
                         if elapsed_pos > 0.15:
                             self._seek_media_if_owner(launch_owner, elapsed_pos)
                     if cur_paused or start_paused:

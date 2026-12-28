@@ -115,7 +115,8 @@ class ShowEngine(
         self.config: AppConfig = self._load_config()
         plug_changed = self.plugins.boot_from_config(self.config)
         auto_res = self._sync_auto_groups_unlocked(self.config)
-        if plug_changed or auto_res["changed"]:
+        scene_id_changed = self._backfill_scene_identities_unlocked(self.config)
+        if plug_changed or auto_res["changed"] or scene_id_changed:
             self._save_config_obj(self.config)
         self.tls_router = TlsCertificateRouter(
             base_dir=base_dir,
@@ -1045,15 +1046,17 @@ class ShowEngine(
                 by_pin[pin] = (si, s)
                 continue
             p_idx, p_strip = prev
+            p_swap = str(p_strip.swap_white or "none").strip().lower()
+            s_swap = str(s.swap_white or "none").strip().lower()
             if (
                 s.strip_type != p_strip.strip_type
                 or s.color_order != p_strip.color_order
-                or bool(s.swap_white) != bool(p_strip.swap_white)
+                or s_swap != p_swap
             ):
                 raise ValueError(
                     f"Strips {p_idx} and {si} share GPIO {pin} with incompatible wire settings "
-                    f"({p_strip.strip_type}/{p_strip.color_order}/swap_white={bool(p_strip.swap_white)} vs "
-                    f"{s.strip_type}/{s.color_order}/swap_white={bool(s.swap_white)})"
+                    f"({p_strip.strip_type}/{p_strip.color_order}/swap_white={p_swap} vs "
+                    f"{s.strip_type}/{s.color_order}/swap_white={s_swap})"
                 )
 
     @staticmethod
@@ -1231,34 +1234,292 @@ class ShowEngine(
             self._ctrl_relay_wake_sent_mono.pop(controller_id, None)
         return saved
 
+    @staticmethod
+    def _backfill_scene_identities_unlocked(cfg: AppConfig) -> bool:
+        """Populate persistent `strip_id`/`zone_id` on legacy scene entries against the current layout."""
+        ctrl_by_id = {c.id: c for c in cfg.controllers}
+        changed = False
+        for sc in cfg.scenes:
+            for key, ls in sc.lights.items():
+                if key.startswith("zone:"):
+                    parts = key.split(":")
+                    if len(parts) == 4:
+                        c = ctrl_by_id.get(parts[1])
+                        try:
+                            si, zi = int(parts[2]), int(parts[3])
+                        except ValueError:
+                            continue
+                        if c is not None and 0 <= si < len(c.strips) and 0 <= zi < len(c.strips[si].zones):
+                            s = c.strips[si]
+                            z = s.zones[zi]
+                            if not ls.strip_id and s.id:
+                                ls.strip_id = s.id
+                                changed = True
+                            if not ls.zone_id and z.id:
+                                ls.zone_id = z.id
+                                changed = True
+                elif key.startswith("strip:"):
+                    parts = key.split(":")
+                    if len(parts) == 3:
+                        c = ctrl_by_id.get(parts[1])
+                        try:
+                            si = int(parts[2])
+                        except ValueError:
+                            continue
+                        if c is not None and 0 <= si < len(c.strips):
+                            s = c.strips[si]
+                            if not ls.strip_id and s.id:
+                                ls.strip_id = s.id
+                                changed = True
+        return changed
+
+    @staticmethod
+    def _build_controller_strip_ref_map(
+        old_ctrl: ControllerConfig, new_ctrl: ControllerConfig
+    ) -> Dict[str, str]:
+        """Compute exact old -> new target-ref mappings when strips or zones are deleted/reordered."""
+        cid = new_ctrl.id
+        new_strip_pos_by_id: Dict[str, int] = {
+            s.id: i for i, s in enumerate(new_ctrl.strips) if s.id
+        }
+        new_zone_pos_by_id: Dict[Tuple[str, str], Tuple[int, int]] = {}
+        for nsi, ns in enumerate(new_ctrl.strips):
+            if not ns.id:
+                continue
+            for nzi, nz in enumerate(ns.zones):
+                if nz.id:
+                    new_zone_pos_by_id[(ns.id, nz.id)] = (nsi, nzi)
+
+        ref_map: Dict[str, str] = {}
+        for osi, os_obj in enumerate(old_ctrl.strips):
+            old_s_key = f"strip:{cid}:{osi}"
+            nsi = new_strip_pos_by_id.get(os_obj.id) if os_obj.id else None
+            if nsi is None:
+                ref_map[old_s_key] = ""
+            elif nsi != osi:
+                ref_map[old_s_key] = f"strip:{cid}:{nsi}"
+            for ozi, oz_obj in enumerate(os_obj.zones):
+                old_z_key = f"zone:{cid}:{osi}:{ozi}"
+                nz_pos = (
+                    new_zone_pos_by_id.get((os_obj.id, oz_obj.id))
+                    if (os_obj.id and oz_obj.id)
+                    else None
+                )
+                if nz_pos is None:
+                    ref_map[old_z_key] = ""
+                elif nz_pos != (osi, ozi):
+                    ref_map[old_z_key] = f"zone:{cid}:{nz_pos[0]}:{nz_pos[1]}"
+        return ref_map
+
+    @staticmethod
+    def _remap_exact_ref(raw_id: str, exact_map: Dict[str, str]) -> Optional[str]:
+        if not raw_id or not exact_map:
+            return raw_id
+        prefix = ""
+        body = raw_id
+        if body.startswith(("pwr:", "bri:")):
+            prefix = body[:4]
+            body = body[4:]
+        if body in exact_map:
+            mapped = exact_map[body]
+            if mapped == "":
+                return None
+            return prefix + mapped
+        return raw_id
+
+    def _apply_exact_ref_map_unlocked(self, exact_map: Dict[str, str]) -> None:
+        """Atomically migrate scenes, groups, virtual strips, and UI prefs after strip/zone delete or reorder."""
+        if not exact_map:
+            return
+        for grp in self.config.groups:
+            if grp.auto_type:
+                continue
+            new_members: List[str] = []
+            for mid in grp.members:
+                nm = self._remap_exact_ref(mid, exact_map)
+                if nm is not None and nm not in new_members:
+                    new_members.append(nm)
+            grp.members = new_members
+
+        for sc in self.config.scenes:
+            new_lights: Dict[str, SceneLightState] = {}
+            missing = list(sc.unresolved_refs)
+            for k, v in sc.lights.items():
+                nk = self._remap_exact_ref(k, exact_map)
+                if nk is None:
+                    tag = f"{k} (strip_id={v.strip_id}" + (f", zone_id={v.zone_id}" if v.zone_id else "") + ")" if v.strip_id else k
+                    if tag not in missing:
+                        missing.append(tag)
+                else:
+                    new_lights[nk] = v
+            sc.lights = new_lights
+            sc.unresolved_refs = missing
+
+        if self.config.master_power_memory:
+            new_mem: Dict[str, bool] = {}
+            for k, v in self.config.master_power_memory.items():
+                nk = self._remap_exact_ref(k, exact_map)
+                if nk is not None:
+                    new_mem[nk] = v
+            self.config.master_power_memory = new_mem
+
+        if self.config.light_icons:
+            new_icons: Dict[str, str] = {}
+            for k, v in self.config.light_icons.items():
+                nk = self._remap_exact_ref(k, exact_map)
+                if nk is not None:
+                    new_icons[nk] = v
+            self.config.light_icons = new_icons
+
+        for attr in ("default_open_lights", "home_lights", "home_order"):
+            vals = getattr(self.config, attr, None)
+            if vals:
+                remapped_list: List[str] = []
+                for k in vals:
+                    nk = self._remap_exact_ref(k, exact_map)
+                    if nk is not None and nk not in remapped_list:
+                        remapped_list.append(nk)
+                setattr(self.config, attr, remapped_list)
+
+        if self.config.virtual_strips:
+            for vs in self.config.virtual_strips:
+                new_segs: List[VirtualStripSegment] = []
+                for seg in vs.segments:
+                    nt = self._remap_exact_ref(seg.target_id, exact_map)
+                    if nt is not None:
+                        new_segs.append(seg.model_copy(update={"target_id": nt}))
+                vs.segments = new_segs
+
+        new_last_eff: Dict[str, EffectOverride] = {}
+        for k, v in self._last_active_eff.items():
+            nk = self._remap_exact_ref(k, exact_map)
+            if nk is not None:
+                new_last_eff[nk] = v
+        self._last_active_eff = new_last_eff
+
+    def _remap_external_exact_refs(self, exact_map: Dict[str, str]) -> None:
+        """Remap fader state, 3D spatial map, sequencer tracks, and xLights rules outside `_cfg_lock`."""
+        if not exact_map:
+            return
+        with self._fader._lock:
+            for d in (self._fader._power, self._fader._power_dir, self._fader._power_hold, self._fader._slider):
+                new_d: Dict[str, Any] = {}
+                for k, v in d.items():
+                    nk = self._remap_exact_ref(k, exact_map)
+                    if nk is not None:
+                        new_d[nk] = v
+                d.clear()
+                d.update(new_d)
+
+        try:
+            smap = self.sequencer.get_spatial_map()
+            if smap.points:
+                new_pts = {}
+                s_changed = False
+                for k, v in smap.points.items():
+                    nk = self._remap_exact_ref(k, exact_map)
+                    if nk != k:
+                        s_changed = True
+                    if nk is not None:
+                        new_pts[nk] = v
+                if s_changed:
+                    smap.points = new_pts
+                    self.sequencer.save_spatial_map(smap)
+        except Exception as exc:
+            logger.warning("Spatial map remap skipped during strip/zone update: %s", exc)
+
+        try:
+            active_id = self.sequencer.get_active_project_id()
+            for meta in self.sequencer.list_projects():
+                pid = str(meta.get("id") or "")
+                if not pid:
+                    continue
+                try:
+                    proj = self.sequencer.load_project(pid)
+                except Exception:
+                    continue
+                p_changed = False
+                for tr in proj.tracks:
+                    nt = self._remap_exact_ref(tr.target_id, exact_map)
+                    if nt is None:
+                        if tr.target_id != "" or not tr.muted:
+                            tr.target_id = ""
+                            tr.muted = True
+                            p_changed = True
+                    elif nt != tr.target_id:
+                        tr.target_id = nt
+                        p_changed = True
+                if p_changed:
+                    saved_p = self.sequencer.save_project(proj, force=True)
+                    if pid == active_id:
+                        self.sequencer.set_active_project(saved_p)
+        except Exception as exc:
+            logger.warning("Sequencer track remap skipped during strip/zone update: %s", exc)
+
+        try:
+            rules_store = getattr(self.sequencer, "xlights_rules", None)
+            if rules_store is not None:
+                reg = rules_store.get_registry()
+                x_changed = False
+                for m in reg.models:
+                    if m.mapped_target_id:
+                        nt = self._remap_exact_ref(m.mapped_target_id, exact_map)
+                        if nt is None:
+                            m.mapped_target_id = ""
+                            x_changed = True
+                        elif nt != m.mapped_target_id:
+                            m.mapped_target_id = nt
+                            x_changed = True
+                if x_changed:
+                    rules_store.upsert_registry(reg.models, reg.groups)
+        except Exception as exc:
+            logger.warning("xLights rule remap skipped during strip/zone update: %s", exc)
+
     def upsert_controller(
         self, ctrl: ControllerConfig, allow_security_change: bool = False
     ) -> ControllerConfig:
+        exact_ref_map: Dict[str, str] = {}
         with self._cfg_lock:
             found = False
             for idx, existing in enumerate(self.config.controllers):
                 if existing.id == ctrl.id:
                     if not allow_security_change:
                         ctrl.security_mode = existing.security_mode
-                    # Preserve per-strip and per-zone effect overrides matched by persistent strip.id first
+                    # Preserve per-strip and per-zone effect/transition overrides strictly by persistent ID
                     old_by_id = {s.id: s for s in existing.strips if s.id}
+                    claimed_old_strip_ids = {s.id for s in ctrl.strips if s.id in old_by_id}
                     for si, s_new in enumerate(ctrl.strips):
                         s_old = old_by_id.get(s_new.id)
-                        if s_old is None and si < len(existing.strips) and existing.strips[si].pin == s_new.pin:
+                        if (
+                            s_old is None
+                            and si < len(existing.strips)
+                            and existing.strips[si].pin == s_new.pin
+                            and existing.strips[si].id not in claimed_old_strip_ids
+                        ):
                             s_old = existing.strips[si]
+                            if s_old.id:
+                                s_new.id = s_old.id
+                                claimed_old_strip_ids.add(s_old.id)
                         if s_old is not None:
                             if s_new.effect is None and s_old.effect is not None:
                                 s_new.effect = s_old.effect
                             if s_new.transition is None and s_old.transition is not None:
                                 s_new.transition = s_old.transition
-                            for zi, z_new in enumerate(s_new.zones):
-                                if zi < len(s_old.zones):
-                                    z_old = s_old.zones[zi]
+                            # Match zones strictly by persistent StripZone.id so deleting zone 0 NEVER donates its effect to zone 1!
+                            old_zones_by_id = {z.id: z for z in s_old.zones if z.id}
+                            for z_new in s_new.zones:
+                                z_old = old_zones_by_id.get(z_new.id) if z_new.id else None
+                                if z_old is not None:
                                     if z_new.effect is None and z_old.effect is not None:
                                         z_new.effect = z_old.effect
                                     if z_new.transition is None and z_old.transition is not None:
                                         z_new.transition = z_old.transition
+                    # Resolve legacy scene IDs against old layout BEFORE replacing it, then atomically migrate refs
+                    self._backfill_scene_identities_unlocked(self.config)
+                    exact_ref_map = self._build_controller_strip_ref_map(existing, ctrl)
                     self.config.controllers[idx] = ctrl
+                    if exact_ref_map:
+                        self._apply_exact_ref_map_unlocked(exact_ref_map)
                     found = True
                     break
             if not found:
@@ -1268,6 +1529,8 @@ class ShowEngine(
             self._sync_auto_groups_unlocked(self.config)
             self._save_config_obj(self.config)
             saved = ctrl.model_copy(deep=True)
+        if exact_ref_map:
+            self._remap_external_exact_refs(exact_ref_map)
         with self._preview_lock:
             self._wb_preview_overrides.pop(ctrl.id, None)
         with self._relay_wake_lock:
@@ -3373,12 +3636,15 @@ class ShowEngine(
                                 power=bool(ctrl.enabled and s.power and z.power),
                                 brightness=int(z.brightness),
                                 effect=z.effect.model_copy(deep=True) if z.effect else None,
+                                strip_id=s.id,
+                                zone_id=z.id,
                             )
                     else:
                         lights[f"strip:{ctrl.id}:{si}"] = SceneLightState(
                             power=bool(ctrl.enabled and s.power),
                             brightness=int(s.brightness),
                             effect=s.effect.model_copy(deep=True) if s.effect else None,
+                            strip_id=s.id,
                         )
             for plugin in self.plugins.active_plugins:
                 lights.update(plugin.capture_scene_lights())
@@ -3545,11 +3811,14 @@ class ShowEngine(
 
         with self._state_lock:
             was_show = self._mode == "show"
+            was_seq = self._mode == "sequencer"
             active_show_private = bool(self._active_show and self._active_show.private)
         if was_show:
             if guest_mode and active_show_private:
                 raise PermissionError("Cannot interrupt a private show in Guest Mode")
             self.stop_show(restore_static_lights=False)
+        elif was_seq:
+            self.sequencer_stop(keep_pos=True, restore_static_lights=False)
         else:
             self._exit_playback_static_mode(restore=False, expected_source="bridge")
 
@@ -3589,6 +3858,20 @@ class ShowEngine(
                 else:
                     g.effect = None
 
+            # Pre-index scene light states by persistent (ctrl_id, strip_id) and (ctrl_id, strip_id, zone_id)
+            # so deleting/reordering a strip or zone NEVER silently retargets a neighbor!
+            sc_by_strip_id: Dict[Tuple[str, str], SceneLightState] = {}
+            sc_by_zone_id: Dict[Tuple[str, str, str], SceneLightState] = {}
+            for skey, sls in sc.lights.items():
+                if skey.startswith("zone:") and sls.strip_id and sls.zone_id:
+                    sp = skey.split(":")
+                    if len(sp) >= 2:
+                        sc_by_zone_id[(sp[1], sls.strip_id, sls.zone_id)] = sls
+                elif skey.startswith("strip:") and sls.strip_id:
+                    sp = skey.split(":")
+                    if len(sp) >= 2:
+                        sc_by_strip_id[(sp[1], sls.strip_id)] = sls
+
             for ctrl in cfg.controllers:
                 if guest_mode and ctrl.private:
                     continue
@@ -3615,7 +3898,11 @@ class ShowEngine(
                             if s.disabled or z.disabled:
                                 z.power = False
                                 continue
-                            ls = sc.lights.get(f"zone:{ctrl.id}:{si}:{zi}")
+                            ls = sc_by_zone_id.get((ctrl.id, s.id, z.id)) if (s.id and z.id) else None
+                            if ls is None:
+                                cand = sc.lights.get(f"zone:{ctrl.id}:{si}:{zi}")
+                                if cand is not None and (not cand.zone_id or cand.zone_id == z.id) and (not cand.strip_id or cand.strip_id == s.id):
+                                    ls = cand
                             if ls is not None:
                                 any_member_found = True
                                 z.power = bool(ls.power)
@@ -3636,7 +3923,11 @@ class ShowEngine(
                     elif s.disabled:
                         s.power = False
                     else:
-                        ls = sc.lights.get(f"strip:{ctrl.id}:{si}")
+                        ls = sc_by_strip_id.get((ctrl.id, s.id)) if s.id else None
+                        if ls is None:
+                            cand = sc.lights.get(f"strip:{ctrl.id}:{si}")
+                            if cand is not None and (not cand.strip_id or cand.strip_id == s.id):
+                                ls = cand
                         if ls is not None:
                             any_member_found = True
                             s.power = bool(ls.power)

@@ -84,7 +84,7 @@ static size_t IRAM_ATTR ledEncodeCallback(
 
 class MultiStripLedDriver {
  public:
-  MultiStripLedDriver() : _activeCount(0), _maxBrightness(255), _maxWireTimeUs(0), _lastRmtDurationUs(0), _rmtErrors(0) {
+  MultiStripLedDriver() : _activeCount(0), _maxBrightness(255), _maxWireTimeUs(0), _lastRmtDurationUs(0), _rmtErrors(0), _initOk(true) {
     memset(_channels, 0, sizeof(_channels));
   }
 
@@ -118,15 +118,16 @@ class MultiStripLedDriver {
     end();
     initLedTimings();
     _maxBrightness = cfg.maxBrightness;
+    _initOk = true;
 
     // Count enabled strips so we can allocate deeper hardware RMT memory blocks per strip!
     // Classic ESP32 has 8 total blocks (512 symbols): giving 1-2 strip nodes 256 symbols (4 blocks)
     // raises RMT refill interrupt margin from 38 us -> 153 us and eliminates mid-strip flicker glitches.
-    int desiredStrips = 0;
+    int desiredEnabled = 0;
     for (int i = 0; i < cfg.stripCount && i < MAX_STRIPS; i++) {
-      if (cfg.strips[i].enabled && cfg.strips[i].count > 0) desiredStrips++;
+      if (cfg.strips[i].enabled && cfg.strips[i].count > 0) desiredEnabled++;
     }
-    if (desiredStrips < 1) desiredStrips = 1;
+    int desiredStrips = desiredEnabled < 1 ? 1 : desiredEnabled;
     int blocksPerStrip = MAX_STRIPS / desiredStrips;
     if (blocksPerStrip < 1) blocksPerStrip = 1;
     if (blocksPerStrip > 4) blocksPerStrip = 4;  // Cap at 4 blocks (256 symbols = 153.6 us half-FIFO margin)
@@ -161,6 +162,7 @@ class MultiStripLedDriver {
       if (err != ESP_OK) {
         Serial.printf("[LED] Failed to create RMT channel for strip %d (GPIO %d): err=%d\n",
                       i, sc.pin, (int)err);
+        _initOk = false;
         continue;
       }
 
@@ -174,6 +176,7 @@ class MultiStripLedDriver {
       if (err != ESP_OK) {
         Serial.printf("[LED] Failed to create RMT encoder for strip %d: err=%d\n", i, (int)err);
         rmt_del_channel(chan);
+        _initOk = false;
         continue;
       }
 
@@ -182,6 +185,7 @@ class MultiStripLedDriver {
         Serial.printf("[LED] Failed to enable RMT channel %d: err=%d\n", i, (int)err);
         rmt_del_encoder(enc);
         rmt_del_channel(chan);
+        _initOk = false;
         continue;
       }
 
@@ -191,6 +195,7 @@ class MultiStripLedDriver {
         rmt_disable(chan);
         rmt_del_encoder(enc);
         rmt_del_channel(chan);
+        _initOk = false;
         continue;
       }
 
@@ -223,11 +228,16 @@ class MultiStripLedDriver {
                     sc.startChannel, (unsigned)wireUs, sc.reversed ? " [REV]" : "");
     }
 
-    if (sendInitialClear) {
+    if (_activeCount < desiredEnabled) {
+      _initOk = false;
+    }
+    if (sendInitialClear && _activeCount > 0) {
       clear();
     }
-    return _activeCount > 0;
+    return _initOk;
   }
+
+  bool initOk() const { return _initOk; }
 
   void setMaxBrightness(uint8_t maxBri) {
     _maxBrightness = maxBri;
@@ -330,6 +340,7 @@ class MultiStripLedDriver {
   uint32_t _maxWireTimeUs;
   volatile uint32_t _lastRmtDurationUs;
   volatile uint32_t _rmtErrors;
+  bool _initOk;
 
   static inline void orderRgb(uint8_t order, uint8_t r, uint8_t g, uint8_t b,
                               uint8_t& c0, uint8_t& c1, uint8_t& c2) {

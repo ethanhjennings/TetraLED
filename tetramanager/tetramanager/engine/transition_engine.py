@@ -671,26 +671,47 @@ class TransitionEngineMixin:
 
         prev_enabled = self._ctrl_prev_enabled.get(ctrl.id, False)
         self._ctrl_prev_enabled[ctrl.id] = bool(ctrl.enabled)
+        flush_map = getattr(self, "_ctrl_blackout_needs_flush", None)
+        if flush_map is None:
+            flush_map = {}
+            self._ctrl_blackout_needs_flush = flush_map
 
         if ctrl.enabled:
             self._ctrl_blackout_tail.pop(ctrl.id, None)
+            flush_map.pop(ctrl.id, None)
             should_send = True
         elif any_lit:
-            # Keep streaming smooth incandescent cool-down frames after controller is switched OFF
+            # Keep streaming smooth incandescent cool-down frames after controller is switched OFF;
+            # arm 3 clean blackout frames (first forced via immediate flush once fade hits 0).
             self._ctrl_blackout_tail[ctrl.id] = 3
+            flush_map[ctrl.id] = True
             should_send = True
         elif prev_enabled:
             # Controller switched OFF with 0 ms Instant Off (fade already reached 0 on this tick):
-            # transmit this zero frame immediately and arm 2 more clean blackout frames (3 total).
-            self._ctrl_blackout_tail[ctrl.id] = 2
+            # arm 3 clean blackout frames (first forced via immediate flush, decremented ONLY on actual TX).
+            self._ctrl_blackout_tail[ctrl.id] = max(self._ctrl_blackout_tail.get(ctrl.id, 0), 3)
+            flush_map[ctrl.id] = True
             should_send = True
         elif self._ctrl_blackout_tail.get(ctrl.id, 0) > 0:
-            # Send remaining final clean zero frames once fade reaches 0 so ESP32 reliably latches blackout
-            self._ctrl_blackout_tail[ctrl.id] -= 1
-            if self._ctrl_blackout_tail[ctrl.id] <= 0:
-                self._ctrl_blackout_tail.pop(ctrl.id, None)
+            # Keep blackout pending until actual complete zero frames are transmitted by the sender!
             should_send = True
         else:
+            flush_map.pop(ctrl.id, None)
             should_send = False
 
         return scale_map, render_eff_map, should_send, any_fading
+
+    def _ack_blackout_frame_sent(
+        self: ShowEngine, ctrl_id: str, *, flushed_immediate: bool = False
+    ) -> None:
+        """Decrement pending blackout tail ONLY after a complete all-zero frame actually transmitted."""
+        flush_map = getattr(self, "_ctrl_blackout_needs_flush", None)
+        if flushed_immediate and flush_map is not None:
+            flush_map.pop(ctrl_id, None)
+        rem = self._ctrl_blackout_tail.get(ctrl_id, 0)
+        if rem > 1:
+            self._ctrl_blackout_tail[ctrl_id] = rem - 1
+        elif rem <= 1:
+            self._ctrl_blackout_tail.pop(ctrl_id, None)
+            if flush_map is not None:
+                flush_map.pop(ctrl_id, None)

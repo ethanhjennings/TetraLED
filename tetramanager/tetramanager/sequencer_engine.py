@@ -71,8 +71,10 @@ class RoomLayout:
     # Fast vectorized scatter maps for FSEQ channel packing
     fseq_rgb_led_idx: np.ndarray    # int32 LED indices mapped to 3-ch RGB FSEQ offsets
     fseq_rgb_ch_off: np.ndarray     # int32 0-based channel byte offsets (R channel)
-    fseq_5ch_led_idx: np.ndarray    # int32 LED indices mapped to 5-ch native RGBCCT offsets
+    fseq_5ch_led_idx: np.ndarray    # int32 LED indices mapped to 5-ch native RGBCCT offsets (auto WW/CW)
     fseq_5ch_ch_off: np.ndarray     # int32 0-based channel byte offsets
+    fseq_5ch_rgb_only_led_idx: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    fseq_5ch_rgb_only_ch_off: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
     # Calibration flags
     has_calibrated_3d: bool = False
     strip_ranges: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # canonical_id -> (start, end)
@@ -101,6 +103,8 @@ def build_room_layout(
     rgb_ch_off_list: List[np.ndarray] = []
     ch5_led_idx_list: List[np.ndarray] = []
     ch5_ch_off_list: List[np.ndarray] = []
+    ch5_rgb_only_led_idx_list: List[np.ndarray] = []
+    ch5_rgb_only_ch_off_list: List[np.ndarray] = []
 
     cursor_led = 0
     max_fseq_ch = 0
@@ -145,8 +149,12 @@ def build_room_layout(
             led_ids = np.arange(start_led, end_led, dtype=np.int32)
             ch_offs = fseq_base + np.arange(cnt, dtype=np.int32) * fseq_bpp
             if fseq_bpp >= 5:
-                ch5_led_idx_list.append(led_ids)
-                ch5_ch_off_list.append(ch_offs)
+                if s.use_rgb_only():
+                    ch5_rgb_only_led_idx_list.append(led_ids)
+                    ch5_rgb_only_ch_off_list.append(ch_offs)
+                else:
+                    ch5_led_idx_list.append(led_ids)
+                    ch5_ch_off_list.append(ch_offs)
             else:
                 rgb_led_idx_list.append(led_ids)
                 rgb_ch_off_list.append(ch_offs)
@@ -312,17 +320,23 @@ def build_room_layout(
     rgb_ch_off_arr = np.concatenate(rgb_ch_off_list) if rgb_ch_off_list else np.zeros(0, dtype=np.int32)
     ch5_led_idx_arr = np.concatenate(ch5_led_idx_list) if ch5_led_idx_list else np.zeros(0, dtype=np.int32)
     ch5_ch_off_arr = np.concatenate(ch5_ch_off_list) if ch5_ch_off_list else np.zeros(0, dtype=np.int32)
+    ch5_ro_led_idx_arr = (
+        np.concatenate(ch5_rgb_only_led_idx_list) if ch5_rgb_only_led_idx_list else np.zeros(0, dtype=np.int32)
+    )
+    ch5_ro_ch_off_arr = (
+        np.concatenate(ch5_rgb_only_ch_off_list) if ch5_rgb_only_ch_off_list else np.zeros(0, dtype=np.int32)
+    )
     fseq_has_overlap = False
-    if rgb_ch_off_arr.size > 0 and ch5_ch_off_arr.size > 0:
-        all_bytes = np.concatenate([
-            (rgb_ch_off_arr[:, None] + np.arange(3, dtype=np.int32)).ravel(),
-            (ch5_ch_off_arr[:, None] + np.arange(5, dtype=np.int32)).ravel(),
-        ])
+    byte_parts = []
+    if rgb_ch_off_arr.size > 0:
+        byte_parts.append((rgb_ch_off_arr[:, None] + np.arange(3, dtype=np.int32)).ravel())
+    if ch5_ch_off_arr.size > 0:
+        byte_parts.append((ch5_ch_off_arr[:, None] + np.arange(5, dtype=np.int32)).ravel())
+    if ch5_ro_ch_off_arr.size > 0:
+        byte_parts.append((ch5_ro_ch_off_arr[:, None] + np.arange(5, dtype=np.int32)).ravel())
+    if byte_parts:
+        all_bytes = np.concatenate(byte_parts) if len(byte_parts) > 1 else byte_parts[0]
         fseq_has_overlap = bool(np.unique(all_bytes).size != all_bytes.size)
-    elif rgb_ch_off_arr.size > 1:
-        fseq_has_overlap = bool(np.unique(rgb_ch_off_arr).size != rgb_ch_off_arr.size)
-    elif ch5_ch_off_arr.size > 1:
-        fseq_has_overlap = bool(np.unique(ch5_ch_off_arr).size != ch5_ch_off_arr.size)
 
     return RoomLayout(
         total_leds=total_leds,
@@ -334,6 +348,8 @@ def build_room_layout(
         fseq_rgb_ch_off=rgb_ch_off_arr,
         fseq_5ch_led_idx=ch5_led_idx_arr,
         fseq_5ch_ch_off=ch5_ch_off_arr,
+        fseq_5ch_rgb_only_led_idx=ch5_ro_led_idx_arr,
+        fseq_5ch_rgb_only_ch_off=ch5_ro_ch_off_arr,
         has_calibrated_3d=has_cal,
         strip_ranges=strip_ranges,
         is_hue=is_hue_arr,
@@ -375,6 +391,19 @@ def pack_rgb_to_fseq_frame(rgb_u8: np.ndarray, layout: RoomLayout) -> bytes:
             buf[offs + 2] = cols[:, 2] - w
             buf[offs + 3] = w
             buf[offs + 4] = cw
+    if layout.fseq_5ch_rgb_only_led_idx.size > 0:
+        cols = rgb_u8[layout.fseq_5ch_rgb_only_led_idx]
+        offs = layout.fseq_5ch_rgb_only_ch_off
+        if htp:
+            np.maximum.at(buf, offs, cols[:, 0])
+            np.maximum.at(buf, offs + 1, cols[:, 1])
+            np.maximum.at(buf, offs + 2, cols[:, 2])
+        else:
+            buf[offs] = cols[:, 0]
+            buf[offs + 1] = cols[:, 1]
+            buf[offs + 2] = cols[:, 2]
+            buf[offs + 3] = 0
+            buf[offs + 4] = 0
     return buf.tobytes()
 
 
@@ -597,7 +626,7 @@ class SequencerManager:
             else extract_show_layout_lights_from_config(cfg)
         )
         sig_parts = [
-            f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.fseq_start_channel, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
+            f"{c.id}:{c.fseq_start_channel}:{[(s.enabled, s.count, s.strip_type, s.fseq_mode, s.rgb_only, s.fseq_start_channel, s.reversed, [(z.start_led, z.stop_led, z.reversed) for z in s.zones]) for s in c.strips]}"
             for c in cfg.controllers
         ]
         pl_sig = [(pl.id, pl.fseq_start_channel, pl.fseq_bpp, pl.private) for pl in show_lights]

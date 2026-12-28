@@ -265,7 +265,9 @@
   }
 
   async function _handleRevisionConflict(projSnapshot, err) {
-    if (_conflictPromptOpen || !projSnapshot) return;
+    if (_conflictPromptOpen || !projSnapshot) {
+      return { status: "canceled" };
+    }
     _conflictPromptOpen = true;
     try {
       const targetId = projSnapshot.id;
@@ -273,10 +275,8 @@
       const expRev = err?.detail?.expected_revision ?? projSnapshot.revision ?? "?";
       const choice = await _promptRevisionConflictChoice(projSnapshot, curRev, expRev);
       if (choice === "reload") {
-        if (project && project.id === targetId) {
-          await openProject(targetId);
-          toast("Reloaded latest project revision from server");
-        }
+        toast("Reloaded latest project revision from server");
+        return { status: "reloaded", targetId };
       } else if (choice === "copy") {
         const copyProj = JSON.parse(JSON.stringify(projSnapshot));
         copyProj.id = "seq_" + Math.random().toString(16).slice(2, 12);
@@ -294,25 +294,29 @@
           projectsList = listRes.projects || [];
           renderProjectSelect();
         } catch (_) {}
-        await openProject(savedCopy.id);
         toast(`Saved local edits as "${savedCopy.name}"`);
+        return { status: "copied", targetId: savedCopy.id, copyName: savedCopy.name };
       } else if (choice === "overwrite") {
         const res = await api("/api/sequencer/projects?force=true", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(projSnapshot),
         });
-        if (res && res.project && res.project.revision && project && project.id === targetId) {
-          project.revision = res.project.revision;
+        const newRev = res && res.project && res.project.revision ? Number(res.project.revision) : projSnapshot.revision;
+        if (newRev && project && project.id === targetId) {
+          project.revision = newRev;
           _projectDirty = false;
         }
         toast("Overwrote server project with local edits");
+        return { status: "saved", revision: newRev };
       } else {
         // Explicit Cancel / Escape: keep editing locally without touching server!
         toast("Conflict canceled — local edits kept in editor (not saved)");
+        return { status: "canceled" };
       }
     } catch (e2) {
       toast("Conflict resolution failed: " + (e2?.message || e2));
+      return { status: "failed", error: e2 };
     } finally {
       _conflictPromptOpen = false;
     }
@@ -364,17 +368,22 @@
     return q;
   }
 
-  function _resolveHotPatchWaiters(q, completedGen, didPersist) {
-    if (!q.waiters.length) return;
+  function _resolveHotPatchWaiters(q, completedGen, outcome, didPersistAttempt) {
+    if (!q.waiters.length) return false;
+    let navHandled = false;
     const keep = [];
     for (const w of q.waiters) {
-      if (completedGen >= w.targetGen && (!w.persist || didPersist)) {
-        try { w.resolve(); } catch (_) {}
+      const genReady = completedGen >= w.targetGen;
+      const persistSatisfied = !w.persist || didPersistAttempt;
+      if (genReady && persistSatisfied) {
+        if (w.handlesNavigation) navHandled = true;
+        try { w.resolve(outcome); } catch (_) {}
       } else {
         keep.push(w);
       }
     }
     q.waiters = keep;
+    return navHandled;
   }
 
   async function _runHotPatchFlush(projId) {
@@ -394,8 +403,8 @@
     // Always send the highest acknowledged revision for this project ID
     const snapRev = Math.max(1, q.lastKnownRev || snapProj.revision || 1);
     snapProj.revision = snapRev;
-    let persistedOk = false;
-    let settledError = false;
+    let outcome = { status: doPersist ? "failed" : "previewed" };
+    let deferredOpenId = null;
     try {
       const isCurrent = !!(project && project.id === projId);
       if (window.TetraWS && window.TetraWS.connected) {
@@ -411,16 +420,26 @@
             q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(wsRes.revision) || snapRev);
             if (project && project.id === projId) project.revision = q.lastKnownRev;
           }
-          if (doPersist) persistedOk = true;
-          if (!q.pending && project && project.id === projId) _projectDirty = false;
+          if (doPersist) {
+            outcome = { status: "saved", revision: q.lastKnownRev };
+            // Clear dirty ONLY after disk persistence succeeds (never on preview-only ack!)
+            if (!q.pending && project && project.id === projId) _projectDirty = false;
+          } else {
+            outcome = { status: "previewed", revision: q.lastKnownRev };
+          }
           return;
         } catch (wsErr) {
           if (_isRevisionConflict(wsErr)) {
-            await _handleRevisionConflict(snapProj, wsErr);
-            if (project && project.id === projId && project.revision) {
+            outcome = await _handleRevisionConflict(snapProj, wsErr);
+            if (outcome.status === "saved" && project && project.id === projId && project.revision) {
               q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(project.revision) || snapRev);
+            } else if ((outcome.status === "copied" || outcome.status === "reloaded") && outcome.targetId) {
+              deferredOpenId = outcome.targetId;
             }
-            settledError = true;
+            return;
+          }
+          if (!doPersist) {
+            outcome = { status: "preview_failed", error: wsErr };
             return;
           }
         }
@@ -431,21 +450,33 @@
           if (r && r.project && r.project.revision) {
             q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(r.project.revision) || snapRev);
           }
-          persistedOk = true;
+          outcome = { status: "saved", revision: q.lastKnownRev };
           if (!q.pending && project && project.id === projId) _projectDirty = false;
         } catch (httpErr) {
-          settledError = true;
           if (_isRevisionConflict(httpErr)) {
-            await _handleRevisionConflict(snapProj, httpErr);
-            if (project && project.id === projId && project.revision) {
+            outcome = await _handleRevisionConflict(snapProj, httpErr);
+            if (outcome.status === "saved" && project && project.id === projId && project.revision) {
               q.lastKnownRev = Math.max(q.lastKnownRev || 1, Number(project.revision) || snapRev);
+            } else if ((outcome.status === "copied" || outcome.status === "reloaded") && outcome.targetId) {
+              deferredOpenId = outcome.targetId;
             }
+          } else {
+            outcome = { status: "failed", error: httpErr };
+            const errMsg = httpErr?.message || (httpErr?.status ? `HTTP ${httpErr.status}` : "server error");
+            toast("Save failed — local edits kept: " + errMsg);
           }
         }
       }
     } finally {
       q.inFlight = false;
-      _resolveHotPatchWaiters(q, snapGen, persistedOk || settledError);
+      q.lastOutcome = outcome;
+      if (deferredOpenId) {
+        // Navigating to a copy or reloading from server supersedes queued edits on this old revision
+        q.pending = false;
+        q.pendingPersist = false;
+        q.pendingSnap = null;
+      }
+      const navHandled = _resolveHotPatchWaiters(q, snapGen, outcome, doPersist);
       if (q.pending) {
         const wait = q.pendingPersist ? 0 : Math.max(0, 16 - (performance.now() - q.lastTs));
         if (wait <= 1) {
@@ -456,11 +487,17 @@
       } else if (!q.waiters.length && (!project || project.id !== projId)) {
         _hotPatchQueues.delete(projId);
       }
+      if (deferredOpenId && !navHandled) {
+        // Standalone conflict resolution (outside openProject): open AFTER q.inFlight is released!
+        openProject(deferredOpenId, { skipFlush: true }).catch((e) => {
+          toast("Failed to open project: " + (e?.message || e));
+        });
+      }
     }
   }
 
-  function syncHotProject(persist = false, immediate = false) {
-    if (!project) return Promise.resolve();
+  function syncHotProject(persist = false, immediate = false, { handlesNavigation = false } = {}) {
+    if (!project) return Promise.resolve({ status: "clean" });
     const projId = project.id;
     const q = _getHotPatchQueue(projId);
     _projectDirty = true;
@@ -476,9 +513,9 @@
 
     const donePromise = persist
       ? new Promise((resolve) => {
-          q.waiters.push({ targetGen, persist: true, resolve });
+          q.waiters.push({ targetGen, persist: true, handlesNavigation, resolve });
         })
-      : Promise.resolve();
+      : Promise.resolve({ status: "queued" });
 
     if (q.inFlight) return donePromise;
     const elapsed = performance.now() - q.lastTs;
@@ -495,13 +532,12 @@
   }
 
   async function flushOutgoingProject(projId, forcePersist = false) {
-    if (!projId) return;
+    if (!projId) return { status: "clean" };
     const q = _hotPatchQueues.get(projId);
     if (forcePersist && project && project.id === projId && (_projectDirty || (q && q.pending))) {
-      await syncHotProject(true, true);
-      return;
+      return await syncHotProject(true, true, { handlesNavigation: true });
     }
-    if (!q) return;
+    if (!q) return { status: "clean" };
     if (q.pending && !q.pendingPersist) q.pendingPersist = true;
     if (q.timer) {
       clearTimeout(q.timer);
@@ -509,15 +545,15 @@
     }
     if (!q.inFlight && q.pending) {
       const targetGen = q.gen;
-      const p = new Promise((resolve) => q.waiters.push({ targetGen, persist: true, resolve }));
+      const p = new Promise((resolve) => q.waiters.push({ targetGen, persist: true, handlesNavigation: true, resolve }));
       _runHotPatchFlush(projId);
-      await p;
-      return;
+      return await p;
     }
     if (q.inFlight || q.pending) {
       const targetGen = q.gen;
-      await new Promise((resolve) => q.waiters.push({ targetGen, persist: true, resolve }));
+      return await new Promise((resolve) => q.waiters.push({ targetGen, persist: true, handlesNavigation: true, resolve }));
     }
+    return { status: "clean" };
   }
 
   function sendScrub(tMs, immediate = false) {
@@ -694,9 +730,21 @@
     await openProject(p.id);
   }
 
-  async function openProject(projectId) {
-    if (project && project.id && project.id !== projectId) {
-      await flushOutgoingProject(project.id, _projectDirty);
+  async function openProject(projectId, { skipFlush = false } = {}) {
+    if (!skipFlush && project && project.id && project.id !== projectId) {
+      const flushOutcome = await flushOutgoingProject(project.id, _projectDirty);
+      const st = flushOutcome && flushOutcome.status ? flushOutcome.status : "clean";
+      if (st === "copied" && flushOutcome.targetId) {
+        return await openProject(flushOutcome.targetId, { skipFlush: true });
+      }
+      if (st === "reloaded" && flushOutcome.targetId) {
+        return await openProject(flushOutcome.targetId, { skipFlush: true });
+      }
+      if (st !== "saved" && st !== "clean") {
+        // Save failed or user clicked "Cancel & Keep Editing": preserve current project, dirty flag & undo stack!
+        renderProjectSelect();
+        return;
+      }
     }
     if (isPlaying || isPausedInSession) {
       ++_transportSeq;

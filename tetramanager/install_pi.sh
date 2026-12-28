@@ -4,9 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "==> Installing system dependencies (python3-venv, vlc/libvlc, mpv, tkinter for HDMI display)..."
+echo "==> Installing system dependencies (python3-venv, ffmpeg/ffprobe, vlc/libvlc, mpv, tkinter for HDMI display)..."
 sudo apt-get update
-sudo apt-get install -y python3 python3-venv python3-pip python3-tk vlc mpv
+sudo apt-get install -y python3 python3-venv python3-pip python3-tk ffmpeg vlc mpv
+command -v ffmpeg >/dev/null
+command -v ffprobe >/dev/null
 
 echo "==> Creating Python virtual environment..."
 python3 -m venv .venv
@@ -57,12 +59,12 @@ EOF
 # Enable linger so the user service starts on boot even without interactive login
 loginctl enable-linger "$USER" || sudo loginctl enable-linger "$USER" || true
 
-pkill -f "[r]un.py --host" 2>/dev/null || true
 export XDG_RUNTIME_DIR="/run/user/$UID_NUM"
+systemctl --user stop tetramanager.service 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable tetramanager.service
 systemctl --user restart tetramanager.service
 
 echo ""
-echo "Done! TetraManager is running on http://$(hostname -I | awk '{print $1}'):8080"
+echo "Done! TetraManager is running on https://$(hostname -I | awk '{print $1}'):8443 (HTTP :8080 redirects to HTTPS)"
 echo "View logs with: journalctl --user -u tetramanager -f"

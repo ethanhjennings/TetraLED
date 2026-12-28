@@ -6,6 +6,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -299,8 +301,8 @@ def test_capacity_aware_lookahead_show_prefill_and_pause_seek():
         eng.start()
         try:
             eng.start_show("sh_short", loop=False)
-            # Wait up to 1.5s for 200ms show + 250ms prefill to finish cleanly
-            deadline = time.monotonic() + 1.5
+            # Wait up to 2.5s for 200ms show + 250ms prefill + fade teardown to finish cleanly
+            deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline and eng.get_status()["mode"] == "show":
                 time.sleep(0.02)
             assert eng.get_status()["mode"] == "idle"
@@ -6236,6 +6238,636 @@ def test_gpio_rgb_only_white_mode_for_ww_cw_strips() -> None:
             assert all(ov_frame[p * 5] == 0 and ov_frame[p * 5 + 3] == 255 for p in range(3, 6))
 
 
+def test_fourth_audit_blackout_identity_and_hardware_limits() -> None:
+    """Regression tests for Findings #2 (long-strip blackout), #3 (strip/zone identity & migration),
+    #4 (ESP32-S3 max_strips & RMT validation), and #10 (shared-pin swap_white enum comparison)."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from tetramanager.controller_mgr import ControllerManager
+    from tetramanager.engine import ambient_renderer
+    from tetramanager.models import (
+        EffectOverride,
+        LightGroup,
+        StripZone,
+        VirtualStrip,
+        VirtualStripSegment,
+    )
+
+    # --- Finding #2: Power-off blackout completes cleanly on slow 1,200-LED strip across phases & send failure ---
+    for phase_offset in (0, 1, 2):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("tetramanager.ddp_streamer.socket.socket"):
+                eng = ShowEngine(base_dir=tmp)
+            try:
+                slow_c = ControllerConfig(
+                    id="slow_blk",
+                    name="Slow1200",
+                    ip="192.0.2.10",
+                    strips=[StripConfig(pin=16, count=1200)],
+                )
+                fast_c = ControllerConfig(
+                    id="fast_blk",
+                    name="Fast30",
+                    ip="192.0.2.11",
+                    strips=[StripConfig(pin=16, count=30)],
+                )
+                eng.config.controllers = [slow_c, fast_c]
+                eng.controllers._telemetry = {
+                    "slow_blk": ControllerTelemetry(
+                        id="slow_blk", wire_time_us=34860, rmt_duration_us=34910, fw="1.6.9", buf_cap=20
+                    ),
+                    "fast_blk": ControllerTelemetry(
+                        id="fast_blk", wire_time_us=1200, rmt_duration_us=1200, fw="1.6.9", buf_cap=64
+                    ),
+                }
+                eng.config.warm_white.fps = 120
+                eng.config.idle_mode = "warm_white_shimmer"
+                eng.config.global_brightness = 255
+                eng.config.gamma = 1.0
+                eng.config.power_off_ms = 50
+                us = 20_000_000
+                slow_frames: list[int] = []
+                fast_frames: list[int] = []
+                pending: dict[str, bytearray] = {"192.0.2.10": bytearray(), "192.0.2.11": bytearray()}
+                fail_once = [True]
+
+                def _wait(deadline, *a, **kw):
+                    nonlocal us
+                    us = max(us + 500, int(deadline))
+
+                def _capture(pkt, addr):
+                    ip = addr[0]
+                    payload = pkt[14 if pkt[0] & 16 else 10 :]
+                    # Simulate transient socket send failure on the very first zero packet to slow_blk!
+                    if (
+                        ip == "192.0.2.10"
+                        and not slow_c.enabled
+                        and (pkt[0] & 1)
+                        and max(pending[ip] + payload, default=0) == 0
+                        and fail_once[0]
+                    ):
+                        fail_once[0] = False
+                        pending[ip].clear()
+                        raise OSError("simulated transient UDP send error")
+                    pending[ip].extend(payload)
+                    if pkt[0] & 1:
+                        pk = max(pending[ip], default=0)
+                        if ip == "192.0.2.10":
+                            slow_frames.append(pk)
+                        else:
+                            fast_frames.append(pk)
+                        pending[ip].clear()
+                    return len(pkt)
+
+                eng.scheduler.wait_until_us = _wait  # type: ignore[method-assign]
+                eng.streamer._sock.sendto.side_effect = _capture
+                with patch.object(ambient_renderer, "master_clock_us", side_effect=lambda: us), patch.object(
+                    ambient_renderer.time, "monotonic", side_effect=lambda: us / 1e6
+                ):
+                    for tick in range(-15 - phase_offset, 126):
+                        if tick == 0:
+                            eng.set_controller_enabled("slow_blk", False)
+                            eng.set_controller_enabled("fast_blk", False)
+                            eng._idle_wake.clear()
+                        eng._run_idle_step()
+                assert slow_frames and slow_frames[-1] == 0, f"phase {phase_offset}: slow strip stuck lit: {slow_frames[-5:]}"
+                assert fast_frames and fast_frames[-1] == 0, f"phase {phase_offset}: fast strip stuck lit: {fast_frames[-5:]}"
+            finally:
+                eng.streamer.close()
+
+    # --- Finding #3: Persistent Strip/Zone IDs + atomic migration across scenes, groups, virtual strips, sequencer, restart ---
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        try:
+            a = StripConfig(id="st_A", pin=16, count=10, brightness=31)
+            b = StripConfig(
+                id="st_B",
+                pin=17,
+                count=10,
+                start_channel=30,
+                brightness=177,
+                zones=[
+                    StripZone(
+                        id="zn_red",
+                        name="red",
+                        start_led=0,
+                        stop_led=5,
+                        effect=EffectOverride(mode="solid", solid_color=[255, 0, 0]),
+                    ),
+                    StripZone(
+                        id="zn_blue",
+                        name="blue",
+                        start_led=5,
+                        stop_led=10,
+                        effect=EffectOverride(mode="solid", solid_color=[0, 0, 255]),
+                    ),
+                ],
+            )
+            c0 = ControllerConfig(id="id_c", name="IdNode", ip="192.0.2.20", strips=[a, b])
+            eng.upsert_controller(c0)
+            # Manual group, virtual strip, scene, and sequencer track referencing both strips/zones
+            eng.upsert_group(LightGroup(id="g_man", name="Manual", members=["strip:id_c:0", "zone:id_c:1:1"]))
+            eng.upsert_virtual_strip(
+                VirtualStrip(
+                    id="vs_id",
+                    name="VS",
+                    segments=[
+                        VirtualStripSegment(target_id="strip:id_c:0"),
+                        VirtualStripSegment(target_id="zone:id_c:1:1"),
+                    ],
+                )
+            )
+            proj = SequenceProject(
+                id="seq_id_mig",
+                name="SeqMig",
+                duration_ms=1000,
+                fps=40,
+                tracks=[
+                    TimelineTrack(id="t_del", target_id="strip:id_c:0", target_kind="strip"),
+                    TimelineTrack(id="t_surv", target_id="zone:id_c:1:1", target_kind="zone"),
+                ],
+            )
+            eng.sequencer.save_project(proj)
+            sc = eng.capture_scene(name="BeforeDelete")
+
+            # Delete strip A (index 0) AND delete red zone (index 0 on B), stripping effect from draft like UI!
+            payload = c0.model_dump()
+            payload["strips"].pop(0)
+            payload["strips"][0]["start_channel"] = 0
+            payload["strips"][0]["zones"].pop(0)
+            payload["strips"][0]["zones"][0].pop("effect", None)
+            saved_c = eng.upsert_controller(ControllerConfig.model_validate(payload))
+
+            # 1. Surviving blue zone kept its own blue effect (NEVER inherited deleted red!)
+            surv_z = saved_c.strips[0].zones[0]
+            assert (surv_z.id, surv_z.name, surv_z.effect.solid_color) == ("zn_blue", "blue", [0, 0, 255])
+
+            # 2. Manual group, virtual strip, and sequencer tracks migrated atomically!
+            cfg_after = eng.get_config()
+            g_man = next(g for g in cfg_after.groups if g.id == "g_man")
+            assert g_man.members == ["zone:id_c:0:0"], f"Group members not migrated: {g_man.members}"
+            vs_after = next(v for v in cfg_after.virtual_strips if v.id == "vs_id")
+            assert [seg.target_id for seg in vs_after.segments] == ["zone:id_c:0:0"]
+            proj_after = eng.sequencer.load_project("seq_id_mig")
+            t_del = next(t for t in proj_after.tracks if t.id == "t_del")
+            t_surv = next(t for t in proj_after.tracks if t.id == "t_surv")
+            assert t_del.target_id == "" and t_del.muted is True
+            assert t_surv.target_id == "zone:id_c:0:0" and t_surv.muted is False
+
+            # 3. Deleted scene ref is flagged in unresolved_refs and scene recall preserves surviving zone
+            sc_after = next(s for s in cfg_after.scenes if s.id == sc.id)
+            assert any("st_A" in ref for ref in sc_after.unresolved_refs)
+
+            # 4. Restart ShowEngine from disk and recall scene -> surviving strip/zone stays intact!
+            eng.streamer.close()
+            eng2 = ShowEngine(base_dir=tmp)
+            try:
+                recalled = eng2.activate_scene(sc.id)
+                assert recalled.controllers[0].strips[0].zones[0].effect.solid_color == [0, 0, 255]
+            finally:
+                eng2.streamer.close()
+        finally:
+            try:
+                eng.streamer.close()
+            except Exception:
+                pass
+
+    # Also test plain strip deletion (no zones) matching exact brightness preservation
+    with tempfile.TemporaryDirectory() as tmp:
+        eng = ShowEngine(base_dir=tmp)
+        try:
+            a = StripConfig(id="A", pin=16, count=10, brightness=31)
+            b = StripConfig(id="B", pin=17, count=10, start_channel=30, brightness=177)
+            eng.upsert_controller(ControllerConfig(id="c_ab", name="AB", ip="192.0.2.21", strips=[a, b]))
+            sc_ab = eng.capture_scene(name="AB")
+            eng.upsert_controller(
+                ControllerConfig(
+                    id="c_ab", name="AB", ip="192.0.2.21", strips=[b.model_copy(update={"start_channel": 0})]
+                )
+            )
+            recalled = eng.activate_scene(sc_ab.id)
+            surv = recalled.controllers[0].strips[0]
+            assert (surv.id, surv.pin, surv.brightness) == ("B", 17, 177)
+        finally:
+            eng.streamer.close()
+
+    # --- Finding #4: ESP32-S3 max_strips=4 validation, shared pins, disabled 5th strip, RMT failure ---
+    five_pins = ControllerConfig(
+        id="s3_node",
+        name="S3Node",
+        ip="192.0.2.30",
+        strips=[StripConfig(pin=p, count=50, start_channel=150 * i) for i, p in enumerate([16, 17, 19, 21, 22])],
+    )
+    cm = ControllerManager(get_controllers=lambda: [five_pins], on_discovered=lambda _c: None, epoch_id=1)
+    cm._telemetry = {"s3_node": ControllerTelemetry(id="s3_node", max_strips=4)}
+    cm._signed_post = AsyncMock(return_value={"max_strips": 4, "strips": five_pins.hardware_strips()[:4]})
+    # 5 distinct enabled pins rejected before push against telemetry max_strips=4
+    try:
+        asyncio.run(cm.push_config(five_pins))
+        raise AssertionError("Expected ValueError for 5 physical pins on max_strips=4 board")
+    except ValueError:
+        pass
+
+    # Even without pre-populated telemetry, short 4-output node reply MUST fail AND record confirmed telemetry!
+    cm2 = ControllerManager(get_controllers=lambda: [five_pins], on_discovered=lambda _c: None, epoch_id=1)
+    cm2._telemetry = {"s3_node": ControllerTelemetry(id="s3_node", max_strips=0)}
+    cm2._signed_post = AsyncMock(return_value={"max_strips": 4, "strips": five_pins.hardware_strips()[:4]})
+    try:
+        asyncio.run(cm2.push_config(five_pins))
+        raise AssertionError("Expected RuntimeError when node silently truncated 5 -> 4 strips")
+    except RuntimeError:
+        pass
+    assert cm2._telemetry["s3_node"].max_strips == 4 and len(cm2._telemetry["s3_node"].strips) == 4
+
+    # 5 logical segments sharing 4 physical pins -> merges to 4 hardware strips -> SUCCEEDS!
+    five_seg_four_pins = ControllerConfig(
+        id="s3_node",
+        name="S3Node",
+        ip="192.0.2.30",
+        strips=[
+            StripConfig(pin=16, count=25, start_channel=0),
+            StripConfig(pin=16, count=25, start_channel=75),
+            StripConfig(pin=17, count=50, start_channel=150),
+            StripConfig(pin=19, count=50, start_channel=300),
+            StripConfig(pin=21, count=50, start_channel=450),
+        ],
+    )
+    cm3 = ControllerManager(get_controllers=lambda: [five_seg_four_pins], on_discovered=lambda _c: None, epoch_id=1)
+    cm3._telemetry = {"s3_node": ControllerTelemetry(id="s3_node", max_strips=4)}
+    cm3._signed_post = AsyncMock(
+        return_value={"max_strips": 4, "active_strips": 4, "rmt_init_ok": True, "strips": five_seg_four_pins.hardware_strips()}
+    )
+    res_ok = asyncio.run(cm3.push_config(five_seg_four_pins))
+    assert len(res_ok["strips"]) == 4
+
+    # 4 enabled + 1 disabled 5th strip -> merges to 4 hardware strips -> SUCCEEDS!
+    four_plus_dis = ControllerConfig(
+        id="s3_node",
+        name="S3Node",
+        ip="192.0.2.30",
+        strips=[
+            StripConfig(pin=16, count=50, start_channel=0),
+            StripConfig(pin=17, count=50, start_channel=150),
+            StripConfig(pin=19, count=50, start_channel=300),
+            StripConfig(pin=21, count=50, start_channel=450),
+            StripConfig(pin=22, count=50, start_channel=600, enabled=False),
+        ],
+    )
+    cm3._signed_post = AsyncMock(
+        return_value={"max_strips": 4, "active_strips": 4, "rmt_init_ok": True, "strips": four_plus_dis.hardware_strips()}
+    )
+    assert len(asyncio.run(cm3.push_config(four_plus_dis))["strips"]) == 4
+
+    # Failed RMT init reported by node -> MUST raise RuntimeError!
+    cm3._signed_post = AsyncMock(
+        return_value={"max_strips": 4, "active_strips": 3, "rmt_init_ok": False, "strips": four_plus_dis.hardware_strips()}
+    )
+    try:
+        asyncio.run(cm3.push_config(four_plus_dis))
+        raise AssertionError("Expected RuntimeError on rmt_init_ok=False")
+    except RuntimeError:
+        pass
+
+    # --- Finding #10: Shared-pin incompatible swap_white rejected in both orders ---
+    for pair in (("none", "ww_cw"), ("ww_cw", "none"), ("ww_cw", "w_first")):
+        bad_c = ControllerConfig(
+            id="sw_c",
+            name="SwapPin",
+            ip="192.0.2.31",
+            strips=[
+                StripConfig(strip_type="fw1906", pin=16, count=2, start_channel=0, swap_white=pair[0]),
+                StripConfig(strip_type="fw1906", pin=16, count=2, start_channel=10, swap_white=pair[1]),
+            ],
+        )
+        try:
+            ShowEngine.validate_controller_channels(bad_c)
+            raise AssertionError(f"Shared pin mismatch {pair} should have raised ValueError")
+        except ValueError as exc:
+            assert pair[0] in str(exc) and pair[1] in str(exc)
+
+
+def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
+    """Regression tests for Findings #5 (negative A/V offset), #6 (live Sequencer opening cue & loop wrap),
+    #7 (scene stops live Sequencer), #8 (silent sequence stops prior media), #9 (native 5-ch rgb_only),
+    and #12 (HIL mixed-rate FPS tick count & manager-authenticated live-status)."""
+    from unittest.mock import AsyncMock, Mock, patch
+    from tetramanager.engine import ShowPlaybackClock, ambient_renderer
+    from tetramanager.engine.channel_mapper import extract_controller_fseq_frame
+
+    # --- Finding #5: Negative & positive A/V offsets preserve opening frames & accurate media catch-up ---
+    c_neg = ShowPlaybackClock(25, 1000, 25.0, 1_000_000, 250_000, -500_000)
+    d0 = c_neg.next_frame_decision(1_000_000, 250_000, True)
+    c_neg.mark_frame_sent(d0.frame_idx)
+    d1 = c_neg.next_frame_decision(1_000_100, 250_000, True)
+    d2 = c_neg.next_frame_decision(1_025_000, 250_000, True)
+    assert d0.action == "send" and d0.frame_idx == 0 and d0.target_pi_us >= 1_000_000
+    assert d1.action == "wait_next" and d2.action == "send" and d2.frame_idx == 1
+    assert c_neg.media_launch_pi_us == 1_750_000  # 1s + 250ms lookahead + 500ms negative offset
+    assert c_neg.show_origin_us == 1_250_000      # media_start + (-500ms) -> LEDs start 500ms before media!
+
+    # Media catch-up at -200ms offset after 10ms launch sees 10ms elapsed on MEDIA timeline (NOT 210ms!)
+    c_neg2 = ShowPlaybackClock(25, 1000, 25.0, 1_000_000, 250_000, -200_000)
+    assert abs(c_neg2.current_media_position_sec(c_neg2.media_launch_pi_us + 10_000) - 0.010) < 0.002
+    # Positive offset (+300ms): media starts at t0 + lookahead, LEDs at t0 + lookahead + 300ms
+    c_pos = ShowPlaybackClock(25, 1000, 25.0, 1_000_000, 250_000, +300_000)
+    assert c_pos.media_launch_pi_us == 1_250_000 and c_pos.show_origin_us == 1_550_000
+
+    # --- Findings #6, #7, #8, #9 ---
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch("tetramanager.ddp_streamer.socket.socket"):
+            eng = ShowEngine(base_dir=tmp)
+        try:
+            # #9: Native 5-ch RGB-only preserves [255,255,255,0,0] mixed with normal FW1906 & toggles live without restart
+            c_mix = ControllerConfig(
+                id="fw_mix",
+                name="FWMix",
+                ip="192.0.2.40",
+                strips=[
+                    StripConfig(id="s_ro", pin=16, count=1, strip_type="fw1906", fseq_mode="native", rgb_only=True, start_channel=0),
+                    StripConfig(id="s_ww", pin=17, count=1, strip_type="fw1906", fseq_mode="native", rgb_only=False, start_channel=5),
+                ],
+            )
+            eng.upsert_controller(c_mix)
+            white_proj = SequenceProject(
+                id="p_ro",
+                duration_ms=200,
+                fps=40,
+                tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all")],
+                clips=[
+                    TimelineClip(
+                        id="cw",
+                        track_id="t_all",
+                        start_ms=0,
+                        end_ms=200,
+                        effect_type="solid",
+                        palette=TimelinePalette(colors=["#ffffff"] * 8, active=[0]),
+                    )
+                ],
+            )
+            _, raw_mix, _ = eng.sequencer.render_frame(white_proj, 50, eng.get_config())
+            ext_mix = list(extract_controller_fseq_frame(c_mix, raw_mix))
+            assert ext_mix[:5] == [255, 255, 255, 0, 0], f"RGB-only 5-ch failed: {ext_mix[:5]}"
+            assert ext_mix[5:10] == [0, 0, 0, 255, 165], f"Normal 5-ch failed: {ext_mix[5:10]}"
+            # Toggle rgb_only off without restarting -> layout cache invalidates immediately!
+            c_mix2 = c_mix.model_copy(
+                update={"strips": [c_mix.strips[0].model_copy(update={"rgb_only": False}), c_mix.strips[1]]}
+            )
+            eng.upsert_controller(c_mix2)
+            _, raw_mix2, _ = eng.sequencer.render_frame(white_proj, 50, eng.get_config())
+            assert list(extract_controller_fseq_frame(c_mix2, raw_mix2))[:5] == [0, 0, 0, 255, 165]
+
+            # #6: Live Sequencer opening cue [10, 55] ms emits white frames instead of all black!
+            eng.config.controllers = [ControllerConfig(id="sq_c", name="SqC", ip="192.0.2.41", strips=[StripConfig(id="A", count=1)])]
+            cue_proj = SequenceProject(
+                id="p_cue",
+                duration_ms=400,
+                fps=40,
+                tracks=[TimelineTrack(id="t", target_id="strip:sq_c:0", target_kind="strip")],
+                clips=[
+                    TimelineClip(
+                        id="cue",
+                        track_id="t",
+                        start_ms=10,
+                        end_ms=55,
+                        effect_type="solid",
+                        palette=TimelinePalette(colors=["#ffffff"] * 8, active=[0]),
+                    )
+                ],
+            )
+            eng.sequencer.set_active_project(cue_proj)
+            eng.sequencer_play(live_output=True, loop=False, start_ms=0)
+            sent_peaks: list[int] = []
+            eng._send_fseq_frame = lambda raw, *a, **kw: sent_peaks.append(max(raw))  # type: ignore[method-assign]
+            eng._run_sequencer_session(eng._command_seq)
+            assert len(sent_peaks) >= 10 and any(p > 200 for p in sent_peaks), f"Opening cue skipped: {sent_peaks}"
+
+            # #7: Activating a scene stops a live looping Sequencer cleanly!
+            sc_amb = eng.capture_scene(name="Ambient")
+            eng.sequencer_play(live_output=True, loop=True, start_ms=0)
+            assert eng._mode == "sequencer" and eng._seq_live_output is True
+            eng.activate_scene(sc_amb.id)
+            assert eng._active_scene_id == sc_amb.id and eng._mode == "idle"
+
+            # #8: Silent sequence releases prior show's running media BEFORE first frame!
+            eng._mode = "show"
+            eng._active_show = ShowItem(id="prev", name="Prev")
+            prev_tok = eng._claim_media_owner()
+            eng.media.is_running = Mock(return_value=True)  # type: ignore[method-assign]
+            eng.media.stop = Mock()  # type: ignore[method-assign]
+            eng.sequencer.set_active_project(cue_proj)
+            eng.sequencer_play(live_output=True, loop=False, start_ms=0)
+            eng._stop_media_if_owner(prev_tok)
+            stopped_before_first: list[bool] = []
+
+            def _inspect_first(*a, **kw):
+                stopped_before_first.append(eng.media.stop.called)
+                eng._stop.set()
+
+            eng._send_fseq_frame = _inspect_first  # type: ignore[method-assign]
+            eng._run_sequencer_session(eng._command_seq)
+            assert stopped_before_first == [True], f"Prior media not stopped: {stopped_before_first}"
+            eng._stop.clear()
+        finally:
+            eng.streamer.close()
+
+    # --- Finding #12: Mixed-rate tick counting, single capped node eval, and authenticated /live-status ---
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch("tetramanager.ddp_streamer.socket.socket"):
+            eng = ShowEngine(base_dir=tmp)
+        try:
+            fast = ControllerConfig(id="fast", name="Fast", ip="192.0.2.50", strips=[StripConfig(count=30)])
+            slow = ControllerConfig(id="slow", name="Slow", ip="192.0.2.51", strips=[StripConfig(count=1200)])
+            eng.config.controllers = [fast, slow]
+            eng.config.warm_white.fps = 120
+            eng.config.idle_mode = "warm_white_shimmer"
+            eng.controllers._telemetry = {
+                "slow": ControllerTelemetry(id="slow", wire_time_us=34860, rmt_duration_us=34910, fw="1.6.9", buf_cap=20)
+            }
+            eng.scheduler.wait_until_us = lambda *a, **kw: None  # type: ignore[method-assign]
+            us = 20_000_000
+            with patch.object(ambient_renderer, "master_clock_us", side_effect=lambda: us), patch.object(
+                ambient_renderer.time, "monotonic", side_effect=lambda: us / 1e6
+            ), patch.object(ambient_renderer.time, "sleep", return_value=None):
+                for tick in range(360):
+                    us = 20_000_000 + round(tick * 1e6 / 120)
+                    eng._run_idle_step()
+            assert eng.streamer.controller_frames_sent["fast"] == 360
+            assert eng.streamer.controller_frames_sent["slow"] < 100
+            assert eng.streamer.frames_sent == 360, f"Double-counted batches: {eng.streamer.frames_sent}"
+        finally:
+            eng.streamer.close()
+
+    # Verify /api/controllers/live-status classifies protected vs open nodes & errors cleanly
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        with TestClient(app) as client:
+            eng_api: ShowEngine = app.state.engine
+            eng_api.upsert_controller(
+                ControllerConfig(id="n_prot", name="Protected", ip="192.0.2.60", security_mode="encrypted", strips=[StripConfig(count=10)])
+            )
+            eng_api.upsert_controller(
+                ControllerConfig(id="n_open", name="Open", ip="192.0.2.61", security_mode="open", strips=[StripConfig(count=10)])
+            )
+            eng_api.upsert_controller(
+                ControllerConfig(id="n_to", name="SlowOut", ip="192.0.2.62", security_mode="encrypted", strips=[StripConfig(count=10)])
+            )
+
+            async def _mock_signed_get(ip, path, node_id="", timeout=2.2):
+                if node_id == "n_prot":
+                    return {"fw": "1.6.9", "rx_frames": 100, "tx_frames": 100, "synced": True}
+                if node_id == "n_open":
+                    return {"fw": "1.6.9", "rx_frames": 100, "tx_frames": 100, "synced": True}
+                raise TimeoutError("timed out waiting for node")
+
+            eng_api.controllers._signed_get = AsyncMock(side_effect=_mock_signed_get)  # type: ignore[method-assign]
+            r_ls = client.get("/api/controllers/live-status")
+            assert r_ls.status_code == 200
+            body = r_ls.json()
+            assert set(body["nodes"].keys()) == {"n_prot", "n_open"}
+            assert body["errors"]["n_to"]["kind"] == "timeout"
+
+    # Single wire-capped node alone (28 Hz on a 120 Hz sweep) passes fleet FPS check when healthy
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from hardware_tests.telemetry import NodeWindowSummary, WindowSummary
+    from hardware_tests.test_frame_delivery import evaluate_frame_delivery
+
+    capped_node = NodeWindowSummary(
+        id="slow1", name="Slow1", ip="192.0.2.51", fw="1.6.9", samples=4,
+        total_leds=1200, total_channels=3600, wire_time_us=34860, max_wire_fps=28.7,
+        rmt_duration_us_avg=34900.0, rmt_errors_delta=0, rssi_avg=-50.0,
+        rtt_us_avg=1500.0, min_rtt_us=1200, skew_ppm_avg=0.5, skew_ppm_span=0.5,
+        synced_all=True, buf_cap=20, buf_depth_avg=4.0, buf_depth_max=6,
+        lead_ms_avg=150.0, rx_frames_delta=85, tx_frames_delta=85, effective_tx_fps=28.3,
+        dropped_late_delta=0, dropped_full_delta=0, frames_incomplete_delta=0,
+        frames_superseded_delta=0, net_loss_pct=0.0, playout_error_p99_us_max=400,
+        playout_error_us_last=100, free_heap_min=150000, min_free_heap_hw=140000,
+        wifi_reconnects_delta=0, reset_reason="POWERON", boot_partition="app0",
+        ota_state="valid", reboots_detected=0, uptime_s_last=100, pi_tx_frames_delta=85,
+    )
+    ws_capped = WindowSummary(
+        duration_sec=3.0, sample_count=4, target_fps=120.0, lookahead_ms=150,
+        pi_frames_delta=85, pi_effective_fps=28.3, hue_enabled=False,
+        hue_connected_all=True, hue_mode="disabled", hue_packets_delta=0,
+        hue_effective_fps=0.0, hue_native_updates_delta=0, hue_last_error="",
+        mpv_available=False, media_backend="none", inter_node_frame_ts_spread_ms_max=0,
+        nodes={"slow1": capped_node}, expected_node_ids=["slow1"], missing_nodes=[],
+    )
+    ev_capped = evaluate_frame_delivery(ws_capped, max_loss_pct=0.5, expected_fps=120.0)
+    assert ev_capped["passed"] is True, f"Single wire-capped node falsely failed: {ev_capped}"
+
+
+def test_fourth_audit_sequencer_save_queue_behavior_in_node() -> None:
+    """Behavioral Node.js test of Sequencer save queue & project switch over WS & HTTP (Finding #1)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "sequencer_ui.js")
+    harness = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+function section(from, to) {
+  const s = source.indexOf(from);
+  const e = source.indexOf(to, s + 1);
+  if (s < 0 || e < 0) throw new Error("Missing section " + from);
+  return source.slice(s, e);
+}
+const code = [
+  section("const _hotPatchQueues =", "function _promptRevisionConflictChoice("),
+  section("async function _handleRevisionConflict(", "function sendScrub("),
+  section("async function openProject(", "function renderProjectSelect("),
+].join("\n");
+
+async function runCase(transport, choice) {
+  const noop = () => {};
+  const notes = [];
+  let copies = 0;
+  const ctx = vm.createContext({
+    window: {
+      TetraWS: {
+        connected: transport === "ws",
+        async call(_method, payload) {
+          if (choice === "success") return { ok: true, revision: 3 };
+          if (choice === "error") throw { status: 500, message: "ws 500" };
+          if (choice === "preview_only") return { ok: true, revision: payload.project.revision };
+          throw { status: 409, detail: { current_revision: 5, expected_revision: 2 } };
+        }
+      }
+    },
+    project: { id: "A", revision: 2, name: "Unsaved A" },
+    _projectDirty: true,
+    playheadMs: 2500, isPlaying: false, isPausedInSession: false,
+    performance, setTimeout, clearTimeout, structuredClone,
+    selectedClipIds: new Set(), undoStack: ["edit"], redoStack: [],
+    toast: (m) => notes.push(m),
+    renderProjectSelect: noop, updateProjectBadges: noop, fitTimelineZoom: noop,
+    renderInspector: noop, sendScrub: noop,
+    _promptRevisionConflictChoice: async () => choice,
+    api: async (url, options) => {
+      if (options?.method === "POST") {
+        if (choice === "error") throw { status: 500, message: "http 500" };
+        if (transport === "http" && ["cancel", "copy", "reload"].includes(choice) && !url.includes("force=true")) {
+          const submitted = JSON.parse(options.body);
+          if (submitted.id === "A") throw { status: 409, detail: { current_revision: 5, expected_revision: 2 } };
+        }
+        const submitted = JSON.parse(options.body);
+        if (submitted.id !== "A") copies++;
+        return { project: { ...submitted, revision: 3 } };
+      }
+      if (url.endsWith("/projects")) return { projects: [] };
+      return { project: { id: url.split("/").pop(), name: "Loaded", revision: 5 } };
+    }
+  });
+  vm.runInContext(code, ctx);
+  if (choice === "preview_only") {
+    vm.runInContext("syncHotProject(false, true)", ctx);
+    await new Promise((r) => setTimeout(r, 30));
+    const dirty = vm.runInContext("_projectDirty", ctx);
+    if (!dirty) throw new Error("Preview-only ack cleared _projectDirty!");
+    return;
+  }
+  const opened = vm.runInContext('openProject("B")', ctx);
+  let t;
+  const st = await Promise.race([
+    opened.then(() => "resolved", () => "rejected"),
+    new Promise((r) => { t = setTimeout(() => r("pending"), 250); })
+  ]);
+  clearTimeout(t);
+  const state = vm.runInContext(`({
+    id: project.id, dirty: _projectDirty, undo: undoStack.length,
+    inFlight: !!_hotPatchQueues.get("A")?.inFlight,
+    waiting: _hotPatchQueues.get("A")?.waiters.length || 0
+  })`, ctx);
+  if (st === "pending" || state.inFlight || state.waiting) {
+    throw new Error(`Unsettled queue (${transport}/${choice}): ${JSON.stringify({ st, ...state })}`);
+  }
+  if (choice === "success") {
+    if (state.id !== "B" || state.dirty) throw new Error(`Expected B clean: ${JSON.stringify(state)}`);
+  } else if (choice === "copy") {
+    if (copies !== 1 || state.id === "A" || state.id === "B") throw new Error(`Expected opened copy: ${JSON.stringify({ copies, ...state })}`);
+  } else if (choice === "reload") {
+    if (state.id !== "A" || state.dirty) throw new Error(`Expected reloaded A: ${JSON.stringify(state)}`);
+  } else {
+    if (state.id !== "A" || !state.dirty || state.undo !== 1) throw new Error(`Lost edits (${transport}/${choice}): ${JSON.stringify(state)}`);
+  }
+}
+
+(async () => {
+  for (const transport of ["http", "ws"]) {
+    for (const choice of ["success", "error", "cancel", "copy", "reload"]) {
+      await runCase(transport, choice);
+    }
+  }
+  await runCase("ws", "preview_only");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run([node_bin, "-e", harness, seq_js_path], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Sequencer save queue Node tests failed:\n{proc.stdout}\n{proc.stderr}"
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -6278,7 +6910,10 @@ def run_all() -> None:
     test_stateful_blink_palette_gradient_solid_and_hue()
     test_guest_stale_private_custom_effect_id_does_not_block_other_effects()
     test_gpio_rgb_only_white_mode_for_ww_cw_strips()
-    print("tests/test_reliability_and_hil.py OK (41 tests)")
+    test_fourth_audit_blackout_identity_and_hardware_limits()
+    test_fourth_audit_playback_sync_rgb_only_and_hil()
+    test_fourth_audit_sequencer_save_queue_behavior_in_node()
+    print("tests/test_reliability_and_hil.py OK (44 tests)")
 
 
 if __name__ == "__main__":

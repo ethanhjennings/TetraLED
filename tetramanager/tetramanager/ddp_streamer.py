@@ -191,7 +191,7 @@ class DdpStreamer:
         self.packets_sent += sent
         if complete and sent > 0 and controller_id:
             self.controller_frames_sent[controller_id] = self.controller_frames_sent.get(controller_id, 0) + 1
-        return sent
+        return sent if complete else -sent
 
     def send_paced_frames(
         self,
@@ -201,12 +201,17 @@ class DdpStreamer:
         gamma: float,
         pace_window_sec: float = 0.012,
         immediate: bool = False,
-    ) -> None:
-        """Send frames to all provided controllers, evenly paced to prevent Wi-Fi bursts."""
+        count_frame: bool = True,
+    ) -> set[str]:
+        """Send frames to all provided controllers, evenly paced to prevent Wi-Fi bursts.
+
+        Returns the set of `controller_id`s whose complete frame transmitted without socket error.
+        """
         active = [(c, d) for c, d in controller_frames if c.ip and d]
         count = len(active)
+        delivered: set[str] = set()
         if count == 0:
-            return
+            return delivered
 
         # Only pace when sending to multiple controllers (immediate freezes fire with zero delay)
         eff_window = 0.0 if immediate else max(0.0, float(pace_window_sec))
@@ -217,7 +222,7 @@ class DdpStreamer:
         next_send = time.monotonic()
 
         for idx, (ctrl, data) in enumerate(active):
-            self.send_controller_frame(
+            sent_res = self.send_controller_frame(
                 ip=ctrl.ip,
                 channel_data=data,
                 target_ms=target_ms,
@@ -227,10 +232,14 @@ class DdpStreamer:
                 security_mode=ctrl.security_mode,
                 immediate=immediate,
             )
+            if sent_res > 0 and ctrl.id:
+                delivered.add(ctrl.id)
             if gap_sec > 0.0 and idx < count - 1:
                 next_send += gap_sec
                 sleep_time = next_send - time.monotonic()
                 if sleep_time >= min_sleep_sec:
                     time.sleep(sleep_time)
 
-        self.frames_sent += 1
+        if count_frame:
+            self.frames_sent += 1
+        return delivered

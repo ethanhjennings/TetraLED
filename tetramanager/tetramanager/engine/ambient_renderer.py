@@ -1850,6 +1850,11 @@ class AmbientRendererMixin:
                     continue
                 if ctrl.id in vs_stopped_ctrl_ids and not ctrl.enabled:
                     self._ctrl_blackout_tail[ctrl.id] = max(self._ctrl_blackout_tail.get(ctrl.id, 0), 3)
+                    flush_map = getattr(self, "_ctrl_blackout_needs_flush", None)
+                    if flush_map is None:
+                        flush_map = {}
+                        self._ctrl_blackout_needs_flush = flush_map
+                    flush_map[ctrl.id] = True
                 if (ctrl.id in vs_ctrl_ids or ctrl.id in vs_stopped_ctrl_ids) and ctrl.id not in normal_id_set:
                     normal_controllers.append(ctrl)
                     ctrl_fade_data.setdefault(ctrl.id, ({}, {}))
@@ -1969,14 +1974,27 @@ class AmbientRendererMixin:
         if normal_controllers:
             frames: List[Tuple[ControllerConfig, bytes]] = []
             custom_ts_frames: List[Tuple[ControllerConfig, bytes, int]] = []
+            imm_blackout_frames: List[Tuple[ControllerConfig, bytes]] = []
+            flush_map = getattr(self, "_ctrl_blackout_needs_flush", None) or {}
             for ctrl in normal_controllers:
                 ctrl_render = self._apply_wb_preview_to_ctrl(ctrl)
                 ctrl_t_sec = t_sec
                 ctrl_t_ms = target_ms
                 ctrl_eff_fps = float(interactive_hz if interactive else fps)
+                s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
+                c_overlays = vs_ctrl_overlays.get(ctrl.id)
+                fade_at_zero = (not ctrl.enabled) and (not c_overlays) and (
+                    not s_map or all(v <= 1e-4 for v in s_map.values())
+                )
+                needs_blackout_imm = (
+                    fade_at_zero
+                    and self._ctrl_blackout_tail.get(ctrl.id, 0) > 0
+                    and bool(flush_map.get(ctrl.id, False))
+                )
                 # Respect per-controller wire time + buffer capacity + lookahead limits across ALL
                 # frame rates (including 256 Hz!) using an evenly-spaced per-controller timestamp grid.
-                if not send_immediate:
+                # Never let a slower scheduler cadence skip the controller's first zero blackout flush!
+                if not send_immediate and not needs_blackout_imm:
                     sched_tgt = self.scheduler.next_controller_ambient_target(
                         ctrl_render,
                         target_fps=fps,
@@ -1996,7 +2014,6 @@ class AmbientRendererMixin:
                     ctrl_dmap[ctrl.id] = (ctrl_fidx + 1) & 0xFFFF
                 else:
                     ctrl_fidx = f_idx
-                s_map, e_map = ctrl_fade_data.get(ctrl.id, (None, None))
                 data = self._render_controller_idle_frame(
                     ctrl=ctrl_render,
                     t_sec=ctrl_t_sec,
@@ -2012,7 +2029,6 @@ class AmbientRendererMixin:
                     render_eff_map=e_map,
                     ctrl_eff_fps=ctrl_eff_fps,
                 )
-                c_overlays = vs_ctrl_overlays.get(ctrl.id)
                 if c_overlays:
                     dither_on = bool(getattr(cfg, "enable_dithering", False))
                     try:
@@ -2043,26 +2059,59 @@ class AmbientRendererMixin:
                 if data:
                     if ctrl.relay_enabled and ctrl.relay_power_save and any(data):
                         self._note_ctrl_lit(ctrl.id, now_mono)
-                    if (not send_immediate) and ctrl_t_ms != target_ms:
+                    if needs_blackout_imm and not any(data):
+                        imm_blackout_frames.append((ctrl, data))
+                    elif (not send_immediate) and ctrl_t_ms != target_ms:
                         custom_ts_frames.append((ctrl, data, ctrl_t_ms))
                     else:
                         frames.append((ctrl, data))
 
-            if frames or custom_ts_frames:
+            if frames or custom_ts_frames or imm_blackout_frames:
+                counted_tick = False
+
+                def _call_send_paced(batch, *, t_ms, pace_win, imm):
+                    nonlocal counted_tick
+                    want_count = not counted_tick
+                    counted_tick = True
+                    try:
+                        return self.streamer.send_paced_frames(
+                            batch,
+                            target_ms=t_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=pace_win,
+                            immediate=imm,
+                            count_frame=want_count,
+                        )
+                    except TypeError:
+                        # Compatibility with monkeypatched test doubles that don't accept `count_frame`
+                        return self.streamer.send_paced_frames(
+                            batch,
+                            target_ms=t_ms,
+                            brightness=255,
+                            gamma=1.0,
+                            pace_window_sec=pace_win,
+                            immediate=imm,
+                        )
+
+                def _ack_delivered_blackouts(batch, delivered_ids, *, flushed_imm: bool):
+                    for c_obj, c_data in batch:
+                        if (
+                            (not c_obj.enabled)
+                            and self._ctrl_blackout_tail.get(c_obj.id, 0) > 0
+                            and (not any(c_data))
+                            and (delivered_ids is None or c_obj.id in delivered_ids)
+                        ):
+                            self._ack_blackout_frame_sent(c_obj.id, flushed_immediate=flushed_imm)
+
                 if send_immediate:
-                    all_imm = frames + [(c, d) for c, d, _ in custom_ts_frames]
+                    all_imm = imm_blackout_frames + frames + [(c, d) for c, d, _ in custom_ts_frames]
                     # 1. Instant latch on ESP32s via 10-byte immediate DDP (~2-4 ms glass-to-LEDs).
                     #    TetraNode FW >= 1.6.1 automatically flushes all queued lookahead slots on
                     #    immediate DDP, so zero redundant lookahead overwrite packets are needed!
                     with self._tx_lock:
-                        self.streamer.send_paced_frames(
-                            all_imm,
-                            target_ms=target_ms,
-                            brightness=255,
-                            gamma=1.0,
-                            pace_window_sec=0.0,
-                            immediate=True,
-                        )
+                        deliv_imm = _call_send_paced(all_imm, t_ms=target_ms, pace_win=0.0, imm=True)
+                    _ack_delivered_blackouts(all_imm, deliv_imm, flushed_imm=True)
                     # 2. One-shot legacy (<1.6.1) queue overwrite ONLY — never storm v1.6.1+ nodes
                     #    or repeatedly re-inject 32 stale lookahead frames on every fade tick!
                     if self._idle_sent_targets:
@@ -2079,33 +2128,41 @@ class AmbientRendererMixin:
                             if legacy_imm:
                                 with self._tx_lock:
                                     for ts in live_future[:8]:
-                                        self.streamer.send_paced_frames(
-                                            legacy_imm,
-                                            target_ms=ts,
-                                            brightness=255,
-                                            gamma=1.0,
-                                            pace_window_sec=0.0,
-                                            immediate=False,
-                                        )
+                                        _call_send_paced(legacy_imm, t_ms=ts, pace_win=0.0, imm=False)
                 else:
+                    # 1. Flush any controllers that just reached blackout via immediate DDP so older
+                    #    queued lit frames in their jitter buffer are invalidated immediately!
+                    if imm_blackout_frames:
+                        with self._tx_lock:
+                            deliv_blk = _call_send_paced(
+                                imm_blackout_frames, t_ms=target_ms, pace_win=0.0, imm=True
+                            )
+                        _ack_delivered_blackouts(imm_blackout_frames, deliv_blk, flushed_imm=True)
+                        if self._idle_sent_targets:
+                            live_future = self.scheduler.collect_live_future_targets(
+                                list(self._idle_sent_targets), target_ms
+                            )
+                            if live_future:
+                                legacy_blk = [
+                                    (c, d)
+                                    for c, d in imm_blackout_frames
+                                    if not self._ctrl_supports_imm_flush(c, telem_map)
+                                ]
+                                if legacy_blk:
+                                    with self._tx_lock:
+                                        for ts in live_future[:8]:
+                                            _call_send_paced(legacy_blk, t_ms=ts, pace_win=0.0, imm=False)
+                    # 2. Scheduled timestamped frames (incrementing frames_sent at most once per tick)
                     pace_win = self.scheduler.compute_pace_window_sec(frame_period_us / 1_000_000.0)
                     with self._tx_lock:
                         if frames:
-                            self.streamer.send_paced_frames(
-                                frames,
-                                target_ms=target_ms,
-                                brightness=255,
-                                gamma=1.0,
-                                pace_window_sec=pace_win,
-                            )
+                            deliv_f = _call_send_paced(frames, t_ms=target_ms, pace_win=pace_win, imm=False)
+                            _ack_delivered_blackouts(frames, deliv_f, flushed_imm=False)
                         for c_obj, c_data, c_ms in custom_ts_frames:
-                            self.streamer.send_paced_frames(
-                                [(c_obj, c_data)],
-                                target_ms=c_ms,
-                                brightness=255,
-                                gamma=1.0,
-                                pace_window_sec=0.0,
+                            deliv_c = _call_send_paced(
+                                [(c_obj, c_data)], t_ms=c_ms, pace_win=0.0, imm=False
                             )
+                            _ack_delivered_blackouts([(c_obj, c_data)], deliv_c, flushed_imm=False)
                     if frames:
                         self._idle_sent_targets.append(target_ms)
                     for _, _, c_ms in custom_ts_frames:

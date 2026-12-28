@@ -58,10 +58,19 @@ class ShowPlaybackClock:
         self.reset_for_start(t0_us, init_lookahead_us, init_total_av_offset_us)
 
     def reset_for_start(self, t0_us: int, lookahead_us: int, total_av_offset_us: int) -> None:
-        """Initialize origin ahead by `lookahead_us` so frames 0..N prefill before physical t=0."""
+        """Initialize media & LED origins with enough preroll for whichever output starts first.
+
+        For A/V offset `d = total_av_offset_us`:
+          - `media_start = t0 + lookahead + max(0, -d)`
+          - `led_start   = media_start + d`
+        This guarantees BOTH `led_start >= t0 + lookahead` AND `media_start >= t0 + lookahead`
+        regardless of whether `d` is positive or negative, so negative A/V offsets never place
+        opening LED frames in the past.
+        """
         self.prev_total_av_offset_us = int(total_av_offset_us)
-        self.show_origin_us = int(t0_us) + int(lookahead_us) + self.prev_total_av_offset_us
-        self.media_launch_pi_us = int(t0_us) + int(lookahead_us)
+        extra_preroll_us = max(0, -self.prev_total_av_offset_us)
+        self.media_launch_pi_us = int(t0_us) + int(lookahead_us) + extra_preroll_us
+        self.show_origin_us = self.media_launch_pi_us + self.prev_total_av_offset_us
         self.last_sent_frame = -1
         self._is_startup = True
         self._prefilling = True
@@ -159,6 +168,11 @@ class ShowPlaybackClock:
 
     def current_position_sec(self, now_us: int) -> float:
         return max(0.0, min(self.duration_sec, self.current_show_us(now_us) / 1_000_000.0))
+
+    def current_media_position_sec(self, now_us: int) -> float:
+        """Current position along the media timeline (independent of LED A/V offset)."""
+        media_origin_us = self.show_origin_us - self.prev_total_av_offset_us
+        return max(0.0, min(self.duration_sec, (int(now_us) - media_origin_us) / 1_000_000.0))
 
     def next_frame_decision(
         self,

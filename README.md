@@ -64,9 +64,10 @@ Once TetraNode is on Wi-Fi, you never need to unmount it:
 # Compile & push OTA directly to specific TetraNode IPs
 .\tetranode\flash.ps1 -Action ota -Targets 192.168.0.146
 
-# Or compile & update ALL online TetraNodes in one command via TetraManager
-.\tetranode\flash.ps1 -Action ota-fleet -PiUrl http://<raspberry-pi-ip>:8080
+# Or compile & update ALL online TetraNodes in one command via TetraManager (use the final HTTPS URL + admin API token if auth is enabled)
+.\tetranode\flash.ps1 -Action ota-fleet -PiUrl https://<raspberry-pi-ip>:8443 -ApiToken <admin-api-token>
 ```
+*(Note: HTTP port `8080` redirects with `308` to HTTPS; always pass the final `https://...` URL—e.g. `https://<pi-ip>:8443` or your custom HTTPS domain—so firmware upload succeeds and per-node OTA results are verified.)*
 You can also upload `tetranode/build/esp32.ino.bin` directly inside the TetraManager Web UI (**Controllers & LED Strips -> OTA Update All Online**).
 
 ---

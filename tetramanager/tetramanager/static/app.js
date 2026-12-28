@@ -10370,6 +10370,7 @@ window.openControllerEditor = function (id) {
       disabled: !!s.disabled,
       white_balance: normalizeWhiteBalance(s.white_balance),
       zones: (s.zones || []).map((z) => ({
+        id: z.id || ("zn_" + Math.random().toString(16).slice(2, 10)),
         name: z.name || "Strip",
         start_led: z.start_led ?? 0,
         stop_led: z.stop_led ?? 50,
@@ -10938,6 +10939,7 @@ window.addStripZone = function (stripIdx) {
   const start = Math.min(prevEnd, Math.max(0, total - 1));
   const stop = zones.length ? total : Math.max(1, Math.floor(total / 2));
   zones.push({
+    id: "zn_" + Math.random().toString(16).slice(2, 10),
     name: `Strip ${zones.length + 1}`,
     start_led: start,
     stop_led: Math.max(start + 1, stop),
@@ -11015,10 +11017,18 @@ window.removeStripZone = function (stripIdx, zoneIdx) {
 };
 
 document.getElementById("btnAddStrip").addEventListener("click", () => {
-  if (editingStrips.length >= 8) return toast("Max 8 GPIO outputs per TetraNode");
+  const ctrlId = document.getElementById("ctrlId")?.value || "";
+  const existing = controllersCache.find((x) => x.config.id === ctrlId);
+  const hwMax = Math.max(1, Math.min(8, Number(existing?.telemetry?.max_strips) || 8));
+  if (editingStrips.length >= 8) return toast("Max 8 strip entries per TetraNode");
   const defaultPins = [16, 2, 17, 18, 19, 21, 22, 23];
-  const used = new Set(editingStrips.map((s) => s.pin));
-  const nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
+  const used = new Set(editingStrips.filter((s) => s.enabled !== false && (+s.count || 0) > 0).map((s) => +s.pin));
+  let nextPin = defaultPins.find((p) => !used.has(p)) ?? 17;
+  if (used.size >= hwMax) {
+    // Board is at its physical RMT pin limit (e.g. 4 pins on ESP32-S3): default to sharing an existing pin!
+    nextPin = editingStrips[editingStrips.length - 1]?.pin ?? 16;
+    toast(`This board supports up to ${hwMax} physical GPIO pins — sharing GPIO ${nextPin}`, 3400);
+  }
   editingStrips.push({
     id: "st_" + Math.random().toString(16).slice(2, 10),
     name: "",

@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _build_opener(verify_tls: bool = False) -> urllib.request.OpenerDirector:
@@ -96,13 +96,53 @@ class TetraLabClient:
                 }
             raise
 
-    def poll_node_direct(self, ip: str) -> Optional[Dict[str, Any]]:
+    def poll_node_direct_detailed(self, ip: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
         if not ip:
-            return None
+            return None, "unreachable", "missing IP"
+        if (
+            type(self).poll_node_direct is not TetraLabClient.poll_node_direct
+            and type(self).poll_node_direct_detailed is TetraLabClient.poll_node_direct_detailed
+        ):
+            data = self.poll_node_direct(ip)
+            if data is not None:
+                return data, "", ""
+            return None, "unreachable", "direct poll returned no data"
         try:
-            return _http_json(f"http://{ip}/api/status", timeout=min(2.0, self.timeout), opener=self._opener)
-        except Exception:
+            data = _http_json(f"http://{ip}/api/status", timeout=min(2.0, self.timeout), opener=self._opener)
+            return data, "", ""
+        except urllib.error.HTTPError as exc:
+            kind = "auth" if exc.code in (401, 403) else "http"
+            return None, kind, f"HTTP {exc.code}"
+        except TimeoutError as exc:
+            return None, "timeout", str(exc)
+        except urllib.error.URLError as exc:
+            reason = str(exc.reason)
+            kind = "timeout" if "timed out" in reason.lower() else "unreachable"
+            return None, kind, reason
+        except Exception as exc:
+            msg = str(exc)
+            kind = "timeout" if "timed out" in msg.lower() else "unreachable"
+            return None, kind, msg
+
+    def poll_node_direct(self, ip: str) -> Optional[Dict[str, Any]]:
+        data, _, _ = self.poll_node_direct_detailed(ip)
+        return data
+
+    def poll_nodes_via_manager(self) -> Optional[Dict[str, Any]]:
+        """Fetch fresh authenticated node status snapshots through TetraManager."""
+        try:
+            res = _http_json(
+                f"{self.pi_url}/api/controllers/live-status",
+                timeout=max(3.5, self.timeout),
+                opener=self._opener,
+            )
+            if isinstance(res, dict) and isinstance(res.get("nodes"), dict):
+                return res
             return None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
 
     def poll_fleet_snapshot(self, controllers: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Capture a near-simultaneous snapshot of Pi status, Hue status, and all enabled ESP32s."""
@@ -111,27 +151,56 @@ class TetraLabClient:
             controllers = self.get_controllers()
 
         nodes_by_id: Dict[str, Dict[str, Any]] = {}
+        node_errors: Dict[str, Dict[str, str]] = {}
         enabled_nodes = [
             c["config"] for c in controllers if c.get("config", {}).get("enabled") and c.get("config", {}).get("ip")
         ]
 
-        with ThreadPoolExecutor(max_workers=max(4, len(enabled_nodes) + 2)) as pool:
+        with ThreadPoolExecutor(max_workers=max(4, len(enabled_nodes) + 3)) as pool:
             fut_pi = pool.submit(self.get_status)
             fut_hue = pool.submit(self.get_hue_status)
-            fut_nodes = {cfg["id"]: pool.submit(self.poll_node_direct, cfg["ip"]) for cfg in enabled_nodes}
+            fut_mgr_nodes = pool.submit(self.poll_nodes_via_manager)
 
             pi_st = fut_pi.result()
             hue_st = fut_hue.result()
-            for nid, fut in fut_nodes.items():
-                st = fut.result()
-                if st is not None:
-                    nodes_by_id[nid] = st
+            mgr_nodes = None
+            try:
+                mgr_nodes = fut_mgr_nodes.result()
+            except Exception:
+                mgr_nodes = None
+
+            if mgr_nodes is not None:
+                raw_nodes = mgr_nodes.get("nodes") or {}
+                raw_errs = mgr_nodes.get("errors") or {}
+                for cfg in enabled_nodes:
+                    nid = cfg["id"]
+                    if isinstance(raw_nodes.get(nid), dict):
+                        nodes_by_id[nid] = raw_nodes[nid]
+                    elif isinstance(raw_errs.get(nid), dict):
+                        node_errors[nid] = {
+                            "kind": str(raw_errs[nid].get("kind") or "unreachable"),
+                            "error": str(raw_errs[nid].get("error") or ""),
+                        }
+                    else:
+                        node_errors[nid] = {"kind": "stale", "error": "missing from live-status response"}
+            else:
+                fut_nodes = {
+                    cfg["id"]: pool.submit(self.poll_node_direct_detailed, cfg["ip"])
+                    for cfg in enabled_nodes
+                }
+                for nid, fut in fut_nodes.items():
+                    st, err_kind, err_msg = fut.result()
+                    if st is not None:
+                        nodes_by_id[nid] = st
+                    else:
+                        node_errors[nid] = {"kind": err_kind or "unreachable", "error": err_msg}
 
         return {
             "ts": ts,
             "pi": pi_st,
             "hue": hue_st,
             "nodes": nodes_by_id,
+            "node_errors": node_errors,
         }
 
 
@@ -202,6 +271,7 @@ class WindowSummary:
     nodes: Dict[str, NodeWindowSummary] = field(default_factory=dict)
     expected_node_ids: List[str] = field(default_factory=list)
     missing_nodes: List[str] = field(default_factory=list)
+    node_errors: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
 def collect_window(
@@ -345,12 +415,25 @@ def collect_window(
         )
 
     missing_nodes: List[str] = []
+    node_errors: Dict[str, Dict[str, str]] = {}
+    for s in snapshots:
+        for nid, err_info in (s.get("node_errors") or {}).items():
+            if isinstance(err_info, dict):
+                node_errors[nid] = {
+                    "kind": str(err_info.get("kind") or "unreachable"),
+                    "error": str(err_info.get("error") or ""),
+                }
     for nid in expected_node_ids:
         if nid not in node_summaries:
             cfg = cfg_by_id.get(nid, {})
             lbl = str(cfg.get("name") or nid)
             ip = str(cfg.get("ip") or "")
-            missing_nodes.append(f"{lbl} ({ip})" if ip else lbl)
+            err = node_errors.get(nid)
+            kind_suffix = f" [{err['kind']}]" if (err and err.get("kind")) else ""
+            missing_nodes.append((f"{lbl} ({ip})" if ip else lbl) + kind_suffix)
+        else:
+            # Clear transient poll error if we still collected >= 2 valid samples for this node
+            node_errors.pop(nid, None)
 
     return WindowSummary(
         duration_sec=round(actual_dur, 2),
@@ -372,4 +455,5 @@ def collect_window(
         nodes=node_summaries,
         expected_node_ids=expected_node_ids,
         missing_nodes=missing_nodes,
+        node_errors=node_errors,
     )

@@ -117,7 +117,9 @@ def evaluate_frame_delivery(
             "warnings": warnings,
         }
 
-    # Verify the Pi actually targeted and delivered the expected FPS during sweep/benchmark runs
+    # Verify the Pi actually targeted and delivered the expected FPS during sweep/benchmark runs.
+    # If every enabled node is hardware-capped below `expected_fps` (e.g. one long strip alone),
+    # compare `pi_effective_fps` against the fastest node's sustainable cap rather than raw target.
     if expected_fps is not None and expected_fps > 0:
         tol_target = max(2.0, expected_fps * 0.05)
         if abs(summary.target_fps - expected_fps) > tol_target:
@@ -125,9 +127,23 @@ def evaluate_frame_delivery(
                 f"Pi targeted {summary.target_fps:.1f} Hz instead of requested {expected_fps:.1f} Hz"
             )
         elif summary.duration_sec >= 2.0:
-            if summary.pi_effective_fps < expected_fps * 0.85 or summary.pi_effective_fps > expected_fps * 1.15:
+            node_caps: List[float] = []
+            for n in summary.nodes.values():
+                nc = float(expected_fps)
+                if n.max_wire_fps > 0:
+                    nc = min(nc, n.max_wire_fps)
+                if n.buf_cap >= 8 and summary.lookahead_ms > 0:
+                    safe_slots = max(3, int((n.buf_cap - 2) * 0.85))
+                    nc = min(nc, (safe_slots * 1000.0) / float(max(20, summary.lookahead_ms)))
+                node_caps.append(nc)
+            fleet_expected_tx_fps = max(node_caps) if node_caps else float(expected_fps)
+            if (
+                summary.pi_effective_fps < fleet_expected_tx_fps * 0.85
+                or summary.pi_effective_fps > fleet_expected_tx_fps * 1.15
+            ):
                 failures.append(
-                    f"Pi effective TX rate {summary.pi_effective_fps:.1f} Hz outside ±15% of requested {expected_fps:.1f} Hz"
+                    f"Pi effective TX rate {summary.pi_effective_fps:.1f} Hz outside ±15% of "
+                    f"expected {fleet_expected_tx_fps:.1f} Hz (requested {expected_fps:.1f} Hz)"
                 )
 
     node_metrics: Dict[str, Dict[str, Any]] = {}

@@ -1769,6 +1769,56 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 )
         return {"controllers": result}
 
+    @app.get("/api/controllers/live-status")
+    async def get_controllers_live_status():
+        """Poll fresh authenticated `/api/status` directly from every enabled TetraNode.
+
+        Used by hardware validation and diagnostics so paired/encrypted nodes are queried with
+        valid HMAC/AES-GCM credentials rather than failing direct unauthenticated HTTP GETs.
+        """
+        cfg = engine.get_config()
+        enabled_ctrls = [c for c in cfg.controllers if c.enabled and c.ip]
+
+        async def _poll_one(c: ControllerConfig) -> Tuple[str, Dict[str, Any]]:
+            try:
+                data = await engine.controllers._signed_get(
+                    c.ip, "/api/status", node_id=c.id, timeout=2.2
+                )
+                if isinstance(data, dict):
+                    return c.id, {"ok": True, "status": data, "error_kind": "", "error": ""}
+                return c.id, {"ok": False, "status": None, "error_kind": "http", "error": "invalid status payload"}
+            except Exception as exc:
+                msg = str(exc)
+                low = msg.lower()
+                if (
+                    "401" in msg
+                    or "403" in msg
+                    or "fleet password" in low
+                    or "decrypt" in low
+                    or "auth" in low
+                ):
+                    kind = "auth"
+                elif "timeout" in low or "timed out" in low:
+                    kind = "timeout"
+                elif "404" in msg or "500" in msg or "http" in low:
+                    kind = "http"
+                else:
+                    kind = "unreachable"
+                return c.id, {"ok": False, "status": None, "error_kind": kind, "error": msg}
+
+        pairs = await asyncio.gather(*(_poll_one(c) for c in enabled_ctrls))
+        nodes: Dict[str, Dict[str, Any]] = {}
+        errors: Dict[str, Dict[str, str]] = {}
+        for cid, entry in pairs:
+            if entry["ok"] and isinstance(entry.get("status"), dict):
+                nodes[cid] = entry["status"]
+            else:
+                errors[cid] = {
+                    "kind": str(entry.get("error_kind") or "unreachable"),
+                    "error": str(entry.get("error") or ""),
+                }
+        return {"ts": time.time(), "nodes": nodes, "errors": errors}
+
     @app.post("/api/controllers")
     async def save_controller(
         ctrl: ControllerConfig,
@@ -1779,6 +1829,14 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         try:
             engine.validate_controller_relay(ctrl)
             engine.validate_controller_channels(ctrl)
+            telem_cur = engine.controllers.get_telemetry_map().get(ctrl.id)
+            if telem_cur is not None and telem_cur.max_strips > 0:
+                hw_count = len(ctrl.hardware_strips())
+                if hw_count > telem_cur.max_strips:
+                    raise ValueError(
+                        f"Controller '{ctrl.name}' has {hw_count} physical GPIO outputs, "
+                        f"exceeding this board's hardware max_strips ({telem_cur.max_strips})"
+                    )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         saved = engine.upsert_controller(ctrl)

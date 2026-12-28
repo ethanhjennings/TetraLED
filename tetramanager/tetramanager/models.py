@@ -615,6 +615,8 @@ class SceneLightState(BaseModel):
     power: bool = True
     brightness: int = Field(default=255, ge=0, le=255)
     effect: Optional[EffectOverride] = None
+    strip_id: str = Field(default="")
+    zone_id: str = Field(default="")
 
 
 class SceneGroupState(BaseModel):
@@ -641,11 +643,13 @@ class SceneItem(BaseModel):
     effect_layers: List[EffectStackLayer] = Field(default_factory=list)
     lights: Dict[str, SceneLightState] = Field(default_factory=dict)
     groups: Dict[str, SceneGroupState] = Field(default_factory=dict)
+    unresolved_refs: List[str] = Field(default_factory=list)
     private: bool = False
 
 
 class StripZone(VisibilitySyncMixin, BaseModel):
     """Logical strip / pixel-range segment within a GPIO output (start inclusive, stop exclusive)."""
+    id: str = Field(default_factory=lambda: f"zn_{uuid.uuid4().hex[:10]}")
     name: str = Field(default="Strip")
     start_led: int = Field(default=0, ge=0, le=2048)
     stop_led: int = Field(default=50, ge=1, le=2048)
@@ -662,9 +666,16 @@ class StripZone(VisibilitySyncMixin, BaseModel):
     @classmethod
     def _sync_visibility(cls, data):
         data = normalize_visibility_fields(data)
-        if isinstance(data, dict) and data.get("disabled") and data.get("power") is not False:
-            data = dict(data)
-            data["power"] = False
+        if isinstance(data, dict):
+            changed = False
+            if not str(data.get("id") or "").strip():
+                data = dict(data)
+                data["id"] = f"zn_{uuid.uuid4().hex[:10]}"
+                changed = True
+            if data.get("disabled") and data.get("power") is not False:
+                if not changed:
+                    data = dict(data)
+                data["power"] = False
         return data
 
 

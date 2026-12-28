@@ -192,9 +192,14 @@ class SequencerPlayerMixin:
 
         return self.sequencer_play(start_ms=pos_ms)
 
-    def sequencer_stop(self: ShowEngine, keep_pos: bool = True) -> None:
+    def sequencer_stop(
+        self: ShowEngine,
+        keep_pos: bool = True,
+        restore_static_lights: bool = True,
+    ) -> None:
         with self._state_lock:
             was_seq = self._mode == "sequencer"
+            was_live = bool(self._seq_live_output)
             if not keep_pos:
                 self._seq_pos_ms = 0.0
             if not was_seq:
@@ -208,7 +213,11 @@ class SequencerPlayerMixin:
         self._claim_media_owner()
         self._seq_wake.set()
         self.media.stop()
-        self._reconcile_playback_static_mode(restore=True)
+        if was_live:
+            # Flush any queued future sequencer frames on the first idle/scene frame
+            self._flush_idle_queue_once = True
+            self._idle_wake.set()
+        self._reconcile_playback_static_mode(restore=restore_static_lights)
 
     def sequencer_set_live_output(self: ShowEngine, enabled: bool) -> bool:
         with self._state_lock:
@@ -292,9 +301,25 @@ class SequencerPlayerMixin:
         cfg0 = self.get_config()
         with self._state_lock:
             start_ms = float(self._seq_pos_ms)
+            init_live = bool(self._seq_live_output)
             self._seq_session_project_id = proj0.id
             self._seq_session_media_file = proj0.media_file or None
             self._seq_sent_targets.clear()
+
+        init_fps = max(10, min(120, int(proj0.fps)))
+        init_seq_ctrls = [c for c in cfg0.controllers if c.enabled and c.ip]
+        init_telem_map = getattr(self.controllers, "_telemetry", None) or {}
+        init_la_ms = (
+            self.scheduler.compute_sequencer_lookahead_ms(
+                init_seq_ctrls,
+                fps=init_fps,
+                requested_lookahead_ms=cfg0.lookahead_ms,
+                show_plugins=self.plugins.show_plugins,
+                telemetry_map=init_telem_map,
+            )
+            if init_live
+            else 0
+        )
 
         media_path = (
             os.path.join(self.media_dir, os.path.basename(proj0.media_file))
@@ -302,7 +327,17 @@ class SequencerPlayerMixin:
             else None
         )
         has_media = bool(media_path and os.path.isfile(media_path) and self.media.available)
-        if has_media and media_path:
+        media_launched = False
+        if not has_media:
+            # Lights-only / missing-media sequence: explicitly stop any previous show's audio
+            # BEFORE emitting our first frame so prior media never bleeds into a silent sequence!
+            self._stop_media_if_owner(session_media_token)
+
+        def _launch_seq_media(launch_pos_ms: float) -> bool:
+            nonlocal has_media, media_launched
+            if media_launched or not (has_media and media_path):
+                return media_launched
+            media_launched = True
             try:
                 is_video = (proj0.media_type == "video") or (detect_media_type(media_path) == "video")
                 ok_media = self._play_media_if_owner(
@@ -313,25 +348,36 @@ class SequencerPlayerMixin:
                     audio_delay_ms=cfg0.media_audio_delay_ms,
                 )
                 if ok_media and self._is_media_owner(session_media_token):
-                    if start_ms > 50.0:
-                        self._seek_media_if_owner(session_media_token, start_ms / 1000.0)
+                    if launch_pos_ms > 50.0:
+                        self._seek_media_if_owner(session_media_token, launch_pos_ms / 1000.0)
                     with self._state_lock:
                         self._media_synced = True
                         if self._paused:
                             # User hit Pause while media was still launching!
                             self._pause_media_if_owner(session_media_token, True)
-                else:
-                    has_media = False
+                    return True
+                has_media = False
+                self._stop_media_if_owner(session_media_token)
+                return False
             except Exception as exc:
                 logger.warning("Sequencer media start failed: %s", exc)
                 has_media = False
+                self._stop_media_if_owner(session_media_token)
+                return False
 
-        base_mono = time.monotonic() - (start_ms / 1000.0)
+        # Anchor presentation clock behind by `init_la_ms` during live output so frame 0 starts
+        # at `start_ms` (preroll queues opening cues `[0, la_ms]` instead of skipping them!).
+        now_start_mono = time.monotonic()
+        base_mono = now_start_mono + (init_la_ms / 1000.0) - (start_ms / 1000.0)
+        media_launch_mono = now_start_mono + (init_la_ms / 1000.0)
+        if has_media and init_la_ms <= 0:
+            _launch_seq_media(start_ms)
         with self._state_lock:
             self._seq_base_mono = base_mono
-        next_frame_mono = time.monotonic()
-        last_media_poll = time.monotonic()
+        next_frame_mono = now_start_mono
+        last_media_poll = now_start_mono
         was_paused = False
+        prev_live_out = init_live
         try:
             while not self._stop.is_set():
                 with self._state_lock:
@@ -353,65 +399,92 @@ class SequencerPlayerMixin:
                 fps = max(10, min(120, int(proj.fps)))
                 period_s = 1.0 / fps
 
+                cfg = self.get_config()
+                seq_ctrls = [c for c in cfg.controllers if c.enabled and c.ip]
+                telem_map = getattr(self.controllers, "_telemetry", None) or {}
+                la_ms = (
+                    self.scheduler.compute_sequencer_lookahead_ms(
+                        seq_ctrls,
+                        fps=fps,
+                        requested_lookahead_ms=cfg.lookahead_ms,
+                        show_plugins=self.plugins.show_plugins,
+                        telemetry_map=telem_map,
+                    )
+                    if live_out
+                    else 0
+                )
+
                 if pending_seek is not None:
-                    base_mono = time.monotonic() - (pending_seek / 1000.0)
+                    seek_now = time.monotonic()
+                    base_mono = seek_now + (la_ms / 1000.0) - (pending_seek / 1000.0)
+                    media_launch_mono = seek_now + (la_ms / 1000.0)
                     with self._state_lock:
                         self._seq_base_mono = base_mono
-                    if has_media and self.media.is_running():
-                        self.media.seek(pending_seek / 1000.0)
-                        last_media_poll = time.monotonic() + 0.12
-                    next_frame_mono = time.monotonic()
+                    if has_media and media_launched and self.media.is_running():
+                        self._seek_media_if_owner(session_media_token, pending_seek / 1000.0)
+                        last_media_poll = seek_now + 0.12
+                    next_frame_mono = seek_now
 
                 if paused:
                     was_paused = True
                     self._seq_wake.wait(timeout=0.05)
                     self._seq_wake.clear()
+                    now_p = time.monotonic()
                     with self._state_lock:
-                        base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                        base_mono = now_p + (la_ms / 1000.0) - (self._seq_pos_ms / 1000.0)
                         self._seq_base_mono = base_mono
-                    next_frame_mono = time.monotonic()
+                    media_launch_mono = now_p + (la_ms / 1000.0)
+                    next_frame_mono = now_p
                     continue
 
                 if was_paused:
                     was_paused = False
-                    last_media_poll = time.monotonic() + 0.12
+                    now_r = time.monotonic()
+                    last_media_poll = now_r + 0.12
                     with self._state_lock:
-                        base_mono = time.monotonic() - (self._seq_pos_ms / 1000.0)
+                        base_mono = now_r + (la_ms / 1000.0) - (self._seq_pos_ms / 1000.0)
                         self._seq_base_mono = base_mono
-                    next_frame_mono = time.monotonic()
+                    media_launch_mono = now_r + (la_ms / 1000.0)
+                    next_frame_mono = now_r
 
                 now_mono = time.monotonic()
-                cur_ms = (now_mono - base_mono) * 1000.0
+                if has_media and not media_launched and now_mono >= media_launch_mono:
+                    _launch_seq_media(start_ms)
 
-                if has_media and (now_mono - last_media_poll) >= 0.08:
+                if live_out != prev_live_out:
+                    prev_live_out = live_out
+
+                pres_ms = (now_mono - base_mono) * 1000.0
+
+                if has_media and media_launched and (now_mono - last_media_poll) >= 0.08:
                     last_media_poll = now_mono
                     m_pos = self.media.get_position_sec()
                     if m_pos is not None and m_pos >= 0.0:
-                        cfg_now = self.get_config()
-                        av_ms = cfg_now.av_offset_ms + proj.av_offset_ms
+                        av_ms = cfg.av_offset_ms + proj.av_offset_ms
                         target_ms_from_media = m_pos * 1000.0 - av_ms
-                        drift = target_ms_from_media - cur_ms
+                        drift = target_ms_from_media - pres_ms
                         if abs(drift) > 350.0:
                             base_mono = now_mono - (max(0.0, target_ms_from_media) / 1000.0)
-                            cur_ms = max(0.0, target_ms_from_media)
+                            pres_ms = max(0.0, target_ms_from_media)
                         elif abs(drift) > 12.0:
                             base_mono -= (drift * 0.08) / 1000.0
-                            cur_ms = (now_mono - base_mono) * 1000.0
+                            pres_ms = (now_mono - base_mono) * 1000.0
                         with self._state_lock:
                             self._seq_base_mono = base_mono
 
                 end_bound = float(loop_e) if (loop_flag and loop_e > loop_s + 200) else float(proj.duration_ms)
                 start_bound = float(loop_s) if (loop_flag and loop_e > loop_s + 200) else 0.0
+                loop_span = max(1.0, end_bound - start_bound)
 
-                if cur_ms >= end_bound:
+                if pres_ms >= end_bound:
                     if loop_flag:
-                        cur_ms = start_bound
-                        base_mono = time.monotonic() - (cur_ms / 1000.0)
+                        pres_ms = start_bound + ((pres_ms - start_bound) % loop_span)
+                        base_mono = now_mono - (pres_ms / 1000.0)
                         with self._state_lock:
                             self._seq_base_mono = base_mono
-                        if has_media and self.media.is_running():
-                            self.media.seek(cur_ms / 1000.0)
-                            last_media_poll = time.monotonic() + 0.12
+                        if has_media and media_launched and self.media.is_running():
+                            self._seek_media_if_owner(session_media_token, pres_ms / 1000.0)
+                            last_media_poll = now_mono + 0.12
                     else:
                         with self._state_lock:
                             self._seq_pos_ms = float(proj.duration_ms)
@@ -425,26 +498,28 @@ class SequencerPlayerMixin:
                             self._preview_callback(int(round(proj.duration_ms)), rgb_end.tobytes(), 0, True)
                         break
 
+                display_ms = max(0.0, min(float(proj.duration_ms), pres_ms))
                 with self._state_lock:
                     if self._paused or self._command_seq != cmd_seq or self._mode != "sequencer":
                         continue
-                    self._seq_pos_ms = cur_ms
-                    self._show_pos_sec = cur_ms / 1000.0
+                    self._seq_pos_ms = display_ms
+                    self._show_pos_sec = display_ms / 1000.0
                     self._show_duration_sec = proj.duration_ms / 1000.0
                     self._show_fps = float(fps)
 
-                cfg = self.get_config()
-                seq_ctrls = [c for c in cfg.controllers if c.enabled and c.ip]
-                telem_map = getattr(self.controllers, "_telemetry", None) or {}
-                la_ms = self.scheduler.compute_sequencer_lookahead_ms(
-                    seq_ctrls,
-                    fps=fps,
-                    requested_lookahead_ms=cfg.lookahead_ms,
-                    show_plugins=self.plugins.show_plugins,
-                    telemetry_map=telem_map,
-                )
-                render_ms = min(float(proj.duration_ms), cur_ms + (la_ms if live_out else 0.0))
-                seq_dither_idx = int(round((cur_ms / 1000.0) * fps)) if cfg.enable_dithering else None
+                future_ms = pres_ms + float(la_ms)
+                emit_live_frame = live_out
+                if future_ms >= end_bound:
+                    if loop_flag:
+                        render_ms = start_bound + ((future_ms - start_bound) % loop_span)
+                    else:
+                        # All live frames up to end_bound are already scheduled; let hardware drain cleanly!
+                        render_ms = min(float(proj.duration_ms), display_ms)
+                        emit_live_frame = False
+                else:
+                    render_ms = max(0.0, min(float(proj.duration_ms), future_ms))
+
+                seq_dither_idx = int(round((render_ms / 1000.0) * fps)) if cfg.enable_dithering else None
                 rgb_u8, fseq_bytes, _ = self.sequencer.render_frame(
                     proj, render_ms, cfg, dither_frame_idx=seq_dither_idx
                 )
@@ -453,8 +528,9 @@ class SequencerPlayerMixin:
                         if self._paused or self._command_seq != cmd_seq or self._mode != "sequencer" or self._calib_driver is not None:
                             continue
                     if self._preview_callback is not None:
-                        self._preview_callback(int(round(cur_ms)), rgb_u8.tobytes(), 1, False)
-                    if live_out:
+                        # Stamp preview with the actual rendered timeline timestamp (never label future sample as past!)
+                        self._preview_callback(int(round(render_ms)), rgb_u8.tobytes(), 1, False)
+                    if emit_live_frame:
                         target_us = master_clock_us() + la_ms * 1000
                         target_ms = (target_us // 1000) & 0xFFFFFFFF
                         self._send_fseq_frame(fseq_bytes, target_us)
