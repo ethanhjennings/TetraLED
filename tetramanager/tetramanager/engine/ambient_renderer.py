@@ -29,7 +29,6 @@ from ..models import (
     ControllerConfig,
     CustomEffectDef,
     EffectOverride,
-    EffectStackLayer,
     LightGroup,
     StripConfig,
     VirtualStrip,
@@ -84,7 +83,6 @@ class AmbientRendererMixin:
             color_fx=cfg.color_fx,
             custom_effect_id=cfg.custom_effect_id,
             custom_effect_params=dict(cfg.custom_effect_params or {}),
-            layers=list(cfg.effect_layers or []),
         )
 
     @staticmethod
@@ -112,15 +110,6 @@ class AmbientRendererMixin:
         return global_eff
 
     def _effect_required_fps(self: ShowEngine, eff: EffectOverride, base_fps: int) -> int:
-        if eff.has_stack():
-            best = 0
-            for ly in eff.layers:
-                if not ly.enabled:
-                    continue
-                req = self._effect_required_fps(ly.as_effect_override(), base_fps)
-                if req > best:
-                    best = req
-            return best if best > 0 else max(10, min(200, base_fps))
         if eff.mode == "shimmer":
             return max(140, min(200, base_fps))
         if eff.mode == "custom_effect":
@@ -515,43 +504,6 @@ class AmbientRendererMixin:
         )
         return np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.float32)
 
-    @staticmethod
-    def _composite_effect_layer_rgb(
-        acc: np.ndarray,
-        src: np.ndarray,
-        opacity: float,
-        blend_mode: str,
-    ) -> np.ndarray:
-        """Composite `src` `(N, 3)` float32 `[0, 1]` onto `acc` using `blend_mode` and `opacity`."""
-        op = np.float32(max(0.0, min(1.0, float(opacity))))
-        if op <= 1e-5:
-            return acc
-        inv = np.float32(1.0) - op
-        if blend_mode == "normal":
-            return acc * inv + src * op
-        if blend_mode == "add":
-            return np.minimum(np.float32(1.0), acc + src * op)
-        if blend_mode == "subtract":
-            return np.maximum(np.float32(0.0), acc - src * op)
-        if blend_mode == "screen":
-            return np.float32(1.0) - (np.float32(1.0) - acc) * (np.float32(1.0) - src * op)
-        if blend_mode == "multiply":
-            return acc * (inv + src * op)
-        if blend_mode == "max":
-            return np.maximum(acc, src * op)
-        if blend_mode == "min":
-            return np.minimum(acc, acc * inv + src * op)
-        if blend_mode == "mask":
-            lum = (
-                np.float32(0.299) * src[:, 0]
-                + np.float32(0.587) * src[:, 1]
-                + np.float32(0.114) * src[:, 2]
-            )[:, None]
-            return acc * (inv + lum * op)
-        if blend_mode == "difference":
-            return np.abs(acc - src * op)
-        return acc * inv + src * op
-
     def _get_virtual_rgb_ctrl(self: ShowEngine, key: str, count: int) -> ControllerConfig:
         cache = getattr(self, "_virtual_rgb_ctrl_cache", None)
         if cache is None:
@@ -590,15 +542,14 @@ class AmbientRendererMixin:
         cache[ck] = vc
         return vc
 
-    def _render_single_layer_rgb(
+    def _render_single_effect_rgb(
         self: ShowEngine,
-        layer: EffectStackLayer,
+        eff: EffectOverride,
         count: int,
         t_sec: float,
         fps: int,
         *,
         cfg: AppConfig,
-        layer_idx: int = 0,
         ctrl: Optional[ControllerConfig] = None,
         strip_idx: int = 0,
         target_ids: Optional[List[str]] = None,
@@ -607,21 +558,21 @@ class AmbientRendererMixin:
         node_fps: float = 200.0,
         state_key: str = "",
     ) -> np.ndarray:
-        """Render one `EffectStackLayer` into normalized `(count, 3)` float32 sRGB `[0, 1]`."""
-        mode = layer.mode
+        """Render a single `EffectOverride` into normalized `(count, 3)` float32 sRGB `[0, 1]`."""
+        mode = eff.mode
         if count <= 0 or mode == "off":
             return np.zeros((max(0, count), 3), dtype=np.float32)
         sk_base = state_key or (f"strip:{ctrl.id}:{strip_idx}" if ctrl is not None else "pts")
         if mode == "solid":
-            sc = layer.solid_color
+            sc = eff.solid_color
             c0 = (sc[0] if len(sc) > 0 else 255) / 255.0
             c1 = (sc[1] if len(sc) > 1 else 190) / 255.0
             c2 = (sc[2] if len(sc) > 2 else 100) / 255.0
             arr = np.broadcast_to(np.array([c0, c1, c2], dtype=np.float32), (count, 3)).copy()
-            sb = getattr(layer, "solid_blink", None)
+            sb = getattr(eff, "solid_blink", None)
             if sb is not None and sb.enabled:
                 lum = STATEFUL_BLINK.step(
-                    f"{sk_base}:ly{layer_idx}:solid",
+                    f"{sk_base}:solid",
                     count,
                     t_sec,
                     off_chance=sb.off_chance,
@@ -632,9 +583,9 @@ class AmbientRendererMixin:
                 arr *= lum[:, None]
             return arr
         if mode == "warm_white_shimmer":
-            rl, gl, bl = kelvin_to_rgb_linear(resolve_warm_white_kelvin(layer.warm_white))
+            rl, gl, bl = kelvin_to_rgb_linear(resolve_warm_white_kelvin(eff.warm_white))
             inv_g = 1.0 / 1.85
-            bri = max(0.0, min(1.0, float(layer.warm_white.brightness) / 255.0))
+            bri = max(0.0, min(1.0, float(eff.warm_white.brightness) / 255.0))
             col = np.array([(rl ** inv_g) * bri, (gl ** inv_g) * bri, (bl ** inv_g) * bri], dtype=np.float32)
             return np.broadcast_to(col, (count, 3)).copy()
         if mode in COLOR_FX_MODES:
@@ -642,9 +593,9 @@ class AmbientRendererMixin:
                 count,
                 mode,
                 t_sec,
-                layer.color_fx,
+                eff.color_fx,
                 custom_palettes=cfg.custom_palettes,
-                state_key=f"{sk_base}:ly{layer_idx}",
+                state_key=sk_base,
             )
             return np.asarray(samples, dtype=np.float32)
         if mode == "rainbow":
@@ -655,16 +606,16 @@ class AmbientRendererMixin:
             b = np.clip(np.float32(2.0) - np.abs(h6 - np.float32(4.0)), 0.0, 1.0)
             return np.stack((r, g, b), axis=-1).astype(np.float32, copy=False)
         if mode == "custom_effect":
-            eff_def = self.sequencer.custom_effects.get_effect_readonly(layer.custom_effect_id)
+            eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
             if eff_def is None:
                 return np.zeros((count, 3), dtype=np.float32)
             if target_ids is not None:
                 return self._render_custom_effect_rgb_samples(
-                    layer.as_effect_override(), target_ids, t_sec, fps=fps
+                    eff, target_ids, t_sec, fps=fps
                 ) * np.float32(1.0 / 255.0)
             layout = self._get_cached_home_room_layout(cfg)
             audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
-            s_key = f"strip:{ctrl.id}:{strip_idx}" if ctrl is not None else f"pts:{layer_idx}"
+            s_key = f"strip:{ctrl.id}:{strip_idx}" if ctrl is not None else "pts"
             strip_obj = ctrl.strips[strip_idx] if (ctrl is not None and strip_idx < len(ctrl.strips)) else None
             allow_128hz = bool(ctrl is not None and ctrl.estimated_wire_time_us() < 3400)
             u_1d, pts, r_sph, theta_sph, phi_sph, idx_arr, is_hue_arr, led_model_idx = (
@@ -696,9 +647,9 @@ class AmbientRendererMixin:
                 fps=fps,
                 audio=audio,
                 state_store=self._home_shader_states,
-                state_prefix=f"home:{s_key}:ly{layer_idx}",
+                state_prefix=f"home:{s_key}",
                 extra_ctx=extra_ctx,
-                param_overrides=layer.custom_effect_params,
+                param_overrides=eff.custom_effect_params,
                 model_name=(strip_obj.name if strip_obj else "") or (ctrl.name if ctrl else eff_def.name),
             )
             return np.clip(rgb_f, 0.0, 1.0).astype(np.float32, copy=False)
@@ -707,142 +658,29 @@ class AmbientRendererMixin:
         vc = self._get_virtual_rgb_ctrl(vkey, count)
         if mode == "shimmer":
             raw = self.rich_shimmer_effect.render_controller(
-                vc, t_sec, layer.shimmer, gamma=1.0, brightness=255, frame_idx=shimmer_frame, enable_dither=False
+                vc, t_sec, eff.shimmer, gamma=1.0, brightness=255, frame_idx=shimmer_frame, enable_dither=False
             )
         elif mode == "fast_chase":
-            chase_fps = float(layer.test_fps if layer.test_fps >= 10 else cfg.warm_white.fps)
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
             quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
             raw = render_fast_chase_controller(
-                vc, t_sec, layer.test_speed, gamma=1.0, target_fps=quant_fps, brightness=255,
+                vc, t_sec, eff.test_speed, gamma=1.0, target_fps=quant_fps, brightness=255,
                 frame_idx=shimmer_frame, wire_ready=True, eff_fps=0.0,
             )
         elif mode == "chase_strobe":
-            chase_fps = float(layer.test_fps if layer.test_fps >= 10 else cfg.warm_white.fps)
+            chase_fps = float(eff.test_fps if eff.test_fps >= 10 else cfg.warm_white.fps)
             quant_fps = chase_fps if chase_fps < node_fps - 0.5 else 0.0
             raw = render_chase_strobe_controller(
-                vc, t_sec, layer.test_speed, gamma=1.0, target_fps=quant_fps, brightness=255,
+                vc, t_sec, eff.test_speed, gamma=1.0, target_fps=quant_fps, brightness=255,
                 frame_idx=shimmer_frame, wire_ready=True, eff_fps=0.0,
             )
         elif mode == "sync_strobe":
-            raw = render_sync_strobe_controller(vc, t_sec, layer.test_speed)
+            raw = render_sync_strobe_controller(vc, t_sec, eff.test_speed)
         else:
             return np.zeros((count, 3), dtype=np.float32)
         if len(raw) < count * 3:
             return np.zeros((count, 3), dtype=np.float32)
         return np.frombuffer(raw, dtype=np.uint8, count=count * 3).reshape(count, 3).astype(np.float32) * np.float32(1.0 / 255.0)
-
-    def _render_effect_stack_rgb(
-        self: ShowEngine,
-        eff: EffectOverride,
-        count: int,
-        t_sec: float,
-        fps: int = 50,
-        *,
-        ctrl: Optional[ControllerConfig] = None,
-        strip_idx: int = 0,
-        target_ids: Optional[List[str]] = None,
-        current_tick: int = 0,
-        shimmer_frame: int = 0,
-        node_fps: float = 200.0,
-        state_key: str = "",
-    ) -> np.ndarray:
-        """Composite all enabled layers of `eff.layers` into `(count, 3)` float32 `[0, 1]`."""
-        if count <= 0:
-            return np.zeros((0, 3), dtype=np.float32)
-        cfg = self.config
-        acc = np.zeros((count, 3), dtype=np.float32)
-        for li, ly in enumerate(eff.layers):
-            if not ly.enabled:
-                continue
-            op = max(0.0, min(1.0, float(ly.opacity)))
-            if op <= 1e-5:
-                continue
-            src = self._render_single_layer_rgb(
-                ly,
-                count,
-                t_sec,
-                fps,
-                cfg=cfg,
-                layer_idx=li,
-                ctrl=ctrl,
-                strip_idx=strip_idx,
-                target_ids=target_ids,
-                current_tick=current_tick,
-                shimmer_frame=shimmer_frame,
-                node_fps=node_fps,
-                state_key=state_key,
-            )
-            acc = self._composite_effect_layer_rgb(acc, src, op, ly.blend_mode)
-        return np.clip(acc, 0.0, 1.0)
-
-    def _render_stacked_effect_wire_buffer(
-        self: ShowEngine,
-        ctrl: ControllerConfig,
-        eff: EffectOverride,
-        t_sec: float,
-        fps: int,
-        *,
-        node_fps: float = 200.0,
-        current_tick: int = 0,
-        global_brightness: int = 255,
-        gamma: float = 1.0,
-        frame_idx: int = 0,
-        eff_fps: float = 200.0,
-        strip_scales: Optional[List[Tuple[Optional[float], Optional[List[float]]]]] = None,
-        enable_dither: bool = False,
-        min_lit: Optional[float] = None,
-        state_key: str = "",
-    ) -> bytes:
-        total_ch = ctrl.total_channels()
-        if total_ch <= 0:
-            return b""
-        ml = float(getattr(self.config, "black_floor", 0.5)) if min_lit is None else float(min_lit)
-        out = bytearray(total_ch)
-        cursor = 0
-        for si, s in enumerate(ctrl.strips):
-            if not s.enabled or s.count <= 0:
-                continue
-            bpp = s.ddp_channels_per_led()
-            start = s.start_channel if s.start_channel >= 0 else cursor
-            span = s.count * bpp
-            end = min(start + span, total_ch)
-            uni_s, px_s = (
-                strip_scales[si]
-                if (strip_scales is not None and si < len(strip_scales))
-                else (1.0, None)
-            )
-            if px_s is None and uni_s is not None and uni_s <= 0.0:
-                cursor = max(cursor, start + span)
-                continue
-            rgb_f = self._render_effect_stack_rgb(
-                eff,
-                s.count,
-                t_sec,
-                fps=fps,
-                ctrl=ctrl,
-                strip_idx=si,
-                current_tick=current_tick,
-                shimmer_frame=frame_idx,
-                node_fps=node_fps,
-                state_key=f"{state_key or ctrl.id}:s{si}",
-            )
-            packed = pack_rgb_float_dithered(
-                rgb_f,
-                s,
-                frame_idx=frame_idx,
-                brightness=global_brightness,
-                gamma=gamma,
-                enable_dither=enable_dither,
-                eff_fps=eff_fps,
-                pixel_scales=px_s,
-                uniform_scale=1.0 if uni_s is None else uni_s,
-                min_lit=ml,
-            )
-            if start < total_ch:
-                copy_len = min(len(packed), end - start)
-                out[start : start + copy_len] = packed[:copy_len]
-            cursor = max(cursor, start + span)
-        return bytes(out)
 
     @staticmethod
     def _resolve_virtual_strip_plan(
@@ -960,28 +798,11 @@ class AmbientRendererMixin:
         node_fps: float = 200.0,
         state_key: str = "",
     ) -> np.ndarray:
-        """Render any single or stacked `EffectOverride` into `(count, 3)` float32 sRGB `[0, 1]`."""
+        """Render a single `EffectOverride` into `(count, 3)` float32 sRGB `[0, 1]`."""
         if count <= 0:
             return np.zeros((0, 3), dtype=np.float32)
-        if eff.layers:
-            return self._render_effect_stack_rgb(
-                eff, count, t_sec, fps=fps, current_tick=current_tick,
-                shimmer_frame=shimmer_frame, node_fps=node_fps, state_key=state_key,
-            )
-        ly = EffectStackLayer(
-            mode=eff.mode,
-            solid_color=eff.solid_color,
-            solid_blink=eff.solid_blink,
-            test_speed=eff.test_speed,
-            test_fps=eff.test_fps,
-            warm_white=eff.warm_white,
-            shimmer=eff.shimmer,
-            color_fx=eff.color_fx,
-            custom_effect_id=eff.custom_effect_id,
-            custom_effect_params=eff.custom_effect_params,
-        )
-        return self._render_single_layer_rgb(
-            ly, count, t_sec, fps, cfg=self.config, layer_idx=0,
+        return self._render_single_effect_rgb(
+            eff, count, t_sec, fps, cfg=self.config,
             current_tick=current_tick, shimmer_frame=shimmer_frame, node_fps=node_fps,
             state_key=state_key,
         )
@@ -1221,43 +1042,6 @@ class AmbientRendererMixin:
         dither_on = bool(getattr(self.config, "enable_dithering", False))
         dither_fps = node_fps if dither_on else 0.0
         min_lit = float(getattr(self.config, "black_floor", 0.5))
-        if eff.layers:
-            enabled_layers = [ly for ly in eff.layers if ly.enabled and float(ly.opacity) > 1e-4]
-            if not enabled_layers:
-                return bytes(ctrl.total_channels())
-            if len(enabled_layers) == 1:
-                only = enabled_layers[0]
-                if float(only.opacity) >= 0.999 and only.blend_mode in ("normal", ""):
-                    return self._render_effect_wire_buffer(
-                        ctrl,
-                        only.as_effect_override(),
-                        t_sec,
-                        global_brightness,
-                        gamma,
-                        wire_lut,
-                        shimmer_frame,
-                        current_tick,
-                        fps,
-                        ctrl_eff_fps=ctrl_eff_fps,
-                        strip_scales=strip_scales,
-                        state_key=skey,
-                    )
-            return self._render_stacked_effect_wire_buffer(
-                ctrl,
-                eff,
-                t_sec,
-                fps,
-                node_fps=node_fps,
-                current_tick=current_tick,
-                global_brightness=global_brightness,
-                gamma=gamma,
-                frame_idx=shimmer_frame,
-                eff_fps=dither_fps,
-                strip_scales=strip_scales,
-                enable_dither=dither_on,
-                min_lit=min_lit,
-                state_key=skey,
-            )
         if mode == "shimmer":
             return self.rich_shimmer_effect.render_controller(
                 ctrl,
@@ -1464,7 +1248,7 @@ class AmbientRendererMixin:
             sole_eff = next(iter(unique_effs.values()))
             float_scaled = False
             strip_scales = None
-            if sole_eff.has_stack() or sole_eff.mode in (
+            if sole_eff.mode in (
                 "shimmer",
                 "fast_chase",
                 "chase_strobe",
@@ -1522,7 +1306,7 @@ class AmbientRendererMixin:
                 "chase_strobe",
                 *COLOR_FX_MODES,
             )
-            wb_applied_in_float = sole_eff.has_stack() or (sole_eff.mode in _FLOAT_WB_MODES)
+            wb_applied_in_float = sole_eff.mode in _FLOAT_WB_MODES
             return apply_strip_postprocess(
                 ctrl,
                 ctrl.repack_frame_for_hardware(wire),
@@ -1594,7 +1378,7 @@ class AmbientRendererMixin:
                                     do = p * bpp
                                     rev[do : do + bpp] = seg[so : so + bpp]
                                 seg = rev
-                            apply_wb = wb_factors is not None and eff is not None and (not eff.has_stack()) and eff.mode not in _FLOAT_WB_MODES
+                            apply_wb = wb_factors is not None and eff is not None and eff.mode not in _FLOAT_WB_MODES
                             if apply_wb and wb_factors is not None:
                                 for ch in range(bpp):
                                     ch_f = eff_scale_f * wb_factors[ch]
@@ -1637,7 +1421,7 @@ class AmbientRendererMixin:
                         z_stop = max(z_start, min(s.count, zone.stop_led))
                         if z_stop <= z_start:
                             continue
-                        apply_z_wb = wb_factors is not None and (not z_eff.has_stack()) and z_eff.mode not in _FLOAT_WB_MODES
+                        apply_z_wb = wb_factors is not None and z_eff.mode not in _FLOAT_WB_MODES
                         if apply_z_wb and wb_factors is not None:
                             ch_luts = [
                                 None

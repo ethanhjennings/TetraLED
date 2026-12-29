@@ -4576,156 +4576,81 @@ def test_second_audit_regression_suite() -> None:
         assert res.returncode == 0, f"JS probe failed with {res.returncode}"
 
 
-def test_effect_stack_layering_and_presets() -> None:
-    """Verify multi-layer EffectOverride compositing, FPS selection, presets CRUD, scenes, and guest RBAC."""
+def test_effect_presets_and_legacy_stack_compat() -> None:
+    """Verify EffectPreset CRUD, scene capture/restore, guest RBAC, and graceful ignoring of legacy stack fields."""
     from tetramanager.models import (
-        EFFECT_BLEND_MODES,
-        MAX_EFFECT_STACK_LAYERS,
+        AppConfig,
         CustomEffectDef,
         EffectLayerDef,
         EffectOverride,
-        EffectStackLayer,
-        WarmWhiteConfig,
+        SceneItem,
     )
     from tetramanager.server import create_app
 
-    # 1. Model validation: blend mode normalization, 6-layer cap, "global" coerced inside stack, has_stack()
-    ly_bad = EffectStackLayer(mode="global", blend_mode="bogus", opacity=1.5, solid_color="#00ff00")
-    assert ly_bad.mode == "warm_white_shimmer"
-    assert ly_bad.blend_mode == "normal"
-    assert ly_bad.opacity == 1.0
-    assert ly_bad.solid_color == [0, 255, 0]
-
-    assert not EffectOverride(mode="solid").has_stack()
-    assert not EffectOverride(mode="solid", layers=[EffectStackLayer(mode="solid", enabled=True, opacity=1.0)]).has_stack()
-    assert EffectOverride(mode="solid", layers=[EffectStackLayer(mode="solid", enabled=False)]).has_stack()
-    assert EffectOverride(mode="solid", layers=[EffectStackLayer(mode="solid", opacity=0.5)]).has_stack()
-
-    capped = EffectOverride(mode="solid", layers=[EffectStackLayer(mode="solid") for _ in range(10)])
-    assert len(capped.layers) == MAX_EFFECT_STACK_LAYERS
+    # Legacy saved configs with removed `layers` / `effect_layers` keys deserialize cleanly
+    legacy_eff = EffectOverride.model_validate(
+        {
+            "mode": "solid",
+            "solid_color": [255, 100, 0],
+            "layers": [{"id": "a", "mode": "solid", "blend_mode": "normal"}],
+        }
+    )
+    assert legacy_eff.mode == "solid" and legacy_eff.solid_color == [255, 100, 0]
+    assert not hasattr(legacy_eff, "layers")
+    legacy_cfg = AppConfig.model_validate({"idle_mode": "solid", "effect_layers": [{"mode": "twinkle"}]})
+    assert legacy_cfg.idle_mode == "solid" and not hasattr(legacy_cfg, "effect_layers")
+    legacy_scene = SceneItem.model_validate({"id": "sc_leg", "name": "Old", "effect_layers": [{"mode": "twinkle"}]})
+    assert legacy_scene.name == "Old" and not hasattr(legacy_scene, "effect_layers")
 
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
         eng: ShowEngine = app.state.engine
         try:
-            # 2. Compositing math across all blend modes
-            red = EffectStackLayer(mode="solid", solid_color=[255, 0, 0], blend_mode="normal", opacity=1.0)
-            blue = EffectStackLayer(mode="solid", solid_color=[0, 0, 255], blend_mode="add", opacity=1.0)
-            out_add = eng._render_effect_stack_rgb(EffectOverride(mode="solid", layers=[red, blue]), 4, 0.0)
-            assert out_add.shape == (4, 3)
-            assert out_add[0, 0] > 0.99 and out_add[0, 1] < 0.01 and out_add[0, 2] > 0.99
-
-            white = EffectStackLayer(mode="solid", solid_color=[255, 255, 255])
-            out_sub = eng._render_effect_stack_rgb(
-                EffectOverride(mode="solid", layers=[white, blue.model_copy(update={"blend_mode": "subtract"})]), 4, 0.0
-            )
-            assert out_sub[0, 0] > 0.99 and out_sub[0, 1] > 0.99 and out_sub[0, 2] < 0.01
-
-            out_norm = eng._render_effect_stack_rgb(
-                EffectOverride(mode="solid", layers=[red, blue.model_copy(update={"blend_mode": "normal", "opacity": 0.5})]), 2, 0.0
-            )
-            assert abs(float(out_norm[0, 0]) - 0.5) < 0.02 and abs(float(out_norm[0, 2]) - 0.5) < 0.02
-
-            # Mask (luma): blue has lum ~0.114
-            out_mask = eng._render_effect_stack_rgb(
-                EffectOverride(mode="solid", layers=[red, blue.model_copy(update={"blend_mode": "mask", "opacity": 1.0})]), 2, 0.0
-            )
-            assert 0.10 < float(out_mask[0, 0]) < 0.13 and out_mask[0, 2] < 0.01
-            out_mask_0 = eng._render_effect_stack_rgb(
-                EffectOverride(mode="solid", layers=[red, blue.model_copy(update={"blend_mode": "mask", "opacity": 0.0})]), 2, 0.0
-            )
-            assert out_mask_0[0, 0] > 0.99
-
-            # Disabled layer skipped
-            out_dis = eng._render_effect_stack_rgb(
-                EffectOverride(mode="solid", layers=[red, blue.model_copy(update={"enabled": False})]), 2, 0.0
-            )
-            assert out_dis[0, 0] > 0.99 and out_dis[0, 2] < 0.01
-
-            # Every blend mode stays finite in [0, 1]
-            for bm in EFFECT_BLEND_MODES:
-                res = eng._render_effect_stack_rgb(
-                    EffectOverride(mode="solid", layers=[red, blue.model_copy(update={"blend_mode": bm, "opacity": 0.7})]), 5, 0.0
-                )
-                assert float(res.min()) >= 0.0 and float(res.max()) <= 1.0
-
-            # 3. Stacked wire buffer & FPS resolution (mixed warm_white + shimmer + pattern + rainbow + solid)
-            ctrl = ControllerConfig(
-                id="stkctrl00001",
-                name="StackCtrl",
-                ip="192.168.0.219",
-                strips=[
-                    StripConfig(pin=16, count=60, strip_type="ws281x", start_channel=0),
-                    StripConfig(pin=12, count=20, strip_type="fw1906", start_channel=180),
-                ],
-            )
-            mix_eff = EffectOverride(
-                mode="warm_white_shimmer",
-                layers=[
-                    EffectStackLayer(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(kelvin=2700, brightness=200)),
-                    EffectStackLayer(mode="shimmer", blend_mode="add", opacity=0.6),
-                    EffectStackLayer(mode="rainbow", blend_mode="screen", opacity=0.3),
-                    EffectStackLayer(mode="fast_chase", blend_mode="max", opacity=0.5),
-                    EffectStackLayer(mode="sync_strobe", blend_mode="add", opacity=0.2),
-                ],
-            )
-            assert eng._effect_required_fps(mix_eff, 40) >= 140
-            wire = eng._render_effect_wire_buffer(ctrl, mix_eff, 1.25, 255, 2.2, None, 3, 3, 140)
-            assert len(wire) == 60 * 3 + 20 * 5 and any(wire)
-
-            # 4. API: presets CRUD, global effect_layers persistence, scene capture/restore, guest RBAC
             with TestClient(app) as client:
                 priv_fx = eng.sequencer.custom_effects.upsert_effect(
                     CustomEffectDef(
-                        id="ce_priv_stack",
+                        id="ce_priv_preset",
                         name="Secret Shader",
                         private=True,
                         layers=[EffectLayerDef(id="l1", source_kind="builtin", effect_type="plasma")],
                     )
                 )
-                stack_payload = {
+                preset_payload = {
                     "mode": "solid",
                     "solid_color": [255, 100, 0],
-                    "layers": [
-                        {"id": "a", "name": "Warm", "mode": "solid", "solid_color": [255, 100, 0], "blend_mode": "normal", "opacity": 1.0},
-                        {"id": "b", "name": "Spark", "mode": "twinkle", "blend_mode": "add", "opacity": 0.75},
-                    ],
                 }
-                rp1 = client.post("/api/effect-presets", json={"name": "Cozy Sparkle", "effect": stack_payload})
+                rp1 = client.post("/api/effect-presets", json={"name": "Cozy Amber", "effect": preset_payload})
                 assert rp1.status_code == 200
                 p1 = rp1.json()["preset"]
-                assert p1["name"] == "Cozy Sparkle" and len(p1["effect"]["layers"]) == 2
+                assert p1["name"] == "Cozy Amber" and p1["effect"]["mode"] == "solid"
 
                 # Upsert by id updates in place
-                rp1_upd = client.post("/api/effect-presets", json={"id": p1["id"], "name": "Cozy Sparkle v2", "effect": stack_payload})
+                rp1_upd = client.post("/api/effect-presets", json={"id": p1["id"], "name": "Cozy Amber v2", "effect": preset_payload})
                 assert rp1_upd.status_code == 200 and rp1_upd.json()["preset"]["id"] == p1["id"]
 
                 # Private preset & preset referencing private Studio FX
-                rp_priv = client.post("/api/effect-presets", json={"name": "Hidden", "effect": stack_payload, "private": True})
+                rp_priv = client.post("/api/effect-presets", json={"name": "Hidden", "effect": preset_payload, "private": True})
                 assert rp_priv.status_code == 200
                 rp_ref_priv = client.post(
                     "/api/effect-presets",
                     json={
                         "name": "RefSecret",
                         "effect": {
-                            "mode": "solid",
-                            "layers": [
-                                {"id": "a", "mode": "solid"},
-                                {"id": "b", "mode": "custom_effect", "custom_effect_id": priv_fx.id, "blend_mode": "add"},
-                            ],
+                            "mode": "custom_effect",
+                            "custom_effect_id": priv_fx.id,
                         },
                     },
                 )
                 assert rp_ref_priv.status_code == 200
 
-                # Global effect_layers patch + scene capture/restore
-                rs = client.patch("/api/settings", json={"idle_mode": "solid", "effect_layers": stack_payload["layers"]})
-                assert rs.status_code == 200 and len(rs.json()["effect_layers"]) == 2
-                sc = eng.capture_scene("Stacked Scene")
-                assert len(sc.effect_layers) == 2
-                eng.update_settings({"idle_mode": "warm_white_shimmer", "effect_layers": []})
+                # Global settings patch + scene capture/restore
+                rs = client.patch("/api/settings", json={"idle_mode": "solid", "solid_color": [255, 100, 0]})
+                assert rs.status_code == 200 and rs.json()["solid_color"] == [255, 100, 0]
+                sc = eng.capture_scene("Amber Scene")
+                assert sc.idle_mode == "solid" and sc.solid_color == [255, 100, 0]
+                eng.update_settings({"idle_mode": "warm_white_shimmer"})
                 rest = eng.activate_scene(sc.id)
-                assert len(rest.effect_layers) == 2 and rest.effect_layers[1].blend_mode == "add"
+                assert rest.idle_mode == "solid" and rest.solid_color == [255, 100, 0]
 
                 # Guest RBAC
                 eng.security.set_ui_password("pw1234", enable=True)
@@ -4735,17 +4660,17 @@ def test_effect_stack_layering_and_presets() -> None:
                 assert [p["id"] for p in gp] == [p1["id"]], f"guest saw private presets: {gp}"
                 gcfg = client.get("/api/config").json()
                 assert [p["id"] for p in gcfg["effect_presets"]] == [p1["id"]]
-                assert client.post("/api/effect-presets", json={"name": "No", "effect": stack_payload}).status_code == 403
+                assert client.post("/api/effect-presets", json={"name": "No", "effect": preset_payload}).status_code == 403
                 assert client.delete(f"/api/effect-presets/{p1['id']}").status_code == 403
-                # Guest can update public effect_layers (fps stripped), but cannot reference private Studio FX
+                # Guest can update public settings (fps stripped), but cannot reference private Studio FX
                 gr_ok = client.patch(
                     "/api/settings",
-                    json={"effect_layers": [{"mode": "warm_white_shimmer", "warm_white": {"kelvin": 3000, "fps": 199}}]},
+                    json={"idle_mode": "warm_white_shimmer", "warm_white": {"kelvin": 3000, "fps": 199}},
                 )
                 assert gr_ok.status_code == 200
                 gr_bad = client.patch(
                     "/api/settings",
-                    json={"effect_layers": [{"mode": "custom_effect", "custom_effect_id": priv_fx.id}]},
+                    json={"idle_mode": "custom_effect", "custom_effect_id": priv_fx.id},
                 )
                 assert gr_bad.status_code == 403
 
@@ -4976,7 +4901,7 @@ def test_third_audit_regression_suite():
     from tetramanager.ddp_streamer import DdpStreamer
     from tetramanager.engine import extract_controller_fseq_frame
     from tetramanager.models import (
-        ControllerTelemetry, EffectOverride, EffectStackLayer, SequenceProject,
+        ControllerTelemetry, EffectOverride, SequenceProject,
         StripZone, TimelineClip, TimelinePalette, TimelineTrack, VirtualStrip,
         VirtualStripSegment, WarmWhiteConfig, XlightsModelRegistry,
     )
@@ -5054,24 +4979,6 @@ def test_third_audit_regression_suite():
             except ValueError:
                 pass
             assert next(v for v in eng.get_config().virtual_strips if v.id == "zv").model_dump() == before_vs
-
-            # D2: Muted second layer preserves native WW/CW wire output
-            for stype in ("ws2805", "sk6812_rgbw"):
-                c_ww = ControllerConfig(id="ww", name="ww", ip="", strips=[StripConfig(count=1, strip_type=stype)])
-                base_kw = dict(mode="warm_white_shimmer", warm_white=WarmWhiteConfig(kelvin=2700, brightness=255))
-                e_dir = EffectOverride(**base_kw)
-                e_stk = EffectOverride(**base_kw, layers=[EffectStackLayer(**base_kw), EffectStackLayer(mode="solid", enabled=False)])
-                assert eng._render_effect_wire_buffer(c_ww, e_dir, 1.0, 255, 2.2, None, 1, 1, 60) == \
-                       eng._render_effect_wire_buffer(c_ww, e_stk, 1.0, 255, 2.2, None, 1, 1, 60)
-
-            # D5: Updating idle_mode without effect_layers clears previous stack
-            eng.update_settings({
-                "idle_mode": "solid",
-                "effect_layers": [{"mode": "solid", "solid_color": [255, 0, 0]}, {"mode": "solid", "solid_color": [0, 0, 255]}],
-            })
-            assert len(eng.get_config().effect_layers) == 2
-            eng.update_settings({"idle_mode": "rainbow"})
-            assert eng.get_config().effect_layers == []
 
             # C3: Wire-aware show lookahead for 2048-px strip @ 200 fps
             long_c = ControllerConfig(id="long", name="long", ip="", strips=[StripConfig(count=2048)])
@@ -5745,7 +5652,7 @@ def test_hue_subset_entertainment_area_and_dirty_filter() -> None:
 def test_stateful_blink_palette_gradient_solid_and_hue() -> None:
     """Verify stateful Blink engine physics, Palette/Gradient/Solid rendering, scenes, guest API, and Hue DTLS routing."""
     from tetramanager.effects import render_color_fx_samples, render_solid_controller
-    from tetramanager.models import BlinkConfig, ColorFxConfig, EffectOverride, EffectStackLayer, PatternLayer
+    from tetramanager.models import BlinkConfig, ColorFxConfig, EffectOverride, PatternLayer
     from tetramanager.patterns import STATEFUL_BLINK, StatefulBlinkEngine
     from tetramanager.plugins.hue.models import HueChannelConfig
     from tetramanager.plugins.hue.plugin import HuePlugin
@@ -5889,26 +5796,21 @@ def test_stateful_blink_palette_gradient_solid_and_hue() -> None:
             eng.activate_scene(sc.id)
             assert eng.config.solid_blink.enabled is True and eng.config.solid_blink.off_chance == 5.5
 
-            # Stacked EffectOverride layer with solid_blink renders through _render_effect_to_rgb
+            # EffectOverride with solid_blink renders through _render_effect_to_rgb
             STATEFUL_BLINK.reset(seed=9)
-            stk_eff = EffectOverride(
+            blink_eff = EffectOverride(
                 mode="solid",
-                layers=[
-                    EffectStackLayer(
-                        mode="solid",
-                        solid_color=[255, 255, 255],
-                        solid_blink=BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0),
-                    )
-                ],
+                solid_color=[255, 255, 255],
+                solid_blink=BlinkConfig(enabled=True, off_chance=100.0, on_chance=0.0, on_speed=4.0, off_speed=4.0),
             )
-            arr0 = eng._render_effect_to_rgb(stk_eff, 6, 0.0, 40, state_key="vs:test_blink")
-            arr1 = eng._render_effect_to_rgb(stk_eff, 6, 0.25, 40, state_key="vs:test_blink")
+            arr0 = eng._render_effect_to_rgb(blink_eff, 6, 0.0, 40, state_key="vs:test_blink")
+            arr1 = eng._render_effect_to_rgb(blink_eff, 6, 0.25, 40, state_key="vs:test_blink")
             assert float(arr0.min()) > 0.99 and float(arr1.max()) == 0.0
 
 
 def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> None:
     """Verify inert/stale private custom_effect_id never blocks Guest Mode from using non-custom or public effects."""
-    from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride, EffectStackLayer, LightGroup
+    from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride, LightGroup
 
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
@@ -6016,19 +5918,6 @@ def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> 
                 json={"effect": {"mode": "custom_effect", "custom_effect_id": "priv_secret_fx"}},
             )
             assert r_blk_grp.status_code == 403
-            r_blk_ly = guest.patch(
-                f"/api/groups/{grp.id}/state",
-                json={
-                    "effect": {
-                        "mode": "solid",
-                        "layers": [
-                            {"mode": "solid", "solid_color": [255, 0, 0]},
-                            {"mode": "custom_effect", "custom_effect_id": "priv_secret_fx"},
-                        ],
-                    }
-                },
-            )
-            assert r_blk_ly.status_code == 403
 
             # 5. Private custom effect remains hidden from Guest /api/effects/custom
             g_fx = guest.get("/api/effects/custom").json()["effects"]
@@ -6057,7 +5946,6 @@ def test_gpio_rgb_only_white_mode_for_ww_cw_strips() -> None:
     from tetramanager.models import (
         ControllerConfig,
         EffectOverride,
-        EffectStackLayer,
         ShimmerConfig,
         StripConfig,
         VirtualStrip,
@@ -6192,20 +6080,6 @@ def test_gpio_rgb_only_white_mode_for_ww_cw_strips() -> None:
                 off = p * 5
                 assert frame[off] == 0 and frame[off + 1] == 0 and frame[off + 2] == 0
                 assert frame[off + 3] > 0 and frame[off + 4] > 0
-
-            # Stacked effect respects per-GPIO rgb_only
-            stack_eff = EffectOverride(
-                mode="solid",
-                layers=[
-                    EffectStackLayer(mode="solid", solid_color=[255, 255, 255], blend_mode="normal", opacity=1.0),
-                    EffectStackLayer(mode="solid", solid_color=[255, 255, 255], blend_mode="add", opacity=0.5),
-                ],
-            )
-            stack_buf = eng._render_effect_wire_buffer(
-                saved_c, stack_eff, 0.0, 255, 1.0, None, 0, 0, 60, ctrl_eff_fps=60.0
-            )
-            assert all(tuple(stack_buf[p * 5 : p * 5 + 5]) == (255, 255, 255, 0, 0) for p in range(3))
-            assert all(stack_buf[p * 5] == 0 and stack_buf[p * 5 + 3] == 255 for p in range(3, 6))
 
             # Virtual combo strip respects per-GPIO rgb_only on each member strip
             vs = VirtualStrip(

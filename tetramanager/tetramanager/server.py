@@ -580,7 +580,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "color_fx",
         "custom_effect_id",
         "custom_effect_params",
-        "effect_layers",
         "home_bpm",
     }
 
@@ -1437,17 +1436,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if str(out_e.get("custom_effect_id") or "").strip() in priv_cids:
             out_e["custom_effect_id"] = ""
             out_e["custom_effect_params"] = {}
-        if isinstance(out_e.get("layers"), list):
-            new_layers = []
-            for ly in out_e["layers"]:
-                if isinstance(ly, dict) and str(ly.get("custom_effect_id") or "").strip() in priv_cids:
-                    ly2 = dict(ly)
-                    ly2["custom_effect_id"] = ""
-                    ly2["custom_effect_params"] = {}
-                    new_layers.append(ly2)
-                else:
-                    new_layers.append(ly)
-            out_e["layers"] = new_layers
         return out_e
 
     def _filter_controller_for_guest(ctrl: ControllerConfig) -> Optional[Dict[str, Any]]:
@@ -1508,11 +1496,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if str(sd.get("custom_effect_id") or "").strip() in priv_cids:
             sd["custom_effect_id"] = ""
             sd["custom_effect_params"] = {}
-        if isinstance(sd.get("effect_layers"), list):
-            sd["effect_layers"] = [
-                _redact_effect_dict_for_guest(ly, priv_cids) if isinstance(ly, dict) else ly
-                for ly in sd["effect_layers"]
-            ]
         lights_out = {}
         for k, v in (sd.get("lights") or {}).items():
             if k in priv_ids:
@@ -1541,11 +1524,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if str(out.get("custom_effect_id") or "").strip() in priv_cids:
             out["custom_effect_id"] = ""
             out["custom_effect_params"] = {}
-        if isinstance(out.get("effect_layers"), list):
-            out["effect_layers"] = [
-                _redact_effect_dict_for_guest(ly, priv_cids) if isinstance(ly, dict) else ly
-                for ly in out["effect_layers"]
-            ]
         out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_guest(cfg_obj)
         out.pop("plugins_initialized", None)
         out["controllers"] = [
@@ -1689,24 +1667,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     raise HTTPException(status_code=403, detail="This custom effect is private")
                 clean_payload["custom_effect_id"] = ""
                 clean_payload["custom_effect_params"] = {}
-            if isinstance(clean_payload.get("effect_layers"), list):
-                cleaned_layers = []
-                for ly in clean_payload["effect_layers"]:
-                    if not isinstance(ly, dict):
-                        continue
-                    ly_c = dict(ly)
-                    if isinstance(ly_c.get("warm_white"), dict) and "fps" in ly_c["warm_white"]:
-                        ww_l = dict(ly_c["warm_white"])
-                        ww_l.pop("fps", None)
-                        ly_c["warm_white"] = ww_l
-                    l_cid = str(ly_c.get("custom_effect_id") or "").strip()
-                    if l_cid and engine._is_private_custom_effect_id(l_cid):
-                        if str(ly_c.get("mode") or "") == "custom_effect":
-                            raise HTTPException(status_code=403, detail="This custom effect is private")
-                        ly_c["custom_effect_id"] = ""
-                        ly_c["custom_effect_params"] = {}
-                    cleaned_layers.append(ly_c)
-                clean_payload["effect_layers"] = cleaned_layers
         if not live:
             logger.info("Settings updated via API: %s", clean_payload)
         updated = (
@@ -3195,24 +3155,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                         raise PermissionError("This custom effect is private")
                     patch["custom_effect_id"] = ""
                     patch["custom_effect_params"] = {}
-                if isinstance(patch.get("effect_layers"), list):
-                    cleaned_layers = []
-                    for ly in patch["effect_layers"]:
-                        if not isinstance(ly, dict):
-                            continue
-                        ly_c = dict(ly)
-                        if isinstance(ly_c.get("warm_white"), dict) and "fps" in ly_c["warm_white"]:
-                            ww_l = dict(ly_c["warm_white"])
-                            ww_l.pop("fps", None)
-                            ly_c["warm_white"] = ww_l
-                        l_cid = str(ly_c.get("custom_effect_id") or "").strip()
-                        if l_cid and engine._is_private_custom_effect_id(l_cid):
-                            if str(ly_c.get("mode") or "") == "custom_effect":
-                                raise PermissionError("This custom effect is private")
-                            ly_c["custom_effect_id"] = ""
-                            ly_c["custom_effect_params"] = {}
-                        cleaned_layers.append(ly_c)
-                    patch["effect_layers"] = cleaned_layers
             updated = (
                 engine.update_settings(patch, defer_save=True)
                 if live

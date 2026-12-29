@@ -25,7 +25,6 @@ from ..models import (
     AUTO_STRIP_FAMILY_BY_TYPE,
     AUTO_STRIP_TYPE_GROUP_NAMES,
     MAX_EFFECT_PRESETS,
-    MAX_EFFECT_STACK_LAYERS,
     MAX_GROUP_NESTING_DEPTH,
     MAX_VIRTUAL_STRIPS,
     AppConfig,
@@ -882,17 +881,6 @@ class ShowEngine(
         if str(out_e.get("custom_effect_id") or "").strip() in pcids:
             out_e["custom_effect_id"] = ""
             out_e["custom_effect_params"] = {}
-        if isinstance(out_e.get("layers"), list):
-            new_layers = []
-            for ly in out_e["layers"]:
-                if isinstance(ly, dict) and str(ly.get("custom_effect_id") or "").strip() in pcids:
-                    ly2 = dict(ly)
-                    ly2["custom_effect_id"] = ""
-                    ly2["custom_effect_params"] = {}
-                    new_layers.append(ly2)
-                else:
-                    new_layers.append(ly)
-            out_e["layers"] = new_layers
         return out_e
 
     def _ensure_guest_effect_allowed(self, effect: Optional[EffectOverride]) -> None:
@@ -901,35 +889,18 @@ class ShowEngine(
             return
         if effect.mode == "custom_effect" and self._is_private_custom_effect_id(effect.custom_effect_id):
             raise PermissionError("This custom effect is private")
-        for ly in effect.layers or []:
-            if ly.mode == "custom_effect" and self._is_private_custom_effect_id(ly.custom_effect_id):
-                raise PermissionError("This custom effect is private")
 
     def _sanitize_guest_effect_override(self, effect: Optional[EffectOverride]) -> Optional[EffectOverride]:
         """Validate guest access and scrub any inert/stale private custom_effect_id on non-custom modes."""
         if effect is None:
             return None
         self._ensure_guest_effect_allowed(effect)
-        dirty = False
         top_stale = effect.mode != "custom_effect" and self._is_private_custom_effect_id(effect.custom_effect_id)
-        if top_stale:
-            dirty = True
-        layer_stale = [
-            (ly.mode != "custom_effect" and self._is_private_custom_effect_id(ly.custom_effect_id))
-            for ly in (effect.layers or [])
-        ]
-        if any(layer_stale):
-            dirty = True
-        if not dirty:
+        if not top_stale:
             return effect
         clean = effect.model_copy(deep=True)
-        if top_stale:
-            clean.custom_effect_id = ""
-            clean.custom_effect_params = {}
-        for idx, is_stale in enumerate(layer_stale):
-            if is_stale:
-                clean.layers[idx].custom_effect_id = ""
-                clean.layers[idx].custom_effect_params = {}
+        clean.custom_effect_id = ""
+        clean.custom_effect_params = {}
         return clean
 
     # ------------------------------------------------------------------
@@ -962,8 +933,6 @@ class ShowEngine(
                         merged[key].update(val)
                     else:
                         merged[key] = val
-            if "idle_mode" in updates and "effect_layers" not in updates:
-                merged["effect_layers"] = []
             if "slider_match_power_fade" in updates and "slider_fade_mode" not in updates:
                 merged["slider_fade_mode"] = "match" if updates["slider_match_power_fade"] else "instant"
             self.config = AppConfig(**merged)
@@ -990,8 +959,6 @@ class ShowEngine(
                 self.config.custom_colors = [str(c).strip() for c in self.config.custom_colors if c][:32]
             if "custom_palettes" in updates and isinstance(self.config.custom_palettes, list):
                 self.config.custom_palettes = [p for p in self.config.custom_palettes if isinstance(p, dict)][:64]
-            if "effect_layers" in updates:
-                self.config.effect_layers = list(self.config.effect_layers or [])[:MAX_EFFECT_STACK_LAYERS]
             if "black_floor" in updates:
                 self.streamer.min_lit = float(self.config.black_floor)
             if "idle_mode" in updates:
@@ -3685,7 +3652,6 @@ class ShowEngine(
                 color_fx=cfg.color_fx.model_copy(deep=True),
                 custom_effect_id=str(cfg.custom_effect_id or ""),
                 custom_effect_params=dict(cfg.custom_effect_params or {}),
-                effect_layers=[ly.model_copy(deep=True) for ly in (cfg.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS],
                 lights=lights,
                 groups=groups,
                 private=is_private,
@@ -3844,7 +3810,6 @@ class ShowEngine(
             cfg.color_fx = sc.color_fx.model_copy(deep=True)
             cfg.custom_effect_id = str(sc.custom_effect_id or "")
             cfg.custom_effect_params = dict(sc.custom_effect_params or {})
-            cfg.effect_layers = [ly.model_copy(deep=True) for ly in (sc.effect_layers or [])][:MAX_EFFECT_STACK_LAYERS]
             if sc.global_brightness is not None:
                 cfg.global_brightness = max(0, min(255, int(sc.global_brightness)))
 

@@ -383,7 +383,7 @@ def test_guest_effects_and_reset_overrides():
         guest = TestClient(app)
         assert guest.post("/api/auth/guest").status_code == 200
 
-        # 1. Guest can set solid, gradient pattern, discrete palette pattern, color fx, and effect_layers
+        # 1. Guest can set solid, gradient pattern, discrete palette pattern, and color fx
         for body in (
             {"idle_mode": "solid", "solid_color": [238, 0, 138]},
             {"idle_mode": "pattern", "color_fx": {"source_kind": "gradient", "palette_id": "berry", "stops": [], "colors": []}},
@@ -394,10 +394,6 @@ def test_guest_effects_and_reset_overrides():
                 "stops": [{"pos": 0.0, "color": [0, 0, 255]}, {"pos": 1.0, "color": [0, 0, 255]}],
             }},
             {"idle_mode": "twinkle", "color_fx": {"source_kind": "palette", "palette_id": "custom", "colors": [[255, 0, 128], [0, 255, 255]]}},
-            {"idle_mode": "solid", "effect_layers": [
-                {"mode": "solid", "solid_color": [255, 0, 128]},
-                {"mode": "twinkle", "blend_mode": "add", "opacity": 0.6},
-            ]},
         ):
             r = guest.patch("/api/settings", json=body)
             assert r.status_code == 200, (body, r.status_code, r.text)

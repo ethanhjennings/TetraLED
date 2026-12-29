@@ -734,8 +734,6 @@ class HuePlugin(LightProviderPlugin):
         """Return True when an Entertainment bulb can run in static native CLIP v2 idle mode."""
         if ch.disabled or (not ch.power):
             return True
-        if eff.has_stack():
-            return False
         if eff.mode in ("off", "warm_white_shimmer"):
             return True
         if eff.mode == "solid":
@@ -1054,7 +1052,7 @@ class HuePlugin(LightProviderPlugin):
 
         if len(unique_effs) == 1 and not has_virt_ent:
             sole_eff = next(iter(unique_effs.values()))
-            if sole_eff.mode == "shimmer" and not sole_eff.has_stack():
+            if sole_eff.mode == "shimmer":
                 raw_f = eng.rich_shimmer_effect.render_hue_channels(
                     full_channels,
                     hue_cfg.fseq_start_channel,
@@ -1078,34 +1076,6 @@ class HuePlugin(LightProviderPlugin):
 
         for eid, eff in unique_effs.items():
             hue_skey = f"hue:ent:ch{eff_state_owner.get(eid, 0)}"
-            if eff.has_stack():
-                rgb_f = eng._render_effect_stack_rgb(
-                    eff,
-                    n,
-                    t_sec,
-                    fps=50,
-                    target_ids=self._ent_target_ids or [f"hue:{ch.channel_id}" for ch in channels],
-                    state_key=hue_skey,
-                )
-                bri_g = float(global_brightness)
-                gam = float(gamma)
-                rows_stk: List[Tuple[int, float, float, float, float, float]] = []
-                for i, (ch, s) in enumerate(zip(channels, bulb_scales)):
-                    if s <= 0.001 or bri_g <= 0.0:
-                        rows_stk.append((ch.channel_id, 0.0, 0.0, 0.0, 0.0, 0.0))
-                        continue
-                    rf = float(rgb_f[i, 0])
-                    gf = float(rgb_f[i, 1])
-                    bf = float(rgb_f[i, 2])
-                    if gam > 1.01:
-                        rf = rf ** gam if rf > 0.0 else 0.0
-                        gf = gf ** gam if gf > 0.0 else 0.0
-                        bf = bf ** gam if bf > 0.0 else 0.0
-                    sc = bri_g * s
-                    rows_stk.append((ch.channel_id, rf * sc, gf * sc, bf * sc, 0.0, 0.0))
-                rendered_tables[eid] = rows_stk
-                continue
-
             if eff.mode == "shimmer":
                 raw_f = eng.rich_shimmer_effect.render_hue_channels(
                     full_channels,

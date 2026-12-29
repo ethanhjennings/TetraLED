@@ -392,7 +392,6 @@ def create_ai_router(engine: ShowEngine, ws_hub: WebSocketHub) -> APIRouter:
                     "idle_mode": "custom_effect",
                     "custom_effect_id": saved_eff.id,
                     "custom_effect_params": dict(saved_eff.slider_values),
-                    "effect_layers": [],
                 },
             )
             await ws_hub.broadcast_event("state_changed", {"scope": "all"})
