@@ -104,11 +104,17 @@ class DdpBridgeReceiver:
         port: int = DDP_BRIDGE_PORT,
         idle_timeout_sec: float = 30.0,
         is_ip_allowed: Optional[Callable[[str], bool]] = None,
+        get_block_reason: Optional[Callable[[str], str]] = None,
+        blocked_log_interval_sec: float = 30.0,
+        blocked_active_sec: float = 15.0,
     ) -> None:
         self._on_frame = on_frame
         self.port = port
         self.idle_timeout_sec = idle_timeout_sec
         self._is_ip_allowed = is_ip_allowed
+        self._get_block_reason = get_block_reason
+        self._blocked_log_interval_sec = max(1.0, float(blocked_log_interval_sec))
+        self._blocked_active_sec = max(1.0, float(blocked_active_sec))
 
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -127,6 +133,12 @@ class DdpBridgeReceiver:
         self._rx_packets: int = 0
         self._rx_frames: int = 0
         self._blocked_packets: int = 0
+        self._last_blocked_mono: float = 0.0
+        self._last_blocked_ip: str = ""
+        self._last_blocked_reason: str = ""
+        self._last_blocked_log_mono: float = 0.0
+        self._last_blocked_log_key: Tuple[str, str] = ("", "")
+        self._blocked_since_log: int = 0
         self._fps_window_start: float = 0.0
         self._fps_window_frames: int = 0
         self._rx_fps: float = 0.0
@@ -162,6 +174,16 @@ class DdpBridgeReceiver:
             self._rx_fps = 0.0
             self._reset_assembler_flag = True
 
+    def clear_blocked(self) -> None:
+        """Clear active blocked-packet warning state (e.g., after Security Settings update)."""
+        with self._lock:
+            self._last_blocked_mono = 0.0
+            self._last_blocked_ip = ""
+            self._last_blocked_reason = ""
+            self._last_blocked_log_mono = 0.0
+            self._last_blocked_log_key = ("", "")
+            self._blocked_since_log = 0
+
     def is_active(self, timeout_sec: Optional[float] = None) -> bool:
         t = self.idle_timeout_sec if timeout_sec is None else timeout_sec
         with self._lock:
@@ -176,6 +198,8 @@ class DdpBridgeReceiver:
             active = self._last_rx_mono > 0.0 and age < self.idle_timeout_sec
             streaming = active and age < 1.5
             remaining = max(0.0, self.idle_timeout_sec - age) if active else 0.0
+            blocked_age = (now - self._last_blocked_mono) if self._last_blocked_mono > 0.0 else None
+            blocked_active = blocked_age is not None and blocked_age < self._blocked_active_sec
             return {
                 "listening": self._listening,
                 "port": self.port,
@@ -188,6 +212,10 @@ class DdpBridgeReceiver:
                 "rx_frames": self._rx_frames,
                 "rx_packets": self._rx_packets,
                 "blocked_packets": self._blocked_packets,
+                "blocked_active": blocked_active,
+                "blocked_source_ip": self._last_blocked_ip if blocked_active else "",
+                "blocked_reason": self._last_blocked_reason if blocked_active else "",
+                "blocked_age_sec": round(blocked_age, 1) if blocked_age is not None else None,
                 "channels": self._channels,
                 "error": self._bind_error,
             }
@@ -226,8 +254,51 @@ class DdpBridgeReceiver:
                 continue
 
             if self._is_ip_allowed is not None and not self._is_ip_allowed(addr[0]):
+                src_ip = addr[0]
+                now_blk = time.monotonic()
+                reason = ""
+                if self._get_block_reason is not None:
+                    try:
+                        reason = str(self._get_block_reason(src_ip) or "")
+                    except Exception:
+                        reason = ""
+                reason = reason or "blocked"
+                should_log = False
+                batch_cnt = 0
+                total_blk = 0
                 with self._lock:
                     self._blocked_packets += 1
+                    self._last_blocked_mono = now_blk
+                    self._last_blocked_ip = src_ip
+                    self._last_blocked_reason = reason
+                    self._blocked_since_log += 1
+                    key = (src_ip, reason)
+                    if (
+                        self._last_blocked_log_mono <= 0.0
+                        or self._last_blocked_log_key != key
+                        or (now_blk - self._last_blocked_log_mono) >= self._blocked_log_interval_sec
+                    ):
+                        should_log = True
+                        batch_cnt = self._blocked_since_log
+                        total_blk = self._blocked_packets
+                        self._blocked_since_log = 0
+                        self._last_blocked_log_mono = now_blk
+                        self._last_blocked_log_key = key
+                if should_log:
+                    if reason == "disabled":
+                        hint = "DDP Bridge is disabled in Settings -> Security"
+                    elif reason == "ip_not_allowed":
+                        hint = "sender IP is not in Allowed xLights Sender IP(s) in Settings -> Security"
+                    else:
+                        hint = "blocked by DDP Bridge security policy in Settings -> Security"
+                    logger.warning(
+                        "Live xLights DDP Bridge blocked %d UDP %d packet(s) from %s (%d total) — %s",
+                        batch_cnt,
+                        self.port,
+                        src_ip,
+                        total_blk,
+                        hint,
+                    )
                 continue
 
             src_ip = addr[0]
@@ -265,6 +336,11 @@ class DdpBridgeReceiver:
                     self._last_rx_mono = now
                     self._source_ip = addr[0]
                     self._rx_frames += 1
+                    if self._last_blocked_ip == addr[0]:
+                        self._last_blocked_mono = 0.0
+                        self._last_blocked_ip = ""
+                        self._last_blocked_reason = ""
+                        self._blocked_since_log = 0
                     if self._fps_window_start <= 0.0:
                         self._fps_window_start = now
                         self._fps_window_frames = 1

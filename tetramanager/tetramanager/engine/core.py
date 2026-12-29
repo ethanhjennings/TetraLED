@@ -141,6 +141,7 @@ class ShowEngine(
             on_frame=self._on_bridge_frame,
             idle_timeout_sec=float(self.config.bridge_idle_timeout_sec),
             is_ip_allowed=self.security.is_ddp_bridge_ip_allowed,
+            get_block_reason=self.security.ddp_bridge_block_reason,
         )
         self.controllers = ControllerManager(
             get_controllers=self.get_controllers_snapshot,
@@ -4661,6 +4662,7 @@ class ShowEngine(
             sp_rev = self._playback_static_rev
 
         bridge_st = self.ddp_bridge.get_status()
+        bridge_st["enabled"] = self.security.is_ddp_bridge_enabled()
         eff_mode = "bridge" if (mode == "idle" and bridge_st["active"]) else mode
         idle_eff_fps = float(self._compute_idle_fps(cfg))
         eff_fps = (

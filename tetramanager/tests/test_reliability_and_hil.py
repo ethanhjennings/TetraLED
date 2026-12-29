@@ -6868,6 +6868,158 @@ async function runCase(transport, choice) {
     assert proc.returncode == 0, f"Sequencer save queue Node tests failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+def test_ddp_bridge_blocked_warnings_guest_redaction_and_security_ui_dirty_guard() -> None:
+    """Verify rate-limited DDP bridge blocked warnings, live status & Guest redaction,
+    fleet save clearing blocked alerts, and Security UI dirty-state preservation."""
+    import logging
+    import struct
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+
+    from tetramanager.ddp_bridge import DdpBridgeReceiver
+    from tetramanager.engine import ShowEngine
+    from tetramanager.security import SecurityManager
+    from tetramanager.server import create_app
+
+    # 1. SecurityManager block reasons + DdpBridgeReceiver rate-limited warning logs
+    with tempfile.TemporaryDirectory() as tmp:
+        sm = SecurityManager(tmp)
+        sm.update_fleet_options(ddp_bridge_enabled=False, ddp_bridge_allowed_ips=[])
+        assert not sm.is_ddp_bridge_enabled()
+        assert sm.ddp_bridge_block_reason("192.168.0.84") == "disabled"
+        assert not sm.is_ddp_bridge_ip_allowed("192.168.0.84")
+
+        sm.update_fleet_options(ddp_bridge_enabled=True, ddp_bridge_allowed_ips=["192.168.0.50"])
+        assert sm.is_ddp_bridge_enabled()
+        assert sm.ddp_bridge_block_reason("192.168.0.50") == ""
+        assert sm.ddp_bridge_block_reason("192.168.0.84") == "ip_not_allowed"
+
+        got_frames = []
+        br = DdpBridgeReceiver(
+            on_frame=lambda f, ip: got_frames.append((f, ip)),
+            is_ip_allowed=sm.is_ddp_bridge_ip_allowed,
+            get_block_reason=sm.ddp_bridge_block_reason,
+            blocked_log_interval_sec=30.0,
+            blocked_active_sec=15.0,
+        )
+        pkt_blk = (struct.pack("!BBBBIH", 0x41, 1, 1, 1, 0, 3) + b"\x11\x22\x33", ("192.168.0.84", 4048))
+        pkt_blk2 = (struct.pack("!BBBBIH", 0x41, 2, 1, 1, 0, 3) + b"\x11\x22\x33", ("192.168.0.84", 4048))
+        pkt_blk3 = (struct.pack("!BBBBIH", 0x41, 3, 1, 1, 0, 3) + b"\x11\x22\x33", ("192.168.0.84", 4048))
+        pkts = iter([pkt_blk, pkt_blk2, pkt_blk3])
+
+        def _recv(_):
+            try:
+                return next(pkts)
+            except StopIteration:
+                br._stop.set()
+                raise OSError("done") from None
+
+        logged = []
+
+        class _CapHandler(logging.Handler):
+            def emit(self, record):
+                logged.append(record.getMessage())
+
+        ddp_log = logging.getLogger("tetramanager.ddp_bridge")
+        h = _CapHandler(level=logging.WARNING)
+        ddp_log.addHandler(h)
+        try:
+            with patch("tetramanager.ddp_bridge.socket.socket") as bs, \
+                 patch("tetramanager.ddp_bridge.time.monotonic", side_effect=[100.0, 105.0, 135.0, 136.0]):
+                bs.return_value.recvfrom.side_effect = _recv
+                br._run_loop()
+                st = br.get_status()
+        finally:
+            ddp_log.removeHandler(h)
+
+        # Should log once on first packet (t=100), suppress at t=105, and log batch of 2 at t=135
+        assert len(logged) == 2, f"Expected 2 rate-limited warnings, got {logged}"
+        assert "192.168.0.84" in logged[0] and "Allowed xLights Sender IP(s)" in logged[0]
+        assert "2 UDP" in logged[1] and "3 total" in logged[1]
+        assert st["blocked_packets"] == 3
+        assert st["blocked_active"] is True
+        assert st["blocked_source_ip"] == "192.168.0.84"
+        assert st["blocked_reason"] == "ip_not_allowed"
+        assert got_frames == []
+
+        br.clear_blocked()
+        st2 = br.get_status()
+        assert st2["blocked_active"] is False
+        assert st2["blocked_source_ip"] == ""
+        assert st2["blocked_reason"] == ""
+
+    # 2. Server integration: admin gets blocked details, guest gets redacted, fleet save clears alert
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng = app.state.engine
+        try:
+            eng.security.set_ui_password("AdminPass!1", enable=True)
+            eng.security.set_guest_mode_enabled(True)
+            eng.security.update_fleet_options(ddp_bridge_enabled=False, ddp_bridge_allowed_ips=[])
+            with eng.ddp_bridge._lock:
+                eng.ddp_bridge._blocked_packets = 42
+                eng.ddp_bridge._last_blocked_mono = time.monotonic()
+                eng.ddp_bridge._last_blocked_ip = "192.168.0.84"
+                eng.ddp_bridge._last_blocked_reason = "disabled"
+
+            client = TestClient(app)
+            tok = eng.security.get_api_token()
+            admin_hdr = {"Authorization": f"Bearer {tok}"}
+
+            # Admin /api/status and /api/security/status see full blocked telemetry
+            r_adm = client.get("/api/status", headers=admin_hdr)
+            assert r_adm.status_code == 200
+            br_adm = r_adm.json()["bridge"]
+            assert br_adm["enabled"] is False
+            assert br_adm["blocked_active"] is True
+            assert br_adm["blocked_source_ip"] == "192.168.0.84"
+            assert br_adm["blocked_reason"] == "disabled"
+            assert br_adm["blocked_packets"] == 42
+
+            r_sec = client.get("/api/security/status", headers=admin_hdr)
+            assert r_sec.status_code == 200
+            assert r_sec.json()["bridge"]["blocked_active"] is True
+            assert r_sec.json()["bridge"]["blocked_source_ip"] == "192.168.0.84"
+
+            # Guest /api/status strictly redacts blocked IP, reason, count, and source_ip
+            r_guest_login = client.post("/api/auth/guest")
+            assert r_guest_login.status_code == 200
+            r_gst = client.get("/api/status")
+            assert r_gst.status_code == 200
+            br_gst = r_gst.json()["bridge"]
+            assert br_gst["blocked_active"] is False
+            assert br_gst["blocked_source_ip"] == ""
+            assert br_gst["blocked_reason"] == ""
+            assert br_gst["blocked_packets"] == 0
+            assert br_gst["source_ip"] == ""
+
+            # POST /api/security/fleet enabling bridge + allowing IP clears active blocked warning
+            r_save = client.post(
+                "/api/security/fleet",
+                headers=admin_hdr,
+                json={"ddp_bridge_enabled": True, "ddp_bridge_allowed_ips": ["192.168.0.84"]},
+            )
+            assert r_save.status_code == 200
+            body = r_save.json()
+            assert body["security"]["ddp_bridge_enabled"] is True
+            assert body["security"]["ddp_bridge_allowed_ips"] == ["192.168.0.84"]
+            assert body["security"]["bridge"]["blocked_active"] is False
+        finally:
+            eng.streamer.close()
+
+    # 3. Verify Security UI dirty-state protection and indicator elements exist in static assets
+    static_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tetramanager", "static")
+    app_js = open(os.path.join(static_dir, "app.js"), "r", encoding="utf-8").read()
+    index_html = open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8").read()
+    assert 'id="bridgeBlockedPill"' in index_html
+    assert 'id="secDdpBridgeBlockedAlert"' in index_html
+    assert 'id="btnQuickAllowBlockedBridge"' in index_html
+    assert 'id="secFleetUnsavedHint"' in index_html
+    assert "if (forceForm || !_secFleetDirty)" in app_js
+    assert "if (forceForm || !_secUiAuthDirty)" in app_js
+    assert "_syncBridgeBlockedUi(st.bridge)" in app_js
+
+
 def run_all() -> None:
     test_fseq_export_timing_zero_drift_at_60fps_and_50fps()
     test_large_fseq_streaming_over_255_blocks_and_repack_fallback()
@@ -6913,7 +7065,8 @@ def run_all() -> None:
     test_fourth_audit_blackout_identity_and_hardware_limits()
     test_fourth_audit_playback_sync_rgb_only_and_hil()
     test_fourth_audit_sequencer_save_queue_behavior_in_node()
-    print("tests/test_reliability_and_hil.py OK (44 tests)")
+    test_ddp_bridge_blocked_warnings_guest_redaction_and_security_ui_dirty_guard()
+    print("tests/test_reliability_and_hil.py OK (45 tests)")
 
 
 if __name__ == "__main__":

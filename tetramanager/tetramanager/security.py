@@ -1026,13 +1026,20 @@ class SecurityManager:
                 self._prev_bundle_cache.clear()
             self._save()
 
-    def is_ddp_bridge_ip_allowed(self, src_ip: str) -> bool:
+    def is_ddp_bridge_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._ddp_bridge_enabled)
+
+    def ddp_bridge_block_reason(self, src_ip: str) -> str:
         with self._lock:
             if not self._ddp_bridge_enabled:
-                return False
-            if not self._ddp_bridge_allowed_ips:
-                return True
-            return src_ip in self._ddp_bridge_allowed_ips
+                return "disabled"
+            if self._ddp_bridge_allowed_ips and src_ip not in self._ddp_bridge_allowed_ips:
+                return "ip_not_allowed"
+            return ""
+
+    def is_ddp_bridge_ip_allowed(self, src_ip: str) -> bool:
+        return self.ddp_bridge_block_reason(src_ip) == ""
 
     def set_ssl_info(self, info: Dict[str, Any]) -> None:
         with self._lock:

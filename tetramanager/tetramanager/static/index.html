@@ -25,6 +25,7 @@
           <div id="statusBadge" class="status-pill">Connecting...</div>
           <span id="wsStatusPill" class="ws-pill" title="Real-time WebSocket link"><span class="ws-dot"></span><span id="wsStatusText">WS</span></span>
           <span id="showRunningPill" class="show-running-pill hidden" title="A show is currently active"><span class="show-pill-dot" aria-hidden="true"></span><span id="showRunningPillText">Show</span></span>
+          <button type="button" id="bridgeBlockedPill" class="bridge-blocked-pill admin-only hidden" title="Inbound xLights DDP packets are being blocked by Security Settings — click to review"><span class="show-pill-dot" aria-hidden="true"></span><span id="bridgeBlockedPillText">xLights Blocked</span></button>
         </div>
       </div>
     </div>
@@ -585,8 +586,17 @@
               </div>
             </label>
 
-            <div class="btn-row" style="margin-top:4px;">
+            <div id="secDdpBridgeBlockedAlert" class="sec-bridge-warn hidden" role="alert">
+              <div class="sec-bridge-warn-body">
+                <strong id="secDdpBridgeBlockedTitle">Inbound xLights DDP packets are being blocked</strong>
+                <div id="secDdpBridgeBlockedDesc" class="muted"></div>
+              </div>
+              <button type="button" id="btnQuickAllowBlockedBridge" class="btn btn-sm btn-primary" style="white-space:nowrap;">Enable &amp; Allow IP</button>
+            </div>
+
+            <div class="btn-row" style="margin-top:4px; align-items:center;">
               <button type="button" id="btnSaveFleetSec" class="btn btn-primary btn-sm">Save Fleet Security</button>
+              <span id="secFleetUnsavedHint" class="sec-unsaved-hint hidden">Unsaved changes</span>
               <button type="button" id="btnPairUnpaired" class="btn btn-sm">Pair Unpaired Nodes</button>
               <button type="button" id="btnLockAllNodes" class="btn btn-sm">Lock / Update All Nodes</button>
               <button type="button" id="btnOpenUsbWizardSettings" class="btn btn-sm btn-subtle">USB Node Setup</button>

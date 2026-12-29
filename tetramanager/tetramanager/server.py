@@ -826,10 +826,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     "hw_sec": t.hw_sec if t else {},
                 }
             )
+        bridge_st = engine.ddp_bridge.get_status()
+        bridge_st["enabled"] = engine.security.is_ddp_bridge_enabled()
         return {
             **pub,
             "counts": counts,
             "nodes": nodes_sec,
+            "bridge": bridge_st,
             "sync_auth_requests": engine.time_sync.auth_requests_handled,
             "sync_auth_errors": engine.time_sync.auth_errors,
         }
@@ -949,6 +952,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             ddp_bridge_allowed_ips=req.ddp_bridge_allowed_ips,
             clear_prev_key=req.clear_prev_key,
         )
+        if req.ddp_bridge_enabled is not None or req.ddp_bridge_allowed_ips is not None:
+            engine.ddp_bridge.clear_blocked()
         return {"ok": True, "rotated": rotated_results, "security": _build_security_summary()}
 
     @app.post("/api/security/nodes/{controller_id}")
@@ -1618,6 +1623,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if getattr(request.state, "auth_role", "admin") == "guest":
             cfg = engine.get_config()
             st.pop("security", None)
+            if isinstance(st.get("bridge"), dict):
+                st["bridge"] = {
+                    **st["bridge"],
+                    "source_ip": "",
+                    "blocked_packets": 0,
+                    "blocked_active": False,
+                    "blocked_source_ip": "",
+                    "blocked_reason": "",
+                    "blocked_age_sec": None,
+                }
             st["custom_effects_count"] = engine._count_custom_effects(cfg, exclude_private=True)
             active_sid = st.get("active_scene_id") or ""
             if active_sid:
@@ -3071,6 +3086,16 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         out = dict(st)
         cfg = engine.get_config()
         out.pop("security", None)
+        if isinstance(out.get("bridge"), dict):
+            out["bridge"] = {
+                **out["bridge"],
+                "source_ip": "",
+                "blocked_packets": 0,
+                "blocked_active": False,
+                "blocked_source_ip": "",
+                "blocked_reason": "",
+                "blocked_age_sec": None,
+            }
         out["custom_effects_count"] = engine._count_custom_effects(cfg, exclude_private=True)
         active_sid = out.get("active_scene_id") or ""
         if active_sid:

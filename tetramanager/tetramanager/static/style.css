@@ -153,6 +153,31 @@ body.studio-wide-mode .container { max-width: 100%; margin: 10px auto; padding: 
   background: rgba(245, 158, 11, 0.16);
   border-color: rgba(251, 191, 36, 0.52);
 }
+.bridge-blocked-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.58);
+  cursor: pointer;
+  max-width: 260px;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.bridge-blocked-pill:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(251, 191, 36, 0.85);
+}
+.bridge-blocked-pill #bridgeBlockedPillText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .show-pill-dot {
   width: 6px;
   height: 6px;
@@ -2228,6 +2253,29 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; min-width: 0; 
   color: var(--muted);
 }
 .sec-hw-note strong { color: var(--text); }
+.sec-bridge-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.sec-bridge-warn-body strong {
+  color: #fde68a;
+  display: block;
+}
+.sec-unsaved-hint {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #fde68a;
+}
 .sec-token-box {
   background: var(--panel-deep);
   border: 1px solid var(--border);

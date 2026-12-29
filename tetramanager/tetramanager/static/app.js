@@ -156,6 +156,9 @@ const EFFECT_BLEND_LABELS = {
   difference: "Diff",
 };
 let securityState = null;
+let _secFleetDirty = false;
+let _secUiAuthDirty = false;
+let _lastBridgeStatus = null;
 let authRole = "admin";
 let authRequiredLocked = false;
 let revealedApiToken = "";
@@ -2733,6 +2736,7 @@ function applyStatusPayload(st) {
     renderHomeShows();
   }
   _syncShowStateUi();
+  _syncBridgeBlockedUi(st.bridge);
   syncMasterPowerToggle();
 }
 
@@ -12169,15 +12173,72 @@ document.getElementById("btnLogout")?.addEventListener("click", async () => {
 });
 
 // ---------------- SECURITY & HARDWARE ENCRYPTION PANEL ----------------
-async function loadSecurityStatus() {
+function _updateSecDirtyUi() {
+  const hint = document.getElementById("secFleetUnsavedHint");
+  if (hint) hint.classList.toggle("hidden", !_secFleetDirty);
+}
+
+function _syncBridgeBlockedUi(bridgeSt) {
+  if (bridgeSt && typeof bridgeSt === "object") {
+    _lastBridgeStatus = bridgeSt;
+  }
+  const br = _lastBridgeStatus;
+  const isBlocked = !!(authRole !== "guest" && br && br.blocked_active);
+  const srcIp = (br && br.blocked_source_ip) || "";
+  const reason = (br && br.blocked_reason) || "";
+  const totalBlk = Number((br && br.blocked_packets) || 0);
+  const reasonText =
+    reason === "ip_not_allowed"
+      ? `${srcIp || "Sender IP"} is not in Allowed xLights Sender IP(s).`
+      : "Live xLights DDP Bridge is disabled in Security Settings.";
+
+  const pill = document.getElementById("bridgeBlockedPill");
+  const pillTxt = document.getElementById("bridgeBlockedPillText");
+  if (pill && pillTxt) {
+    pill.classList.toggle("hidden", !isBlocked);
+    if (isBlocked) {
+      pillTxt.textContent = srcIp ? `xLights Blocked · ${srcIp}` : "xLights Blocked";
+      pill.title = `${totalBlk.toLocaleString()} UDP 4048 packet(s) dropped — ${reasonText} Click to configure.`;
+    }
+  }
+
+  const alertBox = document.getElementById("secDdpBridgeBlockedAlert");
+  const alertTitle = document.getElementById("secDdpBridgeBlockedTitle");
+  const alertDesc = document.getElementById("secDdpBridgeBlockedDesc");
+  const allowBtn = document.getElementById("btnQuickAllowBlockedBridge");
+  if (alertBox) {
+    alertBox.classList.toggle("hidden", !isBlocked);
+    if (isBlocked) {
+      if (alertTitle) {
+        alertTitle.textContent = srcIp
+          ? `Blocked xLights DDP packets from ${srcIp}`
+          : "Blocked inbound xLights DDP packets";
+      }
+      if (alertDesc) {
+        alertDesc.textContent = `${totalBlk.toLocaleString()} packet(s) dropped on UDP ${br.port || 4048} — ${reasonText}`;
+      }
+      if (allowBtn) {
+        allowBtn.dataset.blockedIp = srcIp;
+        allowBtn.textContent = srcIp ? `Enable & Allow ${srcIp}` : "Enable DDP Bridge";
+      }
+    }
+  }
+}
+
+document.getElementById("bridgeBlockedPill")?.addEventListener("click", () => {
+  window.openSettingsSubtab("security");
+});
+
+async function loadSecurityStatus(opts = {}) {
   try {
     securityState = await api("/api/security/status");
-    renderSecuritySettings();
+    renderSecuritySettings(opts);
   } catch (_) {}
 }
 
-function renderSecuritySettings() {
+function renderSecuritySettings(opts = {}) {
   if (!securityState) return;
+  const forceForm = !!opts.forceForm;
   const s = securityState;
   const badge = document.getElementById("secFleetBadge");
   if (badge) {
@@ -12199,16 +12260,20 @@ function renderSecuritySettings() {
     if (c.legacy) parts.push(`${c.legacy} Legacy v1.4.1`);
     cntEl.textContent = parts.length ? parts.join(" · ") : "No nodes discovered yet";
   }
-  const modeSel = document.getElementById("secDefaultMode");
-  if (modeSel && s.fleet_default_mode) modeSel.value = s.fleet_default_mode;
-  const strictEl = document.getElementById("secStrictDisc");
-  if (strictEl) strictEl.checked = !!s.strict_discovery;
-  const brEnEl = document.getElementById("secDdpBridgeEnabled");
-  if (brEnEl) brEnEl.checked = !!s.ddp_bridge_enabled;
-  const brIpsEl = document.getElementById("secDdpBridgeIps");
-  if (brIpsEl && document.activeElement !== brIpsEl) {
-    brIpsEl.value = (s.ddp_bridge_allowed_ips || []).join(", ");
+  if (forceForm || !_secFleetDirty) {
+    const modeSel = document.getElementById("secDefaultMode");
+    if (modeSel && s.fleet_default_mode) modeSel.value = s.fleet_default_mode;
+    const strictEl = document.getElementById("secStrictDisc");
+    if (strictEl) strictEl.checked = !!s.strict_discovery;
+    const brEnEl = document.getElementById("secDdpBridgeEnabled");
+    if (brEnEl) brEnEl.checked = !!s.ddp_bridge_enabled;
+    const brIpsEl = document.getElementById("secDdpBridgeIps");
+    if (brIpsEl && (forceForm || document.activeElement !== brIpsEl)) {
+      brIpsEl.value = (s.ddp_bridge_allowed_ips || []).join(", ");
+    }
   }
+  _updateSecDirtyUi();
+  if (s.bridge) _syncBridgeBlockedUi(s.bridge);
 
   const sslBadge = document.getElementById("secSslBadge");
   const sslInfo = document.getElementById("secSslInfo");
@@ -12230,12 +12295,33 @@ function renderSecuritySettings() {
     uiBadge.textContent = s.ui_auth_enabled ? "LOCKED" : "UNLOCKED";
     uiBadge.className = "badge " + (s.ui_auth_enabled ? "badge-sec-auth" : "");
   }
-  const uiChk = document.getElementById("secUiAuthEnabled");
-  if (uiChk) uiChk.checked = !!s.ui_auth_enabled;
-  const guestChk = document.getElementById("secGuestModeEnabled");
-  if (guestChk) guestChk.checked = s.guest_mode_enabled !== false;
+  if (forceForm || !_secUiAuthDirty) {
+    const uiChk = document.getElementById("secUiAuthEnabled");
+    if (uiChk) uiChk.checked = !!s.ui_auth_enabled;
+    const guestChk = document.getElementById("secGuestModeEnabled");
+    if (guestChk) guestChk.checked = s.guest_mode_enabled !== false;
+  }
   document.getElementById("btnLogout")?.classList.toggle("hidden", !s.ui_auth_enabled);
 }
+
+["secDefaultMode", "secStrictDisc", "secDdpBridgeEnabled", "secDdpBridgeIps"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const markDirty = () => {
+    _secFleetDirty = true;
+    _updateSecDirtyUi();
+  };
+  el.addEventListener("change", markDirty);
+  if (el.tagName === "INPUT" && el.type === "text") {
+    el.addEventListener("input", markDirty);
+  }
+});
+
+["secUiAuthEnabled", "secGuestModeEnabled"].forEach((id) => {
+  document.getElementById(id)?.addEventListener("change", () => {
+    _secUiAuthDirty = true;
+  });
+});
 
 function generateStrongPassword(len = 20) {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%-_";
@@ -12264,7 +12350,44 @@ document.getElementById("btnUseMyIpBridge")?.addEventListener("click", () => {
   if (!myIp) return toast("Could not detect client IP");
   document.getElementById("secDdpBridgeIps").value = myIp;
   document.getElementById("secDdpBridgeEnabled").checked = true;
+  _secFleetDirty = true;
+  _updateSecDirtyUi();
   toast(`Filled your IP (${myIp}) — click Save Fleet Security to apply`);
+});
+
+document.getElementById("btnQuickAllowBlockedBridge")?.addEventListener("click", async (ev) => {
+  const btn = ev.currentTarget;
+  const blockedIp = (btn?.dataset?.blockedIp || "").trim();
+  const existing = (document.getElementById("secDdpBridgeIps")?.value || "")
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  const nextIps = blockedIp
+    ? Array.from(new Set([...existing, blockedIp]))
+    : existing;
+  await withButtonSpinner(btn, "Allowing…", async () => {
+    try {
+      const res = await api("/api/security/fleet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ddp_bridge_enabled: true,
+          ddp_bridge_allowed_ips: nextIps,
+        }),
+      });
+      securityState = res.security;
+      _secFleetDirty = false;
+      renderSecuritySettings({ forceForm: true });
+      toast(
+        blockedIp
+          ? `Enabled Live xLights DDP Bridge and allowed ${blockedIp}`
+          : "Enabled Live xLights DDP Bridge",
+        3800
+      );
+    } catch (e) {
+      toast("Failed to enable DDP Bridge: " + e.message, 4500);
+    }
+  });
 });
 
 document.getElementById("btnSaveFleetSec")?.addEventListener("click", async (ev) => {
@@ -12293,8 +12416,9 @@ document.getElementById("btnSaveFleetSec")?.addEventListener("click", async (ev)
         }),
       });
       securityState = res.security;
+      _secFleetDirty = false;
       document.getElementById("secFleetPass").value = "";
-      renderSecuritySettings();
+      renderSecuritySettings({ forceForm: true });
       await loadControllers();
       const rotOk = (res.rotated || []).filter((r) => r.ok).length;
       const rotTot = (res.rotated || []).length;
@@ -12351,6 +12475,7 @@ document.getElementById("btnCopyFleetToUiPass")?.addEventListener("click", () =>
   if (!fp) return toast("Enter a Fleet Password first (or type any Web UI password directly)");
   document.getElementById("secUiPassword").value = fp;
   document.getElementById("secUiAuthEnabled").checked = true;
+  _secUiAuthDirty = true;
   toast("Copied Fleet Password to Web UI password field — click Save Web UI Lock");
 });
 
@@ -12366,8 +12491,9 @@ document.getElementById("btnSaveUiAuth")?.addEventListener("click", async (ev) =
         body: JSON.stringify({ enabled, guest_mode_enabled, password: password || null }),
       });
       securityState = res.security;
+      _secUiAuthDirty = false;
       document.getElementById("secUiPassword").value = "";
-      renderSecuritySettings();
+      renderSecuritySettings({ forceForm: true });
       toast(enabled ? "Web UI lock settings saved" : "TetraManager Web UI lock disabled", 3200);
     } catch (e) {
       toast("Web UI lock failed: " + e.message, 4500);
