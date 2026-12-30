@@ -438,12 +438,22 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     h1 {{ margin:0; font-size:1.22rem; font-weight:700; }}
     .sub {{ color:var(--muted); font-size:.82rem; margin-top:2px; }}
     label {{ display:flex; flex-direction:column; gap:6px; font-size:.82rem; color:var(--muted); margin-bottom:13px; }}
-    input[type=password] {{ width:100%; background:#0e121b; color:var(--text); border:1px solid var(--border);
-                           border-radius:9px; padding:10px 12px; font-size:.94rem; outline:none; }}
-    input[type=password]:focus {{ border-color:var(--cyan); }}
+    .pw-wrap {{ position:relative; display:flex; align-items:center; width:100%; }}
+    .pw-wrap input {{ width:100%; background:#0e121b; color:var(--text); border:1px solid var(--border);
+                      border-radius:9px; padding:10px 40px 10px 12px; font-size:.94rem; outline:none; }}
+    .pw-wrap input:focus {{ border-color:var(--cyan); }}
+    .pw-eye {{ position:absolute; right:6px; top:50%; transform:translateY(-50%); width:30px; height:30px;
+               padding:0; border:none; border-radius:7px; background:transparent; color:var(--muted);
+               display:inline-flex; align-items:center; justify-content:center; cursor:pointer; }}
+    .pw-eye:hover, .pw-eye:focus-visible {{ color:var(--text); background:rgba(255,255,255,.08); outline:none; }}
+    .pw-eye svg {{ width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:2;
+                   stroke-linecap:round; stroke-linejoin:round; pointer-events:none; }}
+    .pw-eye .eye-off {{ display:none; }}
+    .pw-eye.is-visible .eye-on {{ display:none; }}
+    .pw-eye.is-visible .eye-off {{ display:block; }}
     .chk {{ flex-direction:row; align-items:center; gap:8px; cursor:pointer; }}
     .chk input {{ width:auto; margin:0; }}
-    button {{ width:100%; padding:10px 14px; border-radius:9px; border:none; cursor:pointer; font-size:.92rem;
+    button[type=submit], .btn-guest {{ width:100%; padding:10px 14px; border-radius:9px; border:none; cursor:pointer; font-size:.92rem;
              font-weight:600; background:linear-gradient(135deg,#f5b95b,#e69a38); color:#12151e; }}
     button:disabled {{ opacity:.6; cursor:default; }}
     .divider {{ display:flex; align-items:center; gap:10px; margin:16px 0 12px; color:var(--muted); font-size:.76rem; }}
@@ -466,7 +476,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     </div>
     <form id="f">
       <label>Admin Password
-        <input id="pw" type="password" required autofocus autocomplete="current-password" placeholder="Enter password" />
+        <div class="pw-wrap">
+          <input id="pw" type="password" required autofocus autocomplete="current-password" placeholder="Enter password" />
+          <button type="button" id="pwToggle" class="pw-eye" aria-label="Show password" aria-pressed="false" title="Show password">
+            <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          </button>
+        </div>
       </label>
       <label class="chk">
         <input id="rem" type="checkbox" checked />
@@ -477,6 +493,18 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     </form>{guest_block}
   </div>
   <script>
+    document.getElementById("pwToggle").addEventListener("click", (e) => {{
+      e.preventDefault();
+      const inp = document.getElementById("pw");
+      const btn = document.getElementById("pwToggle");
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.classList.toggle("is-visible", show);
+      btn.setAttribute("aria-pressed", show ? "true" : "false");
+      btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      btn.title = show ? "Hide password" : "Show password";
+      inp.focus();
+    }});
     document.getElementById("f").addEventListener("submit", async (e) => {{
       e.preventDefault();
       const btn = document.getElementById("btn");
