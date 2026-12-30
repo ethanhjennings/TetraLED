@@ -94,6 +94,26 @@ class ShowAvOffsetRequest(BaseModel):
     av_offset_ms: int
 
 
+class AudioSinkSelectRequest(BaseModel):
+    sink: str
+
+
+class AudioProfilePatchRequest(BaseModel):
+    sink_key: str = ""
+    av_offset_ms: Optional[int] = None
+    video_audio_delay_ms: Optional[int] = None
+    sync_video_to_audio: Optional[bool] = None
+    name: Optional[str] = None
+
+
+class BluetoothScanRequest(BaseModel):
+    duration_sec: int = 12
+
+
+class BluetoothMacRequest(BaseModel):
+    mac: str
+
+
 class ShowFseqUpdateRequest(BaseModel):
     fseq_file: str
 
@@ -1504,6 +1524,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             out["custom_effect_params"] = {}
         out["plugin_configs"] = engine.plugins.redact_plugin_configs_for_guest(cfg_obj)
         out.pop("plugins_initialized", None)
+        out.pop("preferred_audio_sink", None)
+        out.pop("audio_output_profiles", None)
         out["controllers"] = [
             cd for c in cfg_obj.controllers if (cd := _filter_controller_for_guest(c)) is not None
         ]
@@ -1579,6 +1601,7 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         if getattr(request.state, "auth_role", "admin") == "guest":
             cfg = engine.get_config()
             st.pop("security", None)
+            st.pop("active_audio_sink", None)
             if isinstance(st.get("bridge"), dict):
                 st["bridge"] = {
                     **st["bridge"],
@@ -3002,12 +3025,113 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         return {"ok": True}
 
     # ------------------------------------------------------------------
+    # Audio Output Routing, Bluetooth A2DP Speakers & Live Sync Calibration (Admin-only)
+    # ------------------------------------------------------------------
+    @app.get("/api/audio/status")
+    async def get_audio_status(include_devices: bool = True, include_unnamed: bool = False):
+        return await asyncio.to_thread(
+            engine.audio.get_status,
+            include_devices=include_devices,
+            include_unnamed=include_unnamed,
+        )
+
+    @app.post("/api/audio/sink")
+    async def select_audio_sink(req: AudioSinkSelectRequest):
+        try:
+            res = await asyncio.to_thread(engine.audio.select_sink, req.sink, True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, **res}
+
+    @app.patch("/api/audio/profile")
+    async def patch_audio_profile(req: AudioProfilePatchRequest):
+        try:
+            saved = await asyncio.to_thread(
+                engine.audio.update_profile,
+                sink_key=req.sink_key,
+                av_offset_ms=req.av_offset_ms,
+                video_audio_delay_ms=req.video_audio_delay_ms,
+                sync_video_to_audio=req.sync_video_to_audio,
+                name=req.name,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return {"ok": True, "profile": saved.model_dump()}
+
+    @app.post("/api/audio/bluetooth/scan")
+    async def start_bluetooth_scan(req: Optional[BluetoothScanRequest] = None):
+        dur = req.duration_sec if req is not None else 12
+        try:
+            res = await asyncio.to_thread(engine.audio.start_bluetooth_scan, dur)
+            return {"ok": True, **res}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/audio/bluetooth/scan/stop")
+    async def stop_bluetooth_scan():
+        res = await asyncio.to_thread(engine.audio.stop_bluetooth_scan)
+        return {"ok": True, **res}
+
+    @app.post("/api/audio/bluetooth/connect")
+    async def connect_bluetooth_speaker(req: BluetoothMacRequest):
+        try:
+            res = await asyncio.to_thread(engine.audio.connect_bluetooth_device, req.mac, True, True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    @app.post("/api/audio/bluetooth/disconnect")
+    async def disconnect_bluetooth_speaker(req: BluetoothMacRequest):
+        try:
+            res = await asyncio.to_thread(engine.audio.disconnect_bluetooth_device, req.mac)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    @app.post("/api/audio/bluetooth/forget")
+    async def forget_bluetooth_speaker(req: BluetoothMacRequest):
+        try:
+            res = await asyncio.to_thread(engine.audio.forget_bluetooth_device, req.mac)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    @app.post("/api/audio/calibrate/start")
+    async def start_audio_calibration():
+        try:
+            res = await asyncio.to_thread(engine.start_audio_sync_calibration)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    @app.post("/api/audio/calibrate/stop")
+    async def stop_audio_calibration():
+        res = await asyncio.to_thread(engine.stop_audio_sync_calibration)
+        await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+        return res
+
+    # ------------------------------------------------------------------
     # Real-Time Authenticated WebSocket Control & Telemetry Hub (/ws)
     # ------------------------------------------------------------------
     def _build_guest_status(st: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(st)
         cfg = engine.get_config()
         out.pop("security", None)
+        out.pop("active_audio_sink", None)
         if isinstance(out.get("bridge"), dict):
             out["bridge"] = {
                 **out["bridge"],

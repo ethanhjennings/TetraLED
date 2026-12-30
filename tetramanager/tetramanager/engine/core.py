@@ -15,6 +15,7 @@ from typing import Any, Callable, Deque, Dict, List, Literal, Optional, Tuple
 import numpy as np
 
 from ..acme_tls import TlsCertificateRouter
+from ..audio_output import AudioOutputManager
 from ..controller_mgr import ControllerManager
 from ..ddp_bridge import DdpBridgeReceiver
 from ..ddp_streamer import DdpStreamer
@@ -137,6 +138,7 @@ class ShowEngine(
             black_screen=self.config.hdmi_black_screen,
             audio_delay_ms=self.config.media_audio_delay_ms,
         )
+        self.audio = AudioOutputManager(self)
         self.ddp_bridge = DdpBridgeReceiver(
             on_frame=self._on_bridge_frame,
             idle_timeout_sec=float(self.config.bridge_idle_timeout_sec),
@@ -206,6 +208,9 @@ class ShowEngine(
         self._flush_idle_queue_once: bool = False
         self._idle_sent_targets: Deque[int] = deque(maxlen=32)
         self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
+        self._audio_calib_active: bool = False
+        self._audio_calib_token: int = 0
+        self._audio_calib_driver_fn: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
 
         # Runtime static (non-show) light management during active playback (never mutates saved pre-show config!)
         self._playback_static_active: bool = False
@@ -255,6 +260,9 @@ class ShowEngine(
         """Install/clear a live 3D mapping calibration frame generator on the real-time loop."""
         with self._state_lock:
             self._calib_driver = fn
+            if fn is not self._audio_calib_driver_fn:
+                self._audio_calib_active = False
+                self._audio_calib_driver_fn = None
             if fn is not None and self._mode != "idle":
                 self._mode = "idle"
                 self._active_show = None
@@ -264,6 +272,98 @@ class ShowEngine(
             self._exit_playback_static_mode(restore=True)
             self._playback_wake.set()
             self.media.stop()
+
+    def get_active_audio_sync_offsets(self, is_video: bool = False) -> Tuple[int, int]:
+        """Return `(extra_led_av_offset_ms, extra_vlc_audio_delay_ms)` for the active audio output."""
+        cfg = self.get_config()
+        return self.audio.get_sync_offsets(cfg, is_video=is_video)
+
+    def start_audio_sync_calibration(self) -> Dict[str, Any]:
+        """Start the 1 Hz click + bright white LED flash live speaker sync calibrator."""
+        if not self.media.available:
+            raise RuntimeError("No media backend (libvlc/mpv) available for audio sync calibration")
+
+        self.audio.refresh_sinks(force=True)
+        click_wav = self.audio.ensure_sync_click_wav()
+        cfg0 = self.get_config()
+        layout = self.room_layout.get_layout(cfg0)
+        total_ch = max(3, int(layout.fseq_channels))
+        flash_frame = bytes([255] * total_ch)
+        dark_frame = bytes(total_ch)
+
+        state: Dict[str, Any] = {
+            "started_mono": time.monotonic(),
+            "last_poll_mono": 0.0,
+            "media_pos": None,
+            "media_poll_mono": 0.0,
+            "loop_seek_mono": 0.0,
+        }
+        # `_run_calibration_step` stamps every frame for `master_clock_us() + 45_000` (+45 ms).
+        calib_lookahead_sec = 0.045
+
+        def _calib_fn(t_now: float, cfg: AppConfig) -> Optional[bytes]:
+            if not self._audio_calib_active:
+                return None
+            # Safety auto-stop after 120 s so lights never flash indefinitely if forgotten
+            if (t_now - state["started_mono"]) >= 120.0:
+                self.stop_audio_sync_calibration()
+                return None
+
+            if (t_now - state["last_poll_mono"]) >= 0.08:
+                state["last_poll_mono"] = t_now
+                mpos = self.media.get_position_sec()
+                if mpos is not None and mpos >= 0.0:
+                    state["media_pos"] = float(mpos)
+                    state["media_poll_mono"] = t_now
+                    if mpos >= 58.2 and (t_now - state["loop_seek_mono"]) > 2.0:
+                        state["loop_seek_mono"] = t_now
+                        self._seek_media_if_owner(self._audio_calib_token, 0.0)
+
+            base_pos = state["media_pos"]
+            if base_pos is None:
+                return dark_frame
+
+            est_pos_at_latch = base_pos + max(0.0, t_now - state["media_poll_mono"]) + calib_lookahead_sec
+            extra_led_ms, _ = self.audio.get_sync_offsets(cfg, is_video=False)
+            total_offset_sec = (cfg.av_offset_ms + extra_led_ms) / 1000.0
+            phase = (est_pos_at_latch - total_offset_sec) % 1.0
+            return flash_frame if phase < 0.036 else dark_frame
+
+        with self._state_lock:
+            self._audio_calib_active = True
+            self._audio_calib_driver_fn = _calib_fn
+
+        self.set_calibration_driver(_calib_fn)
+        token = self._claim_media_owner()
+        self._audio_calib_token = token
+        self.audio.wake_bluetooth_sink_if_needed()
+        ok = self._play_media_if_owner(
+            token,
+            click_wav,
+            is_video=False,
+            volume=cfg0.volume,
+            audio_delay_ms=0,
+        )
+        if not ok:
+            self.stop_audio_sync_calibration()
+            raise RuntimeError("Failed to launch audio sync calibration click track")
+        return {"ok": True, "calibration_active": True}
+
+    def stop_audio_sync_calibration(self) -> Dict[str, Any]:
+        """Stop the live audio sync calibrator and return smoothly to idle lighting."""
+        with self._state_lock:
+            was = self._audio_calib_active
+            fn = self._audio_calib_driver_fn
+            self._audio_calib_active = False
+            self._audio_calib_driver_fn = None
+            token = self._audio_calib_token
+            if fn is not None and self._calib_driver is fn:
+                self._calib_driver = None
+        if was and token:
+            self._stop_media_if_owner(token)
+            self._playback_wake.set()
+            self._idle_wake.set()
+        return {"ok": True, "calibration_active": False}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -275,6 +375,11 @@ class ShowEngine(
         self.tls_router.start_auto_renew()
         self.ddp_bridge.start()
         self.media.start()
+        threading.Thread(
+            target=self.audio.apply_preferred_sink_on_boot,
+            name="AudioSinkBootInit",
+            daemon=True,
+        ).start()
         self._stop.clear()
         self._config_store.start_writer()
         self._thread = threading.Thread(
@@ -287,6 +392,7 @@ class ShowEngine(
         self._stop.set()
         self._playback_wake.set()
         self._idle_wake.set()
+        self.audio.stop_bluetooth_scan()
         self.media.shutdown()
         self.ddp_bridge.stop()
         if self._thread:
@@ -941,7 +1047,8 @@ class ShowEngine(
             if "volume" in updates:
                 self.media.set_volume(self.config.volume)
             if "media_audio_delay_ms" in updates:
-                self.media.set_audio_delay_ms(self.config.media_audio_delay_ms)
+                _, extra_vlc = self.audio.get_sync_offsets(self.config, is_video=True)
+                self.media.set_audio_delay_ms(self.config.media_audio_delay_ms + extra_vlc)
             if "bridge_idle_timeout_sec" in updates:
                 self.ddp_bridge.idle_timeout_sec = float(self.config.bridge_idle_timeout_sec)
             if "custom_colors" in updates and isinstance(self.config.custom_colors, list):
@@ -4544,6 +4651,8 @@ class ShowEngine(
             },
             "sequencer": seq_status,
             "calibration_active": self._calib_driver is not None,
+            "audio_calibration_active": self._audio_calib_active,
+            "active_audio_sink": self.audio.get_active_sink_cached(),
             "position_sec": pos,
             "duration_sec": dur,
             "paused": paused,

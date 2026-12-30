@@ -1055,6 +1055,19 @@ class ShowItem(BaseModel):
     private: bool = False
 
 
+class AudioOutputProfile(BaseModel):
+    """Per-audio-output (HDMI or Bluetooth speaker) calibrated A/V sync latency profile."""
+
+    sink_key: str  # Stable key: "bt:AA:BB:CC:DD:EE:FF" or PipeWire node.name
+    name: str = ""
+    is_bluetooth: bool = False
+    mac: str = ""
+    av_offset_ms: int = Field(default=0, ge=-2000, le=2000)
+    video_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)
+    sync_video_to_audio: bool = True
+    auto_latency_ms: Optional[int] = None
+
+
 class AppConfig(BaseModel):
     global_brightness: int = Field(default=200, ge=0, le=255)
     gamma: float = Field(default=2.2, ge=1.0, le=3.0)
@@ -1071,6 +1084,8 @@ class AppConfig(BaseModel):
     bridge_idle_timeout_sec: int = Field(default=30, ge=2, le=300)
     av_offset_ms: int = Field(default=0, ge=-1000, le=1000)
     media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)
+    preferred_audio_sink: str = Field(default="")
+    audio_output_profiles: Dict[str, AudioOutputProfile] = Field(default_factory=dict)
     volume: int = Field(default=85, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing

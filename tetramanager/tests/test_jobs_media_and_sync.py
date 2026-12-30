@@ -1195,6 +1195,239 @@ def test_hue_show_start_handoff_extra_confirm_and_verify():
             assert not submitted, f"Expected Kasa idle tick skipped during show, got {submitted}"
 
 
+def test_audio_output_bluetooth_profiles_calibration_and_rbac():
+    """Verify PipeWire sink + BlueZ5 AVDTP parsing, MAC validation, exact audio/video sync math,
+    sync-click WAV generation, AudioOutputManager connect/disconnect flow, and Admin-only RBAC."""
+    import json
+    import os
+    import wave
+    from fastapi.testclient import TestClient
+    from tetramanager.audio_output import (
+        AudioOutputManager,
+        compute_audio_sync_offsets,
+        generate_silent_wake_wav,
+        generate_sync_click_wav,
+        normalize_mac,
+        parse_bluetoothctl_devices,
+        parse_bluetoothctl_info,
+        parse_pw_dump_sinks,
+        sink_key_for_node,
+    )
+    from tetramanager.models import AudioOutputProfile
+    from tetramanager.server import create_app
+
+    # 1. Strict MAC validation (blocks command injection / malformed addresses)
+    assert normalize_mac("aa-bb-cc-dd-ee-ff") == "AA:BB:CC:DD:EE:FF"
+    assert sink_key_for_node("bluez_output.AA_BB_CC_DD_EE_FF.1") == "bt:AA:BB:CC:DD:EE:FF"
+    for bad in ("", "not-a-mac", "AA:BB:CC:DD:EE:FF; rm -rf /", "ZZ:BB:CC:DD:EE:FF"):
+        try:
+            normalize_mac(bad)
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+
+    # 2. PipeWire pw-dump parsing (HDMI + BlueZ5 A2DP with AVDTP ProcessLatency)
+    pw_sample = json.dumps(
+        [
+            {
+                "id": 40,
+                "type": "PipeWire:Interface:Metadata",
+                "props": {"metadata.name": "default"},
+                "metadata": [
+                    {
+                        "subject": 0,
+                        "key": "default.audio.sink",
+                        "type": "Spa:String:JSON",
+                        "value": {"name": "bluez_output.11_22_33_44_55_66.1"},
+                    }
+                ],
+            },
+            {
+                "id": 88,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "idle",
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "alsa_output.platform-107c706400.hdmi.hdmi-stereo",
+                        "node.description": "Built-in Audio Digital Stereo (HDMI)",
+                        "device.api": "alsa",
+                    },
+                    "params": {},
+                },
+            },
+            {
+                "id": 94,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "bluez_output.11_22_33_44_55_66.1",
+                        "node.description": "JBL Charge 5",
+                        "device.api": "bluez5",
+                        "api.bluez5.address": "11:22:33:44:55:66",
+                        "api.bluez5.codec": "aac",
+                        "api.bluez5.profile": "a2dp-sink",
+                    },
+                    "params": {
+                        "ProcessLatency": [{"ns": 185_000_000}],
+                    },
+                },
+            },
+        ]
+    )
+    sinks, def_name = parse_pw_dump_sinks(pw_sample)
+    assert def_name == "bluez_output.11_22_33_44_55_66.1"
+    assert len(sinks) == 2
+    bt_s = sinks[0]
+    assert bt_s["is_default"] is True and bt_s["is_bluetooth"] is True
+    assert bt_s["sink_key"] == "bt:11:22:33:44:55:66"
+    assert bt_s["codec"] == "aac"
+    assert bt_s["reported_latency_ms"] == 185 and bt_s["estimated_latency_ms"] == 185
+    assert sinks[1]["is_hdmi"] is True and sinks[1]["is_bluetooth"] is False
+
+    # 3. bluetoothctl parsing
+    devs = parse_bluetoothctl_devices(
+        "\x1b[0;94m[NEW]\x1b[0m Device 11:22:33:44:55:66 JBL Charge 5\n"
+        "Device AA:BB:CC:DD:EE:FF Unknown Beacon\n"
+    )
+    assert len(devs) == 2 and devs[0]["mac"] == "11:22:33:44:55:66" and devs[0]["name"] == "JBL Charge 5"
+    binfo = parse_bluetoothctl_info(
+        "11:22:33:44:55:66",
+        "Device 11:22:33:44:55:66\n"
+        "\tName: JBL Charge 5\n"
+        "\tPaired: yes\n"
+        "\tTrusted: yes\n"
+        "\tConnected: yes\n"
+        "\tClass: 0x00240414\n"
+        "\tIcon: audio-card\n"
+        "\tUUID: Audio Sink (0000110b-0000-1000-8000-00805f9b34fb)\n"
+        "\tRSSI: 0xffffffc8 (-56)\n"
+        "\tBattery Percentage: 0x55 (85)\n",
+    )
+    assert binfo["is_audio"] is True and binfo["paired"] is True and binfo["connected"] is True
+    assert binfo["rssi"] == -56 and binfo["battery_pct"] == 85
+
+    # 4. Exact Audio & Video sync offset math (zero double-compensation on .mp4 video shows!)
+    assert compute_audio_sync_offsets(None, is_video=False) == (0, 0)
+    assert compute_audio_sync_offsets(None, is_video=True) == (0, 0)
+    p_bt = AudioOutputProfile(
+        sink_key="bt:11:22:33:44:55:66",
+        name="JBL Charge 5",
+        is_bluetooth=True,
+        mac="11:22:33:44:55:66",
+        av_offset_ms=220,
+        sync_video_to_audio=True,
+    )
+    assert compute_audio_sync_offsets(p_bt, is_video=False) == (220, 0)
+    assert compute_audio_sync_offsets(p_bt, is_video=True) == (0, -220)
+    p_manual = AudioOutputProfile(
+        sink_key="bt:11:22:33:44:55:66",
+        av_offset_ms=220,
+        video_audio_delay_ms=-150,
+        sync_video_to_audio=False,
+    )
+    assert compute_audio_sync_offsets(p_manual, is_video=True) == (70, -150)
+
+    # 5. Generated click & wake WAVs are valid 48 kHz 16-bit stereo PCM
+    with tempfile.TemporaryDirectory() as tmp:
+        click_p = generate_sync_click_wav(os.path.join(tmp, "click.wav"), duration_sec=4)
+        with wave.open(click_p, "rb") as wf:
+            assert wf.getnchannels() == 2 and wf.getsampwidth() == 2
+            assert wf.getframerate() == 48000 and wf.getnframes() == 4 * 48000
+        wake_p = generate_silent_wake_wav(os.path.join(tmp, "wake.wav"), duration_ms=200)
+        with wave.open(wake_p, "rb") as wf:
+            assert wf.getnchannels() == 2 and wf.getframerate() == 48000
+            assert wf.getnframes() == int(48000 * 0.200)
+
+        # 6. Full AudioOutputManager + FastAPI REST + Admin/Guest RBAC verification
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        bt_connected = [False]
+        default_sink = ["alsa_output.platform-107c706400.hdmi.hdmi-stereo"]
+        cmd_log: list[list[str]] = []
+
+        def fake_runner(args, timeout=5.0, stdin_text=None):
+            cmd_log.append(list(args))
+            if args == ["pw-dump"]:
+                objs = json.loads(pw_sample)
+                objs[0]["metadata"][0]["value"] = {"name": default_sink[0]}
+                if not bt_connected[0]:
+                    objs = [o for o in objs if o.get("id") != 94]
+                return 0, json.dumps(objs), ""
+            if args[:2] == ["wpctl", "set-default"]:
+                default_sink[0] = (
+                    "bluez_output.11_22_33_44_55_66.1"
+                    if args[2] == "94"
+                    else "alsa_output.platform-107c706400.hdmi.hdmi-stereo"
+                )
+                return 0, "", ""
+            if args[:2] in (["wpctl", "set-mute"], ["wpctl", "set-volume"]):
+                return 0, "", ""
+            if args == ["bluetoothctl", "show"]:
+                return 0, "Controller D8:3A:DD:BB:35:B5 (public)\n\tAlias: homepi\n\tPowered: yes\n\tDiscovering: no\n", ""
+            if args == ["bluetoothctl", "devices"]:
+                return 0, "Device 11:22:33:44:55:66 JBL Charge 5\n", ""
+            if args[:2] == ["bluetoothctl", "info"]:
+                conn_txt = "yes" if bt_connected[0] else "no"
+                return 0, f"Device 11:22:33:44:55:66\n\tName: JBL Charge 5\n\tPaired: yes\n\tTrusted: yes\n\tConnected: {conn_txt}\n\tIcon: audio-card\n", ""
+            if args[:2] == ["bluetoothctl", "connect"]:
+                bt_connected[0] = True
+                return 0, "Connection successful\n", ""
+            if args[:2] == ["bluetoothctl", "disconnect"]:
+                bt_connected[0] = False
+                return 0, "Successful disconnected\n", ""
+            return 0, "", ""
+
+        eng.audio = AudioOutputManager(eng, cmd_runner=fake_runner)
+        eng.security.set_ui_password("admin-password-123", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "admin-password-123"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # Admin connects BT speaker -> auto-routes PipeWire default & auto-seeds AVDTP 185 ms profile
+        r_conn = admin.post("/api/audio/bluetooth/connect", json={"mac": "11:22:33:44:55:66"})
+        assert r_conn.status_code == 200 and r_conn.json()["connected"] is True
+        assert r_conn.json()["profile"]["av_offset_ms"] == 185
+        assert eng.get_active_audio_sync_offsets(is_video=False) == (185, 0)
+        assert eng.get_active_audio_sync_offsets(is_video=True) == (0, -185)
+
+        # Admin calibrates speaker to 235 ms -> live engine offsets update immediately
+        r_prof = admin.patch(
+            "/api/audio/profile",
+            json={"sink_key": "bt:11:22:33:44:55:66", "av_offset_ms": 235},
+        )
+        assert r_prof.status_code == 200 and r_prof.json()["profile"]["av_offset_ms"] == 235
+        assert eng.get_active_audio_sync_offsets(is_video=False) == (235, 0)
+        assert eng.get_active_audio_sync_offsets(is_video=True) == (0, -235)
+
+        # Invalid MAC rejected with HTTP 400
+        assert admin.post("/api/audio/bluetooth/connect", json={"mac": "bad;mac"}).status_code == 400
+
+        # Guest is strictly blocked from ALL /api/audio/* endpoints AND sees zero BT MAC metadata
+        assert guest.get("/api/audio/status").status_code == 403
+        assert guest.post("/api/audio/sink", json={"sink": "88"}).status_code == 403
+        assert guest.patch("/api/audio/profile", json={"av_offset_ms": 100}).status_code == 403
+        assert guest.post("/api/audio/bluetooth/scan", json={"duration_sec": 6}).status_code == 403
+        assert guest.post("/api/audio/bluetooth/connect", json={"mac": "11:22:33:44:55:66"}).status_code == 403
+        assert guest.post("/api/audio/calibrate/start").status_code == 403
+        g_cfg_txt = guest.get("/api/config").text
+        g_st_txt = guest.get("/api/status").text
+        assert "11:22:33:44:55:66" not in g_cfg_txt and "audio_output_profiles" not in g_cfg_txt
+        assert "11:22:33:44:55:66" not in g_st_txt and "active_audio_sink" not in g_st_txt
+
+        # Disconnect restores HDMI fallback and drops sync offset back to (0, 0)
+        r_disc = admin.post("/api/audio/bluetooth/disconnect", json={"mac": "11:22:33:44:55:66"})
+        assert r_disc.status_code == 200 and r_disc.json()["connected"] is False
+        assert eng.get_active_audio_sync_offsets(is_video=False) == (0, 0)
+        assert eng.get_active_audio_sync_offsets(is_video=True) == (0, 0)
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -1208,7 +1441,8 @@ def run_all() -> None:
     test_hue_slider_delta_payloads_and_zero_abort_starvation()
     test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation()
     test_hue_show_start_handoff_extra_confirm_and_verify()
-    print("tests/test_jobs_media_and_sync.py OK (12 tests)")
+    test_audio_output_bluetooth_profiles_calibration_and_rbac()
+    print("tests/test_jobs_media_and_sync.py OK (13 tests)")
 
 
 if __name__ == "__main__":

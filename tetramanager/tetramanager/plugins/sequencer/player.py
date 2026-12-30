@@ -354,12 +354,13 @@ class SequencerPlayer:
             media_launched = True
             try:
                 is_video = (proj0.media_type == "video") or (detect_media_type(media_path) == "video")
+                _, extra_vlc_ms = eng.get_active_audio_sync_offsets(is_video=is_video)
                 ok_media = eng._play_media_if_owner(
                     session_media_token,
                     media_path,
                     is_video=is_video,
                     volume=cfg0.volume,
-                    audio_delay_ms=cfg0.media_audio_delay_ms,
+                    audio_delay_ms=cfg0.media_audio_delay_ms + extra_vlc_ms,
                 )
                 if ok_media and eng._is_media_owner(session_media_token):
                     if launch_pos_ms > 50.0:
@@ -378,6 +379,8 @@ class SequencerPlayer:
                 eng._stop_media_if_owner(session_media_token)
                 return False
 
+        if has_media:
+            eng.audio.wake_bluetooth_sink_if_needed()
         now_start_mono = time.monotonic()
         base_mono = now_start_mono + (init_la_ms / 1000.0) - (start_ms / 1000.0)
         media_launch_mono = now_start_mono + (init_la_ms / 1000.0)
@@ -471,7 +474,11 @@ class SequencerPlayer:
                     last_media_poll = now_mono
                     m_pos = eng.media.get_position_sec()
                     if m_pos is not None and m_pos >= 0.0:
-                        av_ms = cfg.av_offset_ms + proj.av_offset_ms
+                        seq_is_video = (proj.media_type == "video") or (
+                            bool(media_path) and detect_media_type(media_path) == "video"
+                        )
+                        extra_led_ms, _ = eng.get_active_audio_sync_offsets(is_video=seq_is_video)
+                        av_ms = cfg.av_offset_ms + extra_led_ms + proj.av_offset_ms
                         target_ms_from_media = m_pos * 1000.0 - av_ms
                         drift = target_ms_from_media - pres_ms
                         if abs(drift) > 350.0:

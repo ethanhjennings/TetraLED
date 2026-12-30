@@ -636,7 +636,9 @@ window.openSettingsSubtab = function (paneKey) {
     p.classList.toggle("active", p.dataset.settingsPane === key || p.id === "settings-pane-" + key);
   });
 
-  if (key === "nodes") {
+  if (key === "global") {
+    loadAudioOutputStatus();
+  } else if (key === "nodes") {
     loadControllers();
     window.TetraPlugins?.loadAllStates();
   } else if (key === "plugins") {
@@ -2820,6 +2822,10 @@ function applyStatusPayload(st) {
     };
     const ovSuffix = st.custom_effects_count > 0 ? ` · ${st.custom_effects_count} custom` : "";
     badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix} · ${st.fps} Hz`;
+  }
+  if (audioOutState && typeof st.audio_calibration_active === "boolean" && audioOutState.calibration_active !== st.audio_calibration_active) {
+    audioOutState.calibration_active = st.audio_calibration_active;
+    renderAudioOutputCard({ skipSlider: true });
   }
 
   const statsEl = document.getElementById("statsInline");
@@ -13409,6 +13415,336 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
   }
 }
 
+// =========================================================================
+// Audio Output Routing, Bluetooth A2DP Speakers & Live Sync Calibration
+// =========================================================================
+let audioOutState = null;
+let _audioProfileTimer = null;
+let _btScanPollTimer = null;
+
+function _activeAudioSinkKey() {
+  return (
+    document.getElementById("audioSinkSelect")?.value ||
+    audioOutState?.active_sink?.sink_key ||
+    audioOutState?.active_profile?.sink_key ||
+    ""
+  );
+}
+
+async function loadAudioOutputStatus(opts = {}) {
+  if (authRole === "guest") return;
+  const includeUnnamed = !!document.getElementById("btShowAllToggle")?.checked;
+  const qs = `?include_devices=true&include_unnamed=${includeUnnamed ? "true" : "false"}`;
+  try {
+    audioOutState = await api("/api/audio/status" + qs);
+    renderAudioOutputCard(opts);
+  } catch (err) {
+    const badge = document.getElementById("audioOutBadge");
+    if (badge) {
+      badge.textContent = "UNAVAILABLE";
+      badge.className = "badge";
+    }
+  }
+}
+
+function renderAudioOutputCard(opts = {}) {
+  const st = audioOutState;
+  if (!st) return;
+  const badge = document.getElementById("audioOutBadge");
+  const sel = document.getElementById("audioSinkSelect");
+  const metaEl = document.getElementById("audioSinkMeta");
+  const slider = document.getElementById("audioProfileOffsetSlider");
+  const valEl = document.getElementById("audioProfileOffsetVal");
+  const autoHint = document.getElementById("audioProfileAutoHint");
+  const syncVid = document.getElementById("audioSyncVideoToggle");
+  const calibBtn = document.getElementById("btnAudioCalibToggle");
+  const scanBtn = document.getElementById("btnBtScan");
+  const devList = document.getElementById("btDevicesList");
+
+  const active = st.active_sink || null;
+  const prof = st.active_profile || null;
+  const offsetMs = Math.round(Number(prof?.av_offset_ms ?? 0));
+
+  if (badge) {
+    if (!st.pipewire_available) {
+      badge.textContent = "NO PIPEWIRE";
+      badge.className = "badge";
+    } else if (active?.is_bluetooth) {
+      const codecTxt = active.codec ? ` · ${String(active.codec).toUpperCase()}` : "";
+      badge.textContent = `BT${codecTxt} · ${fmtSignedMs(offsetMs)}`;
+      badge.className = "badge ok";
+    } else if (active) {
+      badge.textContent = active.is_hdmi ? "HDMI" : "AUDIO";
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = "NO OUTPUT";
+      badge.className = "badge";
+    }
+  }
+
+  if (sel) {
+    const sinks = Array.isArray(st.sinks) ? st.sinks : [];
+    if (!sinks.length) {
+      sel.innerHTML = `<option value="">${st.pipewire_available ? "No audio outputs detected" : "PipeWire audio control available on Raspberry Pi"}</option>`;
+      sel.disabled = true;
+    } else {
+      sel.disabled = false;
+      sel.innerHTML = sinks
+        .map((s) => {
+          const tag = s.is_bluetooth ? `Bluetooth${s.codec ? " · " + String(s.codec).toUpperCase() : ""}` : s.is_hdmi ? "HDMI" : "Audio";
+          const selAttr = s.is_default ? "selected" : "";
+          return `<option value="${esc(s.sink_key)}" ${selAttr}>${esc(s.name)} (${esc(tag)})</option>`;
+        })
+        .join("");
+    }
+  }
+
+  if (metaEl) {
+    if (active?.is_bluetooth) {
+      const rep = active.reported_latency_ms != null ? `AVDTP ${active.reported_latency_ms} ms` : `est. ${active.estimated_latency_ms || 185} ms`;
+      metaEl.textContent = `(${active.mac || "BT"} · ${rep})`;
+    } else if (active) {
+      metaEl.textContent = `(${active.device_api || "alsa"})`;
+    } else {
+      metaEl.textContent = "";
+    }
+  }
+
+  if (slider && !isSliderBusy(slider) && !opts.skipSlider) {
+    slider.value = Math.max(-500, Math.min(800, offsetMs));
+  }
+  if (valEl && (!slider || !isSliderBusy(slider)) && !opts.skipSlider) {
+    valEl.textContent = fmtSignedMs(offsetMs);
+  }
+  if (autoHint) {
+    if (prof?.auto_latency_ms != null && active?.is_bluetooth) {
+      autoHint.textContent = `· speaker baseline ${prof.auto_latency_ms} ms`;
+    } else {
+      autoHint.textContent = "";
+    }
+  }
+  if (syncVid) {
+    syncVid.checked = prof ? prof.sync_video_to_audio !== false : true;
+    syncVid.disabled = !active;
+  }
+
+  if (calibBtn) {
+    const isCalib = !!st.calibration_active;
+    calibBtn.textContent = isCalib ? "Stop Calibration" : "Calibrate Sync (Click + Flash)";
+    calibBtn.classList.toggle("btn-danger", isCalib);
+    calibBtn.classList.toggle("btn-primary", !isCalib);
+  }
+
+  const scanning = !!st.adapter?.discovering;
+  if (scanBtn) {
+    scanBtn.disabled = !st.bluetooth_available;
+    scanBtn.textContent = scanning ? "Stop Scan" : "Scan for Speakers";
+    scanBtn.classList.toggle("btn-danger", scanning);
+    scanBtn.classList.toggle("btn-primary", !scanning);
+  }
+  if (scanning && !_btScanPollTimer) {
+    _btScanPollTimer = setInterval(() => {
+      if (document.getElementById("tab-settings")?.classList.contains("active") && activeSettingsPane === "global") {
+        loadAudioOutputStatus({ skipSlider: true });
+      } else {
+        clearInterval(_btScanPollTimer);
+        _btScanPollTimer = null;
+      }
+    }, 2500);
+  } else if (!scanning && _btScanPollTimer) {
+    clearInterval(_btScanPollTimer);
+    _btScanPollTimer = null;
+  }
+
+  if (devList) {
+    if (!st.bluetooth_available) {
+      devList.innerHTML = `<div class="muted" style="font-size:0.82rem;">Bluetooth adapter not detected on this host.</div>`;
+    } else {
+      const devs = Array.isArray(st.devices) ? st.devices : [];
+      if (!devs.length) {
+        devList.innerHTML = `<div class="muted" style="font-size:0.82rem;">${scanning ? "Scanning for nearby Bluetooth speakers…" : "No paired or nearby speakers found yet. Put your speaker in pairing mode and click <strong>Scan for Speakers</strong>."}</div>`;
+      } else {
+        devList.innerHTML = devs
+          .map((d) => {
+            const pills = [];
+            if (d.connected) pills.push(`<span class="badge ok" style="font-size:0.68rem;">CONNECTED</span>`);
+            else if (d.paired) pills.push(`<span class="badge" style="font-size:0.68rem;">PAIRED</span>`);
+            if (d.is_audio) pills.push(`<span class="badge" style="font-size:0.68rem;">AUDIO</span>`);
+            if (d.battery_pct != null) pills.push(`<span class="muted" style="font-size:0.72rem;">🔋 ${d.battery_pct}%</span>`);
+            else if (d.rssi != null) pills.push(`<span class="muted" style="font-size:0.72rem;">${d.rssi} dBm</span>`);
+
+            const savedProf = st.profiles?.[d.sink_key];
+            const savedTxt = savedProf ? ` · sync ${fmtSignedMs(savedProf.av_offset_ms || 0)}` : "";
+            const actBtns = d.connected
+              ? `<button type="button" class="btn btn-sm" onclick="btSpeakerAction('disconnect','${esc(d.mac)}',this)">Disconnect</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" onclick="btSpeakerAction('connect','${esc(d.mac)}',this)">${d.paired ? "Connect" : "Pair &amp; Connect"}</button>`;
+            const forgetBtn = d.paired
+              ? `<button type="button" class="btn btn-sm btn-subtle" onclick="btSpeakerAction('forget','${esc(d.mac)}',this)" title="Forget speaker">Forget</button>`
+              : "";
+
+            return `
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:rgba(255,255,255,0.02);">
+                <div style="min-width:0;">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <strong style="font-size:0.84rem;">${esc(d.name)}</strong>
+                    ${pills.join("")}
+                  </div>
+                  <div class="muted" style="font-size:0.72rem;">${esc(d.mac)}${esc(savedTxt)}</div>
+                </div>
+                <div class="btn-row" style="gap:5px; flex-shrink:0;">
+                  ${actBtns}
+                  ${forgetBtn}
+                </div>
+              </div>`;
+          })
+          .join("");
+      }
+    }
+  }
+}
+
+function scheduleAudioProfilePatch(patch, immediate = false) {
+  const skey = _activeAudioSinkKey();
+  if (!skey) return;
+  const run = async () => {
+    try {
+      const res = await api("/api/audio/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sink_key: skey, ...patch }),
+      });
+      if (audioOutState && res?.profile) {
+        audioOutState.active_profile = res.profile;
+        audioOutState.profiles = audioOutState.profiles || {};
+        audioOutState.profiles[skey] = res.profile;
+        renderAudioOutputCard({ skipSlider: !immediate });
+      }
+    } catch (err) {
+      toast("Audio profile update failed: " + err.message, 3500);
+    }
+  };
+  clearTimeout(_audioProfileTimer);
+  if (immediate) run();
+  else _audioProfileTimer = setTimeout(run, 60);
+}
+
+window.nudgeAudioProfileOffset = function (deltaMs) {
+  const slider = document.getElementById("audioProfileOffsetSlider");
+  const valEl = document.getElementById("audioProfileOffsetVal");
+  const cur = Math.round(Number(slider?.value ?? audioOutState?.active_profile?.av_offset_ms ?? 0));
+  const next = Math.max(-500, Math.min(800, cur + Math.round(Number(deltaMs) || 0)));
+  if (slider) slider.value = next;
+  if (valEl) valEl.textContent = fmtSignedMs(next);
+  scheduleAudioProfilePatch({ av_offset_ms: next }, true);
+};
+
+window.btSpeakerAction = async function (action, mac, btnEl) {
+  const orig = btnEl?.textContent || "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = action === "connect" ? "Connecting…" : action === "disconnect" ? "Disconnecting…" : "Removing…";
+  }
+  try {
+    const res = await api(`/api/audio/bluetooth/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mac }),
+    });
+    if (res?.warning) toast(res.warning, 4000);
+    else if (action === "connect") toast(`Bluetooth speaker connected (${mac})`, 3000);
+    else if (action === "disconnect") toast("Bluetooth speaker disconnected (switched back to HDMI)", 3000);
+    else if (action === "forget") toast(`Removed Bluetooth device ${mac}`, 2500);
+    await loadAudioOutputStatus();
+  } catch (err) {
+    toast(`Bluetooth ${action} failed: ${err.message}`, 4500);
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = orig;
+    }
+  }
+};
+
+document.getElementById("btnAudioRefresh")?.addEventListener("click", () => {
+  loadAudioOutputStatus();
+});
+
+document.getElementById("btShowAllToggle")?.addEventListener("change", () => {
+  loadAudioOutputStatus({ skipSlider: true });
+});
+
+document.getElementById("audioSinkSelect")?.addEventListener("change", async (e) => {
+  const sink = e.target.value;
+  if (!sink) return;
+  try {
+    await api("/api/audio/sink", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sink }),
+    });
+    toast("Switched active audio output", 2200);
+    await loadAudioOutputStatus();
+  } catch (err) {
+    toast("Audio switch failed: " + err.message, 4000);
+  }
+});
+
+{
+  const s = document.getElementById("audioProfileOffsetSlider");
+  const v = document.getElementById("audioProfileOffsetVal");
+  if (s) {
+    s.addEventListener("input", () => {
+      markSliderBusy(s);
+      const ms = Math.round(+s.value || 0);
+      if (v) v.textContent = fmtSignedMs(ms);
+      scheduleAudioProfilePatch({ av_offset_ms: ms }, false);
+    });
+    s.addEventListener("change", () => {
+      const ms = Math.round(+s.value || 0);
+      if (v) v.textContent = fmtSignedMs(ms);
+      scheduleAudioProfilePatch({ av_offset_ms: ms }, true);
+    });
+  }
+}
+
+document.getElementById("audioSyncVideoToggle")?.addEventListener("change", (e) => {
+  scheduleAudioProfilePatch({ sync_video_to_audio: !!e.target.checked }, true);
+});
+
+document.getElementById("btnBtScan")?.addEventListener("click", async () => {
+  const scanning = !!audioOutState?.adapter?.discovering;
+  try {
+    if (scanning) {
+      await api("/api/audio/bluetooth/scan/stop", { method: "POST" });
+      toast("Bluetooth scan stopped", 2000);
+    } else {
+      await api("/api/audio/bluetooth/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ duration_sec: 15 }),
+      });
+      toast("Scanning for Bluetooth speakers for 15 s…", 3000);
+    }
+    await loadAudioOutputStatus({ skipSlider: true });
+  } catch (err) {
+    toast("Bluetooth scan error: " + err.message, 4000);
+  }
+});
+
+document.getElementById("btnAudioCalibToggle")?.addEventListener("click", async () => {
+  const isCalib = !!audioOutState?.calibration_active;
+  try {
+    await api(`/api/audio/calibrate/${isCalib ? "stop" : "start"}`, { method: "POST" });
+    if (!isCalib) {
+      toast("1 Hz Click + LED Flash started — adjust offset until click & flash lock together", 4500);
+    } else {
+      toast("Sync calibration stopped", 2000);
+    }
+    await loadAudioOutputStatus({ skipSlider: true });
+  } catch (err) {
+    toast("Calibration failed: " + err.message, 4500);
+  }
+});
+
 async function bootAuthenticatedData() {
   window.TetraWS?.connect();
   await loadConfig();
@@ -13419,6 +13755,7 @@ async function bootAuthenticatedData() {
     await loadSecurityStatus();
     await loadDomainStatus();
     await loadAutoGroupsStatus();
+    loadAudioOutputStatus();
   }
   await pollStatus();
 }

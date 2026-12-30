@@ -323,6 +323,9 @@ class ShowPlayerMixin:
             self._paused = False
             self._pending_seek = None
             self._mode = "show"
+            self._calib_driver = None
+            self._audio_calib_active = False
+            self._audio_calib_driver_fn = None
             self._show_fade_out_active = need_pre_fade
             self._pending_show_fade_out = need_pre_fade
             self._show_stop_fade_active = False
@@ -354,6 +357,8 @@ class ShowPlayerMixin:
             self._mode = "idle"
             self._active_show = None
             self._calib_driver = None
+            self._audio_calib_active = False
+            self._audio_calib_driver_fn = None
             self._paused = False
             self._show_pos_sec = 0.0
             self._show_duration_sec = 0.0
@@ -844,6 +849,10 @@ class ShowPlayerMixin:
         session_media_token = self._claim_media_owner()
         if not media_path:
             self._stop_media_if_owner(session_media_token)
+        else:
+            # Refresh PipeWire sink state once before playback and pre-wake suspended A2DP speakers
+            self.audio.refresh_sinks(force=False)
+            self.audio.wake_bluetooth_sink_if_needed()
         media_pending_seek: Optional[float] = None
         was_paused = False
         exited_naturally = False
@@ -861,6 +870,7 @@ class ShowPlayerMixin:
                 init_global_av_ms = self.config.av_offset_ms
                 init_lookahead_req = self.config.lookahead_ms
                 init_ctrls = [c for c in self.config.controllers if c.enabled and c.ip]
+                init_sink_led_ms, _ = self.audio.get_sync_offsets(self.config, is_video=media_is_video)
             with self._state_lock:
                 init_show_av_ms = (
                     self._active_show.av_offset_ms
@@ -881,7 +891,7 @@ class ShowPlayerMixin:
                 duration_sec=duration_sec,
                 t0_us=master_clock_us(),
                 init_lookahead_us=init_safe_la_ms * 1000,
-                init_total_av_offset_us=(init_global_av_ms + init_show_av_ms) * 1000,
+                init_total_av_offset_us=(init_global_av_ms + init_sink_led_ms + init_show_av_ms) * 1000,
             )
             last_media_poll = 0.0
 
@@ -987,6 +997,7 @@ class ShowPlayerMixin:
                     global_av_offset_ms = cfg.av_offset_ms
                     media_audio_delay_ms = cfg.media_audio_delay_ms
                     volume = cfg.volume
+                    sink_led_ms, sink_vlc_ms = self.audio.get_sync_offsets(cfg, is_video=media_is_video)
 
                 enabled_ctrls = [c for c in controllers if c.enabled]
                 telem_map = getattr(self.controllers, "_telemetry", None) or {}
@@ -996,7 +1007,8 @@ class ShowPlayerMixin:
                     requested_lookahead_ms=req_lookahead_ms,
                     telemetry_map=telem_map,
                 )
-                total_av_offset_us = (global_av_offset_ms + active_show_av_ms) * 1000
+                total_av_offset_us = (global_av_offset_ms + sink_led_ms + active_show_av_ms) * 1000
+                effective_vlc_audio_delay_ms = media_audio_delay_ms + sink_vlc_ms
                 lookahead_us = lookahead_ms * 1000
 
                 # Apply live global or per-show A/V offset slider adjustments immediately
@@ -1056,7 +1068,7 @@ class ShowPlayerMixin:
                         self._show_pos_sec = seek_sec
                     if media_path and not is_launched:
                         _launch_media_if_needed(
-                            volume, media_audio_delay_ms, start_seek_sec=seek_sec, start_paused=paused
+                            volume, effective_vlc_audio_delay_ms, start_seek_sec=seek_sec, start_paused=paused
                         )
                     # Immediately latch seek frame. Firmware >= 1.6.1 flushes its jitter buffer
                     # natively on immediate DDP; only legacy < 1.6.1 nodes receive queued-slot
@@ -1110,7 +1122,7 @@ class ShowPlayerMixin:
                 with media_lock:
                     has_unlaunched_media = bool(media_path and not media_launched)
                 if has_unlaunched_media and clock.should_launch_media(now_us):
-                    _launch_media_if_needed(volume, media_audio_delay_ms)
+                    _launch_media_if_needed(volume, effective_vlc_audio_delay_ms)
                     has_unlaunched_media = False
 
                 with self._state_lock:

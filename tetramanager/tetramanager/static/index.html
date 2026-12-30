@@ -423,6 +423,68 @@
             <div class="card" style="margin-top:14px;">
               <div class="card-head">
                 <div>
+                  <h2>Audio Output &amp; Bluetooth Speaker</h2>
+                  <p class="muted" style="margin-top:2px;">Pair any generic Bluetooth A2DP speaker directly to the Raspberry Pi, switch output between HDMI and Bluetooth, and save an exact per-speaker sync offset for LEDs, Hue, and HDMI video.</p>
+                </div>
+                <div class="btn-row" style="gap:6px; align-items:center;">
+                  <span id="audioOutBadge" class="badge">CHECKING</span>
+                  <button type="button" id="btnAudioRefresh" class="btn btn-sm btn-subtle">Refresh</button>
+                </div>
+              </div>
+
+              <div class="grid-2" style="gap:14px; align-items:start;">
+                <div class="form-grid">
+                  <label>
+                    <span>Active Output Device <small id="audioSinkMeta" class="muted"></small></span>
+                    <select id="audioSinkSelect">
+                      <option value="">Detecting audio outputs&hellip;</option>
+                    </select>
+                  </label>
+
+                  <label>
+                    <span>Per-Output Sync Offset (<strong id="audioProfileOffsetVal">0 ms</strong> <small id="audioProfileAutoHint" class="muted"></small>)</span>
+                    <input id="audioProfileOffsetSlider" type="range" min="-500" max="800" step="5" value="0" />
+                  </label>
+
+                  <div class="btn-row" style="gap:6px; flex-wrap:wrap; align-items:center;">
+                    <button type="button" class="btn btn-sm btn-subtle" onclick="nudgeAudioProfileOffset(-25)">-25 ms</button>
+                    <button type="button" class="btn btn-sm btn-subtle" onclick="nudgeAudioProfileOffset(-5)">-5 ms</button>
+                    <button type="button" class="btn btn-sm btn-subtle" onclick="nudgeAudioProfileOffset(5)">+5 ms</button>
+                    <button type="button" class="btn btn-sm btn-subtle" onclick="nudgeAudioProfileOffset(25)">+25 ms</button>
+                    <button type="button" id="btnAudioCalibToggle" class="btn btn-sm btn-primary" style="margin-left:auto;">Calibrate Sync (Click + Flash)</button>
+                  </div>
+
+                  <label class="checkbox-row" style="margin-top:2px;">
+                    <input id="audioSyncVideoToggle" type="checkbox" checked />
+                    <span>Auto-advance Bluetooth audio on music videos so HDMI picture &amp; lights stay locked</span>
+                  </label>
+
+                  <div class="muted" style="font-size:0.76rem;">
+                    <strong>Exact sync tip:</strong> Click <em>Calibrate Sync</em> to play a 1 Hz click on your speaker while flashing lights on the beat. Drag or nudge the offset until click and flash hit at the exact same instant (&plusmn;5 ms). Saved per Bluetooth MAC automatically.
+                  </div>
+                </div>
+
+                <div>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                    <strong style="font-size:0.9rem;">Bluetooth Speakers</strong>
+                    <div class="btn-row" style="gap:8px; align-items:center;">
+                      <label class="checkbox-row" style="margin:0; font-size:0.78rem;">
+                        <input id="btShowAllToggle" type="checkbox" />
+                        <span>Show all devices</span>
+                      </label>
+                      <button type="button" id="btnBtScan" class="btn btn-sm btn-primary">Scan for Speakers</button>
+                    </div>
+                  </div>
+                  <div id="btDevicesList" style="display:flex; flex-direction:column; gap:6px; max-height:240px; overflow-y:auto;">
+                    <div class="muted" style="font-size:0.82rem;">Click <strong>Scan for Speakers</strong> while your speaker is in pairing mode.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card" style="margin-top:14px;">
+              <div class="card-head">
+                <div>
                   <h2>Hardware Power Relay &amp; Idle Power Saving</h2>
                   <p class="muted" style="margin-top:2px;">Control ESP32 switched-power relays (e.g. Gledopto Elite 4D-EXMU: GPIO 18, Active-High) and optionally cut strip power when idle, waking instantly on demand after a configurable strip boot delay.</p>
                 </div>
