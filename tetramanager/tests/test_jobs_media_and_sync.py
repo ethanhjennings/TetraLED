@@ -1390,9 +1390,14 @@ def test_audio_output_bluetooth_profiles_calibration_and_rbac():
         assert guest.post("/api/auth/guest").status_code == 200
 
         # Admin connects BT speaker -> auto-routes PipeWire default & auto-seeds AVDTP 185 ms profile
+        # AND never blasts AVRCP speaker volume to 100% (`wpctl set-volume` skipped for BT sinks!)
         r_conn = admin.post("/api/audio/bluetooth/connect", json={"mac": "11:22:33:44:55:66"})
         assert r_conn.status_code == 200 and r_conn.json()["connected"] is True
+        assert r_conn.json()["audio_connected"] is True
         assert r_conn.json()["profile"]["av_offset_ms"] == 185
+        assert not any(c[:2] == ["wpctl", "set-volume"] and c[2] == "94" for c in cmd_log)
+        st_bt = admin.get("/api/audio/status").json()
+        assert st_bt["devices"][0]["audio_connected"] is True
         assert eng.get_active_audio_sync_offsets(is_video=False) == (185, 0)
         assert eng.get_active_audio_sync_offsets(is_video=True) == (0, -185)
 

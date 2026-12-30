@@ -13594,17 +13594,26 @@ function renderAudioOutputCard(opts = {}) {
         devList.innerHTML = devs
           .map((d) => {
             const pills = [];
-            if (d.connected) pills.push(`<span class="badge ok" style="font-size:0.68rem;">CONNECTED</span>`);
-            else if (d.paired) pills.push(`<span class="badge" style="font-size:0.68rem;">PAIRED</span>`);
-            if (d.is_audio) pills.push(`<span class="badge" style="font-size:0.68rem;">AUDIO</span>`);
+            const audioOk = !!d.audio_connected;
+            if (d.connected && audioOk) {
+              pills.push(`<span class="badge ok" style="font-size:0.68rem;">AUDIO CONNECTED</span>`);
+            } else if (d.connected && !audioOk) {
+              pills.push(`<span class="badge" style="font-size:0.68rem; border-color:rgba(245,185,91,0.55); color:#f5b95b;">NO AUDIO (BLE)</span>`);
+            } else if (d.paired) {
+              pills.push(`<span class="badge" style="font-size:0.68rem;">PAIRED</span>`);
+            }
+            if (d.is_audio && !(d.connected && audioOk)) pills.push(`<span class="badge" style="font-size:0.68rem;">AUDIO</span>`);
             if (d.battery_pct != null) pills.push(`<span class="muted" style="font-size:0.72rem;">🔋 ${d.battery_pct}%</span>`);
             else if (d.rssi != null) pills.push(`<span class="muted" style="font-size:0.72rem;">${d.rssi} dBm</span>`);
 
             const savedProf = st.profiles?.[d.sink_key];
             const savedTxt = savedProf ? ` · sync ${fmtSignedMs(savedProf.av_offset_ms || 0)}` : "";
-            const actBtns = d.connected
-              ? `<button type="button" class="btn btn-sm" onclick="btSpeakerAction('disconnect','${esc(d.mac)}',this)">Disconnect</button>`
-              : `<button type="button" class="btn btn-sm btn-primary" onclick="btSpeakerAction('connect','${esc(d.mac)}',this)">${d.paired ? "Connect" : "Pair &amp; Connect"}</button>`;
+            const actBtns =
+              d.connected && audioOk
+                ? `<button type="button" class="btn btn-sm" onclick="btSpeakerAction('disconnect','${esc(d.mac)}',this)">Disconnect</button>`
+                : d.connected && !audioOk
+                ? `<button type="button" class="btn btn-sm btn-primary" onclick="btSpeakerAction('connect','${esc(d.mac)}',this)">Connect Audio</button><button type="button" class="btn btn-sm" onclick="btSpeakerAction('disconnect','${esc(d.mac)}',this)">Disconnect</button>`
+                : `<button type="button" class="btn btn-sm btn-primary" onclick="btSpeakerAction('connect','${esc(d.mac)}',this)">${d.paired ? "Connect" : "Pair &amp; Connect"}</button>`;
             const forgetBtn = d.paired
               ? `<button type="button" class="btn btn-sm btn-subtle" onclick="btSpeakerAction('forget','${esc(d.mac)}',this)" title="Forget speaker">Forget</button>`
               : "";

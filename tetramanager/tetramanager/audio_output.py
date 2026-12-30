@@ -667,9 +667,11 @@ class AudioOutputManager:
         rc, _, err = self._runner(["wpctl", "set-default", str(target["id"])], 3.0, None)
         if rc != 0:
             raise RuntimeError(f"wpctl set-default failed: {err or rc}")
-        # Ensure sink is unmuted and at 100% hardware gain so TetraManager's volume slider has full range
+        # Always unmute; only force 100% hardware gain on local HDMI/ALSA sinks (NEVER on
+        # Bluetooth speakers, where AVRCP Absolute Volume would blast the speaker to max!).
         self._runner(["wpctl", "set-mute", str(target["id"]), "0"], 2.0, None)
-        self._runner(["wpctl", "set-volume", str(target["id"]), "1.0"], 2.0, None)
+        if not target.get("is_bluetooth"):
+            self._runner(["wpctl", "set-volume", str(target["id"]), "1.0"], 2.0, None)
 
         self.refresh_sinks(force=True)
         prof = self._ensure_profile_seeded(target)
@@ -969,19 +971,28 @@ class AudioOutputManager:
                 if not parse_bluetoothctl_info(norm, check_out).get("connected"):
                     raise RuntimeError(f"Bluetooth connect failed for {norm}: {combined_c.strip()[-240:]}")
 
-            # Wait up to 6 seconds for WirePlumber/PipeWire to register the A2DP sink
+            def _wait_for_sink(wait_sec: float) -> Optional[Dict[str, Any]]:
+                deadline = time.monotonic() + (wait_sec if self._runner == self._default_run_cmd else 0.1)
+                while True:
+                    sinks = self.refresh_sinks(force=True)
+                    hit = next(
+                        (s for s in sinks if s.get("sink_key") == skey or s.get("mac") == norm),
+                        None,
+                    )
+                    if hit is not None or time.monotonic() >= deadline:
+                        return hit
+                    time.sleep(0.35)
+
+            # Wait for WirePlumber/PipeWire to register the A2DP sink (Bose/multi-point speakers
+            # can take ~3-5s; if the speaker was stuck in BLE-only mode, cycle disconnect+connect once).
             skey = f"bt:{norm}"
-            found_sink = None
-            deadline = time.monotonic() + (6.0 if self._runner == self._default_run_cmd else 0.1)
-            while True:
-                sinks = self.refresh_sinks(force=True)
-                found_sink = next(
-                    (s for s in sinks if s.get("sink_key") == skey or s.get("mac") == norm),
-                    None,
-                )
-                if found_sink is not None or time.monotonic() >= deadline:
-                    break
-                time.sleep(0.35)
+            found_sink = _wait_for_sink(5.5)
+            if found_sink is None and dev_info.get("connected") and self._runner == self._default_run_cmd:
+                logger.info("BT %s connected without PipeWire A2DP sink; cycling connect to establish A2DP", norm)
+                self._runner(["bluetoothctl", "disconnect", norm], 6.0, None)
+                time.sleep(1.0)
+                self._runner(["bluetoothctl", "connect", norm], 15.0, None)
+                found_sink = _wait_for_sink(6.0)
 
             if found_sink is not None:
                 res = self.select_sink(str(found_sink["id"]), persist=persist)
@@ -989,6 +1000,7 @@ class AudioOutputManager:
                     "ok": True,
                     "mac": norm,
                     "connected": True,
+                    "audio_connected": True,
                     "sink": res["sink"],
                     "profile": res["profile"],
                 }
@@ -997,9 +1009,10 @@ class AudioOutputManager:
                 "ok": True,
                 "mac": norm,
                 "connected": True,
+                "audio_connected": False,
                 "sink": None,
                 "profile": None,
-                "warning": "Device connected, waiting for PipeWire A2DP audio sink.",
+                "warning": "Device connected over Bluetooth, but no A2DP audio sink appeared yet. Click Connect Audio to retry.",
             }
 
     def disconnect_bluetooth_device(self, mac: str) -> Dict[str, Any]:
@@ -1051,6 +1064,13 @@ class AudioOutputManager:
         extra_led_video, extra_vlc_video = compute_audio_sync_offsets(active_prof, is_video=True)
         adapter = self._get_adapter_info()
         devices = self.list_bluetooth_devices(include_unnamed=include_unnamed) if (include_devices and adapter.get("available")) else []
+        bt_sink_keys = {str(s.get("sink_key") or "") for s in sinks if s.get("is_bluetooth")}
+        bt_sink_macs = {str(s.get("mac") or "").upper() for s in sinks if s.get("is_bluetooth") and s.get("mac")}
+        for dev in devices:
+            dev["audio_connected"] = (
+                str(dev.get("sink_key") or "") in bt_sink_keys
+                or str(dev.get("mac") or "").upper() in bt_sink_macs
+            )
         return {
             "pipewire_available": self.pipewire_available,
             "bluetooth_available": bool(adapter.get("available")),
