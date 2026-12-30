@@ -319,6 +319,8 @@ class ShowPlayerMixin:
 
         with self._state_lock:
             self._active_show = target.model_copy(deep=True)
+            self._active_media = None
+            self._active_media_token = 0
             self._loop_show = loop
             self._paused = False
             self._pending_seek = None
@@ -356,6 +358,8 @@ class ShowPlayerMixin:
             in_live_session = bool(self._show_session_active and self._mode == "show")
             self._mode = "idle"
             self._active_show = None
+            self._active_media = None
+            self._active_media_token = 0
             self._calib_driver = None
             self._audio_calib_active = False
             self._audio_calib_driver_fn = None
@@ -375,19 +379,33 @@ class ShowPlayerMixin:
 
     def set_paused(self: ShowEngine, paused: bool) -> None:
         with self._state_lock:
-            if self._mode != "show":
+            if self._mode == "show":
+                self._paused = paused
+                wake = True
+            elif self._active_media is not None:
+                self._active_media["paused"] = bool(paused)
+                wake = False
+            else:
                 return
-            self._paused = paused
-        self._playback_wake.set()
+        if wake:
+            self._playback_wake.set()
         self.media.pause(paused)
 
     def seek_show(self: ShowEngine, seconds: float) -> None:
+        sec = max(0.0, float(seconds))
+        standalone_seek: Optional[float] = None
         with self._state_lock:
-            if self._mode != "show":
+            if self._mode == "show":
+                self._pending_seek = sec
+                self._playback_wake.set()
                 return
-            self._pending_seek = max(0.0, float(seconds))
-        self._playback_wake.set()
-        self.media.seek(seconds)
+            if self._active_media is not None:
+                dur = float(self._active_media.get("duration_sec") or 0.0)
+                clamped = min(dur, sec) if dur > 0 else sec
+                self._active_media["position_sec"] = clamped
+                standalone_seek = clamped
+        if standalone_seek is not None:
+            self.media.seek(standalone_seek)
 
     def _run_pre_show_idle_fade_out(self: ShowEngine, start_cmd_seq: int) -> bool:
         """Smoothly fade lit idle room lights to black using exact toggle `off_ms` before FSEQ frame 0.
@@ -870,7 +888,11 @@ class ShowPlayerMixin:
                 init_global_av_ms = self.config.av_offset_ms
                 init_lookahead_req = self.config.lookahead_ms
                 init_ctrls = [c for c in self.config.controllers if c.enabled and c.ip]
-                init_sink_led_ms, _ = self.audio.get_sync_offsets(self.config, is_video=media_is_video)
+                init_sink_led_ms, _ = (
+                    self.audio.get_sync_offsets(self.config, is_video=media_is_video)
+                    if media_path
+                    else (0, 0)
+                )
             with self._state_lock:
                 init_show_av_ms = (
                     self._active_show.av_offset_ms
@@ -997,7 +1019,11 @@ class ShowPlayerMixin:
                     global_av_offset_ms = cfg.av_offset_ms
                     media_audio_delay_ms = cfg.media_audio_delay_ms
                     volume = cfg.volume
-                    sink_led_ms, sink_vlc_ms = self.audio.get_sync_offsets(cfg, is_video=media_is_video)
+                    sink_led_ms, sink_vlc_ms = (
+                        self.audio.get_sync_offsets(cfg, is_video=media_is_video)
+                        if media_path
+                        else (0, 0)
+                    )
 
                 enabled_ctrls = [c for c in controllers if c.enabled]
                 telem_map = getattr(self.controllers, "_telemetry", None) or {}

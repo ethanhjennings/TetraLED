@@ -82,6 +82,11 @@ class PlayRequest(BaseModel):
     loop: bool = False
 
 
+class PlayMediaRequest(BaseModel):
+    filename: str
+    loop: bool = False
+
+
 class PauseRequest(BaseModel):
     paused: bool
 
@@ -1647,6 +1652,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 if sc is None or sc.private:
                     st["active_scene_id"] = ""
             active_show = st.get("active_show")
+            if st.get("active_media") is not None:
+                st["active_media"] = None
+                if st.get("mode") == "idle":
+                    st["position_sec"] = 0.0
+                    st["duration_sec"] = 0.0
+                    st["paused"] = False
+                    st["loop"] = False
             if isinstance(active_show, dict) and active_show.get("private"):
                 st["active_show"] = None
                 st["mode"] = "idle"
@@ -3013,12 +3025,28 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @app.post("/api/playback/media/start")
+    async def start_media_playback(req: PlayMediaRequest):
+        try:
+            media_state = await asyncio.to_thread(engine.start_media, req.filename, req.loop)
+            await ws_hub.broadcast_event("state_changed", {"scope": "all"})
+            return {"ok": True, "media": media_state}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
     @app.post("/api/playback/stop")
     async def stop_playback(request: Request):
         if getattr(request.state, "auth_role", "admin") == "guest":
-            cur = engine.get_status().get("active_show")
+            st_cur = engine.get_status()
+            cur = st_cur.get("active_show")
             if isinstance(cur, dict) and cur.get("private"):
                 raise HTTPException(status_code=403, detail="Cannot stop a private show in Guest Mode")
+            if st_cur.get("active_media") is not None and not cur:
+                raise HTTPException(status_code=403, detail="Cannot stop admin media playback in Guest Mode")
         engine.stop_show()
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {"ok": True}
@@ -3037,18 +3065,24 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     @app.post("/api/playback/pause")
     async def pause_playback(req: PauseRequest, request: Request):
         if getattr(request.state, "auth_role", "admin") == "guest":
-            cur = engine.get_status().get("active_show")
+            st_cur = engine.get_status()
+            cur = st_cur.get("active_show")
             if isinstance(cur, dict) and cur.get("private"):
                 raise HTTPException(status_code=403, detail="Cannot pause a private show in Guest Mode")
+            if st_cur.get("active_media") is not None and not cur:
+                raise HTTPException(status_code=403, detail="Cannot pause admin media playback in Guest Mode")
         engine.set_paused(req.paused)
         return {"ok": True}
 
     @app.post("/api/playback/seek")
     async def seek_playback(req: SeekRequest, request: Request):
         if getattr(request.state, "auth_role", "admin") == "guest":
-            cur = engine.get_status().get("active_show")
+            st_cur = engine.get_status()
+            cur = st_cur.get("active_show")
             if isinstance(cur, dict) and cur.get("private"):
                 raise HTTPException(status_code=403, detail="Cannot seek a private show in Guest Mode")
+            if st_cur.get("active_media") is not None and not cur:
+                raise HTTPException(status_code=403, detail="Cannot seek admin media playback in Guest Mode")
         engine.seek_show(req.seconds)
         return {"ok": True}
 
@@ -3177,6 +3211,13 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             if sc is None or sc.private:
                 out["active_scene_id"] = ""
         active_show = out.get("active_show")
+        if out.get("active_media") is not None:
+            out["active_media"] = None
+            if out.get("mode") == "idle":
+                out["position_sec"] = 0.0
+                out["duration_sec"] = 0.0
+                out["paused"] = False
+                out["loop"] = False
         if isinstance(active_show, dict) and active_show.get("private"):
             out["active_show"] = None
             out["mode"] = "idle"

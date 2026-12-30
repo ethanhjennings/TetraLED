@@ -124,14 +124,21 @@ let activeShowId = "";
 let activeShowFseq = "";
 let activeShowPaused = false;
 let activeShowName = "";
+let activeMediaFile = "";
+let activeMediaType = "";
+let activeMediaLoop = false;
+let activeMediaPaused = false;
 let activeEngineMode = "idle";
 let activeSceneId = "";
 let _masterAnimUntil = 0;
 let _deferredHomeRenderTimer = null;
 let activeShowAvMs = 0;
 let tvAudioDelayMs = 0;
+let playbackVolume = 100;
+let _lastNonZeroVolume = 100;
 let npAvDragging = false;
 let npTvAvDragging = false;
+let npVolDragging = false;
 const showAvTimers = {};
 const briTimers = {};
 const groupBriTimers = {};
@@ -1227,12 +1234,7 @@ function syncControlsFromConfig() {
     appConfig.av_offset_ms
   );
   syncTvAudioDelayUi(appConfig.media_audio_delay_ms ?? 0);
-  setSliderIfIdle(
-    document.getElementById("volumeSlider"),
-    appConfig.volume,
-    document.getElementById("volumeVal"),
-    appConfig.volume
-  );
+  syncVolumeUi(appConfig.volume ?? 100);
   setSliderIfIdle(
     document.getElementById("gammaSlider"),
     appConfig.gamma,
@@ -1680,7 +1682,12 @@ bindSlider(
     return { media_audio_delay_ms: tvAudioDelayMs };
   }
 );
-bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => ({ volume: +v }));
+bindSlider("volumeSlider", "volumeVal", (v) => v, (v) => {
+  const clamped = Math.max(0, Math.min(100, Math.round(+v || 0)));
+  if (appConfig) appConfig.volume = clamped;
+  syncVolumeUi(clamped, { skipSettings: true });
+  return { volume: clamped };
+});
 bindSlider("gammaSlider", "gammaVal", (v) => (+v).toFixed(1), (v) => ({ gamma: +v }));
 function fmtBlackFloor(v) {
   const n = Math.max(0, Math.min(1, Number(v ?? 0.5)));
@@ -2707,6 +2714,13 @@ function applyStatusPayload(st) {
   const prevShowPaused = activeShowPaused;
   const prevEngineMode = activeEngineMode;
   const prevShowName = activeShowName;
+  const prevMediaFile = activeMediaFile;
+  const prevMediaType = activeMediaType;
+  const prevMediaLoop = activeMediaLoop;
+  const prevMediaPaused = activeMediaPaused;
+  if (st.volume !== undefined && !npVolDragging) {
+    syncVolumeUi(st.volume);
+  }
   const sp = st.static_playback || null;
   if (sp && sp.rev !== undefined) {
     if (window._lastStaticPlaybackRev !== undefined && window._lastStaticPlaybackRev !== sp.rev) {
@@ -2736,18 +2750,30 @@ function applyStatusPayload(st) {
     }
   }
 
+  const npAvWrap = document.getElementById("npAvWrap");
+  const npVolWrap = document.getElementById("npVolumeWrap");
   if (st.mode === "sequencer") {
     activeEngineMode = "sequencer";
     activeShowId = "";
     activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
+    activeMediaFile = "";
+    activeMediaType = "";
+    activeMediaLoop = false;
+    activeMediaPaused = false;
     npCard?.classList.add("hidden");
     badge.textContent = `Sequencer Live · ${st.fps} Hz`;
   } else if (st.mode === "show" && st.active_show) {
     activeEngineMode = "show";
+    activeMediaFile = "";
+    activeMediaType = "";
+    activeMediaLoop = false;
+    activeMediaPaused = false;
     badge.textContent = `${st.paused ? "Paused" : "Playing"} · ${st.active_show.name}`;
     npCard.classList.remove("hidden");
+    if (npAvWrap) npAvWrap.classList.remove("hidden");
+    if (npVolWrap) npVolWrap.classList.remove("hidden");
     activeShowId = st.active_show.id || "";
     activeShowFseq = st.active_show.fseq_file || "";
     activeShowPaused = !!st.paused;
@@ -2783,6 +2809,10 @@ function applyStatusPayload(st) {
     activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
+    activeMediaFile = "";
+    activeMediaType = "";
+    activeMediaLoop = false;
+    activeMediaPaused = false;
     npCard.classList.add("hidden");
     const src = st.bridge.source_ip || "xLights";
     if (st.bridge.streaming) {
@@ -2797,7 +2827,40 @@ function applyStatusPayload(st) {
     activeShowFseq = "";
     activeShowPaused = false;
     activeShowName = "";
-    npCard.classList.add("hidden");
+    const activeMedia = st.active_media && st.active_media.filename ? st.active_media : null;
+    if (activeMedia) {
+      activeMediaFile = activeMedia.filename;
+      activeMediaType = activeMedia.media_type || "audio";
+      activeMediaLoop = !!activeMedia.loop;
+      activeMediaPaused = !!st.paused;
+      npCard.classList.remove("hidden");
+      if (npAvWrap) npAvWrap.classList.add("hidden");
+      if (npVolWrap) npVolWrap.classList.remove("hidden");
+      document.getElementById("npTitle").textContent = activeMediaFile;
+      const isVideoMedia = activeMediaType === "video";
+      document.getElementById("npSub").textContent =
+        `${isVideoMedia ? "HDMI Video" : "Audio"}${activeMediaLoop ? " · Loop" : ""} · Room lights active`;
+      const dur = Number(st.duration_sec) || 0;
+      const pos = Number(st.position_sec) || 0;
+      seek.max = Math.max(1, dur);
+      if (!isSliderBusy(seek)) seek.value = Math.min(seek.max, Math.max(0, pos));
+      document.getElementById("timeCur").textContent = fmtTime(pos);
+      document.getElementById("timeDur").textContent = dur > 0 ? fmtTime(dur) : "--:--";
+      btnPause.textContent = activeMediaPaused ? "Resume" : "Pause";
+      btnPause.dataset.paused = activeMediaPaused ? "1" : "0";
+      const npTvWrap = document.getElementById("npTvAvWrap");
+      if (npTvWrap) npTvWrap.classList.toggle("hidden", !isVideoMedia);
+      const npTvSlider = document.getElementById("npTvAvSlider");
+      if (isVideoMedia && npTvSlider && !npTvAvDragging && !isSliderBusy(npTvSlider)) {
+        syncTvAudioDelayUi(st.media_audio_delay_ms ?? 0);
+      }
+    } else {
+      activeMediaFile = "";
+      activeMediaType = "";
+      activeMediaLoop = false;
+      activeMediaPaused = false;
+      npCard.classList.add("hidden");
+    }
     if (st.active_scene_id !== undefined && st.active_scene_id !== activeSceneId) {
       activeSceneId = st.active_scene_id || "";
       renderHomeScenes();
@@ -2821,7 +2884,8 @@ function applyStatusPayload(st) {
       off: "Off",
     };
     const ovSuffix = st.custom_effects_count > 0 ? ` · ${st.custom_effects_count} custom` : "";
-    badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix} · ${st.fps} Hz`;
+    const mediaSuffix = activeMediaFile ? ` · ${activeMediaPaused ? "Media Paused" : "Playing Media"}` : "";
+    badge.textContent = `${modeNames[st.idle_mode] || st.idle_mode}${ovSuffix}${mediaSuffix} · ${st.fps} Hz`;
   }
   if (audioOutState && typeof st.audio_calibration_active === "boolean" && audioOutState.calibration_active !== st.audio_calibration_active) {
     audioOutState.calibration_active = st.audio_calibration_active;
@@ -2844,6 +2908,15 @@ function applyStatusPayload(st) {
   ) {
     renderHomeShows();
   }
+  if (
+    activeMediaFile !== prevMediaFile ||
+    activeMediaType !== prevMediaType ||
+    activeMediaLoop !== prevMediaLoop ||
+    activeMediaPaused !== prevMediaPaused ||
+    activeShowId !== prevShowId
+  ) {
+    renderMediaList();
+  }
   _syncShowStateUi();
   _syncBridgeBlockedUi(st.bridge);
   syncMasterPowerToggle();
@@ -2864,9 +2937,14 @@ document.getElementById("btnStop").addEventListener("click", async () => {
 
 document.getElementById("btnPause").addEventListener("click", async (e) => {
   const paused = e.target.dataset.paused !== "1";
-  activeShowPaused = paused;
-  renderHomeShows();
-  _syncShowStateUi();
+  if (activeShowId) {
+    activeShowPaused = paused;
+    renderHomeShows();
+    _syncShowStateUi();
+  } else if (activeMediaFile) {
+    activeMediaPaused = paused;
+    renderMediaList();
+  }
   try {
     await api("/api/playback/pause", {
       method: "POST",
@@ -2957,6 +3035,48 @@ if (npAvEl) {
     npAvDragging = false;
     if (!activeShowId) return;
     pushShowAvOffset(activeShowId, +e.target.value, true);
+  });
+}
+
+function syncVolumeUi(vol, { skipSettings = false, skipNowPlaying = false } = {}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(vol ?? 100))));
+  playbackVolume = clamped;
+  if (clamped > 0) _lastNonZeroVolume = clamped;
+  const s1 = document.getElementById("volumeSlider");
+  const v1 = document.getElementById("volumeVal");
+  const s2 = document.getElementById("npVolumeSlider");
+  const v2 = document.getElementById("npVolumeVal");
+  const btnMute = document.getElementById("btnNpMute");
+  if (!skipSettings && s1 && !isSliderBusy(s1)) s1.value = clamped;
+  if (v1) v1.textContent = clamped;
+  if (!skipNowPlaying && s2 && !npVolDragging && !isSliderBusy(s2)) s2.value = clamped;
+  if (v2) v2.textContent = `${clamped}%`;
+  if (btnMute) btnMute.textContent = clamped <= 0 ? "Unmute" : "Mute";
+}
+
+window.setPlaybackVolume = function (vol, isLive = false) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(vol ?? 100))));
+  if (appConfig) appConfig.volume = clamped;
+  syncVolumeUi(clamped);
+  scheduleSettingsPatch({ volume: clamped }, isLive);
+};
+
+window.togglePlaybackMute = function () {
+  const next = playbackVolume <= 0 ? Math.max(10, _lastNonZeroVolume || 100) : 0;
+  setPlaybackVolume(next, false);
+};
+
+const npVolEl = document.getElementById("npVolumeSlider");
+if (npVolEl) {
+  npVolEl.addEventListener("pointerdown", () => { npVolDragging = true; });
+  npVolEl.addEventListener("pointerup", () => { npVolDragging = false; });
+  npVolEl.addEventListener("pointercancel", () => { npVolDragging = false; });
+  npVolEl.addEventListener("input", (e) => {
+    setPlaybackVolume(+e.target.value, true);
+  });
+  npVolEl.addEventListener("change", (e) => {
+    npVolDragging = false;
+    setPlaybackVolume(+e.target.value, false);
   });
 }
 
@@ -11625,16 +11745,22 @@ window.toggleQuickShow = async function (showId) {
 };
 
 window.stopQuickShow = async function () {
+  const wasMediaOnly = !activeShowId && !!activeMediaFile;
   activeEngineMode = "idle";
   activeShowId = "";
   activeShowFseq = "";
   activeShowPaused = false;
   activeShowName = "";
+  activeMediaFile = "";
+  activeMediaType = "";
+  activeMediaLoop = false;
+  activeMediaPaused = false;
   renderHomeShows();
+  renderMediaList();
   _syncShowStateUi();
   try {
     await api("/api/playback/stop", { method: "POST" });
-    toast("Show stopped");
+    toast(wasMediaOnly ? "Media stopped" : "Show stopped");
   } catch (e) {
     toast("Stop failed: " + e.message);
   }
@@ -11718,25 +11844,65 @@ async function loadFiles() {
         .join("")
     : `<div class="muted">No .fseq files uploaded yet.</div>`;
 
+  renderMediaList();
+}
+
+function renderMediaList() {
   const ml = document.getElementById("mediaList");
-  ml.innerHTML = filesCache.media.length
-    ? filesCache.media
-        .map(
-          (m, idx) => `
-          <div class="list-item">
+  if (!ml) return;
+  const media = (filesCache && filesCache.media) || [];
+  ml.innerHTML = media.length
+    ? media
+        .map((m, idx) => {
+          const isPlaying = !activeShowId && activeMediaFile === m.filename;
+          const statusBadge = isPlaying
+            ? ` <span class="badge ${activeMediaPaused ? "badge-warn" : "badge-ok"}">${activeMediaPaused ? "PAUSED" : (activeMediaLoop ? "LOOPING" : "PLAYING")}</span>`
+            : "";
+          const playBtns = isPlaying
+            ? `<button class="btn btn-danger btn-sm" onclick="stopQuickShow()">Stop</button>`
+            : `<button class="btn btn-primary btn-sm" onclick="playMediaFile(${idx}, false)">&#9654; Play</button>
+              <button class="btn btn-sm" onclick="playMediaFile(${idx}, true)" title="Play continuously on loop">Loop</button>`;
+          return `
+          <div class="list-item"${isPlaying ? ' style="border-color:rgba(124,92,255,0.55);"' : ""}>
             <div style="flex:1; min-width:0; word-break:break-word;">
               <strong>${esc(m.filename)}</strong>
-              <div class="muted"><span class="badge ${m.media_type === "video" ? "badge-video" : "badge-ok"}">${m.media_type.toUpperCase()}</span> ${fmtBytes(m.size_bytes)}</div>
+              <div class="muted"><span class="badge ${m.media_type === "video" ? "badge-video" : "badge-ok"}">${m.media_type.toUpperCase()}</span>${statusBadge} ${fmtBytes(m.size_bytes)}</div>
             </div>
             <div class="btn-row">
+              ${playBtns}
               <button class="btn btn-sm" onclick="openEditFile('media', ${idx})">Edit</button>
               <button class="btn btn-danger btn-sm" onclick="deleteFileByIndex('media', ${idx})">Delete</button>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("")
     : `<div class="muted">No audio or video files uploaded yet.</div>`;
 }
+
+window.playMediaFile = async function (idx, loop = false) {
+  const m = ((filesCache && filesCache.media) || [])[idx];
+  if (!m) return;
+  try {
+    await api("/api/playback/media/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: m.filename, loop: !!loop }),
+    });
+    activeShowId = "";
+    activeShowFseq = "";
+    activeShowPaused = false;
+    activeShowName = "";
+    activeMediaFile = m.filename;
+    activeMediaType = m.media_type || "audio";
+    activeMediaLoop = !!loop;
+    activeMediaPaused = false;
+    renderMediaList();
+    toast(`Playing ${m.filename}${loop ? " (loop)" : ""}`);
+  } catch (e) {
+    toast("Play media failed: " + e.message);
+  }
+  pollStatus();
+};
 
 function setFileEditModalDetails(kind, f) {
   const isFseq = kind === "fseq";

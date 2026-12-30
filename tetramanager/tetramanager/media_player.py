@@ -162,7 +162,7 @@ class MpvMediaPlayer:
         self._is_windows = platform.system().lower() == "windows"
         self._mpv_bin = shutil.which("mpv")
         self._libvlc_path = find_libvlc_path()
-        self._volume = 85
+        self._volume = 100
         self._audio_delay_ms = max(-2000, min(2000, int(audio_delay_ms)))
         self._req_id = 0
         self._session_counter = 0
@@ -571,6 +571,36 @@ class MpvMediaPlayer:
             return None
         return None
 
+    def get_playback_info(self) -> Dict[str, Any]:
+        """Return `{position_sec, duration_sec, ended}` for standalone audio/video playback."""
+        if self._active_backend == "mpv":
+            if self._proc is None or self._proc.poll() is not None:
+                self._playing = False
+                return {"position_sec": None, "duration_sec": None, "ended": True}
+            pos_r = self._send_mpv_cmd(["get_property", "playback-time"])
+            dur_r = self._send_mpv_cmd(["get_property", "duration"])
+            eof_r = self._send_mpv_cmd(["get_property", "eof-reached"])
+            pos = float(pos_r["data"]) if (pos_r and pos_r.get("error") == "success" and isinstance(pos_r.get("data"), (int, float))) else None
+            dur = float(dur_r["data"]) if (dur_r and dur_r.get("error") == "success" and isinstance(dur_r.get("data"), (int, float))) else None
+            ended = bool(eof_r and eof_r.get("error") == "success" and eof_r.get("data") is True)
+            if ended:
+                self._playing = False
+            return {"position_sec": pos, "duration_sec": dur, "ended": ended}
+        if self._active_backend == "vlc":
+            if not self._playing:
+                return {"position_sec": None, "duration_sec": None, "ended": True}
+            resp = self._send_vlc_cmd({"cmd": "time"})
+            if not resp or not resp.get("ok"):
+                return {"position_sec": None, "duration_sec": None, "ended": False}
+            state = resp.get("state")
+            if state in (5, 6, 7):  # Stopped / Ended / Error
+                self._playing = False
+                return {"position_sec": None, "duration_sec": None, "ended": True}
+            pos = float(resp["time_sec"]) if isinstance(resp.get("time_sec"), (int, float)) else None
+            dur = float(resp["duration_sec"]) if isinstance(resp.get("duration_sec"), (int, float)) else None
+            return {"position_sec": pos, "duration_sec": dur, "ended": False}
+        return {"position_sec": None, "duration_sec": None, "ended": True}
+
     # ------------------------------------------------------------------
     # mpv JSON IPC transport
     # ------------------------------------------------------------------
@@ -658,6 +688,9 @@ def _load_libvlc(libvlc_path: str):
     lib.libvlc_media_player_set_pause.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.libvlc_media_player_get_time.argtypes = [ctypes.c_void_p]
     lib.libvlc_media_player_get_time.restype = ctypes.c_int64
+    if hasattr(lib, "libvlc_media_player_get_length"):
+        lib.libvlc_media_player_get_length.argtypes = [ctypes.c_void_p]
+        lib.libvlc_media_player_get_length.restype = ctypes.c_int64
     lib.libvlc_media_player_set_time.argtypes = [ctypes.c_void_p, ctypes.c_int64]
     lib.libvlc_media_player_get_state.argtypes = [ctypes.c_void_p]
     lib.libvlc_media_player_get_state.restype = ctypes.c_int
@@ -1146,6 +1179,14 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
             reply({"ok": True})
         elif cmd == "time":
             state, smooth_sec, edge_locked = sample_vlc_clock()
+            dur_sec = None
+            if hasattr(lib, "libvlc_media_player_get_length"):
+                try:
+                    len_ms = int(lib.libvlc_media_player_get_length(mp))
+                    if len_ms > 0:
+                        dur_sec = len_ms / 1000.0
+                except Exception:
+                    dur_sec = None
             if state in (6, 7):  # Ended / Error -> immediately clear video back to black!
                 is_playing_media = False
                 reset_vlc_clock()
@@ -1154,11 +1195,11 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                     active_video = False
                     recreate_black_frame()
                     set_screen_visible(keep_black_after_stop)
-                reply({"ok": True, "time_sec": None, "state": state, "edge_locked": False})
+                reply({"ok": True, "time_sec": None, "duration_sec": dur_sec, "state": state, "edge_locked": False})
             elif state in (3, 4) and smooth_sec is not None:
-                reply({"ok": True, "time_sec": smooth_sec, "state": state, "edge_locked": edge_locked})
+                reply({"ok": True, "time_sec": smooth_sec, "duration_sec": dur_sec, "state": state, "edge_locked": edge_locked})
             else:
-                reply({"ok": True, "time_sec": None, "state": state, "edge_locked": False})
+                reply({"ok": True, "time_sec": None, "duration_sec": dur_sec, "state": state, "edge_locked": False})
         elif cmd == "pause":
             sample_vlc_clock()
             lib.libvlc_media_player_set_pause(mp, 1 if req.get("value") else 0)
@@ -1171,7 +1212,7 @@ def _run_vlc_daemon(libvlc_path: str, volume: int, show_black: bool, headless: b
                 audio_delay_applied = False
             reply({"ok": True})
         elif cmd == "volume":
-            vol = max(0, min(100, int(req.get("value", 85))))
+            vol = max(0, min(100, int(req.get("value", 100))))
             if hasattr(lib, "libvlc_audio_set_mute"):
                 lib.libvlc_audio_set_mute(mp, 0)
             lib.libvlc_audio_set_volume(mp, vol)
@@ -1261,7 +1302,7 @@ def _main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--vlc-daemon", action="store_true")
     parser.add_argument("--libvlc", default="libvlc.so.5")
-    parser.add_argument("--volume", type=int, default=85)
+    parser.add_argument("--volume", type=int, default=100)
     parser.add_argument("--show-black", action="store_true")
     parser.add_argument("--headless", action="store_true")
     args = parser.parse_args()

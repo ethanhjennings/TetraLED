@@ -1459,6 +1459,136 @@ def test_audio_output_bluetooth_profiles_calibration_and_rbac():
         eng.streamer.close()
 
 
+def test_volume_default_and_standalone_media_playback():
+    """Verify default volume is 100% and Admin can play/pause/seek/stop audio & video
+    directly from the Shows & Media library while keeping room lights idle and Guest RBAC enforced."""
+    import os
+    from fastapi.testclient import TestClient
+    from tetramanager.audio_output import AudioOutputManager
+    from tetramanager.media_player import MpvMediaPlayer
+    from tetramanager.models import AppConfig
+    from tetramanager.server import create_app
+
+    # 1. Default volume is 100% in config and media player
+    assert AppConfig().volume == 100
+    assert MpvMediaPlayer()._volume == 100
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.audio = AudioOutputManager(eng, cmd_runner=lambda args, timeout=5.0, stdin_text=None: (0, "[]", ""))
+        eng.security.set_ui_password("admin-password-123", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        # Seed sample audio and video files in media_dir
+        os.makedirs(eng.media_dir, exist_ok=True)
+        with open(os.path.join(eng.media_dir, "song.mp3"), "wb") as f:
+            f.write(b"ID3testaudio")
+        with open(os.path.join(eng.media_dir, "clip.mp4"), "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42")
+
+        play_calls: list[dict] = []
+        vol_calls: list[int] = []
+        pause_calls: list[bool] = []
+        seek_calls: list[float] = []
+        stop_calls: list[int] = []
+        pb_info = {"position_sec": 12.5, "duration_sec": 95.0, "ended": False}
+
+        def fake_play(path, is_video=False, volume=100, start_paused=False, audio_delay_ms=0, start_seek_sec=0.0, **_kw):
+            play_calls.append(
+                {
+                    "path": path,
+                    "is_video": is_video,
+                    "volume": volume,
+                    "audio_delay_ms": audio_delay_ms,
+                }
+            )
+            return True
+
+        eng.media._libvlc_path = "mock_vlc"
+        eng.media.play = fake_play  # type: ignore[assignment]
+        eng.media.set_volume = lambda v: vol_calls.append(int(v))  # type: ignore[assignment]
+        eng.media.pause = lambda p: pause_calls.append(bool(p))  # type: ignore[assignment]
+        eng.media.seek = lambda s: seek_calls.append(float(s))  # type: ignore[assignment]
+        eng.media.stop = lambda: stop_calls.append(1)  # type: ignore[assignment]
+        eng.media.get_playback_info = lambda: dict(pb_info)  # type: ignore[assignment]
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "admin-password-123"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # 2. Validation: path traversal -> 400, missing file -> 404
+        assert admin.post("/api/playback/media/start", json={"filename": "../secret.mp3"}).status_code == 400
+        assert admin.post("/api/playback/media/start", json={"filename": "missing.mp3"}).status_code == 404
+        assert guest.post("/api/playback/media/start", json={"filename": "song.mp3"}).status_code == 403
+
+        # 3. Admin starts standalone audio -> idle lights remain active, default volume 100%
+        r_aud = admin.post("/api/playback/media/start", json={"filename": "song.mp3", "loop": False})
+        assert r_aud.status_code == 200
+        body_aud = r_aud.json()
+        assert body_aud["media"]["filename"] == "song.mp3"
+        assert body_aud["media"]["media_type"] == "audio"
+        assert body_aud["media"]["loop"] is False
+        assert play_calls[-1]["is_video"] is False
+        assert play_calls[-1]["volume"] == 100
+        assert play_calls[-1]["audio_delay_ms"] == 0
+
+        # Wait briefly for the 250ms watcher tick to populate position/duration from get_playback_info
+        deadline = time.monotonic() + 1.2
+        st_admin = admin.get("/api/status").json()
+        while st_admin.get("duration_sec", 0.0) <= 0.0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+            st_admin = admin.get("/api/status").json()
+        assert st_admin["mode"] == "idle"
+        assert st_admin["volume"] == 100
+        assert st_admin["active_media"]["filename"] == "song.mp3"
+        assert st_admin["duration_sec"] == 95.0
+        assert st_admin["position_sec"] == 12.5
+        assert st_admin["paused"] is False
+
+        # 4. Guest RBAC: cannot see active_media or control/stop Admin standalone media or change volume
+        st_guest = guest.get("/api/status").json()
+        assert st_guest["active_media"] is None
+        assert st_guest["position_sec"] == 0.0 and st_guest["duration_sec"] == 0.0
+        assert guest.post("/api/playback/pause", json={"paused": True}).status_code == 403
+        assert guest.post("/api/playback/seek", json={"seconds": 20.0}).status_code == 403
+        assert guest.post("/api/playback/stop").status_code == 403
+        assert guest.patch("/api/settings", json={"volume": 40}).status_code == 403
+
+        # 5. Admin live volume update + pause + seek
+        r_vol = admin.patch("/api/settings", json={"volume": 65, "live": True})
+        assert r_vol.status_code == 200
+        assert vol_calls and vol_calls[-1] == 65
+        assert admin.get("/api/status").json()["volume"] == 65
+
+        assert admin.post("/api/playback/pause", json={"paused": True}).status_code == 200
+        assert pause_calls[-1] is True
+        assert admin.get("/api/status").json()["paused"] is True
+
+        assert admin.post("/api/playback/seek", json={"seconds": 33.5}).status_code == 200
+        assert seek_calls[-1] == 33.5
+
+        # 6. Admin switches directly to HDMI video with loop=True & TV audio delay applied
+        assert admin.patch("/api/settings", json={"media_audio_delay_ms": -120}).status_code == 200
+        r_vid = admin.post("/api/playback/media/start", json={"filename": "clip.mp4", "loop": True})
+        assert r_vid.status_code == 200
+        assert r_vid.json()["media"]["media_type"] == "video"
+        assert r_vid.json()["media"]["loop"] is True
+        assert play_calls[-1]["is_video"] is True
+        assert play_calls[-1]["volume"] == 65
+        assert play_calls[-1]["audio_delay_ms"] == -120
+
+        # 7. Admin stop clears standalone media cleanly
+        assert admin.post("/api/playback/stop").status_code == 200
+        assert stop_calls
+        st_done = admin.get("/api/status").json()
+        assert st_done["mode"] == "idle"
+        assert st_done["active_media"] is None
+
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -1473,7 +1603,8 @@ def run_all() -> None:
     test_hue_mixed_on_off_delta_groupcast_and_multi_op_no_starvation()
     test_hue_show_start_handoff_extra_confirm_and_verify()
     test_audio_output_bluetooth_profiles_calibration_and_rbac()
-    print("tests/test_jobs_media_and_sync.py OK (13 tests)")
+    test_volume_default_and_standalone_media_playback()
+    print("tests/test_jobs_media_and_sync.py OK (14 tests)")
 
 
 if __name__ == "__main__":

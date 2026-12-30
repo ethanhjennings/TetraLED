@@ -1086,7 +1086,7 @@ class AppConfig(BaseModel):
     media_audio_delay_ms: int = Field(default=0, ge=-2000, le=2000)
     preferred_audio_sink: str = Field(default="")
     audio_output_profiles: Dict[str, AudioOutputProfile] = Field(default_factory=dict)
-    volume: int = Field(default=85, ge=0, le=100)
+    volume: int = Field(default=100, ge=0, le=100)
     hdmi_video_output: str = "auto"  # "auto", "drm" (Pi Lite headless), "gpu"
     hdmi_black_screen: bool = True   # Keep HDMI TV pure black whenever no video is playing
     show_static_lights_mode: Literal["turn_off", "dim", "keep"] = "turn_off"

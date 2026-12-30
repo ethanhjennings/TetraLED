@@ -739,17 +739,21 @@ class AudioOutputManager:
         return saved
 
     def _apply_live_vlc_audio_delay(self) -> None:
-        """If a video show is actively playing, push updated audio-vs-video delay live to VLC."""
+        """If a video show or standalone video is actively playing, push updated audio-vs-video delay live to VLC."""
         try:
             cfg = self.engine.get_config()
             with self.engine._state_lock:
                 show = self.engine._active_show
                 in_show = (self.engine._mode == "show") and (show is not None)
+                active_media = dict(self.engine._active_media) if self.engine._active_media else None
             if in_show and show is not None and show.media_file:
                 is_video = (show.media_type == "video") or (
                     show.media_type == "none" and str(show.media_file).lower().endswith((".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"))
                 )
                 _, extra_vlc = self.get_sync_offsets(cfg, is_video=is_video)
+                self.engine.media.set_audio_delay_ms(cfg.media_audio_delay_ms + extra_vlc)
+            elif active_media is not None and active_media.get("media_type") == "video":
+                _, extra_vlc = self.get_sync_offsets(cfg, is_video=True)
                 self.engine.media.set_audio_delay_ms(cfg.media_audio_delay_ms + extra_vlc)
         except Exception:
             pass

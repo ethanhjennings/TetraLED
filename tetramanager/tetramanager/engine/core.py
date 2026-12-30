@@ -211,6 +211,10 @@ class ShowEngine(
         self._audio_calib_active: bool = False
         self._audio_calib_token: int = 0
         self._audio_calib_driver_fn: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
+        # Standalone direct media playback (audio/video from Shows & Media tab without an .fseq show;
+        # keeps room lights running in idle mode so lights stay live and controllable!)
+        self._active_media: Optional[Dict[str, Any]] = None
+        self._active_media_token: int = 0
 
         # Runtime static (non-show) light management during active playback (never mutates saved pre-show config!)
         self._playback_static_active: bool = False
@@ -263,6 +267,9 @@ class ShowEngine(
             if fn is not self._audio_calib_driver_fn:
                 self._audio_calib_active = False
                 self._audio_calib_driver_fn = None
+            if fn is not None:
+                self._active_media = None
+                self._active_media_token = 0
             if fn is not None and self._mode != "idle":
                 self._mode = "idle"
                 self._active_show = None
@@ -349,6 +356,135 @@ class ShowEngine(
             self.stop_audio_sync_calibration()
             raise RuntimeError("Failed to launch audio sync calibration click track")
         return {"ok": True, "calibration_active": True}
+
+    def start_media(self, filename: str, loop: bool = False) -> Dict[str, Any]:
+        """Play a standalone audio or HDMI video file directly from `media_dir` while keeping room lights active."""
+        raw_name = str(filename or "").strip()
+        if not raw_name or os.path.basename(raw_name) != raw_name or raw_name in (".", ".."):
+            raise ValueError("Invalid media filename")
+        root = os.path.abspath(self.media_dir)
+        full_path = os.path.abspath(os.path.join(root, raw_name))
+        if os.path.dirname(full_path) != root or not os.path.isfile(full_path):
+            raise FileNotFoundError(f"Media file not found: {raw_name}")
+        if not self.media.available:
+            raise RuntimeError("No media backend (libvlc/mpv) available")
+
+        # Stop any active .fseq show, sequencer session, or calibration while leaving idle lights running
+        with self._state_lock:
+            need_stop = (self._mode != "idle") or (self._calib_driver is not None) or self._audio_calib_active
+        if need_stop:
+            self.stop_show(restore_static_lights=True)
+
+        media_type = detect_media_type(raw_name)
+        is_video = media_type == "video"
+        cfg = self.get_config()
+        self.audio.refresh_sinks(force=False)
+        self.audio.wake_bluetooth_sink_if_needed()
+        _, extra_vlc_ms = self.audio.get_sync_offsets(cfg, is_video=is_video)
+        audio_delay_ms = (cfg.media_audio_delay_ms + extra_vlc_ms) if is_video else 0
+
+        token = self._claim_media_owner()
+        ok = self._play_media_if_owner(
+            token,
+            full_path,
+            is_video=is_video,
+            volume=cfg.volume,
+            audio_delay_ms=audio_delay_ms,
+        )
+        if not ok:
+            with self._state_lock:
+                self._active_media = None
+                self._active_media_token = 0
+            raise RuntimeError(f"Failed to start playback for '{raw_name}'")
+
+        media_state: Dict[str, Any] = {
+            "filename": raw_name,
+            "media_type": media_type,
+            "loop": bool(loop),
+            "paused": False,
+            "position_sec": 0.0,
+            "duration_sec": 0.0,
+        }
+        with self._state_lock:
+            self._active_media = media_state
+            self._active_media_token = token
+
+        def _watch_standalone() -> None:
+            started_mono = time.monotonic()
+            seen_playing = False
+            while not self._stop.is_set():
+                time.sleep(0.25)
+                with self._state_lock:
+                    cur = self._active_media
+                    cur_tok = self._active_media_token
+                    if cur is None or cur_tok != token or self._mode != "idle":
+                        return
+                    cur_paused = bool(cur.get("paused"))
+                    cur_loop = bool(cur.get("loop"))
+                if not self._is_media_owner(token):
+                    with self._state_lock:
+                        if self._active_media_token == token:
+                            self._active_media = None
+                            self._active_media_token = 0
+                    self._stop_media_if_owner(token)
+                    return
+                try:
+                    info = self.media.get_playback_info()
+                except Exception:
+                    continue
+                pos = info.get("position_sec")
+                dur = info.get("duration_sec")
+                ended = bool(info.get("ended"))
+                if pos is not None:
+                    seen_playing = True
+                with self._state_lock:
+                    if self._active_media is None or self._active_media_token != token:
+                        return
+                    if isinstance(pos, (int, float)):
+                        self._active_media["position_sec"] = max(0.0, float(pos))
+                    if isinstance(dur, (int, float)) and dur > 0:
+                        self._active_media["duration_sec"] = float(dur)
+                if ended and (not cur_paused) and (seen_playing or (time.monotonic() - started_mono) >= 1.5):
+                    if cur_loop and os.path.isfile(full_path):
+                        cfg_l = self.get_config()
+                        _, ex_l = self.audio.get_sync_offsets(cfg_l, is_video=is_video)
+                        ok_l = self._play_media_if_owner(
+                            token,
+                            full_path,
+                            is_video=is_video,
+                            volume=cfg_l.volume,
+                            audio_delay_ms=(cfg_l.media_audio_delay_ms + ex_l) if is_video else 0,
+                        )
+                        if ok_l:
+                            started_mono = time.monotonic()
+                            seen_playing = False
+                            with self._state_lock:
+                                if self._active_media is not None and self._active_media_token == token:
+                                    self._active_media["position_sec"] = 0.0
+                            continue
+                    with self._state_lock:
+                        if self._active_media_token == token:
+                            self._active_media = None
+                            self._active_media_token = 0
+                    self._stop_media_if_owner(token)
+                    return
+
+        threading.Thread(
+            target=_watch_standalone,
+            name="StandaloneMediaWatch",
+            daemon=True,
+        ).start()
+        return dict(media_state)
+
+    def stop_media(self) -> None:
+        """Stop standalone media playback if active (without interrupting a running .fseq show)."""
+        with self._state_lock:
+            tok = self._active_media_token
+            was = self._active_media is not None
+            self._active_media = None
+            self._active_media_token = 0
+        if was and tok:
+            self._stop_media_if_owner(tok)
 
     def stop_audio_sync_calibration(self) -> Dict[str, Any]:
         """Stop the live audio sync calibrator and return smoothly to idle lighting."""
@@ -4577,6 +4713,9 @@ class ShowEngine(
             if self._active_show is not None and self._active_show.media_file == old_name:
                 self._active_show.media_file = new_name
                 self._active_show.media_type = new_type
+            if self._active_media is not None and self._active_media.get("filename") == old_name:
+                self._active_media["filename"] = new_name
+                self._active_media["media_type"] = new_type
         for plugin in self.plugins.all_active_plugins:
             try:
                 plugin.on_media_renamed(old_name, new_name)
@@ -4601,10 +4740,16 @@ class ShowEngine(
         with self._state_lock:
             mode = self._mode
             active = self._active_show.model_dump() if self._active_show else None
+            active_media = dict(self._active_media) if self._active_media else None
             pos = round(self._show_pos_sec, 2)
             dur = round(self._show_duration_sec, 2)
             paused = self._paused
             loop = self._loop_show
+            if mode == "idle" and active_media is not None:
+                pos = round(float(active_media.get("position_sec") or 0.0), 2)
+                dur = round(float(active_media.get("duration_sec") or 0.0), 2)
+                paused = bool(active_media.get("paused", False))
+                loop = bool(active_media.get("loop", False))
             fps = round(self._show_fps, 1)
             media_synced = self._media_synced
             sp_active = self._playback_static_active
@@ -4641,6 +4786,7 @@ class ShowEngine(
             "active_scene_id": self._active_scene_id,
             "custom_effects_count": self._count_custom_effects(cfg),
             "active_show": active,
+            "active_media": active_media,
             "static_playback": {
                 "active": sp_active,
                 "source": sp_source,

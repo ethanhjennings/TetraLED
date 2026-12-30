@@ -75,7 +75,18 @@
         <span id="npStaticText" class="muted">Other lights: Turned off (restores on stop)</span>
         <button id="btnNpResetStatic" type="button" class="btn btn-sm btn-subtle hidden" onclick="resetPlaybackStaticOverrides()">Reset Temp Changes</button>
       </div>
-      <div class="np-av-wrap admin-only">
+      <div id="npVolumeWrap" class="np-av-wrap admin-only">
+        <div class="np-av-head">
+          <span>Volume <strong id="npVolumeVal">100%</strong></span>
+          <span class="muted">Audio / HDMI output level</span>
+        </div>
+        <div class="np-av-controls">
+          <button id="btnNpMute" type="button" class="btn btn-sm" onclick="togglePlaybackMute()" title="Mute or unmute audio">Mute</button>
+          <input id="npVolumeSlider" type="range" min="0" max="100" step="1" value="100" />
+          <button type="button" class="btn btn-sm btn-subtle" onclick="setPlaybackVolume(100, false)">100%</button>
+        </div>
+      </div>
+      <div id="npAvWrap" class="np-av-wrap admin-only">
         <div class="np-av-head">
           <span>Show Lights &harr; Media Delay <strong id="npAvVal">0 ms</strong></span>
           <span class="muted">&larr; Lights earlier &middot; Lights later &rarr; (saved per show)</span>
@@ -367,8 +378,8 @@
                     <input id="mediaAudioDelaySlider" type="range" min="-1000" max="1000" step="5" value="0" />
                   </label>
                   <label>
-                    <span>Audio / HDMI Volume (<strong id="volumeVal">85</strong>%)</span>
-                    <input id="volumeSlider" type="range" min="0" max="100" value="85" />
+                    <span>Audio / HDMI Volume (<strong id="volumeVal">100</strong>%)</span>
+                    <input id="volumeSlider" type="range" min="0" max="100" value="100" />
                   </label>
                   <label>
                     <span>HDMI Video Output</span>
