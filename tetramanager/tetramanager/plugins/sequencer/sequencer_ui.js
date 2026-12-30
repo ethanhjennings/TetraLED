@@ -795,24 +795,50 @@
     scrollXMs = 0;
   }
 
+  function isStudioAiEnabled() {
+    if (catalog && catalog.ai_enabled === false) return false;
+    return !window.TetraPlugins || window.TetraPlugins.isEnabled("effect_studio");
+  }
+
+  function isStudioCustomEnabled() {
+    if (catalog && catalog.custom_effects_enabled === false) return false;
+    return !window.TetraPlugins || window.TetraPlugins.isEnabled("effect_studio");
+  }
+
   // ---------------- Effect Library Panel ----------------
   function renderEffectLibrary() {
     const catsWrap = document.getElementById("seqEffCategories");
     const grid = document.getElementById("seqEffLibrary");
     if (!catsWrap || !grid) return;
-    const cats = ["All", "AI", "Studio", "Core", "Motion", "Organic", "3D Volumetric", "Audio Reactive", "Video Reactive"];
+    const aiOn = isStudioAiEnabled();
+    const studioOn = isStudioCustomEnabled();
+    const cats = [
+      "All",
+      ...(aiOn ? ["AI"] : []),
+      ...(studioOn ? ["Studio"] : []),
+      "Core",
+      "Motion",
+      "Organic",
+      "3D Volumetric",
+      "Audio Reactive",
+      "Video Reactive",
+    ];
+    if (!cats.includes(activeEffCat)) activeEffCat = "All";
     catsWrap.innerHTML = cats
       .map((c) => `<button type="button" class="eff-cat-btn ${activeEffCat === c ? "active" : ""}" onclick="seqFilterEffCat('${esc(c)}')">${esc(c)}</button>`)
       .join("");
 
     const list = (catalog.effects || []).filter(
-      (e) => e.id !== "custom_effect" && (activeEffCat === "All" || e.category === activeEffCat)
+      (e) =>
+        e.id !== "custom_effect" &&
+        (aiOn || e.id !== "ai_shader") &&
+        (activeEffCat === "All" || e.category === activeEffCat)
     );
     // Always float AI Shader at top when visible!
     list.sort((a, b) => (a.id === "ai_shader" ? -1 : b.id === "ai_shader" ? 1 : 0));
 
     const studioCards =
-      activeEffCat === "All" || activeEffCat === "Studio"
+      studioOn && (activeEffCat === "All" || activeEffCat === "Studio")
         ? (catalog.custom_effects || []).map(
             (ce) => `
       <div class="eff-card" style="--eff-c:${esc(ce.accent_color || "#38e4ff")}; border-color:rgba(56,228,255,0.28);"
@@ -953,7 +979,10 @@
     const titleEl = document.getElementById("seqInspTitle");
     if (!body) return;
 
+    const aiOn = isStudioAiEnabled();
+    if (!aiOn && activeInspTab === "ai") activeInspTab = "effect";
     document.querySelectorAll("#seqInspTabs .insp-tab").forEach((b) => {
+      if (b.dataset.itab === "ai") b.classList.toggle("hidden", !aiOn);
       b.classList.toggle("active", b.dataset.itab === activeInspTab);
     });
 
@@ -3445,14 +3474,20 @@
     });
     window.TetraWS.on("state_changed", async ({ scope } = {}) => {
       if (scope === "custom_effects" && seqBooted) {
-        try {
-          const cat = await api("/api/sequencer/catalog");
-          catalog.custom_effects = cat.custom_effects || [];
-          renderEffectLibrary();
-        } catch {}
+        await window.refreshSequencerCatalog?.();
       }
     });
   }
+
+  window.refreshSequencerCatalog = async function () {
+    if (!seqBooted) return;
+    try {
+      const cat = await api("/api/sequencer/catalog");
+      catalog = cat;
+      renderEffectLibrary();
+      renderInspector();
+    } catch {}
+  };
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", () => {

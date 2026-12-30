@@ -32,7 +32,7 @@ from tetramanager.models import (
     TimelinePalette,
     TimelineTrack,
 )
-from tetramanager.sequencer_engine import write_fseq_v2_zlib
+from tetramanager.room_layout import write_fseq_v2_zlib
 from tetramanager.time_sync import master_clock_us
 
 # StripType / ColorOrder constants matching tetranode/esp32/pixel_codec.h
@@ -260,6 +260,10 @@ def test_e2e_color_order_solid_sequencer_and_custom_effect():
         ddp_solid, wire_solid = _capture_mode_output()
 
         # 2. Sequencer solid clip: #c80000 = RGB (200, 0, 0)
+        eng.plugins.enable("sequencer")
+        eng.plugins.enable("effect_studio")
+        seq_plugin = eng.plugins.get_active("sequencer")
+        studio_plugin = eng.plugins.get_active("effect_studio")
         captured.clear()
         proj = SequenceProject(
             id="col_seq",
@@ -279,7 +283,7 @@ def test_e2e_color_order_solid_sequencer_and_custom_effect():
                 )
             ],
         )
-        _, fseq_raw, _ = eng.sequencer.render_frame(proj, 50.0, eng.get_config())
+        _, fseq_raw, _ = seq_plugin.manager.render_frame(proj, 50.0, eng.get_config())
         eng._send_fseq_frame(fseq_raw, master_clock_us() + 40_000, immediate=False)
         ddp_seq, wire_seq = _capture_mode_output()
 
@@ -297,7 +301,7 @@ def test_e2e_color_order_solid_sequencer_and_custom_effect():
                 )
             ],
         )
-        eng.sequencer.custom_effects.upsert_effect(red_eff)
+        studio_plugin.store.upsert_effect(red_eff)
         eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "test_pure_red"})
         eng._run_idle_step()
         ddp_custom, wire_custom = _capture_mode_output()
@@ -643,7 +647,8 @@ def test_e2e_live_seek_no_oscillation_and_ambient_show_brightness_unity():
                 )
             ],
         )
-        eng.sequencer.custom_effects.upsert_effect(eff)
+        eng.plugins.enable("effect_studio")
+        eng.plugins.get_active("effect_studio").store.upsert_effect(eff)
         eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "unity_red"})
         captured2.clear()
         eng._run_idle_step()

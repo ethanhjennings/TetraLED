@@ -6,36 +6,28 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel
 
-from .ai_jobs import dispatch_antigravity_relay
-from .ai_shader_gen import (
-    _dry_run_validate_shader,
-    _normalize_sliders,
-    build_shader_llm_context,
-    generate_ai_shader,
-)
-from .engine import ShowEngine
-from .models import (
+from ...models import (
     SequenceProject,
     ShowItem,
     SpatialMapConfig,
     XlightsEffectRule,
 )
-from .sequencer_effects import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG
-from .sequencer_engine import ProjectRevisionConflictError
+from ...shader_engine import DEFAULT_PALETTE_PRESETS, EFFECT_CATALOG, validate_shader_ast
+from .manager import ProjectRevisionConflictError
 from .spatial_mapper import (
     SpatialCalibrationSession,
     decode_graycode_video,
     reconstruct_3d_from_views,
     transform_spatial_map,
 )
-from .ws_hub import WebSocketHub
 from .xlights_importer import (
     apply_models_import,
     build_sequence_project_from_xsq,
@@ -46,7 +38,29 @@ from .xlights_importer import (
     unpack_xlights_upload,
 )
 
+if TYPE_CHECKING:
+    from .plugin import SequencerPlugin
+
 logger = logging.getLogger(__name__)
+
+
+def _safe_filename(name: str) -> str:
+    base = os.path.basename((name or "").replace("\\", "/")).strip()
+    base = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", base)
+    if not base or base in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return base
+
+
+def _existing_filename(name: str, base_dir: str) -> str:
+    raw = (name or "").strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    full = os.path.realpath(os.path.join(base_dir, raw))
+    root = os.path.realpath(base_dir)
+    if os.path.dirname(full) != root:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return raw
 
 
 class AiShaderGenerateRequest(BaseModel):
@@ -57,7 +71,6 @@ class AiShaderGenerateRequest(BaseModel):
     provider_override: Optional[str] = None
     model_tier: Optional[str] = None
     preserve_tweaks: bool = True
-
 
 
 class AiShaderValidateRequest(BaseModel):
@@ -120,67 +133,23 @@ class SpatialTransformRequest(BaseModel):
     recenter: bool = False
 
 
-
-def create_sequencer_router(
-    engine: ShowEngine,
-    ws_hub: WebSocketHub,
-    _safe_filename: Callable[[str], str],
-    _existing_filename: Callable[[str, str], str],
-) -> APIRouter:
+def create_sequencer_router(plugin: "SequencerPlugin", ws_hub: Any) -> APIRouter:
+    engine = plugin.engine
     router = APIRouter()
 
-    # ------------------------------------------------------------------
     def _serialize_room_layout() -> Dict[str, Any]:
-        cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
-        return {
-            "total_leds": layout.total_leds,
-            "fseq_channel_count": layout.fseq_channel_count,
-            "has_calibrated_3d": layout.has_calibrated_3d,
-            "xyz": [round(float(v), 4) for v in layout.xyz.reshape(-1)] if layout.total_leds > 0 else [],
-            "led_meta": layout.led_meta,
-            "models": engine.sequencer.describe_room_models(cfg),
-        }
-
-    @router.get("/api/sequencer/catalog")
-    async def get_sequencer_catalog():
-        return {
-            "effects": EFFECT_CATALOG,
-            "custom_effects": [e.model_dump() for e in engine.sequencer.custom_effects.list_effects(include_private=True)],
-            "palettes": DEFAULT_PALETTE_PRESETS,
-            "layout": _serialize_room_layout(),
-            "ai": engine.security.get_ai_config(include_secret=False),
-        }
-
-    @router.get("/api/sequencer/projects")
-    async def list_sequencer_projects():
-        return {"projects": engine.sequencer.list_projects()}
-
-    @router.get("/api/sequencer/projects/{project_id}")
-    async def get_sequencer_project(project_id: str):
-        try:
-            proj = engine.sequencer.load_project(project_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        with engine._state_lock:
-            in_other_seq = (
-                engine._mode == "sequencer"
-                and bool(engine._seq_session_project_id)
-                and engine._seq_session_project_id != proj.id
-            )
-        if in_other_seq:
-            analysis = await asyncio.to_thread(engine.sequencer.get_project_analysis, proj)
-        else:
-            analysis = await asyncio.to_thread(engine.sequencer.set_active_project, proj)
-        return {
-            "project": proj.model_dump(),
-            "analysis": _trim_analysis_for_ui(analysis),
-            "layout": _serialize_room_layout(),
-        }
+        return engine.room_layout.serialize_room_layout(engine.get_config())
 
     def _trim_analysis_for_ui(ana: Dict[str, Any]) -> Dict[str, Any]:
         if not ana:
-            return {"has_audio": False, "waveform": [], "beats_ms": [], "downbeats_ms": [], "onsets_ms": [], "bpm": 120.0}
+            return {
+                "has_audio": False,
+                "waveform": [],
+                "beats_ms": [],
+                "downbeats_ms": [],
+                "onsets_ms": [],
+                "bpm": 120.0,
+            }
         return {
             "has_audio": bool(ana.get("has_audio")),
             "media_file": ana.get("media_file", ""),
@@ -191,6 +160,55 @@ def create_sequencer_router(
             "beats_ms": ana.get("beats_ms") or [],
             "downbeats_ms": ana.get("downbeats_ms") or [],
             "onsets_ms": (ana.get("onsets_ms") or [])[:800],
+        }
+
+    @router.get("/api/sequencer/catalog")
+    async def get_sequencer_catalog():
+        ce_prov = engine.plugins.custom_effect_provider
+        ai_enabled = engine.plugins.is_enabled("effect_studio")
+        effects = (
+            EFFECT_CATALOG
+            if ce_prov is not None
+            else [e for e in EFFECT_CATALOG if e.get("id") != "custom_effect"]
+        )
+        return {
+            "effects": effects,
+            "custom_effects": (
+                [e.model_dump() for e in ce_prov.list_effects(include_private=True)]
+                if ce_prov is not None
+                else []
+            ),
+            "palettes": DEFAULT_PALETTE_PRESETS,
+            "layout": _serialize_room_layout(),
+            "ai": engine.security.get_ai_config(include_secret=False) if ai_enabled else {"enabled": False},
+            "ai_enabled": ai_enabled,
+            "custom_effects_enabled": ce_prov is not None,
+        }
+
+    @router.get("/api/sequencer/projects")
+    async def list_sequencer_projects():
+        return {"projects": plugin.manager.list_projects()}
+
+    @router.get("/api/sequencer/projects/{project_id}")
+    async def get_sequencer_project(project_id: str):
+        try:
+            proj = plugin.manager.load_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        with engine._state_lock:
+            in_other_seq = (
+                engine._mode == "sequencer"
+                and bool(plugin.player.session_project_id)
+                and plugin.player.session_project_id != proj.id
+            )
+        if in_other_seq:
+            analysis = await asyncio.to_thread(plugin.manager.get_project_analysis, proj)
+        else:
+            analysis = await asyncio.to_thread(plugin.manager.set_active_project, proj)
+        return {
+            "project": proj.model_dump(),
+            "analysis": _trim_analysis_for_ui(analysis),
+            "layout": _serialize_room_layout(),
         }
 
     @router.post("/api/sequencer/projects")
@@ -206,7 +224,7 @@ def create_sequencer_router(
                 expected_revision = int(hdr_rev.strip())
         cfg = engine.get_config()
         try:
-            saved = engine.sequencer.save_project(
+            saved = plugin.manager.save_project(
                 proj, cfg=cfg, expected_revision=expected_revision, force=force
             )
         except ProjectRevisionConflictError as exc:
@@ -218,14 +236,14 @@ def create_sequencer_router(
                     "current_revision": exc.current_revision,
                 },
             )
-        active_id = engine.sequencer.get_active_project_id()
+        active_id = plugin.manager.get_active_project_id()
         if not active_id or active_id == saved.id:
-            await asyncio.to_thread(engine.sequencer.set_active_project, saved)
+            await asyncio.to_thread(plugin.manager.set_active_project, saved)
         return {"ok": True, "project": saved.model_dump()}
 
     @router.delete("/api/sequencer/projects/{project_id}")
     async def delete_sequencer_project(project_id: str):
-        if not engine.sequencer.delete_project(project_id):
+        if not plugin.manager.delete_project(project_id):
             raise HTTPException(status_code=404, detail="Project not found")
         return {"ok": True}
 
@@ -235,13 +253,13 @@ def create_sequencer_router(
         if not media_file:
             return {"ok": True, "analysis": _trim_analysis_for_ui({})}
         _existing_filename(media_file, engine.media_dir)
-        ana = await asyncio.to_thread(engine.sequencer.analyze_project_media, media_file)
+        ana = await asyncio.to_thread(plugin.manager.analyze_project_media, media_file)
         return {"ok": True, "analysis": _trim_analysis_for_ui(ana)}
 
     @router.post("/api/sequencer/projects/{project_id}/stems")
     async def upload_sequencer_stems(project_id: str, file: UploadFile = File(...)):
         try:
-            proj = engine.sequencer.load_project(project_id)
+            plugin.manager.load_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         raw = await file.read()
@@ -250,9 +268,12 @@ def create_sequencer_router(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON stem cues file: {exc}")
         if not isinstance(parsed, dict):
-            raise HTTPException(status_code=400, detail="Stem cues JSON must be an object mapping stem names to event lists")
+            raise HTTPException(
+                status_code=400,
+                detail="Stem cues JSON must be an object mapping stem names to event lists",
+            )
         try:
-            saved = engine.sequencer.set_project_stem_cues(project_id, parsed)
+            saved = plugin.manager.set_project_stem_cues(project_id, parsed)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         return {"ok": True, "stems": list(parsed.keys()), "project": saved.model_dump()}
@@ -263,7 +284,7 @@ def create_sequencer_router(
         if not media_file:
             return {"ok": True, "video": {"has_video": False}}
         _existing_filename(media_file, engine.media_dir)
-        vana = await asyncio.to_thread(engine.sequencer.analyze_project_video, media_file)
+        vana = await asyncio.to_thread(plugin.manager.analyze_project_video, media_file)
         return {
             "ok": True,
             "video": {
@@ -278,9 +299,9 @@ def create_sequencer_router(
     @router.post("/api/sequencer/projects/{project_id}/clips/{clip_id}/unwrap")
     async def unwrap_sequencer_ai_clip(project_id: str, clip_id: str):
         try:
-            proj = engine.sequencer.load_project(project_id)
-            unwrapped = engine.sequencer.unwrap_ai_clip(proj, clip_id)
-            saved = engine.sequencer.save_project(unwrapped)
+            proj = plugin.manager.load_project(project_id)
+            unwrapped = plugin.manager.unwrap_ai_clip(proj, clip_id)
+            saved = plugin.manager.save_project(unwrapped)
             return {"ok": True, "project": saved.model_dump()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -289,19 +310,25 @@ def create_sequencer_router(
 
     @router.post("/api/sequencer/ai-shader/generate")
     async def api_generate_ai_shader(req: AiShaderGenerateRequest, request: Request):
+        studio: Any = engine.plugins.get_active("effect_studio")
+        if studio is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Enable the Effect Studio & AI plugin to use AI clip generation",
+            )
         clip = next((c for c in req.project.clips if c.id == req.clip_id), None)
         if clip is None:
             raise HTTPException(status_code=404, detail=f"Clip '{req.clip_id}' not found in project")
         cfg = engine.get_config()
-        models = engine.sequencer.describe_room_models(cfg)
-        layout = engine.sequencer.get_room_layout(cfg)
+        models = engine.room_layout.describe_room_models(cfg)
+        layout = engine.room_layout.get_room_layout(cfg)
         ana = (
-            await asyncio.to_thread(engine.sequencer.analyze_project_media, req.project.media_file)
+            await asyncio.to_thread(plugin.manager.analyze_project_media, req.project.media_file)
             if req.project.media_file
-            else engine.sequencer.get_active_analysis()
+            else plugin.manager.get_active_analysis()
         )
         vid_sampler = (
-            await asyncio.to_thread(engine.sequencer.get_active_video_sampler, req.project.media_file)
+            await asyncio.to_thread(plugin.manager.get_active_video_sampler, req.project.media_file)
             if req.project.media_file
             else None
         )
@@ -310,7 +337,7 @@ def create_sequencer_router(
             if (vid_sampler is not None and vid_sampler.has_video)
             else {"has_video": False}
         )
-        ctx = build_shader_llm_context(
+        ctx = studio.build_clip_ai_context(
             project=req.project,
             clip=clip,
             room_models=models,
@@ -325,7 +352,8 @@ def create_sequencer_router(
         gen_mode = req.mode if req.mode in ("single_shader", "multi_effect") else "single_shader"
 
         if prov in ("antigravity_chat", "antigravity_relay"):
-            job = engine.sequencer.ai_jobs.create_job(
+            pi_url = f"{request.url.scheme}://{request.headers.get('host', '')}"
+            return await studio.enqueue_antigravity_job(
                 kind="sequencer_clip",
                 mode=gen_mode,
                 prompt=req.prompt,
@@ -338,37 +366,13 @@ def create_sequencer_router(
                 model_tier=tier,
                 dispatch_mode=prov,
                 preserve_tweaks=req.preserve_tweaks,
+                ai_cfg=ai_cfg,
+                pi_base_url=pi_url,
+                ws_hub=ws_hub,
             )
-            dispatched = False
-            relay_msg = "Job queued — paste trigger into Antigravity Chat"
-            conv_id = ""
-            if prov == "antigravity_relay":
-                pi_url = f"{request.url.scheme}://{request.headers.get('host', '')}"
-                dispatched, relay_msg, conv_id = await dispatch_antigravity_relay(
-                    relay_url=str(ai_cfg.get("antigravity_relay_url") or ""),
-                    relay_secret=str(ai_cfg.get("antigravity_relay_secret") or ""),
-                    job=job,
-                    pi_base_url=pi_url,
-                )
-                if dispatched:
-                    job = engine.sequencer.ai_jobs.mark_dispatched(job["id"], relay_msg, conv_id)
-            await ws_hub.broadcast_event(
-                "ai_job_created",
-                {"job_id": job["id"], "kind": "sequencer_clip", "clip_id": clip.id},
-                admin_only=True,
-            )
-            return {
-                "ok": True,
-                "queued": True,
-                "dispatched": dispatched,
-                "relay_status": relay_msg,
-                "conversation_id": conv_id,
-                "job_id": job["id"],
-                "trigger_text": job["trigger_text"],
-            }
 
         run_cfg = {**ai_cfg, "provider": prov}
-        res = await generate_ai_shader(
+        return await studio.generate_shader_async(
             req.prompt,
             ctx,
             run_cfg,
@@ -376,21 +380,23 @@ def create_sequencer_router(
             parent_track_id=clip.track_id,
             parent_palette=clip.palette,
         )
-        return res
 
     @router.post("/api/sequencer/ai-shader/validate")
     async def api_validate_ai_shader(req: AiShaderValidateRequest):
+        studio: Any = engine.plugins.get_active("effect_studio")
         try:
-            sliders = _normalize_sliders(req.sliders)
-            _dry_run_validate_shader(req.code, sliders)
-            return {"ok": True, "sliders": [s.model_dump() for s in sliders]}
+            if studio is not None:
+                sliders = studio.validate_shader_code(req.code, req.sliders)
+                return {"ok": True, "sliders": [s.model_dump() for s in sliders]}
+            validate_shader_ast(req.code)
+            return {"ok": True, "sliders": list(req.sliders)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
     @router.post("/api/sequencer/projects/{project_id}/bake")
     async def bake_sequencer_project(project_id: str, req: BakeSequenceRequest):
         try:
-            proj = engine.sequencer.load_project(project_id)
+            proj = plugin.manager.load_project(project_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         source_rev = int(proj.revision)
@@ -399,13 +405,18 @@ def create_sequencer_router(
         def _prog(done: int, total: int) -> None:
             ws_hub.push_event_from_thread(
                 "bake_progress",
-                {"project_id": project_id, "done": done, "total": total, "pct": round(done * 100.0 / max(1, total), 1)},
+                {
+                    "project_id": project_id,
+                    "done": done,
+                    "total": total,
+                    "pct": round(done * 100.0 / max(1, total), 1),
+                },
                 admin_only=True,
             )
 
         bake_token = uuid.uuid4().hex[:12]
         try:
-            reserved_name = engine.sequencer.reserve_bake_filename(
+            reserved_name = plugin.manager.reserve_bake_filename(
                 proj, cfg, req.filename, overwrite=bool(req.overwrite), token=bake_token
             )
         except FileExistsError as exc:
@@ -413,7 +424,7 @@ def create_sequencer_router(
 
         try:
             info = await asyncio.to_thread(
-                engine.sequencer.bake_project_to_fseq,
+                plugin.manager.bake_project_to_fseq,
                 proj,
                 cfg,
                 reserved_name,
@@ -426,11 +437,9 @@ def create_sequencer_router(
             pre_link_rev = source_rev
             concurrent_edit = False
             if req.create_show:
-                # Refresh latest cfg & project after long bake so concurrent edits are NEVER overwritten!
                 latest_cfg = engine.get_config()
-                latest_proj = None
                 try:
-                    latest_proj = engine.sequencer.load_project(project_id)
+                    latest_proj = plugin.manager.load_project(project_id)
                 except KeyError:
                     latest_proj = proj
                 if latest_proj is not None:
@@ -451,20 +460,20 @@ def create_sequencer_router(
                     private=(existing_show.private if existing_show else False),
                 )
                 saved_show = engine.upsert_show(show_obj)
-                linked_proj = engine.sequencer.set_project_linked_show(project_id, saved_show.id)
+                linked_proj = plugin.manager.set_project_linked_show(project_id, saved_show.id)
                 updated_rev = linked_proj.revision if linked_proj is not None else None
                 show_out = saved_show.model_dump()
                 await ws_hub.broadcast_event("state_changed", {"scope": "config"})
             else:
                 try:
-                    latest_now = engine.sequencer.load_project(project_id)
+                    latest_now = plugin.manager.load_project(project_id)
                     pre_link_rev = int(latest_now.revision)
                     concurrent_edit = pre_link_rev != source_rev
                     updated_rev = pre_link_rev
                 except KeyError:
                     pass
         finally:
-            engine.sequencer.release_bake_filename(reserved_name, proj.id, token=bake_token)
+            plugin.manager.release_bake_filename(reserved_name, proj.id, token=bake_token)
         return {
             "ok": True,
             "file": info,
@@ -491,7 +500,7 @@ def create_sequencer_router(
 
     @router.get("/api/sequencer/xlights/rules")
     async def api_get_xlights_rules():
-        rcfg = engine.sequencer.xlights_rules.get_rules_config()
+        rcfg = plugin.manager.xlights_rules.get_rules_config()
         return {
             "rules": [r.model_dump() for r in rcfg.rules],
             "updated_at": rcfg.updated_at,
@@ -500,21 +509,21 @@ def create_sequencer_router(
 
     @router.put("/api/sequencer/xlights/rules")
     async def api_save_xlights_rules(req: XlightsRulesUpdateRequest):
-        saved = engine.sequencer.xlights_rules.save_rules(req.rules)
+        saved = plugin.manager.xlights_rules.save_rules(req.rules)
         return {"ok": True, "rules": [r.model_dump() for r in saved.rules], "updated_at": saved.updated_at}
 
     @router.post("/api/sequencer/xlights/rules/reset")
     async def api_reset_xlights_rules():
-        saved = engine.sequencer.xlights_rules.reset_rules()
+        saved = plugin.manager.xlights_rules.reset_rules()
         return {"ok": True, "rules": [r.model_dump() for r in saved.rules], "updated_at": saved.updated_at}
 
     @router.get("/api/sequencer/xlights/models")
     async def api_get_xlights_models():
         cfg = engine.get_config()
-        reg = engine.sequencer.xlights_rules.get_registry()
+        reg = plugin.manager.xlights_rules.get_registry()
         return {
             "registry": reg.model_dump(),
-            "targets": engine.sequencer.describe_room_models(cfg),
+            "targets": engine.room_layout.describe_room_models(cfg),
         }
 
     @router.post("/api/sequencer/xlights/models/preview")
@@ -538,8 +547,8 @@ def create_sequencer_router(
             raise HTTPException(status_code=400, detail=str(exc))
 
         cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
-        reg = engine.sequencer.xlights_rules.get_registry()
+        layout = engine.room_layout.get_room_layout(cfg)
+        reg = plugin.manager.xlights_rules.get_registry()
         prev = preview_models_import(models, groups, cfg, layout.targets, reg)
         _prune_xlights_uploads()
         upload_id = f"xlm_{uuid.uuid4().hex[:10]}"
@@ -548,7 +557,7 @@ def create_sequencer_router(
             "ok": True,
             "upload_id": upload_id,
             "preview": prev,
-            "targets": engine.sequencer.describe_room_models(cfg),
+            "targets": engine.room_layout.describe_room_models(cfg),
         }
 
     @router.post("/api/sequencer/xlights/models/import")
@@ -567,7 +576,7 @@ def create_sequencer_router(
             import_3d_positions=req.import_3d_positions,
             create_virtual_for_unmatched=req.create_virtual_for_unmatched,
             engine=engine,
-            rules_store=engine.sequencer.xlights_rules,
+            rules_store=plugin.manager.xlights_rules,
         )
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         res["layout"] = _serialize_room_layout()
@@ -583,7 +592,10 @@ def create_sequencer_router(
             bundle = unpack_xlights_upload(file.filename or "sequence.xsq", raw)
             if not bundle["xsq_bytes"]:
                 raise ValueError("No xLights .xsq sequence found in the uploaded file (upload .xsq, .xml, or .zip/.xsqz)")
-            parsed_xsq = parse_xlights_sequence_xml(bundle["xsq_bytes"], fallback_name=bundle["xsq_name"] or (file.filename or "Imported Sequence"))
+            parsed_xsq = parse_xlights_sequence_xml(
+                bundle["xsq_bytes"],
+                fallback_name=bundle["xsq_name"] or (file.filename or "Imported Sequence"),
+            )
             models: List[Any] = []
             groups: List[Any] = []
             if bundle["rgbeffects_bytes"]:
@@ -604,12 +616,12 @@ def create_sequencer_router(
             raise HTTPException(status_code=400, detail=str(exc))
 
         cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
+        layout = engine.room_layout.get_room_layout(cfg)
         prev = preview_sequence_import(
             parsed_xsq=parsed_xsq,
             cfg=cfg,
             layout_targets=layout.targets,
-            rules_store=engine.sequencer.xlights_rules,
+            rules_store=plugin.manager.xlights_rules,
             media_dir=engine.media_dir,
             bundled_models=models,
             bundled_groups=groups,
@@ -617,10 +629,15 @@ def create_sequencer_router(
         bundled_media_names = [bname for bname, _ in bundle["media_entries"]]
         prev["bundled_media_files"] = bundled_media_names
 
-        avail_media = sorted(
-            fn for fn in os.listdir(engine.media_dir)
-            if os.path.isfile(os.path.join(engine.media_dir, fn))
-        ) if os.path.isdir(engine.media_dir) else []
+        avail_media = (
+            sorted(
+                fn
+                for fn in os.listdir(engine.media_dir)
+                if os.path.isfile(os.path.join(engine.media_dir, fn))
+            )
+            if os.path.isdir(engine.media_dir)
+            else []
+        )
 
         _prune_xlights_uploads()
         upload_id = f"xls_{uuid.uuid4().hex[:10]}"
@@ -636,7 +653,7 @@ def create_sequencer_router(
             "ok": True,
             "upload_id": upload_id,
             "preview": prev,
-            "targets": engine.sequencer.describe_room_models(cfg),
+            "targets": engine.room_layout.describe_room_models(cfg),
             "media_files": avail_media,
             "effects": EFFECT_CATALOG,
         }
@@ -652,7 +669,6 @@ def create_sequencer_router(
         bundled_groups = entry.get("groups") or []
         media_entries = entry.get("media_entries") or []
 
-        # 1. Optionally import bundled media from .zip/.xsqz into data/media/
         chosen_media = (req.media_file or "").strip() or None
         if req.import_bundled_media and media_entries:
             os.makedirs(engine.media_dir, exist_ok=True)
@@ -665,7 +681,6 @@ def create_sequencer_router(
                 if not chosen_media:
                     chosen_media = safe_fn
 
-        # 2. Optionally import bundled rgbeffects models/groups first so groups become targets!
         models_import_res = None
         if req.import_bundled_models and (bundled_models or bundled_groups):
             models_import_res = apply_models_import(
@@ -677,12 +692,11 @@ def create_sequencer_router(
                 import_3d_positions=False,
                 create_virtual_for_unmatched=False,
                 engine=engine,
-                rules_store=engine.sequencer.xlights_rules,
+                rules_store=plugin.manager.xlights_rules,
             )
 
-        # 3. Optionally persist per-import effect overrides into permanent Import Rules
         if req.save_overrides_to_rules and req.effect_overrides:
-            rcfg = engine.sequencer.xlights_rules.get_rules_config()
+            rcfg = plugin.manager.xlights_rules.get_rules_config()
             rules_list = list(rcfg.rules)
             by_low = {r.xlights_effect.strip().lower(): i for i, r in enumerate(rules_list)}
             for xfx, tgt in req.effect_overrides.items():
@@ -703,15 +717,15 @@ def create_sequencer_router(
                             builtin=False,
                         ),
                     )
-            engine.sequencer.xlights_rules.save_rules(rules_list)
+            plugin.manager.xlights_rules.save_rules(rules_list)
 
         cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
+        layout = engine.room_layout.get_room_layout(cfg)
         proj, stats = build_sequence_project_from_xsq(
             parsed_xsq=parsed_xsq,
             cfg=cfg,
             layout_targets=layout.targets,
-            rules_store=engine.sequencer.xlights_rules,
+            rules_store=plugin.manager.xlights_rules,
             project_name=req.project_name,
             target_fps=req.target_fps,
             media_file=chosen_media,
@@ -719,8 +733,8 @@ def create_sequencer_router(
             effect_overrides=req.effect_overrides,
             import_timing_tracks=req.import_timing_tracks,
         )
-        saved = engine.sequencer.save_project(proj, cfg=cfg)
-        analysis = await asyncio.to_thread(engine.sequencer.set_active_project, saved)
+        saved = plugin.manager.save_project(proj, cfg=cfg)
+        analysis = await asyncio.to_thread(plugin.manager.set_active_project, saved)
         await ws_hub.broadcast_event("state_changed", {"scope": "all"})
         return {
             "ok": True,
@@ -734,12 +748,10 @@ def create_sequencer_router(
     # ------------------------------------------------------------------
     # Phone-Video 3D LED Photogrammetry & Spatial Mapping (Admin-Only)
     # ------------------------------------------------------------------
-    active_calib: Dict[str, Optional[SpatialCalibrationSession]] = {"session": None}
-
     @router.get("/api/spatial/map")
     async def get_spatial_map():
-        smap = engine.sequencer.get_spatial_map()
-        sess = active_calib["session"]
+        smap = engine.room_layout.get_spatial_map()
+        sess = plugin.active_calib_session
         return {
             "spatial_map": smap.model_dump(),
             "layout": _serialize_room_layout(),
@@ -749,7 +761,7 @@ def create_sequencer_router(
     @router.post("/api/spatial/calibration/start")
     async def start_spatial_calibration(req: CalibrationStartRequest):
         cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
+        layout = engine.room_layout.get_room_layout(cfg)
         if layout.total_leds <= 0:
             raise HTTPException(status_code=400, detail="No active LED strips or Hue bulbs configured to map")
         sess = SpatialCalibrationSession(
@@ -762,17 +774,13 @@ def create_sequencer_router(
             ping_led_idx=req.ping_led_idx,
             ping_duration_sec=req.ping_duration_sec,
         )
-        active_calib["session"] = sess
+        plugin.active_calib_session = sess
         engine.set_calibration_driver(sess.render)
         return {"ok": True, "calibration": sess.get_status()}
 
     @router.post("/api/spatial/calibration/stop")
     async def stop_spatial_calibration():
-        sess = active_calib["session"]
-        if sess is not None:
-            sess.stop()
-        active_calib["session"] = None
-        engine.set_calibration_driver(None)
+        plugin.stop_calibration()
         return {"ok": True}
 
     @router.post("/api/spatial/reconstruct-videos")
@@ -781,19 +789,14 @@ def create_sequencer_router(
         slot_ms: int = Query(default=110, ge=60, le=600),
         fov_deg: float = Query(default=68.0, ge=30.0, le=120.0),
     ):
-        """Accept 1 continuous walk-around video OR 2-6 multi-angle phone videos -> 3D LED Map."""
         if not files:
             raise HTTPException(status_code=400, detail="Upload at least 1 calibration video from your phone")
         cfg = engine.get_config()
-        layout = engine.sequencer.get_room_layout(cfg)
+        layout = engine.room_layout.get_room_layout(cfg)
         if layout.total_leds <= 0:
             raise HTTPException(status_code=400, detail="No active LEDs configured")
 
-        # Stop any active calibration strobe before heavy video decoding
-        if active_calib["session"] is not None:
-            active_calib["session"].stop()
-            active_calib["session"] = None
-        engine.set_calibration_driver(None)
+        plugin.stop_calibration()
 
         tmp_dir = os.path.join(engine.base_dir, "data", "tmp_mapper")
         os.makedirs(tmp_dir, exist_ok=True)
@@ -836,7 +839,7 @@ def create_sequencer_router(
                     admin_only=True,
                 )
                 smap = reconstruct_3d_from_views(all_views, layout)
-                saved_map = engine.sequencer.save_spatial_map(smap)
+                saved_map = engine.room_layout.save_spatial_map(smap)
                 ws_hub.push_event_from_thread(
                     "mapper_progress",
                     {"stage": f"Done! Mapped {saved_map.mapped_leds}/{saved_map.total_leds} LEDs ({saved_map.source})", "pct": 100.0},
@@ -870,7 +873,7 @@ def create_sequencer_router(
 
     @router.post("/api/spatial/transform")
     async def api_transform_spatial_map(req: SpatialTransformRequest):
-        cur = engine.sequencer.get_spatial_map()
+        cur = engine.room_layout.get_spatial_map()
         if not cur.points:
             raise HTTPException(status_code=400, detail="No spatial map saved yet")
         updated = transform_spatial_map(
@@ -883,13 +886,12 @@ def create_sequencer_router(
             flip_z=req.flip_z,
             recenter=req.recenter,
         )
-        saved = engine.sequencer.save_spatial_map(updated)
+        saved = engine.room_layout.save_spatial_map(updated)
         return {"ok": True, "spatial_map": saved.model_dump(), "layout": _serialize_room_layout()}
 
     @router.delete("/api/spatial/map")
     async def reset_spatial_map():
-        from .models import SpatialMapConfig
-        saved = engine.sequencer.save_spatial_map(SpatialMapConfig())
+        saved = engine.room_layout.save_spatial_map(SpatialMapConfig())
         return {"ok": True, "spatial_map": saved.model_dump(), "layout": _serialize_room_layout()}
 
     return router

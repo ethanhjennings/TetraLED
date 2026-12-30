@@ -345,7 +345,7 @@ class ShowPlayerMixin:
         # Activate playback static-light policy and submit OFF targets BEFORE waking ShowEngine
         # so pre-show fade/show threads cannot race ahead with stale `_playback_static_active=False`.
         self._reconcile_playback_static_mode(restore=True)
-        self._seq_wake.set()
+        self._playback_wake.set()
         return target
 
     def stop_show(self: ShowEngine, restore_static_lights: bool = True) -> None:
@@ -364,7 +364,7 @@ class ShowPlayerMixin:
             self._show_stop_fade_active = bool(in_live_session and restore_static_lights)
             self._command_seq += 1
         self._claim_media_owner()
-        self._seq_wake.set()
+        self._playback_wake.set()
         self.media.stop()
         self._reconcile_playback_static_mode(restore=restore_static_lights)
 
@@ -373,7 +373,7 @@ class ShowPlayerMixin:
             if self._mode != "show":
                 return
             self._paused = paused
-        self._seq_wake.set()
+        self._playback_wake.set()
         self.media.pause(paused)
 
     def seek_show(self: ShowEngine, seconds: float) -> None:
@@ -381,7 +381,7 @@ class ShowPlayerMixin:
             if self._mode != "show":
                 return
             self._pending_seek = max(0.0, float(seconds))
-        self._seq_wake.set()
+        self._playback_wake.set()
         self.media.seek(seconds)
 
     def _run_pre_show_idle_fade_out(self: ShowEngine, start_cmd_seq: int) -> bool:
@@ -571,8 +571,8 @@ class ShowPlayerMixin:
 
             rem = frame_gap_s - (time.monotonic() - now_mono)
             if rem > 0.0005:
-                self._seq_wake.wait(timeout=rem)
-                self._seq_wake.clear()
+                self._playback_wake.wait(timeout=rem)
+                self._playback_wake.clear()
 
         # Send 2 clean zero frames so ESP32 nodes latch pure black before FSEQ frame 0
         if all_controllers:
@@ -765,8 +765,8 @@ class ShowPlayerMixin:
 
             rem = frame_gap_s - (time.monotonic() - now_mono)
             if rem > 0.0005:
-                self._seq_wake.wait(timeout=rem)
-                self._seq_wake.clear()
+                self._playback_wake.wait(timeout=rem)
+                self._playback_wake.clear()
 
         # Latch clean final black frame on ESP32 & Hue
         self._invalidate_show_queue(
@@ -1096,8 +1096,8 @@ class ShowPlayerMixin:
                             pass
                     was_paused = True
                     clock.on_pause(now_us)
-                    self._seq_wake.wait(timeout=0.025)
-                    self._seq_wake.clear()
+                    self._playback_wake.wait(timeout=0.025)
+                    self._playback_wake.clear()
                     continue
                 else:
                     if was_paused:
@@ -1514,7 +1514,10 @@ class ShowPlayerMixin:
     def _on_bridge_frame(self: ShowEngine, raw_frame: bytes, _source_ip: str) -> None:
         """Forward a live xLights DDP frame to all ESP32 TetraNodes and show-capable plugins."""
         with self._state_lock:
-            if self._mode == "show" or (self._mode == "sequencer" and self._seq_live_output):
+            if self._mode == "show":
+                return
+            pm = self.plugins.playback_modes.get(self._mode)
+            if pm is not None and pm.is_live_output_active():
                 return
 
         with self._cfg_lock:

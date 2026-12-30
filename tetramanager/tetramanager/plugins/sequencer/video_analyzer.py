@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
-from .media_player import detect_media_type
+from ...media_player import detect_media_type
 
 logger = logging.getLogger(__name__)
 

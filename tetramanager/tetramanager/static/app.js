@@ -647,8 +647,6 @@ window.openSettingsSubtab = function (paneKey) {
     loadSecurityStatus();
   } else if (key === "domain") {
     loadDomainStatus();
-  } else if (key === "ai") {
-    loadAiConfig();
   } else if (key.startsWith("plugin:")) {
     const pid = key.slice(7);
     window.TetraPlugins?.loadPluginState(pid);
@@ -661,34 +659,69 @@ document.querySelectorAll(".settings-nav-btn").forEach((btn) => {
   });
 });
 
+window.switchMainTab = function (tab) {
+  const target = tab || "home";
+  const panel = document.getElementById("tab-" + target);
+  const btn = document.querySelector(`.tab[data-tab="${target}"]`);
+  if (!panel || !btn) return;
+  _activeMainTab = target;
+  document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  btn.classList.add("active");
+  panel.classList.add("active");
+
+  let isWide = target === "sequencer" || target === "mapper";
+  for (const mod of window.TetraPlugins?.getEnabledModules?.() || []) {
+    const hit = (mod.topTabs || []).find((t) => t.id === target);
+    if (hit && hit.wide) isWide = true;
+  }
+  document.body.classList.toggle("studio-wide-mode", isWide);
+
+  if (target === "home") {
+    loadControllers();
+    window.TetraPlugins?.loadAllStates();
+  }
+  if (target === "shows") loadFiles();
+  if (target === "settings") {
+    window.openSettingsSubtab(activeSettingsPane || "global");
+  }
+  for (const mod of window.TetraPlugins?.getEnabledModules?.() || []) {
+    try {
+      mod.onTabChange?.(target);
+    } catch (_) {}
+  }
+};
+
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const tab = btn.dataset.tab;
-    _activeMainTab = tab || "home";
-    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById("tab-" + tab)?.classList.add("active");
-    document.body.classList.toggle("studio-wide-mode", tab === "sequencer" || tab === "mapper");
-
-    if (tab === "home") {
-      loadControllers();
-      window.TetraPlugins?.loadAllStates();
-    }
-    if (tab === "shows") loadFiles();
-    if (tab === "settings") {
-      window.openSettingsSubtab(activeSettingsPane || "global");
-    }
-    if (typeof window.onSequencerTabChange === "function") window.onSequencerTabChange(tab === "sequencer");
-    if (typeof window.onMapperTabChange === "function") window.onMapperTabChange(tab === "mapper");
+    window.switchMainTab(btn.dataset.tab || "home");
   });
 });
 
-// ---------------- Dynamic Light-Provider Plugin Host (TetraPlugins) ----------------
+// ---------------- Dynamic Plugin Host (Light Providers & Feature Plugins) ----------------
 (function initPluginHostRegistry() {
   const registered = new Map();
   const loadedScripts = new Map(); // pluginId -> Promise<void>
+  const loadedAssets = new Map(); // assetUrl -> Promise<void>
   let manifestsCache = [];
+
+  function loadAssetScriptOnce(url) {
+    if (!url) return Promise.resolve();
+    if (loadedAssets.has(url)) return loadedAssets.get(url);
+    const p = new Promise((resolve) => {
+      const s = document.createElement("script");
+      s.src = url + (url.includes("?") ? "&" : "?") + "v=" + Date.now();
+      s.async = false;
+      s.onload = () => resolve();
+      s.onerror = () => {
+        loadedAssets.delete(url);
+        resolve();
+      };
+      document.head.appendChild(s);
+    });
+    loadedAssets.set(url, p);
+    return p;
+  }
 
   function loadScriptOnce(pluginId, url) {
     if (registered.has(pluginId)) return Promise.resolve();
@@ -714,6 +747,55 @@ document.querySelectorAll(".tab").forEach((btn) => {
     updateOverridesBar();
   }
 
+  function renderTopPluginTabs() {
+    const slot = document.getElementById("pluginTopTabsSlot");
+    if (!slot) return;
+    const isGuest = authRole === "guest";
+    const desiredTabs = [];
+    for (const m of manifestsCache) {
+      if (!m.enabled) continue;
+      const mod = registered.get(m.id);
+      if (!mod || !Array.isArray(mod.topTabs)) continue;
+      for (const t of mod.topTabs) {
+        if (isGuest && t.adminOnly !== false) continue;
+        desiredTabs.push({ ...t, pluginId: m.id });
+      }
+    }
+    const desiredIds = new Set(desiredTabs.map((t) => t.id));
+    Array.from(slot.children).forEach((el) => {
+      if (!desiredIds.has(el.dataset?.tab)) el.remove();
+    });
+    let cursor = 0;
+    for (const t of desiredTabs) {
+      let btn = slot.querySelector(`button.tab[data-tab="${t.id}"]`);
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab";
+        btn.dataset.tab = t.id;
+        btn.dataset.pluginTab = t.pluginId;
+        btn.textContent = t.label;
+        btn.addEventListener("click", () => window.switchMainTab(t.id));
+      }
+      btn.classList.toggle("active", _activeMainTab === t.id);
+      const atCursor = slot.children[cursor];
+      if (atCursor !== btn) slot.insertBefore(btn, atCursor || null);
+      cursor++;
+    }
+    if (!["home", "shows", "settings"].includes(_activeMainTab) && !desiredIds.has(_activeMainTab)) {
+      window.switchMainTab("home");
+    }
+  }
+
+  function syncRequiresPluginVisibility() {
+    const enabledIds = new Set(manifestsCache.filter((m) => m.enabled).map((m) => m.id));
+    document.querySelectorAll("[data-requires-plugin]").forEach((el) => {
+      const reqPid = el.dataset.requiresPlugin;
+      const allowed = !reqPid || enabledIds.has(reqPid);
+      el.classList.toggle("hidden", !allowed);
+    });
+  }
+
   function renderSidebarAndDynamicPanes() {
     if (authRole === "guest") return;
     const linksEl = document.getElementById("settingsSidebarPluginLinks");
@@ -722,6 +804,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     const fadeSlot = document.getElementById("pluginFadeSettingsSlot");
     const sideBadge = document.getElementById("sidebarPluginsBadge");
     const enabledManifests = manifestsCache.filter((m) => m.enabled);
+    const settingsManifests = enabledManifests.filter((m) => m.has_settings_pane !== false);
 
     if (sideBadge) {
       sideBadge.textContent = String(enabledManifests.length);
@@ -729,7 +812,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     }
 
     if (linksEl) {
-      linksEl.innerHTML = enabledManifests
+      linksEl.innerHTML = settingsManifests
         .map((m) => {
           const paneKey = `plugin:${m.id}`;
           const isAct = activeSettingsPane === paneKey;
@@ -739,17 +822,17 @@ document.querySelectorAll(".tab").forEach((btn) => {
         .join("");
     }
 
-    const enabledIds = new Set(enabledManifests.map((m) => m.id));
+    const enabledSettingsIds = new Set(settingsManifests.map((m) => m.id));
     if (panesEl) {
       Array.from(panesEl.children).forEach((child) => {
         const pid = child.dataset?.pluginPaneId;
-        if (pid && !enabledIds.has(pid)) child.remove();
+        if (pid && !enabledSettingsIds.has(pid)) child.remove();
       });
     }
     for (const m of enabledManifests) {
       const mod = registered.get(m.id);
       if (!mod) continue;
-      if (panesEl && typeof mod.renderSettingsPane === "function") {
+      if (panesEl && m.has_settings_pane !== false && typeof mod.renderSettingsPane === "function") {
         let pane = panesEl.querySelector(`[data-plugin-pane-id="${m.id}"]`);
         if (!pane) {
           pane = document.createElement("div");
@@ -786,7 +869,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
     reorderPluginChildren(nodesWrap, "data-plugin-nodes");
     reorderPluginChildren(fadeSlot, "data-plugin-fade");
 
-    if (activeSettingsPane.startsWith("plugin:") && !enabledIds.has(activeSettingsPane.slice(7))) {
+    if (activeSettingsPane.startsWith("plugin:") && !enabledSettingsIds.has(activeSettingsPane.slice(7))) {
       window.openSettingsSubtab("plugins");
     }
   }
@@ -820,6 +903,18 @@ document.querySelectorAll(".tab").forEach((btn) => {
         const savedNote = !m.enabled && m.has_saved_config
           ? `<span class="muted" style="font-size:0.74rem;">Saved config preserved</span>`
           : "";
+        const catBadge = m.category === "feature"
+          ? `<span class="badge" style="font-size:0.64rem; opacity:0.8;">FEATURE</span>`
+          : `<span class="badge" style="font-size:0.64rem; opacity:0.8;">LIGHTS</span>`;
+        const mod = registered.get(m.id);
+        const firstTab = (mod && Array.isArray(mod.topTabs) && mod.topTabs.length) ? mod.topTabs[0] : null;
+        const actionBtn = !m.enabled
+          ? ""
+          : m.has_settings_pane !== false
+          ? `<button type="button" class="btn btn-sm btn-primary" data-pid="${esc(m.id)}" onclick="openSettingsSubtab('plugin:' + this.dataset.pid)">Configure &rarr;</button>`
+          : firstTab
+          ? `<button type="button" class="btn btn-sm btn-primary" data-tabid="${esc(firstTab.id)}" onclick="window.switchMainTab(this.dataset.tabid)">Open ${esc(firstTab.label)} &rarr;</button>`
+          : "";
         return `
           <div class="plugin-mgr-card ${m.enabled ? "is-enabled" : ""}">
             <div class="node-head" style="align-items:flex-start;">
@@ -828,6 +923,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
                   <span class="status-dot ${m.enabled ? "on" : "off"}"></span>
                   <span>${esc(m.name)}</span>
                   ${stBadge}
+                  ${catBadge}
                 </div>
                 <div class="muted" style="font-size:0.78rem; margin-top:4px; line-height:1.45;">${esc(m.description || "")}</div>
               </div>
@@ -841,7 +937,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
             <div class="btn-row" style="margin-top:auto; padding-top:4px; justify-content:space-between; align-items:center;">
               <div>${savedNote}</div>
               <div class="btn-row">
-                ${m.enabled ? `<button type="button" class="btn btn-sm btn-primary" data-pid="${esc(m.id)}" onclick="openSettingsSubtab('plugin:' + this.dataset.pid)">Configure &rarr;</button>` : ""}
+                ${actionBtn}
                 ${m.has_saved_config ? `<button type="button" class="btn btn-sm btn-danger" data-pid="${esc(m.id)}" data-pname="${esc(m.name)}" onclick="window.clearPluginSavedData(this.dataset.pid, this.dataset.pname, this)">Reset Data</button>` : ""}
               </div>
             </div>
@@ -897,6 +993,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
     renderHomeGroups: () => renderHomeGroups(),
     syncMasterPowerToggle: (f) => syncMasterPowerToggle(f),
     refreshHomeViews,
+    loadAssetScriptOnce,
+    isEnabled(pluginId) {
+      return manifestsCache.some((m) => m.id === pluginId && m.enabled);
+    },
     register(mod) {
       if (!mod || !mod.id) return;
       registered.set(mod.id, mod);
@@ -932,9 +1032,23 @@ document.querySelectorAll(".tab").forEach((btn) => {
           .filter((m) => m.enabled && m.ui_url)
           .map((m) => loadScriptOnce(m.id, m.ui_url))
       );
+      await Promise.all(
+        this.getEnabledModules().map((mod) =>
+          typeof mod.mount === "function" ? Promise.resolve(mod.mount()).catch(() => {}) : Promise.resolve()
+        )
+      );
+      renderTopPluginTabs();
+      syncRequiresPluginVisibility();
       renderSidebarAndDynamicPanes();
       if (authRole !== "guest") renderPluginManagerCard();
+      for (const mod of this.getEnabledModules()) {
+        try {
+          mod.onPluginsChanged?.();
+        } catch (_) {}
+      }
       await this.loadAllStates();
+      await window.loadCustomEffectsCatalog?.();
+      await loadGuestAiStatus();
       refreshHomeViews();
     },
     async loadAllStates() {
@@ -1386,6 +1500,14 @@ function syncHomeCustomEffectUi() {
 }
 
 window.loadCustomEffectsCatalog = async function () {
+  if (window.TetraPlugins && !window.TetraPlugins.isEnabled("effect_studio")) {
+    customEffectsCache = [];
+    syncHomeCustomEffectUi();
+    if (effModalDraft) syncEffectModalUi();
+    renderHomeGroups();
+    renderHomeStrips();
+    return;
+  }
   try {
     const res = await api("/api/effects/custom");
     customEffectsCache = res.effects || [];
@@ -1439,7 +1561,7 @@ document.getElementById("btnHomeTapBpm")?.addEventListener("click", () => {
 async function loadGuestAiStatus() {
   const card = document.getElementById("guestAiCard");
   if (!card) return;
-  if (authRole !== "guest") {
+  if (authRole !== "guest" || (window.TetraPlugins && !window.TetraPlugins.isEnabled("effect_studio"))) {
     card.classList.add("hidden");
     return;
   }
@@ -12832,254 +12954,6 @@ document.getElementById("btnUsbResetSec")?.addEventListener("click", () => {
   }
 });
 
-// ---------------- AI Engine, Local Pi 5 Ollama & Antigravity Config (Settings) ----------------
-async function loadOllamaStatus() {
-  if (authRole === "guest") return;
-  const txt = document.getElementById("ollamaStatusText");
-  const grid = document.getElementById("ollamaPresetsGrid");
-  if (!grid) return;
-  try {
-    const res = await api("/api/ai/ollama/status");
-    const activeModel = document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b";
-    if (txt) {
-      txt.textContent = res.running
-        ? `Ollama running at ${res.base_url} · ${(res.models || []).length} model(s) installed`
-        : `Ollama not detected at ${res.base_url} (${res.error || "offline"})`;
-      txt.style.color = res.running ? "var(--green)" : "var(--warn)";
-    }
-    if (res.pull && res.pull.active) updateOllamaPullProgressUi(res.pull);
-    const presets = res.presets || [];
-    grid.innerHTML = presets
-      .map((p) => {
-        const isSel = activeModel === p.id;
-        return `
-          <div class="ollama-preset-card ${isSel ? "is-selected" : ""}">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
-              <strong style="font-size:0.84rem;">${esc(p.name)}</strong>
-              <span class="badge ${p.installed ? "badge-ok" : ""}" style="font-size:0.66rem;">${p.installed ? "INSTALLED" : esc(p.badge)}</span>
-            </div>
-            <div class="muted" style="font-size:0.73rem;"><code>${esc(p.id)}</code> · ${p.size_gb} GB disk · ${esc(p.speed_hint)}</div>
-            <div class="muted" style="font-size:0.72rem;">${esc(p.desc)}</div>
-            <div class="btn-row" style="margin-top:4px; gap:6px;">
-              ${
-                p.installed
-                  ? `<button type="button" class="btn btn-sm ${isSel ? "btn-primary" : ""}" onclick="selectOllamaModel('${esc(p.id)}')">${isSel ? "Active Model" : "Use Model"}</button>
-                     <button type="button" class="btn btn-sm btn-danger" onclick="deleteOllamaModel('${esc(p.id)}')">Remove</button>`
-                  : `<button type="button" class="btn btn-primary btn-sm" ${res.running ? "" : "disabled"} onclick="pullOllamaModel('${esc(p.id)}')">Download (${p.size_gb} GB)</button>`
-              }
-            </div>
-          </div>`;
-      })
-      .join("");
-  } catch (err) {
-    if (txt) txt.textContent = "Ollama check failed: " + err.message;
-  }
-}
-
-function updateOllamaPullProgressUi(ev) {
-  const wrap = document.getElementById("ollamaPullProgressWrap");
-  const msg = document.getElementById("ollamaPullMsg");
-  const pctEl = document.getElementById("ollamaPullPct");
-  const bar = document.getElementById("ollamaPullBar");
-  if (!wrap) return;
-  if (ev.active) {
-    wrap.classList.remove("hidden");
-    if (msg) msg.textContent = `${ev.model}: ${ev.status || "downloading"}`;
-    if (pctEl) pctEl.textContent = `${Number(ev.pct || 0).toFixed(1)}%`;
-    if (bar) bar.style.width = `${Math.max(2, Math.min(100, Number(ev.pct || 0)))}%`;
-  } else {
-    if (ev.status === "complete") {
-      if (msg) msg.textContent = `${ev.model}: Download complete!`;
-      if (pctEl) pctEl.textContent = "100%";
-      if (bar) bar.style.width = "100%";
-      setTimeout(() => { wrap.classList.add("hidden"); loadOllamaStatus(); }, 1800);
-    } else if (ev.status === "error") {
-      if (msg) msg.textContent = `Download error: ${ev.error || "failed"}`;
-      setTimeout(() => wrap.classList.add("hidden"), 4000);
-    } else {
-      wrap.classList.add("hidden");
-    }
-  }
-}
-
-window.pullOllamaModel = async function (modelId) {
-  try {
-    await api("/api/ai/ollama/pull", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: modelId }),
-    });
-    toast(`Downloading ${modelId} on Pi 5...`);
-    updateOllamaPullProgressUi({ active: true, model: modelId, status: "starting", pct: 0 });
-  } catch (err) {
-    toast("Pull failed: " + err.message);
-  }
-};
-
-window.selectOllamaModel = async function (modelId) {
-  const el = document.getElementById("aiOllamaModelInput");
-  if (el) el.value = modelId;
-  try {
-    await api("/api/ai/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ollama_model: modelId }),
-    });
-    await loadAiConfig();
-    toast(`Active Pi Ollama model: ${modelId}`);
-  } catch (err) {
-    toast("Select model failed: " + err.message);
-  }
-};
-
-window.deleteOllamaModel = async function (modelId) {
-  if (!confirm(`Remove local model "${modelId}" from Pi 5 storage?`)) return;
-  try {
-    await api(`/api/ai/ollama/models/${encodeURIComponent(modelId)}`, { method: "DELETE" });
-    await loadOllamaStatus();
-    toast(`Removed ${modelId}`);
-  } catch (err) {
-    toast("Delete failed: " + err.message);
-  }
-};
-
-async function loadAiConfig() {
-  if (authRole === "guest") return;
-  try {
-    const res = await api("/api/ai/config");
-    const ai = res.ai || {};
-    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-    setVal("aiProviderSelect", ai.provider || "builtin");
-    setVal("aiModelInput", ai.model || "gemini-2.5-flash");
-    setVal("aiBaseUrlInput", ai.base_url || "");
-    setVal("aiOllamaUrlInput", ai.ollama_url || "http://127.0.0.1:11434");
-    setVal("aiOllamaModelInput", ai.ollama_model || "qwen2.5-coder:1.5b");
-    setVal("aiRelayUrlInput", ai.antigravity_relay_url || "");
-    setVal("aiAntigravityTierSelect", ai.antigravity_model_tier || "flash");
-    setVal("guestAiProviderSelect", ai.guest_ai_provider || "ollama_local");
-    setVal("guestAiPerMinInput", ai.guest_ai_per_min ?? 3);
-    setVal("guestAiPerHourInput", ai.guest_ai_per_hour ?? 15);
-    const gEn = document.getElementById("guestAiEnabledToggle");
-    if (gEn) gEn.checked = ai.guest_ai_enabled !== false;
-
-    syncAiProviderFields();
-    const badge = document.getElementById("aiConfigBadge");
-    if (badge) {
-      const pMap = {
-        antigravity_chat: "ANTIGRAVITY CHAT",
-        antigravity_relay: "ANTIGRAVITY RELAY",
-        ollama_local: `PI OLLAMA (${ai.ollama_model || "1.5b"})`,
-        gemini: ai.has_api_key ? "GEMINI READY" : "GEMINI (NO KEY)",
-        openai_compat: "OPENAI / COMPAT",
-        builtin: "BUILTIN OFFLINE",
-      };
-      badge.textContent = pMap[ai.provider] || "BUILTIN";
-      badge.className = "badge " + (ai.provider === "gemini" && !ai.has_api_key ? "badge-warn" : "badge-ok");
-    }
-    const keySt = document.getElementById("aiKeyStatus");
-    if (keySt) {
-      keySt.textContent = ai.has_api_key
-        ? (ai.using_env_key ? "· using environment variable" : "· saved in 0600 secrets")
-        : "· none set";
-    }
-    const relSt = document.getElementById("aiRelaySecretStatus");
-    if (relSt) relSt.textContent = ai.has_relay_secret ? "· saved in 0600 secrets" : "· none set";
-    loadOllamaStatus();
-  } catch (_) {}
-}
-
-document.getElementById("btnRefreshOllama")?.addEventListener("click", (ev) =>
-  withButtonSpinner(ev.currentTarget, "Checking…", () => loadOllamaStatus())
-);
-
-document.getElementById("btnSaveAiConfig")?.addEventListener("click", (ev) =>
-  withButtonSpinner(ev.currentTarget, "Saving…", async () => {
-    try {
-      const body = {
-        provider: document.getElementById("aiProviderSelect")?.value || "builtin",
-        model: document.getElementById("aiModelInput")?.value.trim() || "gemini-2.5-flash",
-        base_url: document.getElementById("aiBaseUrlInput")?.value.trim() || "",
-        api_key: document.getElementById("aiApiKeyInput")?.value.trim() || undefined,
-        ollama_url: document.getElementById("aiOllamaUrlInput")?.value.trim() || "http://127.0.0.1:11434",
-        ollama_model: document.getElementById("aiOllamaModelInput")?.value.trim() || "qwen2.5-coder:1.5b",
-        antigravity_relay_url: document.getElementById("aiRelayUrlInput")?.value.trim() || "",
-        antigravity_relay_secret: document.getElementById("aiRelaySecretInput")?.value.trim() || undefined,
-        antigravity_model_tier: document.getElementById("aiAntigravityTierSelect")?.value || "flash",
-        guest_ai_enabled: !!document.getElementById("guestAiEnabledToggle")?.checked,
-        guest_ai_provider: document.getElementById("guestAiProviderSelect")?.value || "ollama_local",
-        guest_ai_per_min: Math.max(1, parseInt(document.getElementById("guestAiPerMinInput")?.value || "3", 10)),
-        guest_ai_per_hour: Math.max(1, parseInt(document.getElementById("guestAiPerHourInput")?.value || "15", 10)),
-      };
-      await api("/api/ai/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const keyIn = document.getElementById("aiApiKeyInput");
-      if (keyIn) keyIn.value = "";
-      const secIn = document.getElementById("aiRelaySecretInput");
-      if (secIn) secIn.value = "";
-      await loadAiConfig();
-      toast("AI Engine settings saved", 3200);
-    } catch (e) {
-      toast("Save AI config failed: " + e.message, 4500);
-    }
-  })
-);
-
-document.getElementById("btnClearAiKey")?.addEventListener("click", (ev) =>
-  withButtonSpinner(ev.currentTarget, "Clearing…", async () => {
-    try {
-      await api("/api/ai/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clear_api_key: true }),
-      });
-      await loadAiConfig();
-      toast("Cleared stored Cloud AI API key");
-    } catch (e) {
-      toast("Clear failed: " + e.message);
-    }
-  })
-);
-
-document.getElementById("btnClearAiRelaySecret")?.addEventListener("click", (ev) =>
-  withButtonSpinner(ev.currentTarget, "Clearing…", async () => {
-    try {
-      await api("/api/ai/config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clear_relay_secret: true }),
-      });
-      await loadAiConfig();
-      toast("Cleared PC Relay secret");
-    } catch (e) {
-      toast("Clear failed: " + e.message);
-    }
-  })
-);
-
-document.getElementById("btnTestAiRelay")?.addEventListener("click", (ev) =>
-  withButtonSpinner(ev.currentTarget, "Testing…", async () => {
-    try {
-      const res = await api("/api/ai/relay/test", { method: "POST" });
-      toast("PC Relay connected: " + (res.relay?.status || "OK"), 3600);
-    } catch (e) {
-      toast("PC Relay test failed: " + e.message, 4500);
-    }
-  })
-);
-
-function syncAiProviderFields() {
-  const prov = document.getElementById("aiProviderSelect")?.value || "builtin";
-  document.getElementById("aiBaseUrlWrap")?.classList.toggle("hidden", prov !== "openai_compat");
-  const modEl = document.getElementById("aiModelInput");
-  if (modEl) {
-    modEl.placeholder = prov === "gemini" ? "gemini-2.5-flash" : prov === "openai_compat" ? "gpt-4o-mini or qwen2.5-coder" : "builtin";
-  }
-}
-document.getElementById("aiProviderSelect")?.addEventListener("change", syncAiProviderFields);
-
 // ---------------- Custom Domain & Trusted HTTPS (Let's Encrypt DNS-01) ----------------
 let domainState = null;
 
@@ -13515,9 +13389,6 @@ function initWebSocketBridge() {
     if (authRequiredLocked) return;
     window.TetraPlugins?.syncWithServer();
   });
-  window.TetraWS.on("ollama_pull_progress", (ev) => {
-    if (ev) updateOllamaPullProgressUi(ev);
-  });
   window.TetraWS.on("auth_revoked", () => {
     authRequiredLocked = true;
     window.location.replace("/");
@@ -13540,7 +13411,6 @@ function applyAuthRoleUi(role, uiAuthEnabled) {
 
 async function bootAuthenticatedData() {
   window.TetraWS?.connect();
-  await window.loadCustomEffectsCatalog();
   await loadConfig();
   await loadControllers();
   await window.TetraPlugins?.syncWithServer();
@@ -13548,10 +13418,7 @@ async function bootAuthenticatedData() {
     await loadFiles();
     await loadSecurityStatus();
     await loadDomainStatus();
-    await loadAiConfig();
     await loadAutoGroupsStatus();
-  } else {
-    await loadGuestAiStatus();
   }
   await pollStatus();
 }

@@ -1106,6 +1106,7 @@ class AppConfig(BaseModel):
     default_open_lights: List[str] = Field(default_factory=list)
     enabled_plugins: List[str] = Field(default_factory=list)
     plugins_initialized: bool = False
+    migrated_plugins: List[str] = Field(default_factory=list)
     plugin_configs: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     shows: List[ShowItem] = Field(default_factory=list)
 

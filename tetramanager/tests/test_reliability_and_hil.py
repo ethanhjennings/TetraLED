@@ -28,8 +28,8 @@ from tetramanager.models import (
     TimelinePalette,
     TimelineTrack,
 )
-from tetramanager.sequencer_engine import (
-    ProjectRevisionConflictError,
+from tetramanager.plugins.sequencer.manager import ProjectRevisionConflictError
+from tetramanager.room_layout import (
     compute_fseq_step_ms,
     write_fseq_v2_zlib,
 )
@@ -72,7 +72,9 @@ def test_fseq_export_timing_zero_drift_at_60fps_and_50fps():
         )
 
         # 1. 60 FPS -> representable step_ms = 17 ms -> duration ~180.0s & cue at ~150.0s (NOT 183.6s / 153.0s!)
-        info60 = eng.sequencer.bake_project_to_fseq(proj, cfg, output_filename="drift_60.fseq", target_fps=60)
+        eng.plugins.enable("sequencer")
+        seq_mgr = eng.plugins.get_active("sequencer").manager
+        info60 = seq_mgr.bake_project_to_fseq(proj, cfg, output_filename="drift_60.fseq", target_fps=60)
         assert info60["step_ms"] == 17 == compute_fseq_step_ms(60)
         r60 = FseqReader(os.path.join(eng.fseq_dir, "drift_60.fseq"))
         try:
@@ -91,7 +93,7 @@ def test_fseq_export_timing_zero_drift_at_60fps_and_50fps():
             r60.close()
 
         # 2. 50 FPS -> exact 20 ms step -> exact 180.000s duration & exact 150.000s cue!
-        info50 = eng.sequencer.bake_project_to_fseq(proj, cfg, output_filename="drift_50.fseq", target_fps=50)
+        info50 = seq_mgr.bake_project_to_fseq(proj, cfg, output_filename="drift_50.fseq", target_fps=50)
         assert info50["step_ms"] == 20
         r50 = FseqReader(os.path.join(eng.fseq_dir, "drift_50.fseq"))
         try:
@@ -154,6 +156,8 @@ def test_bake_preserves_concurrent_project_edits_and_enforces_revisions():
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
         eng: ShowEngine = app.state.engine
+        eng.plugins.enable("sequencer")
+        seq_mgr = eng.plugins.get_active("sequencer").manager
         eng.upsert_controller(
             ControllerConfig(
                 id="b1",
@@ -181,20 +185,20 @@ def test_bake_preserves_concurrent_project_edits_and_enforces_revisions():
         assert saved0["revision"] == 1
 
         # Intercept bake_project_to_fseq so a concurrent edit saves a second clip MID-BAKE!
-        orig_bake = eng.sequencer.bake_project_to_fseq
+        orig_bake = seq_mgr.bake_project_to_fseq
         edit_saved = threading.Event()
 
         def _slow_bake(proj, cfg, *args, **kwargs):
             # Simulate user adding & saving a new clip while the export thread is running
-            latest = eng.sequencer.load_project("conc_proj")
+            latest = seq_mgr.load_project("conc_proj")
             latest.clips.append(
                 TimelineClip(id="clip_added_during_bake", track_id="t1", layer=0, start_ms=500.0, end_ms=900.0, effect_type="rainbow")
             )
-            eng.sequencer.save_project(latest, cfg=cfg)
+            seq_mgr.save_project(latest, cfg=cfg)
             edit_saved.set()
             return orig_bake(proj, cfg, *args, **kwargs)
 
-        eng.sequencer.bake_project_to_fseq = _slow_bake  # type: ignore[assignment]
+        seq_mgr.bake_project_to_fseq = _slow_bake  # type: ignore[assignment]
         try:
             r_bake = client.post(
                 "/api/sequencer/projects/conc_proj/bake",
@@ -205,10 +209,10 @@ def test_bake_preserves_concurrent_project_edits_and_enforces_revisions():
             bake_data = r_bake.json()
             assert bake_data["show"] is not None
         finally:
-            eng.sequencer.bake_project_to_fseq = orig_bake  # type: ignore[assignment]
+            seq_mgr.bake_project_to_fseq = orig_bake  # type: ignore[assignment]
 
         # Reload persisted project -> BOTH `linked_show_id` AND `clip_added_during_bake` MUST be present!
-        reloaded = eng.sequencer.load_project("conc_proj")
+        reloaded = seq_mgr.load_project("conc_proj")
         clip_ids = {c.id for c in reloaded.clips}
         assert "clip_orig" in clip_ids
         assert "clip_added_during_bake" in clip_ids, f"Concurrent clip was erased by bake! {clip_ids}"
@@ -236,7 +240,7 @@ def test_bake_preserves_concurrent_project_edits_and_enforces_revisions():
 
         # Direct unit check for ProjectRevisionConflictError
         try:
-            eng.sequencer.save_project(reloaded, expected_revision=1)
+            seq_mgr.save_project(reloaded, expected_revision=1)
             assert False, "Expected ProjectRevisionConflictError"
         except ProjectRevisionConflictError:
             pass
@@ -673,8 +677,10 @@ def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
                 )
             ],
         )
+        eng.plugins.enable("sequencer")
+        seq_mgr = eng.plugins.get_active("sequencer").manager
         cfg_live = eng.get_config()
-        orig_render = eng.sequencer.render_frame
+        orig_render = seq_mgr.render_frame
         calls = [0]
 
         def _mutating_render(*args, **kwargs):
@@ -684,9 +690,9 @@ def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
                 cfg_live.controllers[1].enabled = False
             return orig_render(*args, **kwargs)
 
-        eng.sequencer.render_frame = _mutating_render  # type: ignore[assignment]
+        seq_mgr.render_frame = _mutating_render  # type: ignore[assignment]
         try:
-            info_f = eng.sequencer.bake_project_to_fseq(proj_layout, cfg_live, output_filename="frozen.fseq", target_fps=40)
+            info_f = seq_mgr.bake_project_to_fseq(proj_layout, cfg_live, output_filename="frozen.fseq", target_fps=40)
             assert info_f["frames"] == 20
             rd = FseqReader(os.path.join(eng.fseq_dir, "frozen.fseq"))
             try:
@@ -697,7 +703,7 @@ def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
             finally:
                 rd.close()
         finally:
-            eng.sequencer.render_frame = orig_render  # type: ignore[assignment]
+            seq_mgr.render_frame = orig_render  # type: ignore[assignment]
 
         # Re-enable c2 for deterministic shader checks
         cfg_clean = eng.get_config()
@@ -728,8 +734,8 @@ def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
                 )
             ],
         )
-        eng.sequencer.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_a.fseq", target_fps=50)
-        eng.sequencer.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_b.fseq", target_fps=50)
+        seq_mgr.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_a.fseq", target_fps=50)
+        seq_mgr.bake_project_to_fseq(proj_trail, cfg_clean, output_filename="trail_b.fseq", target_fps=50)
         r_a = FseqReader(os.path.join(eng.fseq_dir, "trail_a.fseq"))
         r_b = FseqReader(os.path.join(eng.fseq_dir, "trail_b.fseq"))
         try:
@@ -767,8 +773,8 @@ def test_sequencer_frozen_layout_deterministic_shaders_and_export_fps_dt():
                 )
             ],
         )
-        eng.sequencer.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_40.fseq", target_fps=40)
-        eng.sequencer.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_200.fseq", target_fps=200)
+        seq_mgr.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_40.fseq", target_fps=40)
+        seq_mgr.bake_project_to_fseq(proj_ramp, cfg_clean, output_filename="ramp_200.fseq", target_fps=200)
         r40 = FseqReader(os.path.join(eng.fseq_dir, "ramp_40.fseq"))
         r200 = FseqReader(os.path.join(eng.fseq_dir, "ramp_200.fseq"))
         try:
@@ -788,6 +794,8 @@ def test_server_enforces_project_revisions_on_http_and_ws_and_ui_bake_guard():
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
         eng: ShowEngine = app.state.engine
+        eng.plugins.enable("sequencer")
+        seq_mgr = eng.plugins.get_active("sequencer").manager
         client = TestClient(app)
 
         p0 = SequenceProject(
@@ -828,15 +836,21 @@ def test_server_enforces_project_revisions_on_http_and_ws_and_ui_bake_guard():
             assert resp_ws["current_revision"] == 2
 
         # Verify v2 clip was NEVER erased!
-        reloaded = eng.sequencer.load_project("rev_strict")
+        reloaded = seq_mgr.load_project("rev_strict")
         assert {c.id for c in reloaded.clips} == {"c_v1", "c_v2"} and reloaded.revision == 2
 
         # 3. Explicit force=true overwrite works when user intentionally chooses Overwrite
         r_force = client.post("/api/sequencer/projects?force=true", json=stale_v1)
         assert r_force.status_code == 200 and r_force.json()["project"]["revision"] == 3
 
-        # 4. Verify static/sequencer_ui.js captures originating project ID before bake `await`
-        ui_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tetramanager", "static", "sequencer_ui.js")
+        # 4. Verify plugins/sequencer/sequencer_ui.js captures originating project ID before bake `await`
+        ui_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "tetramanager",
+            "plugins",
+            "sequencer",
+            "sequencer_ui.js",
+        )
         with open(ui_path, "r", encoding="utf-8") as uf:
             js_src = uf.read()
         assert "const bakingProjectId = bakingProject.id;" in js_src
@@ -1040,7 +1054,7 @@ def test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits():
     """Verify persistent strip IDs + non-destructive WB preview, safe CustomEffectStore migration,
     Kasa Kelvin mapping, 256 Hz capacity-aware scheduling, and HIL 10% missing-frame failure."""
     from fastapi.testclient import TestClient
-    from tetramanager.custom_effects import CustomEffectStore, build_starter_custom_effects
+    from tetramanager.plugins.effect_studio.store import CustomEffectStore, build_starter_custom_effects
     from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride, WarmWhiteConfig, WhiteBalanceConfig
     from tetramanager.plugins.kasa.models import KasaDeviceConfig
     from tetramanager.plugins.kasa.plugin import KasaPlugin
@@ -1153,7 +1167,8 @@ def test_strip_id_wb_preview_effect_migration_kasa_kelvin_and_256hz_limits():
                 )
             ],
         )
-        eng.sequencer.custom_effects.upsert_effect(eff256)
+        eng.plugins.enable("effect_studio")
+        eng.plugins.get_active("effect_studio").store.upsert_effect(eff256)
         eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "fast_256", "global_brightness": 255})
         emitted = 0
         base_us = 10_000_000
@@ -1221,10 +1236,12 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
                 channels=[HueChannelConfig(channel_id=100, name="ExtraLamp", light_id="l100", in_entertainment=False, power=True, brightness=200)],
             ).model_dump()
         )
+        eng.enable_plugin("sequencer")
+        seq_plug = eng.plugins.get_active("sequencer")
         fseq_path = os.path.join(eng.fseq_dir, "st_test.fseq")
         write_fseq_v2_zlib(fseq_path, 12, 40, lambda: (bytes(12) for _ in range(4)), frame_count=4, step_ms=25)
         eng.upsert_show(ShowItem(id="sh_st", name="StShow", fseq_file="st_test.fseq"))
-        proj = eng.sequencer.save_project(
+        proj = seq_plug.manager.save_project(
             SequenceProject(
                 id="seq_st",
                 name="SeqSt",
@@ -1233,14 +1250,14 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
                 tracks=[TimelineTrack(id="t_all", target_id="all", target_kind="all", name="All")],
             )
         )
-        eng.sequencer.set_active_project(proj)
+        seq_plug.manager.set_active_project(proj)
 
         # 1a. Show -> Sequencer preview (live_output=False) -> Idle: static mode MUST exit immediately!
         eng.start_show("sh_st")
         assert eng._playback_static_active is True and eng._playback_static_source == "show"
-        eng.sequencer_play(project_id=proj.id, live_output=False)
+        seq_plug.player.play(project_id=proj.id, live_output=False)
         assert eng._playback_static_active is False, "Show -> Sequencer preview left static lights stuck in show mode!"
-        eng.sequencer_stop()
+        seq_plug.player.stop()
         assert eng._playback_static_active is False
         # Subsequent brightness edit MUST persist on saved channel (NOT be hijacked as a playback override!)
         hue_plug.update_channel(100, brightness=80)
@@ -1250,11 +1267,11 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
         # 1b. Show -> Live Sequencer -> Preview Sequencer -> Idle
         eng.start_show("sh_st")
         assert eng._playback_static_source == "show"
-        eng.sequencer_play(project_id=proj.id, live_output=True)
+        seq_plug.player.play(project_id=proj.id, live_output=True)
         assert eng._playback_static_active is True and eng._playback_static_source == "sequencer"
-        eng.sequencer_set_live_output(False)
+        seq_plug.player.set_live_output(False)
         assert eng._playback_static_active is False, "Live Seq -> Preview Seq must immediately restore static lights!"
-        eng.sequencer_stop()
+        seq_plug.player.stop()
         assert eng._playback_static_active is False
 
         # 1c. Bridge -> Show -> Idle
@@ -1347,6 +1364,8 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
         app = create_app(base_dir=tmp)
         with TestClient(app) as client:
             eng = app.state.engine
+            eng.plugins.enable("sequencer")
+            seq_mgr = eng.plugins.get_active("sequencer").manager
             eng.upsert_controller(
                 ControllerConfig(
                     id="cb_n1",
@@ -1357,7 +1376,7 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
                     strips=[StripConfig(pin=16, count=4, strip_type="ws281x", start_channel=0, power=True)],
                 )
             )
-            proj = eng.sequencer.save_project(
+            proj = seq_mgr.save_project(
                 SequenceProject(
                     id="conc_bake",
                     name="ConcBake",
@@ -1366,16 +1385,16 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
                     tracks=[TimelineTrack(id="t_cb", target_id="all", target_kind="all", name="All")],
                 )
             )
-            orig_bake = eng.sequencer.bake_project_to_fseq
+            orig_bake = seq_mgr.bake_project_to_fseq
 
             def _bake_with_concurrent_edit(p, cfg, output_filename=None, progress_cb=None, target_fps=None, **kw):
                 # Browser B saves a new clip while Browser A's bake is running!
-                latest = eng.sequencer.load_project(p.id)
+                latest = seq_mgr.load_project(p.id)
                 latest.clips.append(TimelineClip(id="cb_clip", track_id=latest.tracks[0].id, start_ms=0, end_ms=500, effect_type="solid"))
-                eng.sequencer.save_project(latest, expected_revision=latest.revision)
+                seq_mgr.save_project(latest, expected_revision=latest.revision)
                 return orig_bake(p, cfg, output_filename=output_filename, progress_cb=progress_cb, target_fps=target_fps)
 
-            eng.sequencer.bake_project_to_fseq = _bake_with_concurrent_edit  # type: ignore[assignment]
+            seq_mgr.bake_project_to_fseq = _bake_with_concurrent_edit  # type: ignore[assignment]
             rb = client.post(
                 f"/api/sequencer/projects/{proj.id}/bake",
                 json={"filename": "conc.fseq", "create_show": True, "show_name": "Conc", "target_fps": 40},
@@ -1387,7 +1406,7 @@ def test_static_lights_mode_transitions_media_ownership_and_concurrent_bake():
             assert body["project_revision"] == 3
             assert body["concurrent_edit_detected"] is True
             # Verify Browser B's clip survived!
-            assert any(c.id == "cb_clip" for c in eng.sequencer.load_project(proj.id).clips)
+            assert any(c.id == "cb_clip" for c in seq_mgr.load_project(proj.id).clips)
 
 
 def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
@@ -1432,7 +1451,7 @@ def test_kasa_manual_switch_polling_force_resync_and_show_policies() -> None:
             # simulated playback static mode deterministically (zero LAN I/O, no idle-loop race).
             kasa_plg.manager.stop()
             eng._stop.set()
-            eng._seq_wake.set()
+            eng._playback_wake.set()
             eng._idle_wake.set()
             if eng._thread is not None:
                 eng._thread.join(timeout=3.0)
@@ -2884,7 +2903,7 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
         WhiteBalanceConfig,
         XlightsImportedModel,
     )
-    from tetramanager.xlights_importer import auto_match_target_id
+    from tetramanager.plugins.sequencer.xlights_importer import auto_match_target_id
 
     # 1. Configurable channel numbers (blank/0 coercion, ranges, fast-path gating, FSEQ extraction)
     s_blank = StripConfig(pin=16, count=2, strip_type="ws281x", fseq_start_channel="")  # type: ignore[arg-type]
@@ -2992,8 +3011,11 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
             eng.upsert_controller(ctrl_b, allow_security_change=True)
             eng.upsert_controller(ctrl_new, allow_security_change=True)
 
+            eng.plugins.enable("sequencer")
+            seq_mgr = eng.plugins.get_active("sequencer").manager
+
             # Verify sequencer room layout + xLights channel matching honor strip fseq_start_channel=2501
-            layout = eng.sequencer.get_room_layout(eng.get_config())
+            layout = eng.room_layout.get_room_layout(eng.get_config())
             assert layout.fseq_channel_count >= 2512
             sl_a1 = layout.targets["strip:aaaa11112222:1"]
             st_off = int(layout.fseq_rgb_ch_off[layout.fseq_rgb_led_idx == sl_a1.indices[0]][0])
@@ -3018,7 +3040,7 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
                 )
                 eng.config.master_power_memory = {"strip:aaaa11112222:0": True, "strip:bbbb33334444:0": False}
                 eng._save_config_obj(eng.config)
-            eng.sequencer.save_spatial_map(
+            eng.room_layout.save_spatial_map(
                 SpatialMapConfig(
                     source="manual",
                     mapped_leds=7,
@@ -3028,7 +3050,7 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
                     },
                 )
             )
-            proj = eng.sequencer.save_project(
+            proj = seq_mgr.save_project(
                 SequenceProject(
                     id="p_swap",
                     name="SwapProj",
@@ -3040,8 +3062,8 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
                     ],
                 )
             )
-            eng.sequencer.set_active_project(proj)
-            eng.sequencer.xlights_rules.upsert_registry(
+            seq_mgr.set_active_project(proj)
+            seq_mgr.xlights_rules.upsert_registry(
                 [
                     XlightsImportedModel(name="StarModel", mapped_target_id="strip:aaaa11112222:1"),
                     XlightsImportedModel(name="WreathModel", mapped_target_id="strip:bbbb33334444:0"),
@@ -3090,13 +3112,13 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
             sc_sw = next(s for s in cfg_sw.scenes if s.id == "sc_1")
             assert sc_sw.lights["strip:bbbb33334444:0"].brightness == 180
             assert sc_sw.lights["strip:aaaa11112222:0"].brightness == 100
-            sm_sw = eng.sequencer.get_spatial_map()
+            sm_sw = eng.room_layout.get_spatial_map()
             assert abs(sm_sw.points["strip:bbbb33334444:0"][0].x - 0.1) < 1e-5
             assert abs(sm_sw.points["strip:aaaa11112222:0"][0].x - 0.9) < 1e-5
-            p_sw = eng.sequencer.load_project("p_swap")
+            p_sw = seq_mgr.load_project("p_swap")
             assert p_sw.tracks[0].target_id == "zone:bbbb33334444:1:0"
             assert p_sw.tracks[1].target_id == "strip:aaaa11112222:0"
-            reg_sw = {m.name: m.mapped_target_id for m in eng.sequencer.xlights_rules.get_registry().models}
+            reg_sw = {m.name: m.mapped_target_id for m in seq_mgr.xlights_rules.get_registry().models}
             assert reg_sw["StarModel"] == "strip:bbbb33334444:1"
             assert reg_sw["WreathModel"] == "strip:aaaa11112222:0"
 
@@ -3111,7 +3133,7 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
             tree_rep = next(c for c in cfg_rep.controllers if c.name == "Tree")
             assert tree_rep.id == "cccc55556666" and tree_rep.ip == "192.168.0.205" and tree_rep.security_mode == "encrypted"
             assert tree_rep.fseq_start_channel == 1881 and tree_rep.strips[1].start_channel == 24
-            assert eng.sequencer.load_project("p_swap").tracks[0].target_id == "zone:cccc55556666:1:0"
+            assert seq_mgr.load_project("p_swap").tracks[0].target_id == "zone:cccc55556666:1:0"
 
             # 2d. Direct update_ip with colon-formatted MAC normalization; rejects colliding IP
             r_coll = client.post(
@@ -3126,7 +3148,7 @@ def test_controller_configurable_channels_duplicate_and_swap() -> None:
             assert r_upd.status_code == 200, r_upd.text
             upd_c = r_upd.json()["controller"]
             assert upd_c["id"] == "ddeeff001122" and upd_c["ip"] == "192.168.0.220" and upd_c["fseq_start_channel"] == 1881
-            assert eng.sequencer.load_project("p_swap").tracks[0].target_id == "zone:ddeeff001122:1:0"
+            assert seq_mgr.load_project("p_swap").tracks[0].target_id == "zone:ddeeff001122:1:0"
 
 
 def test_power_relay_config_api_and_wake_holdoff() -> None:
@@ -4303,7 +4325,7 @@ def test_second_audit_regression_suite() -> None:
     from tetramanager.models import AppConfig, MAX_NODE_DDP_CHANNELS, SequenceProject
     from tetramanager.plugins.hue.models import HueChannelConfig, HueConfig
     from tetramanager.plugins.hue.streamer import HueEntertainmentStreamer
-    from tetramanager.sequencer_engine import write_fseq_v2_zlib
+    from tetramanager.room_layout import write_fseq_v2_zlib
     from tetramanager.server import create_app
     from tetramanager.ws_hub import WebSocketHub
 
@@ -4351,10 +4373,12 @@ def test_second_audit_regression_suite() -> None:
             assert fr.read_frame(0) == b"\x10\x20\x30"
 
         # --- #4: Bake filename collisions (Roof/A vs Roof?A) ---
+        eng.plugins.enable("sequencer")
+        seq_plug = eng.plugins.get_active("sequencer")
         p1 = SequenceProject(id="p_roof_1", name="Roof/A", fps=40, duration_ms=100)
         p2 = SequenceProject(id="p_roof_2", name="Roof?A", fps=40, duration_ms=200)
-        eng.sequencer.save_project(p1, cfg=eng.config, force=True)
-        eng.sequencer.save_project(p2, cfg=eng.config, force=True)
+        seq_plug.manager.save_project(p1, cfg=eng.config, force=True)
+        seq_plug.manager.save_project(p2, cfg=eng.config, force=True)
         b1 = client.post("/api/sequencer/projects/p_roof_1/bake", json={"create_show": True, "target_fps": 40})
         assert b1.status_code == 200, b1.text
         f1_name = b1.json()["file"]["filename"]
@@ -4377,27 +4401,27 @@ def test_second_audit_regression_suite() -> None:
         os.makedirs(eng.media_dir, exist_ok=True)
         with open(os.path.join(eng.media_dir, "first.wav"), "wb") as mf:
             mf.write(b"RIFF0000WAVE")
-        p1_loaded = eng.sequencer.load_project("p_roof_1")
+        p1_loaded = seq_plug.manager.load_project("p_roof_1")
         p1_loaded.media_file = "first.wav"
-        p1_saved = eng.sequencer.save_project(p1_loaded, force=True)
+        p1_saved = seq_plug.manager.save_project(p1_loaded, force=True)
         old_rev = p1_saved.revision
-        eng.sequencer.set_active_project(p1_saved)
+        seq_plug.manager.set_active_project(p1_saved)
         r_ren = client.patch("/api/files/media/first.wav", json={"new_filename": "renamed.wav"})
         assert r_ren.status_code == 200, r_ren.text
-        p1_after = eng.sequencer.load_project("p_roof_1")
+        p1_after = seq_plug.manager.load_project("p_roof_1")
         assert p1_after.media_file == "renamed.wav" and p1_after.revision == old_rev + 1
-        assert eng.sequencer.get_active_project().media_file == "renamed.wav"
+        assert seq_plug.manager.get_active_project().media_file == "renamed.wav"
 
         # --- #9 & #10: Reading project B does not switch active session A; sequencer cmds leave FSEQ show alone ---
         with eng._state_lock:
             eng._mode = "sequencer"
-            eng._seq_session_project_id = "p_roof_1"
-            eng._seq_live_output = True
+            seq_plug.player.session_project_id = "p_roof_1"
+            seq_plug.player.live_output = True
             eng._paused = True
-        eng.sequencer.set_active_project(p1_after)
+        seq_plug.manager.set_active_project(p1_after)
         r_get_b = client.get("/api/sequencer/projects/p_roof_2")
         assert r_get_b.status_code == 200
-        assert eng.sequencer.get_active_project().id == "p_roof_1"
+        assert seq_plug.manager.get_active_project().id == "p_roof_1"
 
         # --- #11: Bridge blocked while live sequencer is paused ---
         eng.upsert_controller(ControllerConfig(id="c1", name="N1", ip="192.168.0.10", strips=[StripConfig(count=2)]))
@@ -4417,12 +4441,12 @@ def test_second_audit_regression_suite() -> None:
                     eng._mode = "show"
                     eng._paused = False
                     eng._show_pos_sec = 12.5
-                eng.sequencer_scrub(50.0, live_output=True, push_preview=False)
+                seq_plug.player.scrub(50.0, live_output=True, push_preview=False)
                 assert sent_pkts == [], "sequencer_scrub emitted physical DDP during FSEQ show"
-                eng.sequencer_pause(True)
+                seq_plug.player.pause(True)
                 with eng._state_lock:
                     assert eng._mode == "show" and eng._paused is False and eng._show_pos_sec == 12.5
-                eng.sequencer_stop(keep_pos=False)
+                seq_plug.player.stop(keep_pos=False)
                 assert media_stops == [], "sequencer_stop called media.stop() during FSEQ show"
                 with eng._state_lock:
                     assert eng._mode == "show"
@@ -4563,7 +4587,7 @@ def test_second_audit_regression_suite() -> None:
     if shutil.which("node"):
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
         app_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "app.js")
-        seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "sequencer_ui.js")
+        seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "plugins", "sequencer", "sequencer_ui.js")
         js_probe = (
             "const fs = require('fs');"
             f"const app = fs.readFileSync({json.dumps(app_js_path)}, 'utf8');"
@@ -4607,7 +4631,8 @@ def test_effect_presets_and_legacy_stack_compat() -> None:
         eng: ShowEngine = app.state.engine
         try:
             with TestClient(app) as client:
-                priv_fx = eng.sequencer.custom_effects.upsert_effect(
+                eng.plugins.enable("effect_studio")
+                priv_fx = eng.plugins.get_active("effect_studio").store.upsert_effect(
                     CustomEffectDef(
                         id="ce_priv_preset",
                         name="Secret Shader",
@@ -4906,7 +4931,7 @@ def test_third_audit_regression_suite():
         VirtualStripSegment, WarmWhiteConfig, XlightsModelRegistry,
     )
     from tetramanager.security import SecurityManager
-    from tetramanager.xlights_importer import parse_xlights_models_xml, preview_models_import
+    from tetramanager.plugins.sequencer.xlights_importer import parse_xlights_models_xml, preview_models_import
 
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
@@ -4989,6 +5014,8 @@ def test_third_audit_regression_suite():
             with tempfile.TemporaryDirectory() as tmp2:
                 eng2 = ShowEngine(tmp2)
                 try:
+                    eng2.plugins.enable("sequencer")
+                    seq2 = eng2.plugins.get_active("sequencer").manager
                     eng2.upsert_controller(ControllerConfig(id="East", name="East", ip="", fseq_start_channel=1, strips=[StripConfig(count=1)]))
                     eng2.upsert_controller(ControllerConfig(id="West", name="West", ip="", fseq_start_channel=4, strips=[StripConfig(count=1)]))
                     # B5
@@ -4999,7 +5026,7 @@ def test_third_audit_regression_suite():
                         b'</models></xrgb>'
                     )
                     cfg2 = eng2.get_config()
-                    prev = preview_models_import(ms, gs, cfg2, eng2.sequencer.get_room_layout(cfg2).targets, XlightsModelRegistry())
+                    prev = preview_models_import(ms, gs, cfg2, eng2.room_layout.get_room_layout(cfg2).targets, XlightsModelRegistry())
                     sug = {m["name"]: m["suggested_target_id"] for m in prev["models"]}
                     assert sug["M1"] == "strip:West:0" and sug["M2"] == ""
 
@@ -5015,31 +5042,31 @@ def test_third_audit_regression_suite():
                             TimelineClip(id="cW", track_id="tW", start_ms=0, end_ms=100, effect_type="solid", palette=TimelinePalette(colors=["#0000ff"] * 8, active=[0])),
                         ],
                     )
-                    saved_p = eng2.sequencer.save_project(proj)
-                    eng2.sequencer.set_active_project(saved_p)
-                    assert eng2.sequencer.get_active_project_id() == "p1"
-                    assert eng2.sequencer.get_active_project_readonly() is eng2.sequencer.get_active_project_readonly()
+                    saved_p = seq2.save_project(proj)
+                    seq2.set_active_project(saved_p)
+                    assert seq2.get_active_project_id() == "p1"
+                    assert seq2.get_active_project_readonly() is seq2.get_active_project_readonly()
                     eng2.upsert_virtual_strip(VirtualStrip(id="vc", segments=[VirtualStripSegment(target_id="strip:East:0", reversed=True)]))
                     eng2.swap_or_replace_controller("East", mode="replace", target_id="West")
                     assert eng2.get_config().virtual_strips[0].segments[0].target_id == "strip:West:0"
-                    reloaded = eng2.sequencer.load_project("p1")
-                    pv_rgb, _, _ = eng2.sequencer.render_frame(reloaded, 50, eng2.get_config())
+                    reloaded = seq2.load_project("p1")
+                    pv_rgb, _, _ = seq2.render_frame(reloaded, 50, eng2.get_config())
                     assert pv_rgb.tolist() == [[255, 0, 0]]
 
                     # B3: duplicate mirror shares FSEQ channel without zeroing source
                     eng2.duplicate_controller("West", new_id="Mirror")
                     cfg_m = eng2.get_config()
-                    _, raw_m, _ = eng2.sequencer.render_frame(reloaded, 50, cfg_m)
+                    _, raw_m, _ = seq2.render_frame(reloaded, 50, cfg_m)
                     assert [extract_controller_fseq_frame(c, raw_m).hex() for c in cfg_m.controllers] == ["ff0000", "ff0000"]
 
                     # B4: concurrent same-project bake reservation rejected
-                    fn1 = eng2.sequencer.reserve_bake_filename(reloaded, cfg_m)
+                    fn1 = seq2.reserve_bake_filename(reloaded, cfg_m)
                     try:
-                        eng2.sequencer.reserve_bake_filename(reloaded, cfg_m)
+                        seq2.reserve_bake_filename(reloaded, cfg_m)
                         assert False, "Expected concurrent same-project reservation conflict"
                     except FileExistsError:
                         pass
-                    eng2.sequencer.release_bake_filename(fn1, reloaded.id)
+                    seq2.release_bake_filename(fn1, reloaded.id)
                 finally:
                     eng2.streamer.close()
 
@@ -5154,7 +5181,8 @@ def test_third_audit_regression_suite():
                 assert r2.status_code == 409
 
                 # D6: terminal AI job cancellation rejects late complete/fail with 409
-                job = eng.sequencer.ai_jobs.create_job(kind="studio_effect", mode="studio_effect", prompt="x", context={}, target_ref={})
+                eng.plugins.enable("effect_studio")
+                job = eng.plugins.get_active("effect_studio").ai_jobs.create_job(kind="studio_effect", mode="studio_effect", prompt="x", context={}, target_ref={})
                 assert client.post(f"/api/ai/jobs/{job['id']}/cancel").status_code == 200
                 assert client.post(f"/api/ai/jobs/{job['id']}/complete", json={"result": {"name": "X", "layers": [{"source_kind": "builtin", "effect_type": "solid"}]}}).status_code == 409
                 assert client.post(f"/api/ai/jobs/{job['id']}/fail", json={"error": "late"}).status_code == 409
@@ -5829,7 +5857,9 @@ def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> 
             grp = eng.upsert_group(LightGroup(id="gbug_lr", name="Living Room", members=["strip:gbug_c1:0"]))
 
             # Create 1 private custom effect and 1 public custom effect
-            eng.sequencer.custom_effects.upsert_effect(
+            eng.plugins.enable("effect_studio")
+            es_store = eng.plugins.get_active("effect_studio").store
+            es_store.upsert_effect(
                 CustomEffectDef(
                     id="priv_secret_fx",
                     name="Secret FX",
@@ -5837,7 +5867,7 @@ def test_guest_stale_private_custom_effect_id_does_not_block_other_effects() -> 
                     layers=[EffectLayerDef(id="l1", name="L1", source_kind="builtin", effect_type="solid")],
                 )
             )
-            eng.sequencer.custom_effects.upsert_effect(
+            es_store.upsert_effect(
                 CustomEffectDef(
                     id="pub_open_fx",
                     name="Public FX",
@@ -6261,7 +6291,9 @@ def test_fourth_audit_blackout_identity_and_hardware_limits() -> None:
                     TimelineTrack(id="t_surv", target_id="zone:id_c:1:1", target_kind="zone"),
                 ],
             )
-            eng.sequencer.save_project(proj)
+            eng.plugins.enable("sequencer")
+            seq_mgr_id = eng.plugins.get_active("sequencer").manager
+            seq_mgr_id.save_project(proj)
             sc = eng.capture_scene(name="BeforeDelete")
 
             # Delete strip A (index 0) AND delete red zone (index 0 on B), stripping effect from draft like UI!
@@ -6282,7 +6314,7 @@ def test_fourth_audit_blackout_identity_and_hardware_limits() -> None:
             assert g_man.members == ["zone:id_c:0:0"], f"Group members not migrated: {g_man.members}"
             vs_after = next(v for v in cfg_after.virtual_strips if v.id == "vs_id")
             assert [seg.target_id for seg in vs_after.segments] == ["zone:id_c:0:0"]
-            proj_after = eng.sequencer.load_project("seq_id_mig")
+            proj_after = seq_mgr_id.load_project("seq_id_mig")
             t_del = next(t for t in proj_after.tracks if t.id == "t_del")
             t_surv = next(t for t in proj_after.tracks if t.id == "t_surv")
             assert t_del.target_id == "" and t_del.muted is True
@@ -6478,7 +6510,9 @@ def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
                     )
                 ],
             )
-            _, raw_mix, _ = eng.sequencer.render_frame(white_proj, 50, eng.get_config())
+            eng.plugins.enable("sequencer")
+            seq_p = eng.plugins.get_active("sequencer")
+            _, raw_mix, _ = seq_p.manager.render_frame(white_proj, 50, eng.get_config())
             ext_mix = list(extract_controller_fseq_frame(c_mix, raw_mix))
             assert ext_mix[:5] == [255, 255, 255, 0, 0], f"RGB-only 5-ch failed: {ext_mix[:5]}"
             assert ext_mix[5:10] == [0, 0, 0, 255, 165], f"Normal 5-ch failed: {ext_mix[5:10]}"
@@ -6487,7 +6521,7 @@ def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
                 update={"strips": [c_mix.strips[0].model_copy(update={"rgb_only": False}), c_mix.strips[1]]}
             )
             eng.upsert_controller(c_mix2)
-            _, raw_mix2, _ = eng.sequencer.render_frame(white_proj, 50, eng.get_config())
+            _, raw_mix2, _ = seq_p.manager.render_frame(white_proj, 50, eng.get_config())
             assert list(extract_controller_fseq_frame(c_mix2, raw_mix2))[:5] == [0, 0, 0, 255, 165]
 
             # #6: Live Sequencer opening cue [10, 55] ms emits white frames instead of all black!
@@ -6508,17 +6542,17 @@ def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
                     )
                 ],
             )
-            eng.sequencer.set_active_project(cue_proj)
-            eng.sequencer_play(live_output=True, loop=False, start_ms=0)
+            seq_p.manager.set_active_project(cue_proj)
+            seq_p.player.play(live_output=True, loop=False, start_ms=0)
             sent_peaks: list[int] = []
             eng._send_fseq_frame = lambda raw, *a, **kw: sent_peaks.append(max(raw))  # type: ignore[method-assign]
-            eng._run_sequencer_session(eng._command_seq)
+            seq_p.run_playback_session(eng._command_seq)
             assert len(sent_peaks) >= 10 and any(p > 200 for p in sent_peaks), f"Opening cue skipped: {sent_peaks}"
 
             # #7: Activating a scene stops a live looping Sequencer cleanly!
             sc_amb = eng.capture_scene(name="Ambient")
-            eng.sequencer_play(live_output=True, loop=True, start_ms=0)
-            assert eng._mode == "sequencer" and eng._seq_live_output is True
+            seq_p.player.play(live_output=True, loop=True, start_ms=0)
+            assert eng._mode == "sequencer" and seq_p.player.live_output is True
             eng.activate_scene(sc_amb.id)
             assert eng._active_scene_id == sc_amb.id and eng._mode == "idle"
 
@@ -6528,8 +6562,8 @@ def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
             prev_tok = eng._claim_media_owner()
             eng.media.is_running = Mock(return_value=True)  # type: ignore[method-assign]
             eng.media.stop = Mock()  # type: ignore[method-assign]
-            eng.sequencer.set_active_project(cue_proj)
-            eng.sequencer_play(live_output=True, loop=False, start_ms=0)
+            seq_p.manager.set_active_project(cue_proj)
+            seq_p.player.play(live_output=True, loop=False, start_ms=0)
             eng._stop_media_if_owner(prev_tok)
             stopped_before_first: list[bool] = []
 
@@ -6538,7 +6572,7 @@ def test_fourth_audit_playback_sync_rgb_only_and_hil() -> None:
                 eng._stop.set()
 
             eng._send_fseq_frame = _inspect_first  # type: ignore[method-assign]
-            eng._run_sequencer_session(eng._command_seq)
+            seq_p.run_playback_session(eng._command_seq)
             assert stopped_before_first == [True], f"Prior media not stopped: {stopped_before_first}"
             eng._stop.clear()
         finally:
@@ -6638,7 +6672,7 @@ def test_fourth_audit_sequencer_save_queue_behavior_in_node() -> None:
     if not node_bin:
         return
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "static", "sequencer_ui.js")
+    seq_js_path = os.path.join(repo_root, "tetramanager", "tetramanager", "plugins", "sequencer", "sequencer_ui.js")
     harness = r"""
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -6929,7 +6963,7 @@ def run_all() -> None:
     test_group_description_and_atomic_parallel_toggle_sync()
     test_hue_unreachable_bulb_does_not_veto_slider_multicast()
     test_group_and_light_icons_and_show_palette()
-    test_effect_stack_layering_and_presets()
+    test_effect_presets_and_legacy_stack_compat()
     test_virtual_combo_strips()
     test_third_audit_regression_suite()
     test_hue_subset_entertainment_area_and_dirty_filter()
@@ -6940,7 +6974,132 @@ def run_all() -> None:
     test_fourth_audit_playback_sync_rgb_only_and_hil()
     test_fourth_audit_sequencer_save_queue_behavior_in_node()
     test_ddp_bridge_blocked_warnings_guest_redaction_and_security_ui_dirty_guard()
-    print("tests/test_reliability_and_hil.py OK (45 tests)")
+    test_feature_plugins_mixins_option2_runtime_and_migration()
+    print("tests/test_reliability_and_hil.py OK (46 tests)")
+
+
+def test_feature_plugins_mixins_option2_runtime_and_migration() -> None:
+    """Verify BasePlugin/FeaturePlugin + opt-in mixins, zero hot-path light-loop pollution,
+    Option 2 full runtime disabling + fallback for effect_studio, multi-asset serving, and auto-enable migration."""
+    from tetramanager.models import CustomEffectDef, EffectLayerDef, EffectOverride
+    from tetramanager.plugin_host import (
+        BasePlugin,
+        CustomEffectRuntimeMixin,
+        FeaturePlugin,
+        LayoutAwarePluginMixin,
+        LightProviderPlugin,
+        PlaybackModePluginMixin,
+        WsRpcPluginMixin,
+    )
+
+    # 1. Fresh install: effect_studio & sequencer start disabled, create zero files on disk,
+    #    and never pollute `active_plugins` (LightProviderPlugin hot-path tuple)!
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp)
+        eng: ShowEngine = app.state.engine
+        try:
+            assert eng.config.enabled_plugins == []
+            assert not os.path.exists(os.path.join(tmp, "data", "custom_effects.json"))
+            assert not os.path.exists(os.path.join(tmp, "data", "projects"))
+
+            es_plg = eng.plugins.get("effect_studio")
+            sq_plg = eng.plugins.get("sequencer")
+            assert isinstance(es_plg, (BasePlugin, FeaturePlugin, CustomEffectRuntimeMixin, WsRpcPluginMixin))
+            assert not isinstance(es_plg, LightProviderPlugin)
+            assert isinstance(sq_plg, (BasePlugin, FeaturePlugin, WsRpcPluginMixin, PlaybackModePluginMixin, LayoutAwarePluginMixin))
+            assert not isinstance(sq_plg, LightProviderPlugin)
+
+            client = TestClient(app)
+            # Assets gated 404 when disabled
+            assert client.get("/api/plugins/sequencer/ui.js").status_code == 404
+            assert client.get("/api/plugins/sequencer/assets/sequencer_ui.js").status_code == 404
+            assert client.get("/api/plugins/effect_studio/assets/effect_studio_ui.js").status_code == 404
+
+            # Enable both feature plugins -> light hot-path `active_plugins` stays EMPTY!
+            assert client.post("/api/plugins/effect_studio/enable").status_code == 200
+            assert client.post("/api/plugins/sequencer/enable").status_code == 200
+            assert eng.plugins.active_plugins == ()
+            assert len(eng.plugins.feature_plugins) == 2
+            assert eng.plugins.custom_effect_provider is es_plg
+            assert eng.plugins.playback_modes.get("sequencer") is sq_plg
+            assert eng.plugins.resolve_ws_handler("studio.preview") is es_plg
+            assert eng.plugins.resolve_ws_handler("seq.play") is sq_plg
+
+            # UI & multi-file assets served cleanly when enabled; path traversal rejected
+            assert client.get("/api/plugins/effect_studio/ui.js").status_code == 200
+            assert client.get("/api/plugins/effect_studio/assets/effect_studio_ui.js").status_code == 200
+            assert client.get("/api/plugins/sequencer/ui.js").status_code == 200
+            assert client.get("/api/plugins/sequencer/assets/sequencer_ui.js").status_code == 200
+            assert client.get("/api/plugins/sequencer/assets/mapper3d_ui.js").status_code == 200
+            assert client.get("/api/plugins/sequencer/assets/plugin.py").status_code == 404
+
+            # 2. Option 2 runtime gating: custom_effect renders when enabled, falls back to warm_white_shimmer
+            #    when disabled (preserving saved idle_mode/custom_effect_id!), and restores on re-enable!
+            es_plg.store.upsert_effect(
+                CustomEffectDef(
+                    id="opt2_blue",
+                    name="Opt2Blue",
+                    layers=[
+                        EffectLayerDef(
+                            id="l0",
+                            source_kind="shader",
+                            shader_code="def shade(ctx):\n    return (0.0, 0.0, 1.0)\n",
+                        )
+                    ],
+                )
+            )
+            eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "opt2_blue"})
+            geff_on = eng._global_effect_from_cfg(eng.get_config())
+            assert geff_on.mode == "custom_effect"
+
+            assert client.post("/api/plugins/effect_studio/disable").status_code == 200
+            assert eng.plugins.custom_effect_provider is None
+            assert eng.config.idle_mode == "custom_effect" and eng.config.custom_effect_id == "opt2_blue"
+            geff_off = eng._global_effect_from_cfg(eng.get_config())
+            assert geff_off.mode == "warm_white_shimmer"
+            res_own = eng._resolve_effect(
+                EffectOverride(mode="custom_effect", custom_effect_id="opt2_blue"),
+                "strip:c1:0",
+                {},
+                geff_off,
+            )
+            assert res_own.mode == "warm_white_shimmer"
+
+            # Re-enable -> immediately restores custom_effect mode & saved effect from disk!
+            assert client.post("/api/plugins/effect_studio/enable").status_code == 200
+            assert eng._global_effect_from_cfg(eng.get_config()).mode == "custom_effect"
+            assert eng.plugins.custom_effect_provider.get_effect_readonly("opt2_blue") is not None
+        finally:
+            eng.streamer.close()
+
+    # 3. Existing install upgrade migration: pre-existing custom_effects.json & project auto-enable ONCE;
+    #    explicit user disable persists across restart!
+    with tempfile.TemporaryDirectory() as tmp2:
+        os.makedirs(os.path.join(tmp2, "data", "projects"), exist_ok=True)
+        with open(os.path.join(tmp2, "data", "custom_effects.json"), "w", encoding="utf-8") as f:
+            json.dump({"version": 2, "effects": []}, f)
+        with open(os.path.join(tmp2, "data", "projects", "old_seq.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": "old_seq", "name": "OldSeq"}, f)
+
+        eng_up = ShowEngine(base_dir=tmp2)
+        try:
+            assert eng_up.plugins.is_enabled("effect_studio") is True
+            assert eng_up.plugins.is_enabled("sequencer") is True
+            assert "effect_studio" in eng_up.config.migrated_plugins
+            assert "sequencer" in eng_up.config.migrated_plugins
+
+            # User disables both -> persisted across restart (never re-enabled by migration!)
+            eng_up.plugins.disable("effect_studio")
+            eng_up.plugins.disable("sequencer")
+        finally:
+            eng_up.streamer.close()
+
+        eng_reboot = ShowEngine(base_dir=tmp2)
+        try:
+            assert eng_reboot.plugins.is_enabled("effect_studio") is False
+            assert eng_reboot.plugins.is_enabled("sequencer") is False
+        finally:
+            eng_reboot.streamer.close()
 
 
 if __name__ == "__main__":

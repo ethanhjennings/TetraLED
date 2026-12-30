@@ -45,9 +45,8 @@ from ..models import (
     apply_visibility_update,
 )
 from ..plugin_host import PluginHost, ShowLayoutLight, validate_lan_ip
+from ..room_layout import SpatialMapStore
 from ..security import SecurityManager, VALID_SEC_MODES, normalize_mac
-from ..sequencer_effects import ShaderStateBox
-from ..sequencer_engine import SequencerManager
 from ..time_sync import TimeSyncServer, master_clock_ms, master_clock_us
 from .ambient_renderer import AmbientRendererMixin
 from .channel_mapper import (
@@ -60,7 +59,6 @@ from .channel_mapper import (
 )
 from .configuration_store import ConfigurationStore
 from .frame_scheduler import FrameScheduler, estimate_controller_buf_cap
-from .sequencer_player import SequencerPlayerMixin
 from .show_player import ShowPlayerMixin
 from .transition_engine import IncandescentFader, TransitionEngineMixin, compute_group_depths
 
@@ -71,7 +69,6 @@ class ShowEngine(
     TransitionEngineMixin,
     AmbientRendererMixin,
     ShowPlayerMixin,
-    SequencerPlayerMixin,
 ):
     """Top-level real-time lighting orchestration engine for TetraManager."""
 
@@ -109,6 +106,10 @@ class ShowEngine(
         self._home_room_layout: Any = None
 
         self.security = SecurityManager(base_dir=base_dir)
+        self.room_layout = SpatialMapStore(
+            base_dir=base_dir,
+            get_show_lights=self.get_plugin_show_layout_lights,
+        )
         self.plugins = PluginHost(self)
         self.plugins.discover_builtin_plugins()
         self.config: AppConfig = self._load_config()
@@ -190,34 +191,11 @@ class ShowEngine(
         self._media_owner_lock = threading.Lock()
         self._media_owner_token: int = 0
 
-        # Browser Sequencer & 3D Spatial Mapper hooks
-        self.sequencer = SequencerManager(
-            base_dir=base_dir,
-            get_show_lights=self.get_plugin_show_layout_lights,
-        )
-        self._preview_callback: Optional[Callable[[int, bytes, int, bool], None]] = None
-        self._seq_live_output: bool = True
-        self._seq_pos_ms: float = 0.0
-        self._seq_base_mono: float = 0.0
-        self._seq_loop: bool = False
-        self._seq_loop_start_ms: int = 0
-        self._seq_loop_end_ms: int = 0
-        self._seq_seek_ms: Optional[float] = None
-        self._seq_session_project_id: str = ""
-        self._seq_session_media_file: Optional[str] = None
-        self._seq_wake = threading.Event()
-
-        # Effect Studio live room preview + optional Browser Mic / Synthetic BPM audio bridge
-        self._studio_preview_lock = threading.Lock()
-        self._studio_preview_active: bool = False
-        self._studio_preview_effect: Optional[CustomEffectDef] = None
-        self._studio_preview_target: str = "all"
-        self._studio_preview_start_mono: float = 0.0
-        self._studio_preview_last_ws_mono: float = 0.0
-        self._studio_preview_cb: Optional[Callable[[bytes], None]] = None
+        # Playback wakeup + room shader state + Browser Mic / Synthetic BPM audio bridge
+        self._playback_wake = threading.Event()
         self._show_palette_lock = threading.Lock()
         self._show_palette_cache: Dict[Any, Dict[str, Any]] = {}
-        self._home_shader_states: Dict[str, ShaderStateBox] = {}
+        self._home_shader_states: Dict[str, Any] = {}
         self._mic_lock = threading.Lock()
         self._mic_audio: Dict[str, Any] = {}
         self._mic_updated_mono: float = 0.0
@@ -227,8 +205,6 @@ class ShowEngine(
         self._interactive_next_mono: float = 0.0
         self._flush_idle_queue_once: bool = False
         self._idle_sent_targets: Deque[int] = deque(maxlen=32)
-        self._seq_frame_lock = threading.Lock()
-        self._seq_sent_targets: Deque[int] = deque(maxlen=24)
         self._calib_driver: Optional[Callable[[float, AppConfig], Optional[bytes]]] = None
 
         # Runtime static (non-show) light management during active playback (never mutates saved pre-show config!)
@@ -266,20 +242,27 @@ class ShowEngine(
         self.scheduler._idle_tick_256 = int(value)
 
     def set_preview_callback(self, cb: Optional[Callable[[int, bytes, int, bool], None]]) -> None:
-        self._preview_callback = cb
+        seq_plugin: Any = self.plugins.get("sequencer")
+        if seq_plugin is not None and hasattr(seq_plugin, "player"):
+            seq_plugin.player.set_preview_callback(cb)
+
+    def set_studio_preview_callback(self, cb: Optional[Callable[[bytes], None]]) -> None:
+        studio_plugin: Any = self.plugins.get("effect_studio")
+        if studio_plugin is not None and hasattr(studio_plugin, "set_preview_callback"):
+            studio_plugin.set_preview_callback(cb)
 
     def set_calibration_driver(self, fn: Optional[Callable[[float, AppConfig], Optional[bytes]]]) -> None:
         """Install/clear a live 3D mapping calibration frame generator on the real-time loop."""
         with self._state_lock:
             self._calib_driver = fn
-            if fn is not None and self._mode in ("show", "sequencer"):
+            if fn is not None and self._mode != "idle":
                 self._mode = "idle"
                 self._active_show = None
                 self._paused = False
                 self._command_seq += 1
         if fn is not None:
             self._exit_playback_static_mode(restore=True)
-            self._seq_wake.set()
+            self._playback_wake.set()
             self.media.stop()
 
     # ------------------------------------------------------------------
@@ -302,7 +285,7 @@ class ShowEngine(
 
     def stop(self) -> None:
         self._stop.set()
-        self._seq_wake.set()
+        self._playback_wake.set()
         self._idle_wake.set()
         self.media.shutdown()
         self.ddp_bridge.stop()
@@ -736,7 +719,6 @@ class ShowEngine(
         cfg = self.config
         with self._state_lock:
             mode = self._mode
-            seq_live = self._seq_live_output
             was_active = self._playback_static_active
             prev_source = self._playback_static_source
             had_overrides = bool(self._playback_static_overrides)
@@ -745,8 +727,9 @@ class ShowEngine(
         want_source = ""
         if mode == "show":
             want_source = "show"
-        elif mode == "sequencer" and seq_live and cfg.show_static_lights_apply_sequencer:
-            want_source = "sequencer"
+        elif mode in self.plugins.playback_modes:
+            if self.plugins.playback_modes[mode].wants_playback_static_lights(cfg):
+                want_source = mode
         elif bridge_active and cfg.show_static_lights_apply_bridge:
             want_source = "bridge"
 
@@ -859,13 +842,19 @@ class ShowEngine(
         c = str(cid or "").strip()
         if not c:
             return False
-        ceff = self.sequencer.custom_effects.get_effect_readonly(c)
+        ce_prov = self.plugins.custom_effect_provider
+        if ce_prov is None:
+            return False
+        ceff = ce_prov.get_effect_readonly(c)
         return bool(ceff is not None and ceff.private)
 
     def _private_custom_effect_ids(self) -> set[str]:
+        ce_prov = self.plugins.custom_effect_provider
+        if ce_prov is None:
+            return set()
         return {
             e.id
-            for e in self.sequencer.custom_effects.list_effects(include_private=True)
+            for e in ce_prov.list_effects(include_private=True)
             if e.private and e.id
         }
 
@@ -1380,68 +1369,15 @@ class ShowEngine(
                 d.update(new_d)
 
         try:
-            smap = self.sequencer.get_spatial_map()
-            if smap.points:
-                new_pts = {}
-                s_changed = False
-                for k, v in smap.points.items():
-                    nk = self._remap_exact_ref(k, exact_map)
-                    if nk != k:
-                        s_changed = True
-                    if nk is not None:
-                        new_pts[nk] = v
-                if s_changed:
-                    smap.points = new_pts
-                    self.sequencer.save_spatial_map(smap)
+            self.room_layout.remap_spatial_map(lambda k: self._remap_exact_ref(k, exact_map))
         except Exception as exc:
             logger.warning("Spatial map remap skipped during strip/zone update: %s", exc)
 
-        try:
-            active_id = self.sequencer.get_active_project_id()
-            for meta in self.sequencer.list_projects():
-                pid = str(meta.get("id") or "")
-                if not pid:
-                    continue
-                try:
-                    proj = self.sequencer.load_project(pid)
-                except Exception:
-                    continue
-                p_changed = False
-                for tr in proj.tracks:
-                    nt = self._remap_exact_ref(tr.target_id, exact_map)
-                    if nt is None:
-                        if tr.target_id != "" or not tr.muted:
-                            tr.target_id = ""
-                            tr.muted = True
-                            p_changed = True
-                    elif nt != tr.target_id:
-                        tr.target_id = nt
-                        p_changed = True
-                if p_changed:
-                    saved_p = self.sequencer.save_project(proj, force=True)
-                    if pid == active_id:
-                        self.sequencer.set_active_project(saved_p)
-        except Exception as exc:
-            logger.warning("Sequencer track remap skipped during strip/zone update: %s", exc)
-
-        try:
-            rules_store = getattr(self.sequencer, "xlights_rules", None)
-            if rules_store is not None:
-                reg = rules_store.get_registry()
-                x_changed = False
-                for m in reg.models:
-                    if m.mapped_target_id:
-                        nt = self._remap_exact_ref(m.mapped_target_id, exact_map)
-                        if nt is None:
-                            m.mapped_target_id = ""
-                            x_changed = True
-                        elif nt != m.mapped_target_id:
-                            m.mapped_target_id = nt
-                            x_changed = True
-                if x_changed:
-                    rules_store.upsert_registry(reg.models, reg.groups)
-        except Exception as exc:
-            logger.warning("xLights rule remap skipped during strip/zone update: %s", exc)
+        for plugin in self.plugins.layout_plugins:
+            try:
+                plugin.on_layout_mutated(lambda k: self._remap_exact_ref(k, exact_map))
+            except Exception as exc:
+                logger.warning("Plugin '%s' layout remap skipped during strip/zone update: %s", getattr(plugin, "meta", None), exc)
 
     def upsert_controller(
         self, ctrl: ControllerConfig, allow_security_change: bool = False
@@ -3777,15 +3713,15 @@ class ShowEngine(
                 raise PermissionError("This scene is private")
 
         with self._state_lock:
-            was_show = self._mode == "show"
-            was_seq = self._mode == "sequencer"
+            cur_mode = self._mode
+            was_show = cur_mode == "show"
             active_show_private = bool(self._active_show and self._active_show.private)
         if was_show:
             if guest_mode and active_show_private:
                 raise PermissionError("Cannot interrupt a private show in Guest Mode")
             self.stop_show(restore_static_lights=False)
-        elif was_seq:
-            self.sequencer_stop(keep_pos=True, restore_static_lights=False)
+        elif cur_mode in self.plugins.playback_modes:
+            self.plugins.playback_modes[cur_mode].stop_playback(keep_pos=True, restore_static_lights=False)
         else:
             self._exit_playback_static_mode(restore=False, expected_source="bridge")
 
@@ -4108,74 +4044,17 @@ class ShowEngine(
                     d.update(new_d)
 
             try:
-                smap = self.sequencer.get_spatial_map()
-                if smap.points:
-                    new_pts = {}
-                    s_changed = False
-                    for k, v in smap.points.items():
-                        nk = self._remap_target_ref(k, id_map)
-                        if nk != k:
-                            s_changed = True
-                            stats["spatial"] += 1
-                        if nk is not None:
-                            new_pts[nk] = v
-                    if s_changed:
-                        smap.points = new_pts
-                        self.sequencer.save_spatial_map(smap)
+                stats["spatial"] += self.room_layout.remap_spatial_map(
+                    lambda k: self._remap_target_ref(k, id_map)
+                )
             except Exception as exc:
                 logger.warning("Spatial map remap skipped during controller swap: %s", exc)
 
-            try:
-                active_id = self.sequencer.get_active_project_id()
-                for meta in self.sequencer.list_projects():
-                    pid = str(meta.get("id") or "")
-                    if not pid:
-                        continue
-                    try:
-                        proj = self.sequencer.load_project(pid)
-                    except Exception:
-                        continue
-                    p_changed = False
-                    for tr in proj.tracks:
-                        nt = self._remap_target_ref(tr.target_id, id_map)
-                        if nt is None:
-                            if tr.target_id != "" or not tr.muted:
-                                tr.target_id = ""
-                                tr.muted = True
-                                p_changed = True
-                                stats["tracks"] += 1
-                        elif nt != tr.target_id:
-                            tr.target_id = nt
-                            p_changed = True
-                            stats["tracks"] += 1
-                    if p_changed:
-                        saved_p = self.sequencer.save_project(proj, force=True)
-                        stats["projects"] += 1
-                        if pid == active_id:
-                            self.sequencer.set_active_project(saved_p)
-            except Exception as exc:
-                logger.warning("Sequencer project remap skipped during controller swap: %s", exc)
-
-            try:
-                rules_store = getattr(self.sequencer, "xlights_rules", None)
-                if rules_store is not None:
-                    reg = rules_store.get_registry()
-                    x_changed = False
-                    for m in reg.models:
-                        if m.mapped_target_id:
-                            nt = self._remap_target_ref(m.mapped_target_id, id_map)
-                            if nt is None:
-                                m.mapped_target_id = ""
-                                x_changed = True
-                                stats["xlights_models"] += 1
-                            elif nt != m.mapped_target_id:
-                                m.mapped_target_id = nt
-                                x_changed = True
-                                stats["xlights_models"] += 1
-                    if x_changed:
-                        rules_store.upsert_registry(reg.models, reg.groups)
-            except Exception as exc:
-                logger.warning("xLights registry remap skipped during controller swap: %s", exc)
+            for plugin in self.plugins.layout_plugins:
+                try:
+                    plugin.on_layout_mutated(lambda k: self._remap_target_ref(k, id_map), stats=stats)
+                except Exception as exc:
+                    logger.warning("Plugin layout remap skipped during controller swap: %s", exc)
 
         self._idle_wake.set()
         return stats
@@ -4590,12 +4469,11 @@ class ShowEngine(
             if self._active_show is not None and self._active_show.media_file == old_name:
                 self._active_show.media_file = new_name
                 self._active_show.media_type = new_type
-            if self._seq_session_media_file == old_name:
-                self._seq_session_media_file = new_name
-        try:
-            self.sequencer.rename_media_references(old_name, new_name)
-        except Exception as exc:
-            logger.warning("Failed to update sequence project media references (%s -> %s): %s", old_name, new_name, exc)
+        for plugin in self.plugins.all_active_plugins:
+            try:
+                plugin.on_media_renamed(old_name, new_name)
+            except Exception as exc:
+                logger.warning("Plugin '%s' failed updating media refs (%s -> %s): %s", plugin.meta.id, old_name, new_name, exc)
         return updated
 
     def delete_show(self, show_id: str) -> bool:
@@ -4632,8 +4510,21 @@ class ShowEngine(
         idle_eff_fps = float(self._compute_idle_fps(cfg))
         eff_fps = (
             fps
-            if mode in ("show", "sequencer")
+            if (mode == "show" or mode in self.plugins.playback_modes)
             else (bridge_st["rx_fps"] if eff_mode == "bridge" else idle_eff_fps)
+        )
+        seq_pm = self.plugins.playback_modes.get("sequencer")
+        seq_status = (
+            seq_pm.get_playback_status()
+            if seq_pm is not None
+            else {
+                "active": False,
+                "paused": False,
+                "project_id": "",
+                "pos_ms": 0.0,
+                "live_output": False,
+                "loop": False,
+            }
         )
 
         return {
@@ -4651,14 +4542,7 @@ class ShowEngine(
                 "overrides_count": sp_overrides,
                 "rev": sp_rev,
             },
-            "sequencer": {
-                "active": mode == "sequencer",
-                "paused": bool(mode == "sequencer" and paused),
-                "project_id": self.sequencer.get_active_project_id(),
-                "pos_ms": round(self._seq_pos_ms, 1),
-                "live_output": self._seq_live_output,
-                "loop": self._seq_loop,
-            },
+            "sequencer": seq_status,
             "calibration_active": self._calib_driver is not None,
             "position_sec": pos,
             "duration_sec": dur,
@@ -4697,23 +4581,20 @@ class ShowEngine(
 
                 if calib_fn is not None:
                     self._run_calibration_step(calib_fn)
-                elif mode == "sequencer":
-                    self._run_sequencer_session(cmd_seq)
+                elif mode in self.plugins.playback_modes:
+                    self.plugins.playback_modes[mode].run_playback_session(cmd_seq)
                 elif mode == "show" and show is not None:
                     self._run_show_session(show, cmd_seq)
                 else:
-                    with self._studio_preview_lock:
-                        sp_active = self._studio_preview_active
-                        sp_eff = self._studio_preview_effect
-                        sp_tgt = self._studio_preview_target
-                    if sp_active and sp_eff is not None:
-                        self._run_studio_preview_step(sp_eff, sp_tgt)
+                    ce_prov = self.plugins.custom_effect_provider
+                    if ce_prov is not None and ce_prov.run_live_preview_step():
+                        pass
                     else:
                         self._run_idle_step()
             except Exception:
                 logger.exception("Unhandled error in ShowEngine loop; recovering")
                 with self._state_lock:
-                    if self._mode in ("show", "sequencer"):
+                    if self._mode != "idle":
                         self._mode = "idle"
                         self._active_show = None
                         self._paused = False

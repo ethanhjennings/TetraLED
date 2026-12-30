@@ -1,0 +1,11 @@
+{
+  "id": "sequencer",
+  "name": "Sequencer & 3D Map",
+  "description": "Browser xLights-style multi-track timeline sequencer, real-time Pi playback & scrubbing, FSEQ v2 baking, xLights .xsq/.xmodel importer, and phone-video 3D LED spatial calibration.",
+  "version": "1.0.0",
+  "category": "feature",
+  "capabilities": ["Timeline Sequencer", "FSEQ v2 Baker", "xLights Importer", "3D LED Mapper"],
+  "has_settings_pane": false,
+  "ui_entry": "ui.js",
+  "ui_assets": ["mapper3d_ui.js", "sequencer_ui.js"]
+}

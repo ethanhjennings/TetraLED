@@ -3204,6 +3204,7 @@ def render_clip_on_leds(
     state_box: Optional[ShaderStateBox] = None,
     extra_ctx: Optional[Dict[str, Any]] = None,
     custom_effect_resolver: Optional[Callable[[str], Any]] = None,
+    custom_effect_renderer: Optional[Callable[..., Tuple[np.ndarray, np.ndarray]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Render one TimelineClip onto a set of LEDs -> (rgb (N,3), alpha (N,1)) in float32 [0,1]."""
     n = u_1d.shape[0]
@@ -3221,11 +3222,10 @@ def render_clip_on_leds(
     u, v, x, y, z = project_coords(u_1d, xyz, ls.buffer_style)
     pal_arr = active_palette_array(clip.palette)
 
-    if clip.effect_type == "custom_effect" and custom_effect_resolver is not None:
+    if clip.effect_type == "custom_effect" and custom_effect_resolver is not None and custom_effect_renderer is not None:
         eff_def = custom_effect_resolver(clip.custom_effect_id or str(clip.params.get("custom_effect_id", "")))
         if eff_def is not None:
-            from .custom_effects import render_custom_effect
-            rgb, c_alpha = render_custom_effect(
+            rgb, c_alpha = custom_effect_renderer(
                 effect_def=eff_def,
                 u_1d=u_1d,
                 xyz=xyz,

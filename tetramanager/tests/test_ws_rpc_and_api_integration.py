@@ -170,7 +170,7 @@ def test_ws_auth_cswsh_and_admin_guest_rbac():
 
 
 def test_extracted_routers_admin_access_and_guest_isolation():
-    """Verify routes_domain, routes_ai, and routes_sequencer mount cleanly and enforce RBAC."""
+    """Verify domain router and toggleable feature plugin routers enforce gating + RBAC."""
     with tempfile.TemporaryDirectory() as tmp:
         app = create_app(base_dir=tmp)
         eng = app.state.engine
@@ -182,21 +182,41 @@ def test_extracted_routers_admin_access_and_guest_isolation():
         assert admin.post("/api/auth/login", json={"password": "RouterAdm!1"}).status_code == 200
         assert guest.post("/api/auth/guest").status_code == 200
 
-        # routes_domain.py
+        # routes_domain.py (always mounted in core)
         assert admin.get("/api/domain/status").status_code == 200
         assert guest.get("/api/domain/status").status_code == 403
 
-        # routes_ai.py (Admin Ollama/Jobs/Studio + Guest AI status allowed, Guest Jobs 403!)
+        # Fresh install: feature plugins start disabled -> 404 for Admin, 403 for Guest
+        assert not eng.plugins.is_enabled("effect_studio")
+        assert not eng.plugins.is_enabled("sequencer")
+        assert admin.get("/api/ai/ollama/status").status_code == 404
+        assert admin.get("/api/ai/jobs").status_code == 404
+        assert admin.get("/api/effects/custom").status_code == 404
+        assert admin.get("/api/sequencer/catalog").status_code == 404
+        assert admin.get("/api/sequencer/projects").status_code == 404
+        assert admin.get("/api/spatial/map").status_code == 404
+        assert guest.get("/api/effects/custom").status_code == 403
+        assert guest.get("/api/guest/ai/status").status_code == 403
+
+        # Enable effect_studio plugin ONLY -> Studio/AI routes live, Sequencer still 404
+        assert admin.post("/api/plugins/effect_studio/enable").status_code == 200
         assert admin.get("/api/ai/ollama/status").status_code == 200
         assert admin.get("/api/ai/jobs").status_code == 200
         assert admin.get("/api/effects/custom").status_code == 200
+        assert admin.get("/api/effects/studio/catalog").status_code == 200
+        assert admin.get("/api/ai/config").status_code == 200
         assert guest.get("/api/ai/jobs").status_code == 403
         assert guest.get("/api/ai/ollama/status").status_code == 403
         assert guest.get("/api/guest/ai/status").status_code == 200
         assert guest.get("/api/effects/custom").status_code == 200
+        assert admin.get("/api/sequencer/catalog").status_code == 404
 
-        # routes_sequencer.py (Admin-only Sequencer, xLights importer & Spatial 3D mapper)
-        assert admin.get("/api/sequencer/catalog").status_code == 200
+        # Enable sequencer plugin -> Sequencer, xLights importer & Spatial 3D mapper live (Admin-only)
+        assert admin.post("/api/plugins/sequencer/enable").status_code == 200
+        cat_both = admin.get("/api/sequencer/catalog")
+        assert cat_both.status_code == 200
+        assert cat_both.json()["ai_enabled"] is True
+        assert cat_both.json()["custom_effects_enabled"] is True
         assert admin.get("/api/sequencer/projects").status_code == 200
         assert admin.get("/api/sequencer/xlights/rules").status_code == 200
         assert admin.get("/api/spatial/map").status_code == 200
@@ -204,6 +224,18 @@ def test_extracted_routers_admin_access_and_guest_isolation():
         assert guest.get("/api/sequencer/projects").status_code == 403
         assert guest.get("/api/sequencer/xlights/rules").status_code == 403
         assert guest.get("/api/spatial/map").status_code == 403
+
+        # Disable effect_studio while sequencer stays enabled -> Sequencer hides AI & custom effects cleanly
+        assert admin.post("/api/plugins/effect_studio/disable").status_code == 200
+        cat_seq_only = admin.get("/api/sequencer/catalog")
+        assert cat_seq_only.status_code == 200
+        body_so = cat_seq_only.json()
+        assert body_so["ai_enabled"] is False
+        assert body_so["custom_effects_enabled"] is False
+        assert body_so["custom_effects"] == []
+        assert all(e["id"] != "custom_effect" for e in body_so["effects"])
+        assert admin.get("/api/effects/custom").status_code == 404
+        assert guest.get("/api/effects/custom").status_code == 403
 
         eng.streamer.close()
 

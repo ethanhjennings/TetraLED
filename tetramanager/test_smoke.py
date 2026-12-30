@@ -391,6 +391,8 @@ def test_per_light_effects_groups_and_scenes() -> None:
         )
         eng.upsert_controller(ctrl)
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         hue_plug = eng.plugins.get("hue")
         hue_plug.update_config(
             {
@@ -1071,7 +1073,8 @@ def test_guest_privacy_filtering() -> None:
                 gr3 = gws.receive_json()
             assert gr3["id"] == "gp3" and gr3["ok"] is True
 
-        # 4) AI config API stores key in 0600 secrets and never leaks key in GET or to Guest
+        # 4) AI config API (requires effect_studio plugin) stores key in 0600 secrets and never leaks key in GET or to Guest
+        assert admin.post("/api/plugins/effect_studio/enable").status_code == 200
         assert admin.post("/api/ai/config", json={"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "SUPER_SECRET_TEST_KEY"}).status_code == 200
         ai_get = admin.get("/api/ai/config")
         assert ai_get.status_code == 200 and ai_get.json()["ai"]["has_api_key"] is True
@@ -1135,8 +1138,8 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
     import numpy as _np
     from fastapi.testclient import TestClient
     from tetramanager.server import create_app
-    from tetramanager.sequencer_effects import EFFECT_CATALOG, ShaderSecurityError, blend_layers, render_clip_on_leds, validate_shader_ast
-    from tetramanager.spatial_mapper import bin_to_gray, bits_needed_for_leds
+    from tetramanager.shader_engine import EFFECT_CATALOG, ShaderSecurityError, blend_layers, render_clip_on_leds, validate_shader_ast
+    from tetramanager.plugins.sequencer.spatial_mapper import bin_to_gray, bits_needed_for_leds
 
     # 1. AST Security Sandbox Fuzzing
     for bad in (
@@ -1152,7 +1155,7 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
         try:
             validate_shader_ast(bad)
             # If AST passed (like range(999)), execution must still block it!
-            from tetramanager.sequencer_effects import eval_ai_shader
+            from tetramanager.shader_engine import eval_ai_shader
             z = _np.zeros(4, dtype=_np.float32)
             eval_ai_shader(bad, z, z, z, z, z, 0, 0, 0, 1, 0, 60, _np.ones((1, 3), dtype=_np.float32), {}, {})
         except (ShaderSecurityError, Exception):
@@ -1173,6 +1176,8 @@ def test_sequencer_ai_shader_subms_and_3d_mapper() -> None:
             "strips": [{"name": "Tree", "pin": 16, "count": 24}, {"name": "Wall", "pin": 17, "count": 12}],
         }).status_code == 200
         assert admin.post("/api/plugins/hue/enable").status_code == 200
+        assert admin.post("/api/plugins/effect_studio/enable").status_code == 200
+        assert admin.post("/api/plugins/sequencer/enable").status_code == 200
         assert admin.post("/api/hue/config", json={"enabled": True, "channels": [{"channel_id": 0, "name": "Lamp"}]}).status_code == 200
 
         # Guest blocked from Sequencer, Spatial Mapper & AI endpoints
@@ -1333,7 +1338,7 @@ def test_hue_extra_lights_and_show_exclusion():
         merge_hue_channels_with_bridge,
     )
     from tetramanager.models import EffectOverride, HueChannelConfig, HueConfig, LightGroup
-    from tetramanager.sequencer_engine import build_room_layout
+    from tetramanager.room_layout import build_room_layout
     from tetramanager.server import create_app
 
     # 1. Capability-safe CLIP v2 payloads (White Ambiance, Dimmable-only, Smart Plug, Full Color)
@@ -1420,6 +1425,8 @@ def test_hue_extra_lights_and_show_exclusion():
             )
         )
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         hue_plug = eng.plugins.get("hue")
         hue_plug.update_config(
             {
@@ -1448,7 +1455,8 @@ def test_hue_extra_lights_and_show_exclusion():
         assert "group:g_mix" in layout.targets and layout.targets["group:g_mix"].indices.size == 10
         assert layout.total_leds == 12  # 10 Tree LEDs + 2 Entertainment Hue bulbs (0 extra!)
 
-        tracks = eng.sequencer.create_default_tracks(cfg_now)
+        eng.enable_plugin("sequencer")
+        tracks = eng.plugins.get_active("sequencer").manager.create_default_tracks(cfg_now)
         track_tids = {t.target_id for t in tracks}
         assert "hue:0" in track_tids and "hue:1" in track_tids
         assert f"hue:{edison.channel_id}" not in track_tids
@@ -1548,7 +1556,7 @@ def test_kasa_devices_privacy_and_show_exclusion():
         warmth_to_kelvin,
     )
     from tetramanager.models import EffectOverride, KasaDeviceConfig, LightGroup
-    from tetramanager.sequencer_engine import build_room_layout
+    from tetramanager.room_layout import build_room_layout
     from tetramanager.server import create_app
 
     # 1. Pure capability-safe Kasa action builders
@@ -1623,7 +1631,8 @@ def test_kasa_devices_privacy_and_show_exclusion():
         assert "kasa:84d81be8bf34" not in layout.targets
         assert "group:g_kasa_only" not in layout.targets
         assert "group:g_mix_kasa" in layout.targets and layout.targets["group:g_mix_kasa"].indices.size == 10
-        track_tids = {t.target_id for t in eng.sequencer.create_default_tracks(cfg_now)}
+        eng.enable_plugin("sequencer")
+        track_tids = {t.target_id for t in eng.plugins.get_active("sequencer").manager.create_default_tracks(cfg_now)}
         assert not any(tid.startswith("kasa:") for tid in track_tids)
         assert "group:g_kasa_only" not in track_tids
 
@@ -2019,6 +2028,8 @@ def test_hue_grouped_multicast_sync_and_master_power():
             ],
         ))
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         eng.enable_plugin("kasa")
         hue_plug = eng.plugins.get("hue")
         kasa_plug = eng.plugins.get("kasa")
@@ -2120,7 +2131,7 @@ def test_xlights_effects_models_and_sequence_import():
         TimelineLayerSettings,
         TimelinePalette,
     )
-    from tetramanager.sequencer_effects import EFFECT_CATALOG, render_clip_on_leds
+    from tetramanager.shader_engine import EFFECT_CATALOG, render_clip_on_leds
     from tetramanager.server import create_app
 
     # 1. Verify ALL 38 built-in effects render cleanly at 60fps in 3D without NaNs or out-of-range values
@@ -2254,6 +2265,8 @@ def test_xlights_effects_models_and_sequence_import():
             strips=[StripConfig(pin=16, count=100, name="Tree", strip_type="ws281x")],
         ))
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         eng.plugins.get("hue").update_config({
             "enabled": True,
             "bridge_ip": "192.168.0.245",
@@ -2354,7 +2367,7 @@ def test_xlights_effects_models_and_sequence_import():
         assert si_json["stats"]["skipped_clips"] == 1
         assert si_json["stats"]["imported_tracks"] == 4
         assert si_json["stats"]["imported_markers"] == 2
-        proj = eng.sequencer.load_project(si_json["project"]["id"])
+        proj = seq_mgr_xl.load_project(si_json["project"]["id"])
 
         # Verify parameter translation + layer blend/transition + palette + value curve + saved custom rule
         bars_clip = next(c for c in proj.clips if c.effect_type == "bars")
@@ -2378,7 +2391,7 @@ def test_xlights_effects_models_and_sequence_import():
         assert any(r["xlights_effect"] == "FutureCustomFx" and r["target_effect"] == "galaxy" for r in rules_after)
 
         # Render live frames from the imported xLights project!
-        rgb_f, fseq_b, _ = eng.sequencer.render_frame(proj, t_ms=4500.0, cfg=eng.get_config())
+        rgb_f, fseq_b, _ = seq_mgr_xl.render_frame(proj, t_ms=4500.0, cfg=eng.get_config())
         assert rgb_f.shape[0] == 101 and len(fseq_b) > 0 and int(rgb_f.max()) > 0
 
         # Reset rules back to defaults cleanly
@@ -2519,6 +2532,8 @@ def test_sequencer_realtime_pause_and_freeze() -> None:
                     "layer_settings": {"fade_in_ms": 0.0, "fade_out_ms": 0.0, "opacity": 1.0},
                 }],
             }
+            assert admin.post("/api/plugins/sequencer/enable").status_code == 200
+            seq_plug_p = eng.plugins.get_active("sequencer")
             assert admin.post("/api/sequencer/projects", json=proj).status_code == 200
 
             with admin.websocket_connect("/ws") as ws:
@@ -2543,7 +2558,7 @@ def test_sequencer_realtime_pause_and_freeze() -> None:
 
                 # Let sequencer stream for ~140 ms so several future timestamped frames are queued
                 _time.sleep(0.14)
-                assert len(eng._seq_sent_targets) >= 2, "Expected sequencer to track queued future timestamps"
+                assert len(seq_plug_p.player._sent_targets) >= 2, "Expected sequencer to track queued future timestamps"
 
                 # Pause in realtime!
                 eng_pkts.clear()
@@ -2582,7 +2597,7 @@ def test_sequencer_realtime_pause_and_freeze() -> None:
                 for ov in eng_pkts[imm_idx + 1 :]:
                     assert ov[0] == DDP_FLAGS_TIMECODE_PUSH
                     assert ov[14:] == frozen_rgb_wire
-                assert len(eng._seq_sent_targets) == 0
+                assert len(seq_plug_p.player._sent_targets) == 0
 
                 # Wait 80 ms while paused and ensure ZERO additional playing packets leak!
                 eng_pkts.clear()
@@ -2854,6 +2869,8 @@ def test_configurable_transitions_and_hue_slider_sync():
 
         # First non-deferred sync caches l_off as runtime-unreachable via HTTP 207
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         hue_plug = eng.plugins.get("hue")
         succ1, _ = hue_plug.streamer._execute_grouped_clip_v2_batch(
             client=_FakeClient(),
@@ -2973,12 +2990,12 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
     import hmac as _hmac
     import numpy as _np
     from fastapi.testclient import TestClient
-    from tetramanager.ai_shader_gen import (
+    from tetramanager.plugins.effect_studio.ai_shader_gen import (
         _dry_run_validate_shader,
         build_shader_llm_context,
         generate_ai_shader,
     )
-    from tetramanager.custom_effects import apply_segment_modifiers, render_custom_effect
+    from tetramanager.plugins.effect_studio.store import apply_segment_modifiers, render_custom_effect
     from tetramanager.models import (
         ControllerConfig,
         CustomEffectDef,
@@ -2991,7 +3008,7 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
         TimelineClip,
         TimelineTrack,
     )
-    from tetramanager.sequencer_effects import (
+    from tetramanager.shader_engine import (
         ShaderSecurityError,
         ShaderStateBox,
         _render_effect_core,
@@ -2999,7 +3016,7 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
         get_builtin_shader_template,
     )
     from tetramanager.server import create_app
-    from tetramanager.video_analyzer import VideoTrackSampler
+    from tetramanager.plugins.sequencer.video_analyzer import VideoTrackSampler
 
     # 1. Bounded ShaderStateBox (persistence + 64 KB cap)
     sbox = ShaderStateBox()
@@ -3082,6 +3099,9 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
 
         admin = TestClient(app)
         assert admin.post("/api/auth/login", json={"password": "AdminStudio!1"}).status_code == 200
+        assert admin.post("/api/plugins/effect_studio/enable").status_code == 200
+        assert admin.post("/api/plugins/sequencer/enable").status_code == 200
+        seq_mgr_st = eng.plugins.get_active("sequencer").manager
 
         # Starter Studio effects exist and can be rendered on Home + captured in Scenes
         r_list = admin.get("/api/effects/custom")
@@ -3134,8 +3154,8 @@ def test_effect_studio_nested_ai_and_cost_safety_split():
         proj.clips[0].ai_expanded = True
 
         # Render frame at intro & climax -> non-black nested child output!
-        rgb_intro, _, _ = eng.sequencer.render_frame(proj, 1200.0, eng.get_config())
-        rgb_drop, _, _ = eng.sequencer.render_frame(proj, 10000.0, eng.get_config())
+        rgb_intro, _, _ = seq_mgr_st.render_frame(proj, 1200.0, eng.get_config())
+        rgb_drop, _, _ = seq_mgr_st.render_frame(proj, 10000.0, eng.get_config())
         assert rgb_intro.shape == (24, 3) and int(rgb_intro.max()) > 5
         assert rgb_drop.shape == (24, 3) and int(rgb_drop.max()) > 5
 
@@ -3290,6 +3310,8 @@ def test_auto_light_type_groups_delete_and_regenerate() -> None:
             )
         )
         eng.enable_plugin("hue")
+        eng.enable_plugin("sequencer")
+        seq_mgr_xl = eng.plugins.get_active("sequencer").manager
         eng.enable_plugin("kasa")
         hue_plug = eng.plugins.get("hue")
         kasa_plug = eng.plugins.get("kasa")
@@ -3462,8 +3484,9 @@ def test_plugin_host_hue_kasa_lifecycle_migration_and_rbac() -> None:
 
         # Admin sees all discovered plugins; Guest sees only enabled (0 initially)
         a_plugs = {p["id"]: p for p in admin.get("/api/plugins").json()["plugins"]}
-        assert set(a_plugs.keys()) == {"hue", "kasa"}
+        assert set(a_plugs.keys()) == {"hue", "kasa", "effect_studio", "sequencer"}
         assert a_plugs["hue"]["enabled"] is False and a_plugs["kasa"]["enabled"] is False
+        assert a_plugs["effect_studio"]["enabled"] is False and a_plugs["sequencer"]["enabled"] is False
         assert guest.get("/api/plugins").json()["plugins"] == []
 
         # Guest strictly blocked (403) from enabling/disabling/resetting plugins
@@ -3749,7 +3772,8 @@ def test_security_hardening_and_realtime_hotpath_perf() -> None:
                 )
             ],
         )
-        eng.sequencer.custom_effects.upsert_effect(fast_fx)
+        eng.plugins.enable("effect_studio")
+        eng.plugins.get_active("effect_studio").store.upsert_effect(fast_fx)
         eng.update_settings({"idle_mode": "custom_effect", "custom_effect_id": "perf_256_shader"})
         assert eng._compute_idle_fps(eng.get_config()) == 256
         hue_rgb = eng._render_custom_effect_rgb_samples(

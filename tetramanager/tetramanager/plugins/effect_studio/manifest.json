@@ -1,0 +1,11 @@
+{
+  "id": "effect_studio",
+  "name": "Effect Studio & AI",
+  "description": "Multi-layer Python/NumPy Shader Studio, reusable Custom Effects runtime across Home/Hue/Kasa/Sequencer, Local Pi Ollama, Antigravity Chat/Relay & Sandboxed Guest AI.",
+  "version": "1.0.0",
+  "category": "feature",
+  "capabilities": ["Custom Effects", "Python Shaders", "Local Ollama", "Antigravity AI"],
+  "has_settings_pane": true,
+  "ui_entry": "ui.js",
+  "ui_assets": ["effect_studio_ui.js"]
+}

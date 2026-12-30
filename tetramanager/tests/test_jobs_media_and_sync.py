@@ -6,7 +6,7 @@ import hashlib
 import tempfile
 import time
 
-from tetramanager.ai_jobs import AiJobQueue, GuestAiRateLimiter, sanitize_job_id
+from tetramanager.plugins.effect_studio.ai_jobs import AiJobQueue, GuestAiRateLimiter, sanitize_job_id
 from tetramanager.controller_mgr import NODE_OFFLINE_SEC, ControllerManager
 from tetramanager.engine import IncandescentFader, ShowEngine
 from tetramanager.media_player import MpvMediaPlayer, _X11CursorHider, detect_media_type

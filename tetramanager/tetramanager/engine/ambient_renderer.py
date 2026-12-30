@@ -1,4 +1,4 @@
-"""Ambient idle rendering, custom shaders, live audio bridge, Studio preview, and calibration."""
+"""Ambient idle rendering, custom shaders, live audio bridge, and 3D calibration."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..custom_effects import render_custom_effect
 from ..ddp_streamer import build_brightness_gamma_lut
 from ..effects import (
     kelvin_to_rgb_linear,
@@ -70,10 +69,12 @@ class AmbientRendererMixin:
         except Exception:
             return False
 
-    @staticmethod
-    def _global_effect_from_cfg(cfg: AppConfig) -> EffectOverride:
+    def _global_effect_from_cfg(self: ShowEngine, cfg: AppConfig) -> EffectOverride:
+        mode = cfg.idle_mode
+        if mode == "custom_effect" and self.plugins.custom_effect_provider is None:
+            mode = "warm_white_shimmer"
         return EffectOverride(
-            mode=cfg.idle_mode,
+            mode=mode,
             solid_color=cfg.solid_color,
             solid_blink=cfg.solid_blink,
             test_speed=cfg.test_speed,
@@ -95,25 +96,34 @@ class AmbientRendererMixin:
                     gmap[m] = g.effect
         return gmap
 
-    @staticmethod
     def _resolve_effect(
+        self: ShowEngine,
         own: Optional[EffectOverride],
         target_id: str,
         group_map: Dict[str, EffectOverride],
         global_eff: EffectOverride,
     ) -> EffectOverride:
+        eff = global_eff
         if own is not None and own.mode and own.mode != "global":
-            return own
-        g_eff = group_map.get(target_id)
-        if g_eff is not None and g_eff.mode and g_eff.mode != "global":
-            return g_eff
-        return global_eff
+            eff = own
+        else:
+            g_eff = group_map.get(target_id)
+            if g_eff is not None and g_eff.mode and g_eff.mode != "global":
+                eff = g_eff
+        if eff.mode == "custom_effect" and self.plugins.custom_effect_provider is None:
+            if global_eff.mode != "custom_effect":
+                return global_eff
+            return EffectOverride(mode="warm_white_shimmer", warm_white=self.config.warm_white)
+        return eff
 
     def _effect_required_fps(self: ShowEngine, eff: EffectOverride, base_fps: int) -> int:
         if eff.mode == "shimmer":
             return max(140, min(200, base_fps))
         if eff.mode == "custom_effect":
-            eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+            ce_prov = self.plugins.custom_effect_provider
+            if ce_prov is None:
+                return max(10, min(200, base_fps))
+            eff_def = ce_prov.get_effect_readonly(eff.custom_effect_id)
             if eff_def is not None and eff_def.target_fps > 0:
                 return max(10, min(256, int(eff_def.target_fps)))
             return max(60, min(120, base_fps))
@@ -309,30 +319,9 @@ class AmbientRendererMixin:
             },
         }
 
-    def set_studio_preview_callback(self: ShowEngine, cb: Optional[Callable[[bytes], None]]) -> None:
-        with self._studio_preview_lock:
-            self._studio_preview_cb = cb
-
-    def set_studio_preview(
-        self: ShowEngine,
-        active: bool,
-        effect_def: Optional[CustomEffectDef] = None,
-        target_id: str = "all",
-    ) -> Dict[str, Any]:
-        with self._studio_preview_lock:
-            self._studio_preview_active = bool(active and effect_def is not None)
-            self._studio_preview_effect = effect_def.model_copy(deep=True) if effect_def is not None else None
-            self._studio_preview_target = str(target_id or "all")
-            if self._studio_preview_active and self._studio_preview_start_mono <= 0.0:
-                self._studio_preview_start_mono = time.monotonic()
-            elif not self._studio_preview_active:
-                self._studio_preview_start_mono = 0.0
-        self._idle_wake.set()
-        return {"active": self._studio_preview_active, "target_id": self._studio_preview_target}
-
     def _get_cached_home_room_layout(self: ShowEngine, cfg: AppConfig):
         """O(1) cached RoomLayout for the 185 Hz custom-effect hot loop (zero per-tick string churn)."""
-        smap = self.sequencer._spatial_map
+        smap = self.room_layout.spatial_map
         key = (
             id(cfg),
             self._cfg_rev,
@@ -343,7 +332,7 @@ class AmbientRendererMixin:
         cached = getattr(self, "_home_room_layout", None)
         if cached is not None and getattr(self, "_home_room_layout_key", ()) == key:
             return cached
-        layout = self.sequencer.get_room_layout(cfg)
+        layout = self.room_layout.get_room_layout(cfg)
         self._home_room_layout = layout
         self._home_room_layout_key = key
         return layout
@@ -367,7 +356,10 @@ class AmbientRendererMixin:
         total_ch = ctrl.total_channels()
         if total_ch <= 0:
             return b""
-        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+        ce_prov = self.plugins.custom_effect_provider
+        if ce_prov is None:
+            return bytes(total_ch)
+        eff_def = ce_prov.get_effect_readonly(eff.custom_effect_id)
         if eff_def is None:
             return bytes(total_ch)
 
@@ -415,7 +407,7 @@ class AmbientRendererMixin:
                 "_idx_arr": idx_arr,
             }
 
-            rgb_f, _ = render_custom_effect(
+            rgb_f, _ = ce_prov.render_effect(
                 effect_def=eff_def,
                 u_1d=u_1d,
                 xyz=pts,
@@ -461,7 +453,10 @@ class AmbientRendererMixin:
         m = len(target_ids)
         if m <= 0:
             return np.zeros((0, 3), dtype=np.float32)
-        eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+        ce_prov = self.plugins.custom_effect_provider
+        if ce_prov is None:
+            return np.zeros((m, 3), dtype=np.float32)
+        eff_def = ce_prov.get_effect_readonly(eff.custom_effect_id)
         if eff_def is None:
             return np.zeros((m, 3), dtype=np.float32)
         cfg = self.config
@@ -479,7 +474,7 @@ class AmbientRendererMixin:
             else:
                 ang = (i / max(1, m)) * math.tau
                 pts[i] = (0.7 * math.cos(ang), 0.7, 0.7 * math.sin(ang))
-        rgb_f, _ = render_custom_effect(
+        rgb_f, _ = ce_prov.render_effect(
             effect_def=eff_def,
             u_1d=u_1d,
             xyz=pts,
@@ -606,7 +601,10 @@ class AmbientRendererMixin:
             b = np.clip(np.float32(2.0) - np.abs(h6 - np.float32(4.0)), 0.0, 1.0)
             return np.stack((r, g, b), axis=-1).astype(np.float32, copy=False)
         if mode == "custom_effect":
-            eff_def = self.sequencer.custom_effects.get_effect_readonly(eff.custom_effect_id)
+            ce_prov = self.plugins.custom_effect_provider
+            if ce_prov is None:
+                return np.zeros((count, 3), dtype=np.float32)
+            eff_def = ce_prov.get_effect_readonly(eff.custom_effect_id)
             if eff_def is None:
                 return np.zeros((count, 3), dtype=np.float32)
             if target_ids is not None:
@@ -636,7 +634,7 @@ class AmbientRendererMixin:
                 "_phi_sph": phi_sph,
                 "_idx_arr": idx_arr,
             }
-            rgb_f, _ = render_custom_effect(
+            rgb_f, _ = ce_prov.render_effect(
                 effect_def=eff_def,
                 u_1d=u_1d,
                 xyz=pts,
@@ -1455,39 +1453,6 @@ class AmbientRendererMixin:
 
         return ctrl.repack_frame_for_hardware(bytes(out))
 
-    def _run_studio_preview_step(self: ShowEngine, eff_def: CustomEffectDef, target_id: str) -> None:
-        """Stream live 60 Hz Effect Studio draft directly to room LEDs + 30 Hz 3D browser preview."""
-        cfg = self.get_config()
-        now_m = time.monotonic()
-        with self._studio_preview_lock:
-            t0 = self._studio_preview_start_mono or now_m
-            self._studio_preview_start_mono = t0
-            cb = self._studio_preview_cb
-            last_ws = self._studio_preview_last_ws_mono
-        t_sec = max(0.0, now_m - t0)
-        audio = self._get_live_home_audio(t_sec, cfg.home_bpm)
-        self._idle_shimmer_frame = (self._idle_shimmer_frame + 1) & 0xFFFF
-        rgb_u8, fseq_bytes, _ = self.sequencer.render_studio_preview(
-            effect_def=eff_def,
-            target_id=target_id,
-            t_ms=t_sec * 1000.0,
-            fps=60,
-            cfg=cfg,
-            audio=audio,
-            dither_frame_idx=self._idle_shimmer_frame if cfg.enable_dithering else None,
-        )
-        target_us = master_clock_us() + 45_000
-        self._send_fseq_frame(fseq_bytes, target_us)
-        if cb is not None and (now_m - last_ws) >= 0.032:
-            with self._studio_preview_lock:
-                self._studio_preview_last_ws_mono = now_m
-            try:
-                cb(rgb_u8.tobytes())
-            except Exception:
-                pass
-        self._idle_wake.wait(timeout=1.0 / 60.0)
-        self._idle_wake.clear()
-
     def _run_calibration_step(
         self: ShowEngine, calib_fn: Callable[[float, AppConfig], Optional[bytes]]
     ) -> None:
@@ -1523,7 +1488,9 @@ class AmbientRendererMixin:
 
         with self._cfg_lock:
             cfg = self.config
-            cache_rev = (self._config_store.rev, self.sequencer.custom_effects._rev)
+            ce_prov = self.plugins.custom_effect_provider
+            ce_rev = ce_prov.get_revision() if ce_prov is not None else -1
+            cache_rev = (self._config_store.rev, ce_rev)
             if self._idle_cfg_cache_rev != cache_rev or self._idle_cfg_cache is None:
                 all_controllers = tuple(c for c in cfg.controllers if c.ip)
                 global_eff = self._global_effect_from_cfg(cfg)

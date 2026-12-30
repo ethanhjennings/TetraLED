@@ -885,7 +885,7 @@ def test_static_lights_playback_behavior_and_realtime_overrides() -> None:
     from tetramanager.models import AppConfig, EffectOverride, LightGroup, ShowItem
     from tetramanager.plugins.hue.models import HueChannelConfig
     from tetramanager.plugins.kasa.models import KasaDeviceConfig
-    from tetramanager.sequencer_engine import write_fseq_v2_zlib
+    from tetramanager.room_layout import write_fseq_v2_zlib
     from tetramanager.server import create_app
 
     # 1. Verify defaults (turn_off by default)
@@ -1100,16 +1100,18 @@ def test_static_lights_playback_behavior_and_realtime_overrides() -> None:
         assert kasa_plug.manager._targets["k_dim"]["on"] is True
 
         # 7. Live Sequencer playback: only affects static lights when live_output=True
+        eng.plugins.enable("sequencer")
+        seq_plug = eng.plugins.get_active("sequencer")
         from tetramanager.models import SequenceProject
         proj = SequenceProject(id="p_static", name="Static Seq", fps=40, duration_ms=5000.0)
-        eng.sequencer.set_active_project(proj)
-        eng.sequencer_play(live_output=False)
+        seq_plug.manager.set_active_project(proj)
+        seq_plug.player.play(live_output=False)
         assert eng._playback_static_active is False
         assert kasa_plug.manager._targets["k_dim"]["on"] is True
-        eng.sequencer_set_live_output(True)
+        seq_plug.player.set_live_output(True)
         assert eng._playback_static_active is True
         assert kasa_plug.manager._targets["k_dim"]["on"] is False
-        eng.sequencer_stop()
+        seq_plug.player.stop()
         assert eng._playback_static_active is False
         assert kasa_plug.manager._targets["k_dim"]["on"] is True
 

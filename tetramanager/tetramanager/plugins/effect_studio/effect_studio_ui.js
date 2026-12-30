@@ -599,7 +599,7 @@
     document.getElementById("btnStudioValidateShader")?.addEventListener("click", async () => {
       const msgEl = document.getElementById("stShaderValMsg");
       try {
-        const res = await window.api("/api/sequencer/ai-shader/validate", {
+        const res = await window.api("/api/effects/studio/validate-shader", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: lay.shader_code || "", sliders: activeEffect.sliders || [] }),
@@ -620,7 +620,7 @@
   async function initStudioData(force = false) {
     if (studioLoaded && !force) return;
     try {
-      const cat = await window.api("/api/sequencer/catalog");
+      const cat = await window.api("/api/effects/studio/catalog");
       catalogEffects = cat.effects || [];
       customEffects = cat.custom_effects || [];
       // Populate target selector
@@ -944,17 +944,6 @@
       }
     });
 
-    // Stop live studio preview cleanly when switching away from Effect Studio tab
-    document.querySelectorAll("nav.tabs .tab").forEach((tbtn) => {
-      tbtn.addEventListener("click", () => {
-        if (tbtn.dataset.tab === "effects") {
-          initStudioData(false);
-        } else if (livePreviewOn) {
-          setLivePreview(false);
-        }
-      });
-    });
-
     // Live WebSocket hooks: 3D preview frames + Antigravity job completion auto-apply!
     if (window.TetraWS) {
       window.TetraWS.on("studio_preview_frame", (data) => {
@@ -977,15 +966,34 @@
 
   window.EffectStudio = {
     init: initStudioData,
+    onTabChange(active) {
+      if (active) {
+        initStudioData(false);
+      } else if (livePreviewOn) {
+        setLivePreview(false);
+      }
+    },
+    stopLivePreview() {
+      if (livePreviewOn) setLivePreview(false);
+      if (micActive) toggleMicStream();
+    },
     openEffectById(id) {
-      document.querySelector('nav.tabs .tab[data-tab="effects"]')?.click();
+      if (typeof window.switchMainTab === "function") {
+        window.switchMainTab("effects");
+      } else {
+        document.querySelector('nav.tabs .tab[data-tab="effects"]')?.click();
+      }
       initStudioData(true).then(() => {
         const hit = customEffects.find((e) => e.id === id);
         if (hit) selectEffectForEdit(hit);
       });
     },
     openFromShaderClip(clip) {
-      document.querySelector('nav.tabs .tab[data-tab="effects"]')?.click();
+      if (typeof window.switchMainTab === "function") {
+        window.switchMainTab("effects");
+      } else {
+        document.querySelector('nav.tabs .tab[data-tab="effects"]')?.click();
+      }
       initStudioData(true).then(() => {
         selectEffectForEdit({
           id: clip.ai_effect_id || "",

@@ -615,7 +615,7 @@ class HuePlugin(LightProviderPlugin):
     def sync_static_snapshot(self, urgent: bool = False) -> None:
         eng = self.engine
         with eng._state_lock:
-            in_show = eng._mode in ("show", "sequencer")
+            in_show = eng._mode == "show" or eng._mode in eng.plugins.playback_modes
             show_fade_out = bool(getattr(eng, "_show_fade_out_active", False))
             is_idle_fading = (not in_show) and (eng._idle_fade_start_mono > 0.0)
         with eng._cfg_lock:

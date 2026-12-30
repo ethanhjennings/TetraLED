@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from tetramanager.models import TimelineClip, TimelineLayerSettings, TimelinePalette
-from tetramanager.sequencer_effects import (
+from tetramanager.shader_engine import (
     DEFAULT_PALETTE_PRESETS,
     EFFECT_CATALOG,
     ShaderSecurityError,
@@ -198,7 +198,11 @@ def test_rgb_bit_glitch_shader_pure_8_colors_full_fps_and_autoseed() -> None:
     import tempfile
     import time
 
-    from tetramanager.custom_effects import CustomEffectStore, build_starter_custom_effects, render_custom_effect
+    from tetramanager.plugins.effect_studio.store import (
+        CustomEffectStore,
+        build_starter_custom_effects,
+        render_custom_effect,
+    )
 
     starters = {e.id: e for e in build_starter_custom_effects()}
     glitch = starters["studio_rgb_bit_glitch"]

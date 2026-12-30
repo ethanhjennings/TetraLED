@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from .models import (
+from ...models import (
     AppConfig,
     ControllerConfig,
     LightGroup,
@@ -50,8 +50,8 @@ from .models import (
     XlightsParamMapping,
     XlightsSubModelDef,
 )
-from .plugin_host import extract_show_layout_lights_from_config
-from .sequencer_effects import EFFECT_CATALOG
+from ...plugin_host import extract_show_layout_lights_from_config
+from ...shader_engine import EFFECT_CATALOG
 
 logger = logging.getLogger(__name__)
 
@@ -1911,7 +1911,7 @@ def apply_models_import(
 ) -> Dict[str, Any]:
     """Commit imported xLights models, submodels, groups & optional 3D coords into TetraManager."""
     cfg = engine.get_config()
-    layout = engine.sequencer.get_room_layout(cfg)
+    layout = engine.room_layout.get_room_layout(cfg)
     registry = rules_store.get_registry()
 
     mapped_target_by_model: Dict[str, str] = {}
@@ -1965,7 +1965,7 @@ def apply_models_import(
             chosen = f"strip:{cid}:0"
             created_virtual += 1
             cfg = engine.get_config()
-            layout = engine.sequencer.get_room_layout(cfg)
+            layout = engine.room_layout.get_room_layout(cfg)
 
         elif import_submodels_as_zones and chosen.startswith("strip:") and m.submodels:
             parts = chosen.split(":")
@@ -1988,7 +1988,7 @@ def apply_models_import(
                     if added:
                         engine.upsert_controller(ctrl)
                         cfg = engine.get_config()
-                        layout = engine.sequencer.get_room_layout(cfg)
+                        layout = engine.room_layout.get_room_layout(cfg)
 
         if chosen == "skip":
             chosen = ""
@@ -2040,7 +2040,7 @@ def apply_models_import(
 
     # 3. Optionally write imported 3D model coordinates into SpatialMapConfig
     if import_3d_positions:
-        smap = engine.sequencer.get_spatial_map()
+        smap = engine.room_layout.get_spatial_map()
         pts_map = dict(smap.points)
         for m in models:
             tid = m.mapped_target_id
@@ -2076,7 +2076,7 @@ def apply_models_import(
             smap.source = "manual" if smap.source == "default" else smap.source
             smap.mapped_leds = sum(len(v) for v in pts_map.values())
             smap.total_leds = layout.total_leds
-            engine.sequencer.save_spatial_map(smap)
+            engine.room_layout.save_spatial_map(smap)
 
     saved_reg = rules_store.upsert_registry(models, groups)
     return {

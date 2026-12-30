@@ -26,11 +26,9 @@ from .media_player import detect_media_type
 from .models import (
     AppConfig,
     ControllerConfig,
-    CustomEffectDef,
     EffectOverride,
     LightGroup,
     SceneItem,
-    SequenceProject,
     ShowItem,
     StripConfig,
     TransitionConfig,
@@ -39,10 +37,8 @@ from .models import (
     VisibilityLevel,
     WhiteBalanceConfig,
 )
-from .routes_ai import create_ai_router
+from .plugin_host import WsRpcError
 from .routes_domain import create_domain_router
-from .routes_sequencer import create_sequencer_router
-from .sequencer_engine import ProjectRevisionConflictError
 from .security import (
     NodeKeyBundle,
     SESSION_COOKIE_NAME,
@@ -322,24 +318,6 @@ class UsbProvisionRequest(BaseModel):
     baud: int = 115200
 
 
-class AiConfigRequest(BaseModel):
-    provider: Optional[str] = None
-    model: Optional[str] = None
-    base_url: Optional[str] = None
-    api_key: Optional[str] = None
-    clear_api_key: bool = False
-    ollama_url: Optional[str] = None
-    ollama_model: Optional[str] = None
-    antigravity_relay_url: Optional[str] = None
-    antigravity_relay_secret: Optional[str] = None
-    clear_relay_secret: bool = False
-    antigravity_model_tier: Optional[str] = None
-    guest_ai_enabled: Optional[bool] = None
-    guest_ai_provider: Optional[str] = None
-    guest_ai_per_min: Optional[int] = None
-    guest_ai_per_hour: Optional[int] = None
-
-
 def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     engine = ShowEngine(base_dir=base_dir, http_port=http_port)
     ws_hub = WebSocketHub()
@@ -537,11 +515,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/virtual-strips",
         "/api/groups",
         "/api/shows",
-        "/api/effects/custom",
-        "/api/guest/ai/status",
     }
     GUEST_GET_PATTERNS = (
         re.compile(r"^/api/plugins/[a-zA-Z0-9_-]+/ui\.js$"),
+        re.compile(r"^/api/plugins/[a-zA-Z0-9_-]+/assets/[a-zA-Z0-9_.-]+$"),
         re.compile(r"^/api/shows/[^/]+/palette$"),
     )
     GUEST_POST_PATHS = {
@@ -555,7 +532,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         "/api/playback/pause",
         "/api/playback/seek",
         "/api/playback/static-lights/reset",
-        "/api/guest/ai/generate",
     }
     GUEST_POST_PATTERNS = (
         re.compile(r"^/api/scenes/[^/]+/activate$"),
@@ -592,7 +568,9 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                 return True
             return engine.plugins.is_guest_route_allowed(m, path)
         if m == "POST":
-            return path in GUEST_POST_PATHS or any(p.match(path) for p in GUEST_POST_PATTERNS)
+            if path in GUEST_POST_PATHS or any(p.match(path) for p in GUEST_POST_PATTERNS):
+                return True
+            return engine.plugins.is_guest_route_allowed(m, path)
         if m == "PATCH":
             if any(p.match(path) for p in GUEST_PATCH_PATTERNS):
                 return True
@@ -2304,6 +2282,18 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/api/plugins/{plugin_id}/assets/{filename}")
+    async def api_plugin_ui_asset(plugin_id: str, filename: str):
+        path = engine.plugins.get_ui_asset_path(plugin_id, filename)
+        if not path:
+            raise HTTPException(status_code=404, detail=f"Plugin asset '{filename}' for '{plugin_id}' is not available")
+        media_type = "text/css" if filename.endswith(".css") else "application/javascript"
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.post("/api/plugins/{plugin_id}/enable")
     async def api_enable_plugin(plugin_id: str):
         try:
@@ -3011,34 +3001,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         engine.seek_show(req.seconds)
         return {"ok": True}
 
-    @app.get("/api/ai/config")
-    async def get_ai_config():
-        return {"ok": True, "ai": engine.security.get_ai_config(include_secret=False)}
-
-    @app.post("/api/ai/config")
-    async def save_ai_config(req: AiConfigRequest):
-        saved = engine.security.set_ai_config(
-            provider=req.provider,
-            model=req.model,
-            base_url=req.base_url,
-            api_key=req.api_key,
-            clear_api_key=req.clear_api_key,
-            ollama_url=req.ollama_url,
-            ollama_model=req.ollama_model,
-            antigravity_relay_url=req.antigravity_relay_url,
-            antigravity_relay_secret=req.antigravity_relay_secret,
-            clear_relay_secret=req.clear_relay_secret,
-            antigravity_model_tier=req.antigravity_model_tier,
-            guest_ai_enabled=req.guest_ai_enabled,
-            guest_ai_provider=req.guest_ai_provider,
-            guest_ai_per_min=req.guest_ai_per_min,
-            guest_ai_per_hour=req.guest_ai_per_hour,
-        )
-        return {"ok": True, "ai": saved}
-
-    app.include_router(create_ai_router(engine, ws_hub))
-    app.include_router(create_sequencer_router(engine, ws_hub, _safe_filename, _existing_filename))
-
     # ------------------------------------------------------------------
     # Real-Time Authenticated WebSocket Control & Telemetry Hub (/ws)
     # ------------------------------------------------------------------
@@ -3347,16 +3309,6 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             engine.submit_live_audio_frame(payload)
             return {"ok": True}
 
-        if msg_type == "studio.preview":
-            if is_guest:
-                raise PermissionError("Effect Studio preview requires Admin login")
-            active_flag = bool(payload.get("active", False))
-            tgt_id = str(payload.get("target_id") or "all")
-            eff_raw = payload.get("effect")
-            eff_obj = CustomEffectDef.model_validate(eff_raw) if (active_flag and isinstance(eff_raw, dict)) else None
-            st = engine.set_studio_preview(active=active_flag, effect_def=eff_obj, target_id=tgt_id)
-            return {"ok": True, **st}
-
         if msg_type == "playback.start":
             show_id = str(payload.get("show_id", ""))
             loop_flag = bool(payload.get("loop", False))
@@ -3407,77 +3359,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
             await ws_hub.broadcast_event("state_changed", {"scope": "config"})
             return {"ok": True, "show": saved.model_dump()}
 
-        # --- Sequencer Real-Time WebSocket Commands (Admin-Only) ---
-        if msg_type.startswith("seq."):
+        # --- Plugin-Registered WebSocket RPC Actions (e.g. studio.preview, seq.*) ---
+        ws_plugin = engine.plugins.resolve_ws_handler(msg_type)
+        if ws_plugin is not None:
+            return await ws_plugin.handle_ws_action(msg_type, payload, is_guest, ws_hub, sender)
+        disabled_ws_pid = engine.plugins.find_disabled_ws_plugin(msg_type)
+        if disabled_ws_pid is not None:
             if is_guest:
-                raise PermissionError("Sequencer requires Admin access")
-            if msg_type == "seq.scrub":
-                t_ms = float(payload.get("t_ms", 0.0))
-                live_out = payload.get("live_output")
-                return await asyncio.to_thread(engine.sequencer_scrub, t_ms, live_out, True)
-            if msg_type == "seq.play":
-                res = await asyncio.to_thread(
-                    engine.sequencer_play,
-                    project_id=payload.get("project_id"),
-                    start_ms=payload.get("start_ms"),
-                    loop=bool(payload.get("loop", False)),
-                    loop_start_ms=int(payload.get("loop_start_ms") or 0),
-                    loop_end_ms=int(payload.get("loop_end_ms") or 0),
-                    live_output=payload.get("live_output"),
-                )
-                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-                return res
-            if msg_type == "seq.pause":
-                return await asyncio.to_thread(
-                    engine.sequencer_pause,
-                    bool(payload.get("paused", True)),
-                    payload.get("pos_ms"),
-                )
-            if msg_type == "seq.stop":
-                await asyncio.to_thread(
-                    engine.sequencer_stop,
-                    keep_pos=bool(payload.get("keep_pos", True)),
-                )
-                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-                return {"ok": True}
-            if msg_type == "seq.live_output":
-                val = engine.sequencer_set_live_output(bool(payload.get("enabled", True)))
-                await ws_hub.broadcast_event("state_changed", {"scope": "all"})
-                return {"ok": True, "live_output": val}
-            if msg_type == "seq.patch_project":
-                # Hot-update active project in memory (and optionally disk) + immediate frame render
-                raw_proj = payload.get("project")
-                if not isinstance(raw_proj, dict):
-                    raise ValueError("Missing project payload")
-                proj_obj = SequenceProject.model_validate(raw_proj)
-                saved_rev = None
-                if bool(payload.get("persist", False)):
-                    exp_raw = payload.get("expected_revision")
-                    exp_rev = int(exp_raw) if exp_raw is not None else None
-                    force_save = bool(payload.get("force", False))
-                    saved_proj = await asyncio.to_thread(
-                        engine.sequencer.save_project,
-                        proj_obj,
-                        engine.get_config(),
-                        exp_rev,
-                        force_save,
-                    )
-                    saved_rev = saved_proj.revision
-                else:
-                    # Fast in-memory hot-swap for zero-lag 60 FPS slider & clip dragging
-                    # (never hijack an active sequencer session running a different project!)
-                    with engine._state_lock:
-                        can_hot_swap = (
-                            engine._mode != "sequencer"
-                            or not engine._seq_session_project_id
-                            or engine._seq_session_project_id == proj_obj.id
-                        )
-                    if can_hot_swap:
-                        with engine.sequencer._lock:
-                            engine.sequencer._active_project = proj_obj
-                if "t_ms" in payload:
-                    await asyncio.to_thread(engine.sequencer_scrub, float(payload["t_ms"]), None, True)
-                return {"ok": True, "revision": saved_rev}
+                raise PermissionError(f"Guest Mode cannot invoke '{msg_type}'")
+            raise KeyError(f"Plugin '{disabled_ws_pid}' is not enabled")
 
         raise ValueError(f"Unknown WebSocket RPC method '{msg_type}'")
 
@@ -3525,16 +3415,15 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
                     res = await _handle_ws_rpc(role, msg_type, payload, sender=client)
                     if msg_id:
                         await client.send_json_safe({"id": msg_id, "ok": True, "data": res})
-                except ProjectRevisionConflictError as exc:
+                except WsRpcError as exc:
                     if msg_id:
                         await client.send_json_safe(
                             {
                                 "id": msg_id,
                                 "ok": False,
-                                "status": 409,
-                                "error": "revision_conflict",
-                                "expected_revision": exc.expected_revision,
-                                "current_revision": exc.current_revision,
+                                "status": exc.status,
+                                "error": str(exc),
+                                **exc.extra,
                             }
                         )
                 except PermissionError as exc:

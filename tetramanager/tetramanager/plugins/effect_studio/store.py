@@ -19,14 +19,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .models import (
+from ...models import (
     CustomEffectDef,
     EffectLayerDef,
     EffectSegmentConfig,
     ShaderParamSpec,
     TimelinePalette,
 )
-from .sequencer_effects import (
+from ...shader_engine import (
     ShaderStateBox,
     _apply_palette_grading,
     _apply_spatial_blur,
