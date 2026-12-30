@@ -286,10 +286,11 @@ class ShowEngine(
         self.audio.refresh_sinks(force=True)
         click_wav = self.audio.ensure_sync_click_wav()
         cfg0 = self.get_config()
-        layout = self.room_layout.get_layout(cfg0)
-        total_ch = max(3, int(layout.fseq_channels))
+        layout = self.room_layout.get_room_layout(cfg0)
+        total_ch = max(3, int(layout.fseq_channel_count))
         flash_frame = bytes([255] * total_ch)
         dark_frame = bytes(total_ch)
+        self._wake_sleeping_relays_for_show()
 
         state: Dict[str, Any] = {
             "started_mono": time.monotonic(),
@@ -326,8 +327,8 @@ class ShowEngine(
             est_pos_at_latch = base_pos + max(0.0, t_now - state["media_poll_mono"]) + calib_lookahead_sec
             extra_led_ms, _ = self.audio.get_sync_offsets(cfg, is_video=False)
             total_offset_sec = (cfg.av_offset_ms + extra_led_ms) / 1000.0
-            phase = (est_pos_at_latch - total_offset_sec) % 1.0
-            return flash_frame if phase < 0.036 else dark_frame
+            phase = (est_pos_at_latch - total_offset_sec + 0.002) % 1.0
+            return flash_frame if phase < 0.038 else dark_frame
 
         with self._state_lock:
             self._audio_calib_active = True

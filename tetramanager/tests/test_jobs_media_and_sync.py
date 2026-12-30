@@ -1420,6 +1420,32 @@ def test_audio_output_bluetooth_profiles_calibration_and_rbac():
         assert "11:22:33:44:55:66" not in g_cfg_txt and "audio_output_profiles" not in g_cfg_txt
         assert "11:22:33:44:55:66" not in g_st_txt and "active_audio_sink" not in g_st_txt
 
+        # Calibration start/frame-gen/stop path (exercises RoomLayout + offset alignment)
+        orig_play = eng.media.play
+        orig_pos = eng.media.get_position_sec
+        orig_stop = eng.media.stop
+        fake_mpos = [1.190]  # +45ms latch lookahead = 1.235s -> exact 235ms offset beat!
+        eng.media._libvlc_path = "mock_vlc"
+        eng.media.play = lambda *a, **kw: True  # type: ignore[assignment]
+        eng.media.get_position_sec = lambda: fake_mpos[0]  # type: ignore[assignment]
+        eng.media.stop = lambda *a, **kw: None  # type: ignore[assignment]
+        try:
+            r_cs = admin.post("/api/audio/calibrate/start")
+            assert r_cs.status_code == 200 and r_cs.json()["calibration_active"] is True
+            assert eng._calib_driver is not None
+            f_on = eng._calib_driver(time.monotonic(), eng.get_config())
+            assert f_on is not None and f_on[0] == 255
+            fake_mpos[0] = 1.500  # mid-beat -> dark
+            f_off = eng._calib_driver(time.monotonic() + 0.1, eng.get_config())
+            assert f_off is not None and f_off[0] == 0
+            r_ce = admin.post("/api/audio/calibrate/stop")
+            assert r_ce.status_code == 200 and r_ce.json()["calibration_active"] is False
+            assert eng._calib_driver is None
+        finally:
+            eng.media.play = orig_play  # type: ignore[assignment]
+            eng.media.get_position_sec = orig_pos  # type: ignore[assignment]
+            eng.media.stop = orig_stop  # type: ignore[assignment]
+
         # Disconnect restores HDMI fallback and drops sync offset back to (0, 0)
         r_disc = admin.post("/api/audio/bluetooth/disconnect", json={"mac": "11:22:33:44:55:66"})
         assert r_disc.status_code == 200 and r_disc.json()["connected"] is False
