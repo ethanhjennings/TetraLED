@@ -52,6 +52,7 @@ from .security import (
     provision_usb_node,
 )
 from .ws_hub import WebSocketHub, WsClient
+from .youtube_downloader import YouTubeDownloadManager
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,12 @@ class PlayRequest(BaseModel):
 class PlayMediaRequest(BaseModel):
     filename: str
     loop: bool = False
+
+
+class YouTubeDownloadRequest(BaseModel):
+    url: str
+    format: Literal["mp4", "mp3"] = "mp4"
+    filename: Optional[str] = None
 
 
 class PauseRequest(BaseModel):
@@ -376,8 +383,10 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    yt_downloader = YouTubeDownloadManager(engine.media_dir)
     app.state.engine = engine
     app.state.ws_hub = ws_hub
+    app.state.yt_downloader = yt_downloader
 
     # Minimal, self-contained Login Page served at GET / when UI Lock is enabled & unauthenticated.
     # Contains ZERO dashboard markup, ZERO API schema, ZERO JS/CSS bundle access!
@@ -2790,6 +2799,8 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
 
         media_files = []
         for fn in sorted(os.listdir(engine.media_dir)):
+            if fn.startswith("."):
+                continue
             full = os.path.join(engine.media_dir, fn)
             if not os.path.isfile(full):
                 continue
@@ -2887,6 +2898,43 @@ def create_app(base_dir: str, http_port: int = 8080) -> FastAPI:
     async def upload_media(file: UploadFile = File(...)):
         info = await _save_uploaded_media(file)
         return {"ok": True, "file": info}
+
+    @app.get("/api/files/media/youtube")
+    async def list_youtube_downloads():
+        dl = app.state.yt_downloader
+        caps = dl.get_capabilities()
+        return {
+            **caps,
+            "jobs": dl.list_jobs(),
+        }
+
+    @app.post("/api/files/media/youtube")
+    async def start_youtube_download(req: YouTubeDownloadRequest):
+        try:
+            job = app.state.yt_downloader.start_download(
+                url=req.url,
+                fmt=req.format,
+                filename=req.filename,
+            )
+            return {"ok": True, "job": job}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @app.get("/api/files/media/youtube/{job_id}")
+    async def get_youtube_download(job_id: str):
+        job = app.state.yt_downloader.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Download job not found")
+        return {"job": job}
+
+    @app.post("/api/files/media/youtube/{job_id}/cancel")
+    async def cancel_youtube_download(job_id: str):
+        job = app.state.yt_downloader.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Download job not found")
+        return {"ok": True, "job": job}
 
     @app.patch("/api/files/media/{filename}")
     async def rename_media_file(filename: str, req: FseqRenameRequest):

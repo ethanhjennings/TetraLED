@@ -1589,6 +1589,176 @@ def test_volume_default_and_standalone_media_playback():
         eng.streamer.close()
 
 
+def test_youtube_download_manager_and_api():
+    """Verify YouTube URL/SSRF validation, yt-dlp CLI flags, MP4/MP3 background jobs,
+    filename deduplication, cancellation cleanup, and strict Admin-only RBAC."""
+    import os
+    import threading
+    from fastapi.testclient import TestClient
+    from tetramanager.server import create_app
+    from tetramanager.youtube_downloader import (
+        YouTubeDownloadManager,
+        build_ytdl_args,
+        pick_unique_filename,
+        sanitize_media_stem,
+        validate_youtube_url,
+    )
+
+    # 1. URL validation & SSRF / flag-injection defense
+    assert validate_youtube_url("https://www.youtube.com/watch?v=jNQXAC9IVRw").startswith("https://")
+    assert validate_youtube_url("https://youtu.be/jNQXAC9IVRw").startswith("https://")
+    assert validate_youtube_url("https://music.youtube.com/watch?v=abc123").startswith("https://")
+    for bad_url in (
+        "",
+        "file:///etc/passwd",
+        "http://127.0.0.1:8080/secret",
+        "https://example.com/watch?v=123",
+        "--exec=whoami",
+        "https://youtube.com/",
+    ):
+        try:
+            validate_youtube_url(bad_url)
+            raise AssertionError(f"Should have rejected URL: {bad_url!r}")
+        except ValueError:
+            pass
+
+    # 2. Stem sanitization & unique filename selection
+    assert sanitize_media_stem("../../Bad:Name?.mp3") == "Bad_Name"
+    assert sanitize_media_stem("Song Title.mp4") == "Song Title"
+    args_mp4 = build_ytdl_args(["yt-dlp"], "yt-dlp", "https://youtu.be/abc", "mp4", "/tmp/%(title)s.%(ext)s", "/usr/bin/ffmpeg")
+    assert "--no-simulate" in args_mp4 and "--no-playlist" in args_mp4 and "--merge-output-format" in args_mp4
+    assert args_mp4[-2:] == ["--", "https://youtu.be/abc"]
+    args_mp3 = build_ytdl_args(["yt-dlp"], "yt-dlp", "https://youtu.be/abc", "mp3", "/tmp/%(title)s.%(ext)s", "/usr/bin/ffmpeg")
+    assert "-x" in args_mp3 and "--audio-format" in args_mp3 and "mp3" in args_mp3
+
+    # 3. End-to-end REST API + background worker + dedup + cancel + Guest RBAC
+    with tempfile.TemporaryDirectory() as tmp:
+        app = create_app(base_dir=tmp, http_port=8443)
+        eng = app.state.engine
+        eng.security.set_ui_password("admin-password-123", enable=True)
+        eng.security.set_guest_mode_enabled(True)
+
+        assert pick_unique_filename(eng.media_dir, "Test", "mp3") == "Test.mp3"
+        cancel_gate = threading.Event()
+        terminated = []
+
+        class _FakeProc:
+            def __init__(self, cmd):
+                self.cmd = cmd
+                self._terminated = False
+                self._is_slow = "slow_cancel" in cmd[-1]
+                out_idx = cmd.index("-o") + 1
+                self._stage_dir = os.path.dirname(cmd[out_idx])
+                self._ext = "mp3" if "--audio-format" in cmd else "mp4"
+                self.stdout = self._iter_lines()
+
+            def _iter_lines(self):
+                yield "TETRA_TITLE:Me at the zoo\n"
+                yield "TETRA_PROG: 45.0%| 2.1MiB/s|00:03\n"
+                if self._is_slow:
+                    cancel_gate.wait(timeout=5.0)
+                    return
+                if self._ext == "mp3":
+                    yield "[ExtractAudio] Destination: track.mp3\n"
+                else:
+                    yield "[Merger] Merging formats into mp4\n"
+                out_file = os.path.join(self._stage_dir, f"Me at the zoo.{self._ext}")
+                with open(out_file, "wb") as f:
+                    f.write(b"FAKE_MEDIA_BYTES_" + self._ext.encode())
+
+            def terminate(self):
+                self._terminated = True
+                terminated.append(True)
+                cancel_gate.set()
+
+            def kill(self):
+                self.terminate()
+
+            def wait(self, timeout=None):
+                return -15 if self._terminated else 0
+
+        app.state.yt_downloader = YouTubeDownloadManager(
+            eng.media_dir,
+            find_cmd_fn=lambda: (["/usr/bin/yt-dlp"], "yt-dlp"),
+            find_ffmpeg_fn=lambda: "/usr/bin/ffmpeg",
+            popen_fn=lambda cmd, **_kw: _FakeProc(cmd),
+        )
+
+        admin = TestClient(app)
+        assert admin.post("/api/auth/login", json={"password": "admin-password-123"}).status_code == 200
+        guest = TestClient(app)
+        assert guest.post("/api/auth/guest").status_code == 200
+
+        # Capabilities + validation errors
+        r_cap = admin.get("/api/files/media/youtube")
+        assert r_cap.status_code == 200 and r_cap.json()["available"] is True and r_cap.json()["tool"] == "yt-dlp"
+        assert admin.post("/api/files/media/youtube", json={"url": "http://127.0.0.1/evil", "format": "mp4"}).status_code == 400
+        assert admin.post("/api/files/media/youtube", json={"url": "https://youtu.be/jNQXAC9IVRw", "format": "wav"}).status_code == 422
+
+        # Guest strictly blocked from all YouTube download endpoints
+        assert guest.get("/api/files/media/youtube").status_code == 403
+        assert guest.post("/api/files/media/youtube", json={"url": "https://youtu.be/jNQXAC9IVRw", "format": "mp4"}).status_code == 403
+
+        def _wait_job(jid: str) -> dict:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                j = admin.get(f"/api/files/media/youtube/{jid}").json()["job"]
+                if j["status"] in ("done", "error", "cancelled"):
+                    return j
+                time.sleep(0.03)
+            raise AssertionError(f"Job {jid} did not finish in time")
+
+        # Download MP4 using auto YouTube title
+        r_mp4 = admin.post(
+            "/api/files/media/youtube",
+            json={"url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "format": "mp4"},
+        )
+        assert r_mp4.status_code == 200
+        j_mp4 = _wait_job(r_mp4.json()["job"]["id"])
+        assert j_mp4["status"] == "done" and j_mp4["filename"] == "Me at the zoo.mp4"
+        assert j_mp4["media_type"] == "video" and j_mp4["progress_pct"] == 100.0
+        assert os.path.isfile(os.path.join(eng.media_dir, "Me at the zoo.mp4"))
+
+        # Download MP3 with custom filename + collision deduplication
+        r_mp3_1 = admin.post(
+            "/api/files/media/youtube",
+            json={"url": "https://youtu.be/jNQXAC9IVRw", "format": "mp3", "filename": "Party Track.mp3"},
+        )
+        assert r_mp3_1.status_code == 200
+        j_mp3_1 = _wait_job(r_mp3_1.json()["job"]["id"])
+        assert j_mp3_1["status"] == "done" and j_mp3_1["filename"] == "Party Track.mp3"
+        assert j_mp3_1["media_type"] == "audio"
+
+        r_mp3_2 = admin.post(
+            "/api/files/media/youtube",
+            json={"url": "https://youtu.be/jNQXAC9IVRw", "format": "mp3", "filename": "Party Track"},
+        )
+        assert r_mp3_2.status_code == 200
+        j_mp3_2 = _wait_job(r_mp3_2.json()["job"]["id"])
+        assert j_mp3_2["status"] == "done" and j_mp3_2["filename"] == "Party Track (2).mp3"
+
+        # Listed cleanly in /api/files with zero staging/hidden artifacts
+        media_names = [m["filename"] for m in admin.get("/api/files").json()["media"]]
+        assert "Me at the zoo.mp4" in media_names
+        assert "Party Track.mp3" in media_names
+        assert "Party Track (2).mp3" in media_names
+        assert not any(n.startswith(".") for n in media_names)
+
+        # Cancel an in-progress download cleanly
+        r_slow = admin.post(
+            "/api/files/media/youtube",
+            json={"url": "https://youtu.be/slow_cancel", "format": "mp4"},
+        )
+        slow_id = r_slow.json()["job"]["id"]
+        time.sleep(0.08)
+        assert guest.post(f"/api/files/media/youtube/{slow_id}/cancel").status_code == 403
+        r_can = admin.post(f"/api/files/media/youtube/{slow_id}/cancel")
+        assert r_can.status_code == 200 and r_can.json()["job"]["status"] == "cancelled"
+        assert terminated, "Cancelling active download should terminate subprocess"
+
+        eng.streamer.close()
+
+
 def run_all() -> None:
     test_ai_job_queue_security_lifecycle_and_pruning()
     test_guest_ai_rate_limiter_enforces_minute_and_hour_caps()
@@ -1604,7 +1774,8 @@ def run_all() -> None:
     test_hue_show_start_handoff_extra_confirm_and_verify()
     test_audio_output_bluetooth_profiles_calibration_and_rbac()
     test_volume_default_and_standalone_media_playback()
-    print("tests/test_jobs_media_and_sync.py OK (14 tests)")
+    test_youtube_download_manager_and_api()
+    print("tests/test_jobs_media_and_sync.py OK (15 tests)")
 
 
 if __name__ == "__main__":

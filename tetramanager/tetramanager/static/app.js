@@ -11845,6 +11845,9 @@ async function loadFiles() {
     : `<div class="muted">No .fseq files uploaded yet.</div>`;
 
   renderMediaList();
+  if (authRole !== "guest" && !_ytPollTimer) {
+    loadYouTubeDownloads(true);
+  }
 }
 
 function renderMediaList() {
@@ -12020,6 +12023,206 @@ async function handleUpload(inputEl, endpoint) {
 
 document.getElementById("uploadFseqInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/fseq"));
 document.getElementById("uploadMediaInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/media"));
+
+// ---------------- YOUTUBE DOWNLOAD (yt-dlp) ----------------
+let ytJobsCache = [];
+let ytCapabilities = { available: true, tool: "", ffmpeg_available: true };
+let _ytPollTimer = null;
+let _ytHydrated = false;
+const _ytDismissedIds = new Set();
+const _ytNotifiedDone = new Set();
+
+function renderYouTubeDownloadJobs() {
+  const el = document.getElementById("ytDownloadJobs");
+  if (!el) return;
+  const visible = (ytJobsCache || []).filter((j) => {
+    if (_ytDismissedIds.has(j.id)) return false;
+    return j.status === "queued" || j.status === "downloading" || j.status === "processing" || _ytHydrated;
+  }).filter((j) => !_ytDismissedIds.has(j.id) && (j.status === "queued" || j.status === "downloading" || j.status === "processing" || j.status === "error" || j.status === "done"));
+
+  if (!visible.length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  el.innerHTML = visible
+    .slice(0, 6)
+    .map((j) => {
+      const active = j.status === "queued" || j.status === "downloading" || j.status === "processing";
+      const pct = Math.max(0, Math.min(100, Number(j.progress_pct) || 0));
+      const fmtBadge = `<span class="badge ${j.format === "mp4" ? "badge-video" : "badge-ok"}">${esc((j.format || "mp4").toUpperCase())}</span>`;
+      const label = j.filename || j.title || j.requested_filename || j.url;
+      let statusLine = esc(j.phase || j.status);
+      if (j.status === "done") {
+        statusLine = `Saved (${fmtBytes(j.size_bytes || 0)})`;
+      } else if (j.status === "error") {
+        statusLine = `<span style="color:var(--danger,#ef4444);">${esc(j.error || "Download failed")}</span>`;
+      }
+      const progressBar = active
+        ? `<div style="height:5px; border-radius:999px; background:rgba(255,255,255,0.09); overflow:hidden; margin-top:6px;">
+             <div style="height:100%; width:${pct}%; background:var(--accent,#7c5cff); transition:width 0.25s ease;"></div>
+           </div>`
+        : "";
+      const actions = active
+        ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelYouTubeJob('${esc(j.id)}')">Cancel</button>`
+        : j.status === "done" && j.filename
+        ? `<button type="button" class="btn btn-primary btn-sm" data-filename="${esc(j.filename)}" onclick="playMediaByFilename(this.dataset.filename)">&#9654; Play</button>
+           <button type="button" class="btn btn-sm btn-subtle" onclick="dismissYouTubeJob('${esc(j.id)}')" title="Dismiss">&times;</button>`
+        : `<button type="button" class="btn btn-sm btn-subtle" onclick="dismissYouTubeJob('${esc(j.id)}')" title="Dismiss">&times;</button>`;
+      return `
+        <div class="list-item" style="border-color:rgba(124,92,255,0.35);">
+          <div style="flex:1; min-width:0; word-break:break-word;">
+            <div>${fmtBadge} <strong>${esc(label)}</strong></div>
+            <div class="muted" style="margin-top:2px;">${statusLine}</div>
+            ${progressBar}
+          </div>
+          <div class="btn-row">${actions}</div>
+        </div>`;
+    })
+    .join("");
+}
+
+function _scheduleYouTubePoll() {
+  if (_ytPollTimer) {
+    clearTimeout(_ytPollTimer);
+    _ytPollTimer = null;
+  }
+  const hasActive = (ytJobsCache || []).some(
+    (j) => j.status === "queued" || j.status === "downloading" || j.status === "processing"
+  );
+  if (hasActive) {
+    _ytPollTimer = setTimeout(() => {
+      _ytPollTimer = null;
+      loadYouTubeDownloads(true);
+    }, 1000);
+  }
+}
+
+async function loadYouTubeDownloads(quiet = true) {
+  if (authRole === "guest") return;
+  try {
+    const res = await api("/api/files/media/youtube");
+    ytCapabilities = {
+      available: !!res.available,
+      tool: res.tool || "",
+      ffmpeg_available: !!res.ffmpeg_available,
+    };
+    const jobs = Array.isArray(res.jobs) ? res.jobs : [];
+    const wasHydrated = _ytHydrated;
+    _ytHydrated = true;
+
+    let anyNewDone = false;
+    for (const j of jobs) {
+      if (j.status === "done" && !_ytNotifiedDone.has(j.id)) {
+        _ytNotifiedDone.add(j.id);
+        if (wasHydrated) {
+          anyNewDone = true;
+          toast(`Saved ${j.filename || "YouTube media"}`);
+        } else {
+          // Don't clutter Media card with old already-finished jobs from before page reload
+          _ytDismissedIds.add(j.id);
+        }
+      } else if (!wasHydrated && (j.status === "error" || j.status === "cancelled")) {
+        _ytDismissedIds.add(j.id);
+      }
+    }
+    ytJobsCache = jobs;
+    renderYouTubeDownloadJobs();
+    if (anyNewDone) {
+      await loadFiles();
+    }
+    _scheduleYouTubePoll();
+  } catch (err) {
+    if (!quiet) toast("YouTube status check failed: " + err.message);
+  }
+}
+
+window.openYouTubeDownloadModal = async function () {
+  const urlEl = document.getElementById("ytUrlInput");
+  const fnEl = document.getElementById("ytFilenameInput");
+  const warnEl = document.getElementById("ytToolWarning");
+  const submitEl = document.getElementById("btnYtDownloadSubmit");
+  if (urlEl) urlEl.value = "";
+  if (fnEl) fnEl.value = "";
+  openModal("ytDownloadModal");
+  setTimeout(() => urlEl?.focus(), 40);
+  await loadYouTubeDownloads(true);
+  if (warnEl) {
+    if (!ytCapabilities.available) {
+      warnEl.textContent = "yt-dlp is not installed on the server. Install yt-dlp in the Pi virtualenv to enable downloads.";
+      warnEl.classList.remove("hidden");
+    } else if (!ytCapabilities.ffmpeg_available) {
+      warnEl.textContent = "ffmpeg is not installed — MP3 conversion and some MP4 merges require ffmpeg.";
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+      warnEl.textContent = "";
+    }
+  }
+  if (submitEl) submitEl.disabled = !ytCapabilities.available;
+};
+
+document.getElementById("ytDownloadForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = (document.getElementById("ytUrlInput")?.value || "").trim();
+  const format = document.getElementById("ytFormatSelect")?.value || "mp4";
+  const filename = (document.getElementById("ytFilenameInput")?.value || "").trim();
+  const submitEl = document.getElementById("btnYtDownloadSubmit");
+  if (!url) return;
+  if (submitEl) submitEl.disabled = true;
+  try {
+    const res = await api("/api/files/media/youtube", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, format, filename: filename || null }),
+    });
+    if (res && res.job) {
+      _ytHydrated = true;
+      _ytDismissedIds.delete(res.job.id);
+      ytJobsCache = [res.job, ...(ytJobsCache || []).filter((j) => j.id !== res.job.id)];
+      renderYouTubeDownloadJobs();
+      _scheduleYouTubePoll();
+    }
+    closeModal("ytDownloadModal");
+    toast(`Downloading YouTube ${format.toUpperCase()}…`);
+  } catch (err) {
+    toast("YouTube download failed: " + err.message, 4500);
+  } finally {
+    if (submitEl) submitEl.disabled = !ytCapabilities.available;
+  }
+});
+
+window.cancelYouTubeJob = async function (jobId) {
+  if (!jobId) return;
+  try {
+    await api(`/api/files/media/youtube/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+    toast("Download cancelled");
+    await loadYouTubeDownloads(true);
+  } catch (err) {
+    toast("Cancel failed: " + err.message);
+  }
+};
+
+window.dismissYouTubeJob = function (jobId) {
+  if (!jobId) return;
+  _ytDismissedIds.add(jobId);
+  renderYouTubeDownloadJobs();
+};
+
+window.playMediaByFilename = async function (filename) {
+  if (!filename) return;
+  const idx = ((filesCache && filesCache.media) || []).findIndex((m) => m.filename === filename);
+  if (idx >= 0) {
+    await window.playMediaFile(idx, false);
+    return;
+  }
+  await loadFiles();
+  const idx2 = ((filesCache && filesCache.media) || []).findIndex((m) => m.filename === filename);
+  if (idx2 >= 0) {
+    await window.playMediaFile(idx2, false);
+  }
+};
 
 // ---------------- WEB UI LOGIN & SESSION LOCK ----------------
 function setPasswordInputVisible(inputId, visible) {

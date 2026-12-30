@@ -245,11 +245,15 @@
         <div class="card">
           <div class="card-head">
             <h2>Audio &amp; HDMI Video</h2>
-            <label class="btn btn-primary btn-sm">
-              Upload Media
-              <input id="uploadMediaInput" type="file" accept=".mp3,.wav,.ogg,.flac,.m4a,.mp4,.mkv,.mov,.webm" hidden />
-            </label>
+            <div class="btn-row">
+              <button id="btnOpenYtDownload" type="button" class="btn btn-sm" onclick="openYouTubeDownloadModal()">YouTube Download</button>
+              <label class="btn btn-primary btn-sm">
+                Upload Media
+                <input id="uploadMediaInput" type="file" accept=".mp3,.wav,.ogg,.flac,.m4a,.mp4,.mkv,.mov,.webm" hidden />
+              </label>
+            </div>
           </div>
+          <div id="ytDownloadJobs" class="file-list hidden" style="margin-bottom:10px;"></div>
           <div id="mediaList" class="file-list"></div>
         </div>
       </div>
@@ -1162,6 +1166,41 @@
         <div class="modal-footer">
           <button type="button" class="btn" onclick="closeModal('fileEditModal')">Close</button>
           <button type="submit" class="btn btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: YOUTUBE DOWNLOAD ==================== -->
+  <div id="ytDownloadModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Download from YouTube</h2>
+        <button class="btn-icon" onclick="closeModal('ytDownloadModal')">&times;</button>
+      </div>
+      <form id="ytDownloadForm">
+        <div class="form-grid">
+          <div id="ytToolWarning" class="muted hidden" style="color:var(--warn,#f59e0b); font-size:0.84rem;"></div>
+          <label>
+            <span>YouTube URL</span>
+            <input id="ytUrlInput" type="url" required placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" />
+          </label>
+          <label>
+            <span>Save Format</span>
+            <select id="ytFormatSelect">
+              <option value="mp4">MP4 (HDMI Video + Audio)</option>
+              <option value="mp3">MP3 (Audio Only)</option>
+            </select>
+          </label>
+          <label>
+            <span>Custom Filename (optional)</span>
+            <input id="ytFilenameInput" type="text" placeholder="Leave blank to use YouTube title" autocomplete="off" />
+            <div class="muted">Extension (.mp4 or .mp3) is added automatically.</div>
+          </label>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" onclick="closeModal('ytDownloadModal')">Cancel</button>
+          <button id="btnYtDownloadSubmit" type="submit" class="btn btn-primary">Download</button>
         </div>
       </form>
     </div>
