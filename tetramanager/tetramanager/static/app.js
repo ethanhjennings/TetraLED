@@ -11856,8 +11856,34 @@ document.getElementById("uploadFseqInput").addEventListener("change", (e) => han
 document.getElementById("uploadMediaInput").addEventListener("change", (e) => handleUpload(e.target, "/api/files/media"));
 
 // ---------------- WEB UI LOGIN & SESSION LOCK ----------------
+function setPasswordInputVisible(inputId, visible) {
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  const show = !!visible;
+  inp.type = show ? "text" : "password";
+  document.querySelectorAll(`[data-toggle-password="${inputId}"]`).forEach((btn) => {
+    btn.classList.toggle("is-visible", show);
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    btn.title = show ? "Hide password" : "Show password";
+  });
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target?.closest?.("[data-toggle-password]");
+  if (!btn) return;
+  e.preventDefault();
+  const inputId = btn.getAttribute("data-toggle-password");
+  const inp = inputId ? document.getElementById(inputId) : null;
+  if (!inp) return;
+  const nextVisible = inp.type === "password";
+  setPasswordInputVisible(inputId, nextVisible);
+  inp.focus();
+});
+
 function showLoginOverlay() {
   authRequiredLocked = true;
+  setPasswordInputVisible("loginPassword", false);
   const ov = document.getElementById("loginOverlay");
   if (ov) {
     ov.classList.remove("hidden");
@@ -11867,6 +11893,7 @@ function showLoginOverlay() {
 
 function hideLoginOverlay() {
   authRequiredLocked = false;
+  setPasswordInputVisible("loginPassword", false);
   document.getElementById("loginOverlay")?.classList.add("hidden");
   const err = document.getElementById("loginError");
   if (err) {

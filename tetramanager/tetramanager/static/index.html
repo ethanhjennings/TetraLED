@@ -691,7 +691,13 @@
             <label>
               <span>Web UI Login Password</span>
               <div class="btn-row" style="flex-wrap:nowrap;">
-                <input id="secUiPassword" type="password" placeholder="Leave blank to keep existing password" autocomplete="new-password" />
+                <div class="password-input-wrap">
+                  <input id="secUiPassword" type="password" placeholder="Leave blank to keep existing password" autocomplete="new-password" />
+                  <button type="button" class="password-eye-btn" data-toggle-password="secUiPassword" aria-label="Show password" aria-pressed="false" title="Show password">
+                    <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                  </button>
+                </div>
                 <button type="button" id="btnCopyFleetToUiPass" class="btn btn-sm btn-subtle" style="white-space:nowrap;">Same as Fleet</button>
               </div>
               <div class="muted">Stored salted with PBKDF2-SHA256 (100k rounds) in 0600-protected secrets; uses HttpOnly SameSite=Strict signed sessions with brute-force lockout.</div>
@@ -1954,7 +1960,13 @@
             </label>
             <label>
               <span>Wi-Fi Password</span>
-              <input id="usbWifiPass" type="password" placeholder="Wi-Fi password" autocomplete="off" />
+              <div class="password-input-wrap">
+                <input id="usbWifiPass" type="password" placeholder="Wi-Fi password" autocomplete="off" />
+                <button type="button" class="password-eye-btn" data-toggle-password="usbWifiPass" aria-label="Show password" aria-pressed="false" title="Show password">
+                  <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+                </button>
+              </div>
             </label>
           </div>
 
@@ -2002,7 +2014,13 @@
       <form id="loginForm" class="form-grid">
         <label>
           <span>Password</span>
-          <input id="loginPassword" type="password" required placeholder="TetraManager password" autocomplete="current-password" />
+          <div class="password-input-wrap">
+            <input id="loginPassword" type="password" required placeholder="TetraManager password" autocomplete="current-password" />
+            <button type="button" id="btnToggleLoginPass" class="password-eye-btn" data-toggle-password="loginPassword" aria-label="Show password" aria-pressed="false" title="Show password">
+              <svg class="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg class="eye-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>
+          </div>
         </label>
         <label class="checkbox-row">
           <input id="loginRemember" type="checkbox" checked />

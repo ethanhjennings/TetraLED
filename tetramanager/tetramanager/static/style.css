@@ -2501,6 +2501,61 @@ input[type=range] { accent-color: var(--accent); cursor: pointer; min-width: 0; 
   padding: 8px 10px;
   font-size: 0.8rem;
 }
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.password-input-wrap input {
+  width: 100%;
+  padding-right: 38px;
+}
+.password-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.password-eye-btn:hover,
+.password-eye-btn:focus-visible {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+.password-eye-btn svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.password-eye-btn .eye-off {
+  display: none;
+}
+.password-eye-btn.is-visible .eye-on {
+  display: none;
+}
+.password-eye-btn.is-visible .eye-off {
+  display: block;
+}
 
 /* ---------------- Show Development Progress Categories ---------------- */
 .show-filter-pills {
